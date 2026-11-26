@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!LICENSE
+!arondir/
+!arondir/*.py
+!deploy/
+!deploy/container-entrypoint
+!deploy/licenses/
+!deploy/licenses/opencode-LICENSE

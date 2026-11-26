@@ -1,0 +1,7 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Ubuntu hosts restricting unprivileged user namespaces require an explicit grant.
+profile arondir-worker flags=(unconfined) {
+  userns,
+}

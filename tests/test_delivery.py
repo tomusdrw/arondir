@@ -1,0 +1,172 @@
+"""Exercise the installed CLI's run/restart handoff with real Git repositories."""
+
+import json
+import subprocess
+
+from arondir import cli
+from arondir.coordination import Store
+from arondir.targetgit import TargetGit
+from arondir.workflow import Workflow
+
+
+def git(directory, *args):
+    return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
+
+
+def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch):
+    source = tmp_path / "project"
+    source.mkdir()
+    git(source, "init", "-b", "main")
+    git(source, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "commit", "--allow-empty", "-m", "Initial commit")
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "clone", "--bare", str(source), str(remote))
+    target_repo = "example/project"
+    data = tmp_path / "state"
+    config = tmp_path / "worker.toml"
+    config.write_text(f'''owner = "example-bot"
+allowed_repos = ["{target_repo}"]
+data_dir = "{data}"
+model = "fixture"
+endpoint = "http://127.0.0.1:8000/v1"
+[checks]
+"*" = ["test -f greeting.txt"]
+''')
+    spec = tmp_path / "assignment.md"
+    spec.write_text("---\ntarget_repo: example/project\n---\nAdd a greeting file.\n")
+    class LocalTarget(TargetGit):
+        def git(self, *args, **kwargs):
+            args = [str(remote) if arg == self.remote else arg for arg in args]
+            return super().git("-c", "protocol.file.allow=always", *args, **kwargs)
+
+    stages = []
+    class Model:
+        def ask(self, stage, checkout, prompt):
+            stages.append(stage)
+            if stage == "planning":
+                plan = checkout / "docs/plans/greeting.md"
+                plan.parent.mkdir(parents=True)
+                plan.write_text("Add greeting.txt and check its contents.\n")
+                return json.dumps({"plan_path": "docs/plans/greeting.md", "public_title": "Add greeting"})
+            if stage == "implementing":
+                (checkout / "greeting.txt").write_text("Hello!\n")
+                return json.dumps({"public_summary": "Includes a plain text greeting."})
+            if stage == "maintaining":
+                assert "expected a friendly greeting" in prompt
+                (checkout / "greeting.txt").write_text("Good morning!\n")
+                return json.dumps({"changed": True, "addressed": []})
+            raise AssertionError(stage)
+
+        def check(self, checkout, command):
+            assert command == "test -f greeting.txt"
+            subprocess.run(["test", "-f", "greeting.txt"], cwd=checkout, check=True)
+            return ""
+
+    class Forge:
+        published = []
+        failing_head = None
+        merged = False
+        def pull(self, repo, number):
+            pull = self.published[0]
+            pull["user"] = {"login": "example-bot"}
+            pull["head"]["sha"] = git(remote, "rev-parse", pull["head"]["ref"])
+            pull["base"]["sha"] = git(remote, "rev-parse", "main")
+            if self.merged:
+                pull["merged_at"] = "2026-01-01T00:00:00Z"
+            return pull
+        def checks(self, repo, sha):
+            return [{"name": "ci", "conclusion": "failure" if sha == self.failing_head else "success"}]
+        def failed_logs(self, repo, failed):
+            return "expected a friendly greeting"
+        def decision(self, repo, number):
+            return {"mergeStateStatus": "CLEAN"}
+        def required_checks(self, repo, number):
+            return ["ci"]
+        def reviews(self, repo, number):
+            return []
+        def comments(self, repo, number):
+            return []
+        def review_threads(self, repo, number):
+            return []
+        def review_comments(self, repo, number):
+            return []
+        def retry_failed(self, repo, failed):
+            return []
+        def login(self):
+            return "example-bot"
+        def repository(self, repo):
+            return {"default_branch": "main"}
+        def open_pull(self, repo, branch, base):
+            return self.published[0] if self.published else None
+        def create_pull(self, repo, payload):
+            self.published.append({"html_url": "https://github.com/example/project/pull/3",
+                                   "number": 3, "head": {"ref": payload["head"], "repo": {"full_name": repo},
+                                                         "sha": git(remote, "rev-parse", payload["head"])},
+                                   "base": {"ref": payload["base"]}, "state": "open"})
+            raise ConnectionError("connection lost after request reached GitHub")
+
+    forge = Forge()
+    def components(c, emit):
+        return Store(c, emit), Workflow(c, Model(), emit, github=forge, git_factory=LocalTarget)
+    monkeypatch.setattr(cli, "components", components)
+
+    args = ["--config", str(config), "run", str(spec)]
+    assert cli.main(args) == 1
+    assert len(forge.published) == 1
+    branch = forge.published[0]["head"]["ref"]
+    assert git(remote, "show", branch + ":greeting.txt") == "Hello!"
+    assert cli.main(args) == 0
+    assert len(forge.published) == 1
+    assert stages.count("implementing") == 1
+    (record,) = (data / "assignments").glob("*.json")
+    assert json.loads(record.read_text())["manual"]["meta"]["implementation_pr"] == forge.published[0]["html_url"]
+    # Repair one observed failing check on the original branch, then inspect it twice.
+    forge.failing_head = git(remote, "rev-parse", branch)
+    monitor = ["--config", str(config), "monitor"]
+    assert cli.main(monitor) == 0
+    assert git(remote, "show", branch + ":greeting.txt") == "Good morning!"
+    assert cli.main(monitor) == 0
+    assert stages.count("maintaining") == 1
+    forge.merged = True
+    assert cli.main(monitor) == 0
+    assert json.loads(record.read_text())["manual"]["meta"]["implementation_status"] == "merged"
+
+
+def test_thread_reply_recovery_resolves_only_after_published_fix(tmp_path):
+    from types import SimpleNamespace
+
+    head = "f" * 40
+    class Forge:
+        posted = False
+        resolved = False
+        replies = 0
+        def login(self):
+            return "worker"
+        def pull(self, repo, number):
+            return {"head": {"sha": head}}
+        def review_comments(self, repo, number):
+            return [{"user": {"login": "worker"}, "body": "<!-- fix -->"}] if self.posted else []
+        def reply(self, *args):
+            self.replies += 1
+            self.posted = True
+            raise ConnectionError("response lost")
+        def review_threads(self, repo, number):
+            return [{"id": "T", "isResolved": self.resolved}]
+        def resolve_thread(self, thread_id):
+            assert thread_id == "T" and self.posted
+            self.resolved = True
+    forge = Forge()
+    worker = Workflow({"owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["example/*"]},
+                      None, lambda *a, **kw: None, github=forge)
+    actions = {"head": head, "addressed": [17], "replies": [
+        {"id": 17, "thread_id": "T", "body": "Fixed in the updated branch.", "marker": "<!-- fix -->"},
+    ]}
+    job = SimpleNamespace(meta={}, local={"maintenance_actions": actions}, save_local=lambda: None)
+    worker._resume_maintenance_actions(job, "example/project", 1, "e" * 40)
+    assert not forge.posted
+    import pytest
+    with pytest.raises(ConnectionError):
+        worker._resume_maintenance_actions(job, "example/project", 1, head)
+    worker._resume_maintenance_actions(job, "example/project", 1, head)
+    assert forge.replies == 1 and forge.resolved
+    assert job.local["addressed"] == [17]

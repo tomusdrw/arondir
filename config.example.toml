@@ -1,0 +1,32 @@
+# GitHub login used by the controller and written into assignment claims.
+owner = "example-worker"
+allowed_repos = ["example-org/widget"]
+specs_url = "https://github.com/example-org/private-assignments.git"
+specs_branch = "main"
+# An empty specs_url enables standalone manual assignments.
+# legacy_owner = "<stable-owner-id>"
+data_dir = "~/.local/state/arondir"
+
+# OpenAI-compatible local model server listening on loopback.
+endpoint = "http://127.0.0.1:8080/v1"
+model = "local-coder"
+timeout = 900
+monitor_limit = 20
+retention_days = 30
+# Optional directory names beneath data_dir/toolchains, in sandbox PATH order.
+toolchains = []
+
+# Commands are selected by the operator and run in the sandbox.
+[checks]
+"example-org/widget" = ["python3 -m unittest discover -s tests"]
+# "*" = ["make test"]
+
+[email]
+enabled = false
+host = "smtp.example.org"
+port = 587
+security = "starttls"
+from = "arondir@example.org"
+to = ["operator@example.org"]
+username = "arondir@example.org"
+password_env = "ARONDIR_SMTP_PASSWORD"

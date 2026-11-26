@@ -1,0 +1,179 @@
+"""Private per-run JSONL traces and persistent, deduplicated fault notifications."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import smtplib
+import sqlite3
+import ssl
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from email.message import EmailMessage
+from pathlib import Path
+
+_SENSITIVE = re.compile(r"password|passwd|secret|token|api[_-]?key|authorization|cookie", re.IGNORECASE)
+_RAW = {"prompt", "body", "spec", "messages", "diff", "environment", "env"}
+_TOKEN = re.compile(r"(?:github_pat_|gh[pousr]_|sk-)[a-zA-Z0-9_-]{8,}")
+_AUTH = re.compile(r"(?i)(bearer\s+|(?:https?|ssh)://)[^\s/@]+(?=@)|(?i:bearer)\s+[^\s,;]+")
+_ASSIGNMENT = re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)[^\s,;]+")
+
+
+def timestamp():
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+class Trace:
+    def __init__(self, data_dir: Path, command: str, retention_days: int = 30, secret_names=()):
+        logs = data_dir / "logs"
+        logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+        cutoff = time.time() - retention_days * 86400
+        for old in logs.glob("run-*.jsonl"):
+            if old.stat().st_mtime < cutoff:
+                old.unlink(missing_ok=True)
+        self.run_id = uuid.uuid4().hex
+        self.path = logs / f"run-{self.run_id}.jsonl"
+        self.path.touch(mode=0o600, exist_ok=False)
+        self.command = command
+        self.context = {}
+        self.last_stage = {}
+        self.started = time.monotonic()
+        self.secrets = sorted(
+            {value for key, value in os.environ.items()
+             if value and (_SENSITIVE.search(key) or key in secret_names)}, key=len, reverse=True,
+        )
+
+    def clean(self, text):
+        text = str(text)
+        for secret in self.secrets:
+            text = text.replace(secret, "[redacted]")
+        text = _TOKEN.sub("[redacted]", text)
+        text = _AUTH.sub("[redacted]", text)
+        return _ASSIGNMENT.sub(r"\1[redacted]", text)
+
+    def _field(self, key, value):
+        if _SENSITIVE.search(key) or key.lower() in _RAW:
+            return "[redacted]"
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, dict):
+            return {self.clean(k): self._field(str(k), v) for k, v in list(value.items())[:64]}
+        if isinstance(value, (tuple, list)):
+            return [self._field(key, item) for item in value[:64]]
+        return self.clean(value)[:4096]
+
+    @contextmanager
+    def scope(self, **fields):
+        previous = self.context
+        self.context = {**previous, **fields}
+        try:
+            yield
+        finally:
+            self.context = previous
+
+    def emit(self, event, **fields):
+        record = {k: self._field(k, v) for k, v in (self.context | fields).items()}
+        record.update(time=timestamp(), run_id=self.run_id, command=self.command,
+                      event=event, elapsed_ms=int(1000 * (time.monotonic() - self.started)))
+        if event == "workflow" and "stage" in record:
+            self.last_stage = record
+        with self.path.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+class Alerts:
+    def __init__(self, data_dir, config, trace):
+        self.path = Path(data_dir) / "alerts.sqlite3"
+        self.config = config
+        self.trace = trace
+
+    @contextmanager
+    def _ledger(self):
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS alerts (source TEXT PRIMARY KEY, fingerprint TEXT, accepted TEXT)")
+            # Existing installations recorded a row only after delivery to all recipients.
+            if "accepted" not in {row[1] for row in conn.execute("PRAGMA table_info(alerts)")}:
+                conn.execute("ALTER TABLE alerts ADD COLUMN accepted TEXT")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def clear(self, source):
+        if self.path.exists():
+            with self._ledger() as db:
+                db.execute("DELETE FROM alerts WHERE source = ?", (source,))
+
+    def finish_scan(self, observed):
+        """A completed queue scan can close incidents absent from the current snapshot."""
+        if self.path.exists():
+            with self._ledger() as db:
+                for (source,) in db.execute("SELECT source FROM alerts WHERE source LIKE 'queue:%'").fetchall():
+                    if source not in observed:
+                        db.execute("DELETE FROM alerts WHERE source = ?", (source,))
+
+    def issue(self, source, kind, detail, *, repo="", url="", cause=None):
+        if not self.config.get("enabled", False):
+            return
+        detail = self.trace.clean(detail)[:2000]
+        source = self.trace.clean(source)
+        fingerprint = hashlib.sha256((kind + "\0" + (cause or detail)).encode()).hexdigest()
+        with self._ledger() as db:
+            row = db.execute("SELECT fingerprint, accepted FROM alerts WHERE source = ?", (source,)).fetchone()
+            if row == (fingerprint, None):
+                self.trace.emit("alert.suppressed", reason="already delivered")
+                return
+            accepted = set(json.loads(row[1])) if row and row[0] == fingerprint else set()
+            if not row or row[0] != fingerprint:
+                db.execute("INSERT OR REPLACE INTO alerts (source, fingerprint, accepted) VALUES (?, ?, '[]')",
+                           (source, fingerprint))
+
+        msg = EmailMessage()
+        msg["Subject"] = f"Arondir {kind}" + (f" in {repo}" if repo else "")
+        msg["From"] = self.config["from"]
+        msg["To"] = ", ".join(self.config["to"])
+        msg.set_content(f"{detail}\n\nAssignment: {source}\n" + (f"{url}\n" if url else "") +
+                        f"Run: {self.trace.run_id}\nDiagnostic log: {self.trace.path.name}\n")
+        recipients = [addr for addr in msg["To"].addresses if addr.addr_spec not in accepted]
+        refused = {}
+        try:
+            if recipients:
+                msg.replace_header("To", tuple(recipients))
+                refused = self._send(msg) or {}
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.trace.emit("alert.failed", error=str(exc), error_type=type(exc).__name__)
+            print("Arondir could not deliver the email alert. See the run log.", file=sys.stderr)
+            return
+
+        accepted.update(addr.addr_spec for addr in recipients if addr.addr_spec not in refused)
+        with self._ledger() as db:
+            db.execute("UPDATE alerts SET accepted = ? WHERE source = ? AND fingerprint = ?",
+                       (json.dumps(sorted(accepted)) if refused else None, source, fingerprint))
+        if refused:
+            self.trace.emit("alert.failed", error="SMTP recipient refusal", refused_count=len(refused))
+            print("Arondir could not deliver the email alert to every recipient. See the run log.", file=sys.stderr)
+            return
+        self.trace.emit("alert.delivered", kind=kind)
+
+    def _send(self, msg):
+        c = self.config
+        secure = c.get("security", "starttls")
+        port = c.get("port", 465 if secure == "tls" else 587)
+        tls = ssl.create_default_context()
+        smtp = (smtplib.SMTP_SSL(c["host"], port, timeout=20, context=tls) if secure == "tls"
+                else smtplib.SMTP(c["host"], port, timeout=20))
+        with smtp as client:
+            if secure == "starttls":
+                client.starttls(context=tls)
+            if c.get("username"):
+                password = os.environ.get(c["password_env"])
+                if not password:
+                    raise RuntimeError("SMTP password environment variable is unset")
+                client.login(c["username"], password)
+            return client.send_message(msg)

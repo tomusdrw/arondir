@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+    serve|preflight) ;;
+    *) exec arondir "$@" ;;
+esac
+interval=${ARONDIR_POLL_SECONDS:-600}
+case "$interval" in ''|*[!0-9]*) echo "ARONDIR_POLL_SECONDS must be a positive integer" >&2; exit 2 ;; esac
+[ "$interval" -gt 0 ] || exit 2
+# Fail before claiming a job if the host cannot run nested bubblewrap.
+python - <<'PY'
+import os
+import tempfile
+from pathlib import Path
+from arondir.config import load
+from arondir.harness import Harness
+config = load(Path(os.environ["ARONDIR_CONFIG"]))
+state = Path(config["data_dir"])
+if state != Path("/var/lib/arondir"):
+    raise SystemExit("Set data_dir to /var/lib/arondir for persistent container state")
+if state.stat().st_mode & 0o077:
+    raise SystemExit("Persistent data directory requires mode 0700")
+with tempfile.TemporaryDirectory(dir=state) as work:
+    Harness(config, lambda *args, **kwargs: None).check(Path(work), "true")
+PY
+[ "$1" != preflight ] || exit 0
+while :; do
+    arondir run || echo "Assignment run failed; inspect the run log." >&2
+    arondir monitor || echo "PR monitoring failed; inspect the run log." >&2
+    sleep "$interval"
+done
