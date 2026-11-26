@@ -193,7 +193,7 @@ def main(argv=None):
                 print("Another Arondir invocation holds the worker lock.")
                 return 0
             trace = Trace(root, args.command, config["retention_days"],
-                          [config["email"].get("password_env")])
+                          [config["email"].get("password_env"), config["email"].get("resend_api_key_env")])
             alerts = Alerts(root, config["email"], trace)
             trace.emit("run.started")
             print(f"Arondir run {trace.run_id}", file=sys.stderr)

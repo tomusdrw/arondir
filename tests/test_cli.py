@@ -1,5 +1,8 @@
+import http.client
 import json
+import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from arondir import cli
 
@@ -9,6 +12,52 @@ def configuration(tmp_path):
     p.write_text(f'data_dir = "{tmp_path / "state"}"\nowner = "example-bot"\n'
                  'allowed_repos = ["example/*"]\nmodel = "test"\nendpoint = "http://localhost:8000/v1"\n')
     return p
+
+
+def test_resend_alert_retries_then_suppresses_accepted_fault(tmp_path, monkeypatch, capsys):
+    config = configuration(tmp_path)
+    with config.open("a") as file:
+        file.write('[email]\nenabled = true\nbackend = "resend"\nfrom = "Worker <worker@example.org>"\n'
+                   'to = ["ops@example.org", "dev@example.org"]\nresend_api_key_env = "MAIL_CREDENTIAL"\n')
+    secret = "fixture-mail-credential"
+    monkeypatch.delenv("MAIL_CREDENTIAL", raising=False)
+    https = Mock()
+    monkeypatch.setattr(http.client, "HTTPSConnection", https)
+    connection = https.return_value
+    connection.getresponse.side_effect = [Mock(status=429), Mock(status=200)]
+
+    def fail(*args):
+        raise RuntimeError("test incident: " + os.environ.get("MAIL_CREDENTIAL", "[redacted]"))
+
+    monkeypatch.setattr(cli, "supervise", fail)
+    args = ["--config", str(config), "run"]
+
+    # An absent key is a delivery error. The same fault can be retried after configuration.
+    assert cli.main(args) == 1
+    https.assert_not_called()
+    monkeypatch.setenv("MAIL_CREDENTIAL", secret)
+    for _ in range(3):
+        assert cli.main(args) == 1
+    assert connection.request.call_count == 2
+    for call in https.call_args_list:
+        assert call.args == ("api.resend.com",)
+    method, path = connection.request.call_args.args
+    assert (method, path) == ("POST", "/emails")
+    request = connection.request.call_args.kwargs
+    assert request["headers"]["Authorization"] == f"Bearer {secret}"
+    assert request["headers"]["Content-Type"] == "application/json"
+    message = json.loads(request["body"])
+    assert message["from"] == "Worker <worker@example.org>"
+    assert message["to"] == ["ops@example.org", "dev@example.org"]
+    assert message["subject"] == "Arondir failed"
+    assert "test incident: [redacted]" in message["text"]
+    logs = "".join(log.read_text() for log in (tmp_path / "state/logs").glob("*.jsonl"))
+    assert secret not in logs + message["text"] + capsys.readouterr().err
+    assert "429" in logs
+    events = [json.loads(line)["event"] for line in logs.splitlines()]
+    assert events.count("alert.failed") == 2
+    assert events.count("alert.delivered") == 1
+    assert events.count("alert.suppressed") == 1
 
 
 def test_failure_correlates_stderr_job_and_run_log(tmp_path, monkeypatch, capsys):

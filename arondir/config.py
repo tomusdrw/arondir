@@ -48,14 +48,24 @@ def load(path: Path) -> dict:
     if type(email.get("enabled", False)) is not bool:
         raise ValueError("email.enabled must be a boolean")
     if email.get("enabled"):
-        if not all(isinstance(email.get(k), str) and email[k].strip() for k in ("host", "from")):
-            raise ValueError("email.host and email.from are required")
+        backend = email.get("backend", "smtp")
+        if backend not in ("smtp", "resend"):
+            raise ValueError("email.backend must be smtp or resend")
+        if not isinstance(email.get("from"), str) or not email["from"].strip() or any(c in email["from"] for c in "\r\n"):
+            raise ValueError("email.from must be a sender address")
         if not isinstance(email.get("to"), list) or not email["to"] or not all(
             isinstance(v, str) and v.strip() and "\n" not in v and "\r" not in v for v in email["to"]
         ):
             raise ValueError("email.to must be a list of recipient addresses")
-        if email.get("security", "starttls") not in {"tls", "starttls"}:
-            raise ValueError("email.security must be tls or starttls")
-        if email.get("username") and not email.get("password_env"):
-            raise ValueError("set email.password_env to the name of the SMTP password variable")
+        if backend == "resend":
+            key_env = email.setdefault("resend_api_key_env", "RESEND_API_KEY")
+            if not isinstance(key_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
+                raise ValueError("email.resend_api_key_env must name an environment variable")
+        else:
+            if not isinstance(email.get("host"), str) or not email["host"].strip():
+                raise ValueError("email.host is required for SMTP")
+            if email.get("security", "starttls") not in {"tls", "starttls"}:
+                raise ValueError("email.security must be tls or starttls")
+            if email.get("username") and not email.get("password_env"):
+                raise ValueError("set email.password_env to the name of the SMTP password variable")
     return config

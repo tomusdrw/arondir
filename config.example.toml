@@ -23,10 +23,14 @@ toolchains = []
 
 [email]
 enabled = false
-host = "smtp.example.org"
-port = 587
-security = "starttls"
+backend = "resend"
 from = "arondir@example.org"
 to = ["operator@example.org"]
-username = "arondir@example.org"
-password_env = "ARONDIR_SMTP_PASSWORD"
+resend_api_key_env = "RESEND_API_KEY"
+
+# For SMTP, set backend = "smtp" above and configure the relay.
+# host = "smtp.example.org"
+# port = 587
+# security = "starttls"
+# username = "arondir@example.org"
+# password_env = "ARONDIR_SMTP_PASSWORD"

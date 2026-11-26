@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -142,12 +143,13 @@ class Alerts:
                         f"Run: {self.trace.run_id}\nDiagnostic log: {self.trace.path.name}\n")
         recipients = [addr for addr in msg["To"].addresses if addr.addr_spec not in accepted]
         refused = {}
+        backend = self.config.get("backend", "smtp")
         try:
             if recipients:
                 msg.replace_header("To", tuple(recipients))
                 refused = self._send(msg) or {}
-        except (OSError, RuntimeError, ValueError) as exc:
-            self.trace.emit("alert.failed", error=str(exc), error_type=type(exc).__name__)
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+            self.trace.emit("alert.failed", backend=backend, error=str(exc), error_type=type(exc).__name__)
             print("Arondir could not deliver the email alert. See the run log.", file=sys.stderr)
             return
 
@@ -156,13 +158,16 @@ class Alerts:
             db.execute("UPDATE alerts SET accepted = ? WHERE source = ? AND fingerprint = ?",
                        (json.dumps(sorted(accepted)) if refused else None, source, fingerprint))
         if refused:
-            self.trace.emit("alert.failed", error="SMTP recipient refusal", refused_count=len(refused))
+            self.trace.emit("alert.failed", backend=backend, error="SMTP recipient refusal", refused_count=len(refused))
             print("Arondir could not deliver the email alert to every recipient. See the run log.", file=sys.stderr)
             return
-        self.trace.emit("alert.delivered", kind=kind)
+        self.trace.emit("alert.delivered", backend=backend, kind=kind)
 
     def _send(self, msg):
         c = self.config
+        if c.get("backend") == "resend":
+            self._send_resend(msg)
+            return {}
         secure = c.get("security", "starttls")
         port = c.get("port", 465 if secure == "tls" else 587)
         tls = ssl.create_default_context()
@@ -177,3 +182,20 @@ class Alerts:
                     raise RuntimeError("SMTP password environment variable is unset")
                 client.login(c["username"], password)
             return client.send_message(msg)
+
+    def _send_resend(self, msg):
+        key_env = self.config["resend_api_key_env"]
+        key = os.environ.get(key_env)
+        if not key:
+            raise RuntimeError(f"Resend API key environment variable {key_env} is unset")
+        payload = {"from": str(msg["From"]), "to": [addr.addr_spec for addr in msg["To"].addresses],
+                   "subject": str(msg["Subject"]), "text": msg.get_content()}
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "arondir"}
+        connection = http.client.HTTPSConnection("api.resend.com", timeout=30)
+        try:
+            connection.request("POST", "/emails", body=json.dumps(payload).encode(), headers=headers)
+            response = connection.getresponse()
+            if not 200 <= response.status < 300:
+                raise RuntimeError(f"Resend returned HTTP {response.status}")
+        finally:
+            connection.close()
