@@ -3,3 +3,5 @@ include assets/icon.svg
 recursive-include examples *.md
 recursive-include systemd *.timer *.service
 recursive-include docs *.md
+include CONTRIBUTING.md Dockerfile .dockerignore
+recursive-include deploy *

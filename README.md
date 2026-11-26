@@ -112,3 +112,11 @@ For a recovery bug, start with the action's boundary:
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
 The [design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary.
+
+## Container deployment
+
+GitHub Actions builds and tests the worker image on pull requests. Successful default-branch builds publish the tested image to GHCR. The [Nori deployment guide](deploy/README.md) covers model connectivity, persistent state, host sandbox requirements, and digest-pinned updates.
+
+## Contributing and license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request requirements. Arondir is licensed under the [MIT License](LICENSE).
