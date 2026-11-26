@@ -10,12 +10,23 @@ from .harness import HarnessError
 from .targetgit import TargetGit
 
 
+def _verification_cause(message, evidence):
+    # Canonicalize run metadata only for alert comparison. Preserve the diagnostic
+    # file, source line and assertion values that distinguish failures of one check.
+    evidence = re.sub(r"/tmp/arondir-[\w-]+", "/tmp/arondir-<run>", evidence)
+    evidence = re.sub(r"(/pytest-of-[^/\s]+/pytest-)\d+(?=/)", r"\g<1><run>", evidence)
+    duration = r"\d+(?:\.\d+)?(?:ms|s)\b"
+    evidence = re.sub(rf"(?<=in ){duration}", "<duration>", evidence)
+    evidence = re.sub(rf"(?m)^(\s*){duration}(?=\s+(?:call|setup|teardown)\b)", r"\1<duration>", evidence)
+    return digest([message, evidence])
+
+
 class VerificationFailure(HarnessError):
     """Expose a safe operational message while retaining evidence for the repair prompt."""
 
     def __init__(self, message, evidence):
         super().__init__(message)
-        self.alert_cause = digest([message, evidence])
+        self.alert_cause = _verification_cause(message, evidence)
         self.evidence = evidence[-4000:]
 
 
