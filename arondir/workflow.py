@@ -15,7 +15,8 @@ class VerificationFailure(HarnessError):
 
     def __init__(self, message, evidence):
         super().__init__(message)
-        self.evidence = evidence
+        self.alert_cause = digest([message, evidence])
+        self.evidence = evidence[-4000:]
 
 
 class WorkflowError(ValueError):
@@ -363,7 +364,7 @@ class Workflow:
                 message = f"Verification check {number} failed"
                 if code is not None:
                     message += f" with status {code}"
-                raise VerificationFailure(message, detail[-4000:]) from error
+                raise VerificationFailure(message, detail) from error
             results.append({"command": command, "output": str(output)[-4000:]})
             self._event(job, "verification", check_number=number, exit_status=0)
         job.local["verification"] = results

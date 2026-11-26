@@ -92,7 +92,7 @@ def process_job(job, action, trace, alerts):
                 trace.emit("job.failure_state_error", **error_fields(record_error))
             failed_stage = trace.last_stage.get("stage") or job.meta.get("implementation_status") or "assignment"
             summary = f"{type(exc).__name__} during {failed_stage}. See the private run log for details."
-            alerts.issue(job.key, "failed", summary, repo=repo, cause=detail)
+            alerts.issue(job.key, "failed", summary, repo=repo, cause=getattr(exc, "alert_cause", detail))
             print(f"{job.key}: {detail} (run {trace.run_id})", file=sys.stderr)
             return False
         stage = job.meta.get("implementation_status", "inspected")

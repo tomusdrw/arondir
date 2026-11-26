@@ -68,3 +68,38 @@ def test_empty_queue_lists_missing_intake_and_skips_already_known(tmp_path, monk
         known_issue_urls={"https://github.com/example/widget/issues/1"}), trace)
     assert "issues/2" in capsys.readouterr().out
     assert "issues/1" not in trace.path.read_text()
+
+
+def test_finished_job_reports_count_without_commands(tmp_path, capsys):
+    from arondir.telemetry import Alerts, Trace
+
+    commands = ["private-first-command", "private-second-command"]
+    job = SimpleNamespace(key="job", meta={}, local={})
+    def verify(job):
+        job.local["verification"] = [{"command": command} for command in commands]
+
+    trace = Trace(tmp_path, "run")
+    assert cli.process_job(job, verify, trace, Alerts(tmp_path, {}, trace))
+    log = trace.path.read_text()
+    finished, = [row for line in log.splitlines() if (row := json.loads(line))["event"] == "job.finished"]
+    assert finished["verified_checks"] == 2
+    output = capsys.readouterr().out
+    assert "verified_checks: 2" in output
+    assert all(command not in log + output for command in commands)
+
+
+def test_verification_alert_distinguishes_failures_with_same_exit_code(tmp_path, monkeypatch, capsys):
+    from arondir.telemetry import Alerts, Trace
+    from arondir.workflow import VerificationFailure
+
+    job = SimpleNamespace(key="job", meta={}, local={})
+    trace = Trace(tmp_path, "run")
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]}, trace)
+    sent = []
+    monkeypatch.setattr(alerts, "_send", lambda message: sent.append(message.get_content()))
+    for evidence in ("private-failure-A", "private-failure-A", "private-failure-B"):
+        def fail(job):
+            raise VerificationFailure("Verification check 1 failed with status 1", evidence)
+        assert not cli.process_job(job, fail, trace, alerts)
+    assert len(sent) == 2
+    assert "private-failure" not in trace.path.read_text() + capsys.readouterr().err + "".join(sent)
