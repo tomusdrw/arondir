@@ -448,3 +448,17 @@ def test_technical_failure_preserves_pending_action_and_manual_can_retry(tmp_pat
     job.local.pop("pending")
     job.record_failure()
     assert store.next_job(path).meta["implementation_status"] == "blocked"
+
+
+def test_monitor_reuses_queue_snapshot_and_defers_duplicate_identity(tmp_path, monkeypatch):
+    queue = Queue(tmp_path)
+    store = queue.store()
+    manual = tmp_path / "manual.md"
+    manual.write_text(SPEC.replace("/12", "/13"))
+    job = store.next_job(manual)
+    job.update(implementation_pr="https://github.com/example/project/pull/15", implementation_status="pr_open")
+    monkeypatch.setattr(store, "_queued_for_identity", lambda *_: pytest.fail("redundant queue scan"))
+    assert [candidate.key for candidate in store.monitor_jobs()] == [job.key]
+    queue.write(REL, manual.read_text())
+    queue.write("other/requirements/duplicate.md", manual.read_text())
+    assert list(store.monitor_jobs()) == []

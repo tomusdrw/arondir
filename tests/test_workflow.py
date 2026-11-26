@@ -464,3 +464,27 @@ def test_changed_base_commit_reopens_review_evidence(tmp_path):
     def digest(base):
         return worker._review_fingerprint(Job(), "f" * 40, {"base": {"ref": "main", "sha": base}}, evidence)
     assert digest("a" * 40) != digest("b" * 40)
+
+
+def test_check_evidence_is_available_to_repair_but_omitted_from_trace(tmp_path):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from arondir.harness import HarnessError
+    from arondir.workflow import VerificationFailure
+
+    harness, emit = Mock(), Mock()
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker",
+                       "checks": {"*": ["private-command"]}}, harness, emit)
+    job = Job()
+    job.local = {}
+    evidence = "internal-only evidence from a check"
+    harness.check.return_value = evidence
+    worker._check(job, "example/project", tmp_path)
+    harness.check.side_effect = HarnessError(f"Sandbox verification exited with status 7\n{evidence}")
+    with pytest.raises(VerificationFailure) as failed:
+        worker._check(job, "example/project", tmp_path)
+    assert evidence in failed.value.evidence and evidence not in str(failed.value)
+    assert emit.call_args.kwargs["exit_status"] == 7
+    assert all(value not in str(emit.call_args_list) for value in (evidence, "private-command"))

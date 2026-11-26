@@ -108,3 +108,18 @@ def test_upgrade_preserves_previously_delivered_alert(tmp_path, monkeypatch):
     assert not sent
     alerts.issue("job", "failed", "different error")
     assert len(sent) == 1
+
+
+def test_delivery_intent_is_committed_before_smtp(tmp_path, monkeypatch):
+    import sqlite3
+
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]},
+                    Trace(tmp_path, "monitor"))
+    def relay(_message):
+        with sqlite3.connect(alerts.path, timeout=0) as reader:
+            reader.execute("BEGIN IMMEDIATE")
+            assert reader.execute("SELECT accepted FROM alerts WHERE source = 'job'").fetchone() == ("[]",)
+        return {}
+
+    monkeypatch.setattr(alerts, "_send", relay)
+    alerts.issue("job", "failed", "check failed")

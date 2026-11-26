@@ -181,6 +181,7 @@ class _Git:
     def fetch(self):
         self.run("fetch", "--no-tags", "--depth=1", "--", self.url, self.ref)
         self.head = self.run("rev-parse", "FETCH_HEAD").stdout.decode().strip()
+        self.fetched_head = self.head
 
     def specs(self):
         tree = self.run("ls-tree", "-rz", "--full-tree", self.head).stdout
@@ -418,7 +419,7 @@ class Store:
             return f"issue:{meta['source_issue_url']}"
         return None
 
-    def _queued(self, git):
+    def _queued(self, git, identity_index=None):
         jobs = []
         counts = Counter()
         self.known_issue_urls.clear()
@@ -426,11 +427,13 @@ class Store:
             try:
                 spec = git.read(path)
                 meta = self._meta(spec.raw)
-                if not spec.body.strip():
-                    raise ValueError("assignment body is empty")
                 linked = self._identity(meta)
                 key = _sha(linked or f"queue:{path}")
                 job = Job(self, key, meta, spec.body, path)
+                if linked and identity_index is not None:
+                    identity_index.setdefault(key, []).append(job)
+                if not spec.body.strip():
+                    raise ValueError("assignment body is empty")
                 if meta.get("source_issue_url"):
                     self.known_issue_urls.add(meta["source_issue_url"])
             except (ValueError, yaml.YAMLError) as error:
@@ -637,10 +640,11 @@ class Store:
                 if any(not self._is_terminal(other) for other in self._queued_for_identity(git, job.key)):
                     raise RuntimeError("manual assignment now has a coordination record; rerun to reconcile")
 
-    def _match_manual(self, git, job, eligible):
+    def _match_manual(self, git, job, eligible, matching=None):
         for _ in range(5):
             # Inspect the records directly so a duplicate cannot become authorization.
-            matching = [candidate for candidate in self._queued_for_identity(git, job.key)]
+            if matching is None:
+                matching = list(self._queued_for_identity(git, job.key))
             if not matching:
                 return job
             if len(matching) > 1:
@@ -655,6 +659,7 @@ class Store:
                 return None
             if self._claim(git, candidate):
                 return candidate
+            matching = None  # A rejected claim fetched a new snapshot.
         raise RuntimeError("coordination branch changed repeatedly during manual adoption")
 
     def _queued_for_identity(self, git, key):
@@ -783,20 +788,28 @@ class Store:
         if self.url:
             try:
                 with self._git() as git:
-                    queued = list(self._queued(git))
+                    identity_index = {}
+                    queued = list(self._queued(git, identity_index))
+                    snapshot = git.fetched_head
                     for manual in manuals:
                         if not self._monitorable(manual) or not self._identity(manual.meta):
                             continue
                         try:
-                            matching = list(self._queued_for_identity(git, manual.key))
+                            matching = identity_index.get(manual.key)
                             if matching:
                                 queued_keys.add(manual.key)
                                 if not self._manual_can_transfer(matching[0]):
                                     continue
-                                adopted = self._match_manual(git, manual, lambda job: True)
+                                adopted = self._match_manual(git, manual, lambda job: True, matching=matching)
                                 queued = [job for job in queued if job.key != adopted.key] + [adopted]
                         except RuntimeError as error:
                             self.emit("assignment_deferred", assignment=manual.key, reason=str(error))
+                        if git.fetched_head != snapshot:
+                            # A competing push can change other assignments in the index.
+                            identity_index.clear()
+                            queued = list(self._queued(git, identity_index))
+                            snapshot = git.fetched_head
+                    queued_keys.update(identity_index)
                     queued_keys.update(job.key for job in queued)
                     for job in sorted(queued, key=self._sort):
                         if self._monitorable(job) and self._owned(job) and self._retry_due(job):

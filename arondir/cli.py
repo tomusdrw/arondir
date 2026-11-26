@@ -104,14 +104,14 @@ def process_job(job, action, trace, alerts):
         report = {"stage": stage, "outcome": outcome, "pr": url, "blocker": reason,
                   "branch": local.get("branch"), "head": observed.get("head") or job.meta.get("reviewed_head_sha") or local.get("head"),
                   "review": job.meta.get("review_url"), "next": observed.get("next_condition"),
-                  "verified_commands": [item["command"] for item in local.get("verification", [])]}
+                  "verified_checks": len(local.get("verification", []))}
         trace.emit("job.finished", **report)
         if stage == "blocked":
             alerts.issue(job.key, "blocked", reason or "Assignment requires attention", repo=repo, url=url)
         else:
             alerts.clear(job.key)
         print(trace.clean(" ".join(str(s) for s in (repo, job.key, outcome) if s)))
-        for name in ("branch", "head", "pr", "review", "verified_commands", "blocker", "next"):
+        for name in ("branch", "head", "pr", "review", "verified_checks", "blocker", "next"):
             value = report[name]
             if value:
                 rendered = ", ".join(value) if isinstance(value, list) else value

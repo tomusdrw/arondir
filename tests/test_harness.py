@@ -22,7 +22,15 @@ class SyntheticModel(BaseHTTPRequestHandler):
         if self.path != "/v1/chat/completions":
             self.send_error(404)
             return
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        try:
+            length = int(self.headers["Content-Length"])
+        except (TypeError, ValueError):
+            self.send_error(400)
+            return
+        if not 0 < length <= 1024 * 1024:
+            self.send_error(413)
+            return
+        body = json.loads(self.rfile.read(length))
         if body["model"] != "fixture-model":
             self.send_error(400)
             return

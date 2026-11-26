@@ -10,6 +10,14 @@ from .harness import HarnessError
 from .targetgit import TargetGit
 
 
+class VerificationFailure(HarnessError):
+    """Expose a safe operational message while retaining evidence for the repair prompt."""
+
+    def __init__(self, message, evidence):
+        super().__init__(message)
+        self.evidence = evidence
+
+
 class WorkflowError(ValueError):
     pass
 
@@ -46,6 +54,7 @@ class Workflow:
             raise WorkflowError("Invalid GitHub owner login")
         self.github = github or GitHub(config.get("git_timeout", 90), emit=emit)
         self.git_factory = git_factory
+        self._scan_login_verified = False
 
     def _event(self, job, stage, **fields):
         self.emit("workflow", assignment=job.key, stage=stage, **fields)
@@ -156,7 +165,9 @@ class Workflow:
 
     def eligible(self, job):
         self._repo(job)
-        self._login()
+        if not self._scan_login_verified:
+            self._login()
+            self._scan_login_verified = True
         if self._review(job):
             repo, number, _ = public_source(job.meta.get("source_pr_url"), "pull")
             try:
@@ -340,17 +351,21 @@ class Workflow:
         if not commands:
             raise WorkflowError("Configure a verification command for this target")
         results = []
-        for command in commands:
+        for number, command in enumerate(commands, 1):
             try:
                 output = self.harness.check(checkout, command)
             except Exception as error:
-                detail = (str(error) or type(error).__name__)[-4000:]
-                status = re.search(r"\bexited with status (-?\d+)", detail)
-                self._event(job, "verification", check_command=command,
-                            exit_status=int(status[1]) if status else None, reason=detail)
-                raise
+                detail = str(error) or type(error).__name__
+                status = re.match(r"Sandbox verification exited with status (-?\d+)\b", detail)
+                code = int(status[1]) if status else None
+                self._event(job, "verification", check_number=number, exit_status=code,
+                            error_type=type(error).__name__)
+                message = f"Verification check {number} failed"
+                if code is not None:
+                    message += f" with status {code}"
+                raise VerificationFailure(message, detail[-4000:]) from error
             results.append({"command": command, "output": str(output)[-4000:]})
-            self._event(job, "verification", check_command=command, exit_status=0, evidence=str(output)[-1500:])
+            self._event(job, "verification", check_number=number, exit_status=0)
         job.local["verification"] = results
         job.save_local()
 
@@ -536,7 +551,7 @@ class Workflow:
             try:
                 files = self._verify_changes(job, target, repo)
             except HarnessError as error:
-                verification_failure = str(error)[-5000:]
+                verification_failure = error.evidence if isinstance(error, VerificationFailure) else str(error)[-5000:]
                 job.local["verification_failure"] = verification_failure
                 job.save_local()
                 if attempt == 1:
