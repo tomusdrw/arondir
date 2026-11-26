@@ -97,10 +97,14 @@ def test_verification_alert_distinguishes_failures_with_same_exit_code(tmp_path,
     alerts = Alerts(tmp_path, {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]}, trace)
     sent = []
     monkeypatch.setattr(alerts, "_send", lambda message: sent.append(message.get_content()))
-    for run, duration, code, expected in [
-        ("a123", "0.35", 17, 1), ("b234", "1.23", 17, 1), ("c345", "1.23", 18, 2),
+    for run, pytest_run, duration, code, expected in [
+        ("a123", 5, "0.35", 17, 1),
+        ("a123", 6, "0.35", 17, 1),
+        ("b234", 6, "1.23", 17, 1),
+        ("c345", 7, "1.23", 18, 2),
     ]:
         evidence = (f"private-failure code {code} in /tmp/arondir-{run}/src/widget.py:9\n"
+                    f"/tmp/pytest-of-worker/pytest-{pytest_run}/test_read0/widget.txt\n"
                     f"{duration}s call tests/test_widget.py::test_read\n1 failed in {duration}s")
         def fail(job):
             raise VerificationFailure("Verification check 1 failed with status 1", evidence)
