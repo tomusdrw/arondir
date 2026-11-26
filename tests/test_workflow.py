@@ -488,3 +488,33 @@ def test_check_evidence_is_available_to_repair_but_omitted_from_trace(tmp_path):
     assert evidence in failed.value.evidence and evidence not in str(failed.value)
     assert emit.call_args.kwargs["exit_status"] == 7
     assert all(value not in str(emit.call_args_list) for value in (evidence, "private-command"))
+
+
+def test_identity_cache_is_per_scan_instance_and_never_authorizes_publication(tmp_path):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from arondir.workflow import WorkflowError
+
+    github = Mock()
+    github.login.return_value = "worker"
+    github.open_pull.return_value = None
+    config = {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["example/project"]}
+    worker = Workflow(config, None, Mock(), github=github)
+    job = Job()
+    job.local = {}
+    assert worker.eligible(job)
+    assert worker.eligible(job)
+    github.login.assert_called_once()
+
+    github.login.return_value = "different-account"
+    with pytest.raises(WorkflowError, match="does not match"):
+        worker._open_pull(job, "example/project", "work", "main", "Add greeting")
+    github.create_pull.assert_not_called()
+    next_run = Workflow(config, None, Mock(), github=github)
+    with pytest.raises(WorkflowError, match="does not match"):
+        next_run.eligible(job)
+    github.login.return_value = "worker"
+    assert next_run.eligible(job)
+    assert github.login.call_count == 4
