@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule Arondir monitor
+
+[Timer]
+OnStartupSec=7min
+OnUnitInactiveSec=10min
+Unit=arondir@monitor.service
+
+[Install]
+WantedBy=timers.target

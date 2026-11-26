@@ -1,0 +1,274 @@
+"""Controller-side GitHub API operations."""
+import json
+import os
+import re
+import subprocess
+import time
+from urllib.parse import quote, urlencode
+
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", re.ASCII)
+SOURCE = re.compile(
+    r"https://github\.com/(?P<repo>[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)/"
+    r"(?P<kind>issues|pull)/(?P<number>[1-9][0-9]*)(?P<anchor>#[a-z-]+[1-9][0-9]*)?",
+    re.ASCII,
+)
+SHA = re.compile(r"[a-f0-9]{40}")
+
+
+class GitHubError(RuntimeError):
+    pass
+
+
+class GitHub:
+    def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None):
+        self.timeout = timeout
+        self.emit = emit
+
+    def _run(self, argv, operation, **kwargs):
+        started = time.monotonic()
+        try:
+            env = os.environ | {"GH_PROMPT_DISABLED": "1"}
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout, cwd="/",
+                                    env=env, **kwargs)
+        except subprocess.TimeoutExpired:
+            self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3), reason="timeout")
+            raise GitHubError(f"GitHub {operation} timed out") from None
+        match = re.search(r"HTTP (\d{3})", result.stderr) if result.returncode else None
+        self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
+                  exit_status=result.returncode, **({"http_status": int(match[1])} if match else {}))
+        return result
+
+    def api(self, path, payload=None, *, pages=False, method=None, accept=None):
+        argv = ["gh", "api", "--hostname", "github.com", path]
+        if accept:
+            argv += ["-H", f"Accept: {accept}"]
+        if payload is not None:
+            argv += ["--method", method or "POST", "--input", "-"]
+        elif method:
+            argv += ["--method", method]
+        if pages:
+            argv += ["--paginate", "--slurp"]
+        operation = method or ("POST" if payload is not None else "GET")
+        result = self._run(argv, operation, input=json.dumps(payload) if payload is not None else "")
+        if result.returncode:
+            match = re.search(r"HTTP (\d{3})", result.stderr)
+            detail = f"HTTP {match[1]}" if match else "command failed"
+            raise GitHubError(f"GitHub {method or ('POST' if payload is not None else 'GET')} failed ({detail})")
+        if accept:
+            return result.stdout
+        value = json.loads(result.stdout) if result.stdout.strip() else None
+        return [item for page in value for item in page] if pages else value
+
+    def repository(self, repo):
+        return self.api(f"repos/{repo}")
+
+    def login(self):
+        return self.api("user")["login"]
+
+    def issue(self, repo, number):
+        return self.api(f"repos/{repo}/issues/{number}")
+
+    def assigned(self, repo, login):
+        query = urlencode({"state": "open", "assignee": login, "per_page": 100})
+        return [item for item in self.api(f"repos/{repo}/issues?{query}", pages=True)
+                if "pull_request" not in item]
+
+    def comments(self, repo, number):
+        return self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True)
+
+    def comment(self, repo, number, body):
+        return self.api(f"repos/{repo}/issues/{number}/comments", {"body": body})
+
+    def pull(self, repo, number):
+        return self.api(f"repos/{repo}/pulls/{number}")
+
+    def open_pull(self, repo, branch, base):
+        query = urlencode({"state": "all", "head": f"{repo.split('/')[0]}:{branch}", "per_page": 100})
+        candidates = self.api(f"repos/{repo}/pulls?{query}", pages=True)
+        matches = [pull for pull in candidates
+                   if pull["head"]["repo"] and pull["head"]["repo"]["full_name"].lower() == repo.lower()
+                   and pull["head"]["ref"] == branch]
+        if len(matches) > 1:
+            raise GitHubError("More than one pull request uses the assignment branch")
+        return matches[0] if matches else None
+
+    def create_pull(self, repo, payload):
+        return self.api(f"repos/{repo}/pulls", payload)
+
+    def reviews(self, repo, number):
+        return self.api(f"repos/{repo}/pulls/{number}/reviews?per_page=100", pages=True)
+
+    def review_comments(self, repo, number):
+        return self.api(f"repos/{repo}/pulls/{number}/comments?per_page=100", pages=True)
+
+    def review(self, repo, number, payload):
+        return self.api(f"repos/{repo}/pulls/{number}/reviews", payload)
+
+    def reply(self, repo, number, comment_id, body):
+        return self.api(f"repos/{repo}/pulls/{number}/comments/{comment_id}/replies", {"body": body})
+
+    def checks(self, repo, sha):
+        # Check runs and legacy commit statuses both contribute to the rollup.
+        items = []
+        for key, path in (
+            ("check_runs", f"repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100"),
+            ("statuses", f"repos/{repo}/commits/{sha}/status?per_page=100"),
+        ):
+            # The paginated endpoints return objects rather than arrays.
+            result = self._run(
+                ["gh", "api", "--hostname", "github.com", path, "--paginate", "--slurp"], "checks",
+            )
+            if result.returncode:
+                raise GitHubError("Unable to read pull request checks")
+            items.extend(item for page in json.loads(result.stdout) for item in page.get(key, []))
+        return items
+
+    def decision(self, repo, number):
+        owner, name = repo.split("/")
+        query = """query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+            mergeStateStatus reviewDecision
+          }}
+        }"""
+        response = self.api("graphql", {"query": query, "variables": {
+            "owner": owner, "name": name, "number": int(number),
+        }})
+        return response["data"]["repository"]["pullRequest"]
+
+    def failed_logs(self, repo, checks):
+        seen = set()
+        output = []
+        for check in checks:
+            details = check.get("details_url") or ""
+            match = re.fullmatch(
+                rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)(?:/job/\d+)?",
+                details, re.IGNORECASE,
+            )
+            if not match or match[1] in seen:
+                continue
+            seen.add(match[1])
+            result = self._run(
+                ["gh", "run", "view", match[1], "--repo", f"github.com/{repo}", "--log-failed"], "logs",
+            )
+            if result.returncode == 0:
+                output.append(result.stdout[-8000:])
+            if len(seen) >= 3:
+                break
+        return "\n".join(output)
+
+    def retry_failed(self, repo, checks):
+        # Only explicit transient runner failures qualify for a rerun.
+        runs = set()
+        for check in checks:
+            if check.get("conclusion") not in {"startup_failure", "stale"}:
+                continue
+            match = re.fullmatch(
+                rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)(?:/job/\d+)?",
+                check.get("details_url") or "", re.IGNORECASE,
+            )
+            if match:
+                runs.add(match[1])
+        return sorted(runs)
+
+    def timeline(self, repo, number):
+        return self.api(f"repos/{repo}/issues/{number}/timeline?per_page=100", pages=True)
+
+    def run_attempt(self, repo, run):
+        return self.api(f"repos/{repo}/actions/runs/{int(run)}")["run_attempt"]
+
+    def rerun(self, repo, run):
+        self.api(f"repos/{repo}/actions/runs/{int(run)}/rerun-failed-jobs", method="POST")
+
+    def review_threads(self, repo, number):
+        owner, name = repo.split("/")
+        query = """query($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+          repository(owner:$owner, name:$name) { pullRequest(number:$number) {
+            reviewThreads(first:100, after:$cursor) {
+              nodes { id isResolved comments(first:1) { nodes { databaseId } } }
+              pageInfo { hasNextPage endCursor }
+            }
+          } }
+        }"""
+        variables = {"owner": owner, "name": name, "number": int(number)}
+        threads = []
+        while True:
+            response = self.api("graphql", {"query": query, "variables": variables})
+            page = response["data"]["repository"]["pullRequest"]["reviewThreads"]
+            threads.extend(page["nodes"])
+            if not page["pageInfo"]["hasNextPage"]:
+                return threads
+            variables["cursor"] = page["pageInfo"]["endCursor"]
+
+    def resolve_thread(self, thread_id):
+        query = """mutation($id:ID!) {
+          resolveReviewThread(input:{threadId:$id}) { thread { isResolved } }
+        }"""
+        response = self.api("graphql", {"query": query, "variables": {"id": thread_id}})
+        if not response["data"]["resolveReviewThread"]["thread"]["isResolved"]:
+            raise GitHubError("Thread resolution was not confirmed")
+
+    def required_checks(self, repo, number):
+        owner, name = repo.split("/")
+        query = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+          repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+            baseRefName
+            baseRef { refUpdateRule { requiredStatusCheckContexts } }
+            statusCheckRollup { contexts(first: 100, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                ... on CheckRun { name isRequired(pullRequestNumber: $number) }
+                ... on StatusContext { context isRequired(pullRequestNumber: $number) }
+              }
+            }}
+          }}
+        }"""
+        cursor = None
+        names = set()
+        while True:
+            response = self.api("graphql", {"query": query, "variables": {
+                "owner": owner, "name": name, "number": int(number), "cursor": cursor,
+            }})
+            pull = response["data"]["repository"]["pullRequest"]
+            names.update(((pull.get("baseRef") or {}).get("refUpdateRule") or {}).get(
+                "requiredStatusCheckContexts",
+            ) or [])
+            rollup = pull.get("statusCheckRollup")
+            if not rollup:
+                break
+            contexts = rollup["contexts"]
+            names.update((item.get("name") or item.get("context")) for item in contexts["nodes"]
+                         if item and item.get("isRequired"))
+            if not contexts["pageInfo"]["hasNextPage"]:
+                break
+            cursor = contexts["pageInfo"]["endCursor"]
+        base = quote(pull["baseRefName"], safe="")
+        rules = self.api(f"repos/{repo}/rules/branches/{base}?per_page=100", pages=True)
+        for rule in rules:
+            if rule["type"] == "required_status_checks":
+                names.update(item["context"] for item in rule["parameters"]["required_status_checks"])
+        return sorted(names)
+
+    def closing_pulls(self, repo, number):
+        owner, name = repo.split("/")
+        query = """query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+          repository(owner: $owner, name: $name) { issue(number: $number) {
+            closedByPullRequestsReferences(first: 100, after: $cursor) {
+              pageInfo { hasNextPage endCursor }
+              nodes { url state baseRefName author { login } }
+            }
+          }}
+        }"""
+        cursor = None
+        pulls = []
+        while True:
+            response = self.api("graphql", {"query": query, "variables": {
+                "owner": owner, "name": name, "number": int(number), "cursor": cursor,
+            }})
+            issue = response["data"]["repository"]["issue"]
+            if not issue:
+                raise GitHubError("Source issue is unavailable during pull request recovery")
+            connection = issue["closedByPullRequestsReferences"]
+            pulls.extend(item for item in connection["nodes"] if item)
+            if not connection["pageInfo"]["hasNextPage"]:
+                return pulls
+            cursor = connection["pageInfo"]["endCursor"]

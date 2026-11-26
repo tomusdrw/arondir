@@ -1,0 +1,814 @@
+"""Git-backed assignments and private local recovery records."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+from collections import Counter
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from time import time
+
+import yaml
+
+READY = "ready_for_implementation"
+ACTIVE = "in_progress"
+REVIEW = "pr_review"
+WORK_TYPES = {"implementation", REVIEW}
+UNSUPPORTED = "unsupported work type"
+TECHNICAL_BLOCKER = "Technical failure. See the private run log."
+RETRY_DELAY = 900
+REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", re.ASCII)
+SOURCE = re.compile(
+    r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)/?",
+    re.IGNORECASE | re.ASCII,
+)
+SPEC_PATH = re.compile(r"[^./][^/]*/requirements/[^/]+\.md")
+CONTROL = (
+    "status", "claimed_by", "claimed_at", "implementation_status", "implementation_pr",
+    "review_url", "review_head", "review_head_sha", "reviewed_head_sha", "reviewed_sha", "review_outcome",
+    "review_history", "review_round", "reviewed_at", "merged_at", "last_checked_at", "blocker",
+)
+TERMINAL = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn"}
+
+
+def _now():
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _sha(value: str):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _repo(value):
+    if not isinstance(value, str) or not REPO.fullmatch(value) or value.split("/")[1] in {".", ".."}:
+        raise ValueError("expected a GitHub owner/repository")
+    return value
+
+
+def _source(value, expected):
+    match = SOURCE.fullmatch(value) if isinstance(value, str) else None
+    if not match or match[2].lower() != expected:
+        raise ValueError(f"expected a canonical GitHub {expected} URL")
+    return f"https://github.com/{_repo(match[1]).lower()}/{expected}/{match[3]}"
+
+
+class _UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        result = super().construct_mapping(node, deep)
+        if len(result) != len(node.value):
+            raise ValueError("duplicate frontmatter key")
+        return result
+
+
+@dataclass
+class _Spec:
+    raw: dict
+    body: str
+    header: str
+    opening: str
+    closing: str
+
+    @classmethod
+    def read(cls, contents):
+        lines = contents.splitlines(keepends=True)
+        if not lines or lines[0].strip() != "---":
+            raise ValueError("missing YAML frontmatter")
+        for end, line in enumerate(lines[1:], start=1):
+            if line.rstrip("\r\n") == "---":
+                break
+        else:
+            raise ValueError("missing YAML frontmatter closing marker")
+        header = "".join(lines[1:end])
+        raw = yaml.load(header, Loader=_UniqueLoader)
+        if not isinstance(raw, dict) or not all(isinstance(key, str) for key in raw):
+            raise ValueError("frontmatter must be a mapping with string keys")
+        return cls(raw, "".join(lines[end + 1:]), header, lines[0], lines[end])
+
+    def changed(self, changes):
+        """Edit only changed YAML entries, preserving other YAML and Markdown verbatim."""
+        newline = "\r\n" if self.opening.endswith("\r\n") else "\n"
+        tree = yaml.compose(self.header, Loader=yaml.SafeLoader)
+        starts = [key.start_mark.line for key, _ in tree.value]
+        lines = self.header.splitlines(keepends=True)
+        if tree.flow_style or len(starts) != len(set(starts)) or any(
+            key.start_mark.column != 0 for key, _ in tree.value
+        ):
+            updated = {**self.raw, **changes}
+            updated = {key: value for key, value in updated.items() if key not in changes or value is not None}
+            header = yaml.safe_dump(updated, sort_keys=False).replace("\n", newline)
+            return self.opening + header + self.closing + self.body
+
+        edits = []
+        for key_node, value_node in tree.value:
+            key = key_node.value
+            if key not in changes:
+                continue
+            value_end = value_node.end_mark.line + bool(value_node.end_mark.column)
+            edits.append((key_node.start_mark.line, max(key_node.start_mark.line + 1, value_end), key))
+        for start, end, key in reversed(edits):
+            lines[start:end] = [_dump_field(key, changes[key], newline)]
+        for key, value in changes.items():
+            if key not in self.raw:
+                lines.append(_dump_field(key, value, newline))
+        return self.opening + "".join(lines) + self.closing + self.body
+
+
+def _dump_field(key, value, newline):
+    if value is None:
+        return ""
+    return yaml.safe_dump({key: value}, sort_keys=False).replace("\n", newline)
+
+
+def _reason(error):
+    if isinstance(error, yaml.YAMLError):
+        mark = getattr(error, "problem_mark", None)
+        return f"invalid YAML frontmatter at line {mark.line + 2}" if mark else "invalid YAML frontmatter"
+    return str(error)
+
+
+class _Git:
+    def __init__(self, directory, url, branch, timeout):
+        self.directory = directory
+        self.url = url
+        self.ref = f"refs/heads/{branch}"
+        self.timeout = timeout
+        self.head = None
+        self.run("check-ref-format", self.ref)
+        self.run("init", "--bare", "--template=")
+        self.fetch()
+
+    def run(self, *args, data=None, required=True):
+        # Use a bare repository with no checkout, template, hooks or repo-controlled config.
+        command = ["git", "-C", str(self.directory), "-c", "core.hooksPath=/dev/null",
+                   "-c", "protocol.ext.allow=never", "-c", "protocol.https.allow=always",
+                   "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=never", *args]
+        try:
+            completed = subprocess.run(
+                command, input=data, capture_output=True, timeout=self.timeout, check=False,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
+                     "GIT_AUTHOR_NAME": "Arondir", "GIT_AUTHOR_EMAIL": "arondir@example.invalid",
+                     "GIT_COMMITTER_NAME": "Arondir", "GIT_COMMITTER_EMAIL": "arondir@example.invalid"},
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f"coordination git {args[0]} failed") from error
+        if required and completed.returncode:
+            raise self.error(args[0], completed)
+        return completed
+
+    @staticmethod
+    def error(operation, result):
+        # Git diagnostics may include credentials and repository paths.
+        stderr = result.stderr.lower()
+        reason = next((label for token, label in (
+            (b"couldn't find remote ref", "configured branch was not found"),
+            (b"could not resolve host", "remote host could not be resolved"),
+            (b"authentication failed", "remote authentication failed"),
+            (b"could not read username", "remote credentials are unavailable"),
+            (b"not appear to be a git repository", "remote repository is unavailable"),
+            (b"protected branch", "branch protection rejected the update"),
+            (b"hook declined", "remote rejected the update"),
+        ) if token in stderr), "check the configured remote and branch")
+        return RuntimeError(f"coordination git {operation} failed (exit {result.returncode}): {reason}")
+
+    def fetch(self):
+        self.run("fetch", "--no-tags", "--depth=1", "--", self.url, self.ref)
+        self.head = self.run("rev-parse", "FETCH_HEAD").stdout.decode().strip()
+
+    def specs(self):
+        tree = self.run("ls-tree", "-rz", "--full-tree", self.head).stdout
+        for entry in tree.split(b"\0"):
+            if not entry:
+                continue
+            record, _, filename = entry.partition(b"\t")
+            path = os.fsdecode(filename)
+            if record.startswith(b"100644 blob ") and SPEC_PATH.fullmatch(path):
+                yield path
+
+    def read(self, path):
+        result = self.run("show", f"{self.head}:{path}", required=False)
+        if result.returncode:
+            raise ValueError("spec disappeared")
+        return _Spec.read(result.stdout.decode("utf-8"))
+
+    def write(self, path, content):
+        blob = self.run("hash-object", "-w", "--stdin", data=content.encode("utf-8")).stdout.decode().strip()
+        self.run("read-tree", self.head)
+        self.run("update-index", "--cacheinfo", "100644", blob, path)
+        tree = self.run("write-tree").stdout.decode().strip()
+        commit = self.run("commit-tree", tree, "-p", self.head, "-m", "Update assignment state")
+        commit = commit.stdout.decode().strip()
+        push = self.run("push", "--", self.url, f"{commit}:{self.ref}", required=False)
+        if push.returncode == 0:
+            self.head = commit
+            return True
+        previous = self.head
+        self.fetch()
+        if self.head == previous:
+            raise self.error("push", push)
+        return False
+
+
+class Job:
+    """One authoritative assignment and its private recovery ledger."""
+
+    def __init__(self, store, key, meta, body, path=None, record=None):
+        self.store = store
+        self.key = key
+        self.meta = meta
+        self.body = body
+        self.path = path
+        self.record = record if record is not None else store._record(key)
+        self.local = self.record.setdefault("local", {})
+
+    @property
+    def is_manual(self):
+        return self.path is None
+
+    def save_local(self):
+        self.store._save(self.key, self.record)
+
+    def update(self, **fields):
+        self.store._update(self, fields)
+
+    def assert_current(self):
+        """Check that ownership and state still permit an external action."""
+        self.store._assert_current(self)
+
+    @property
+    def technical_failure(self):
+        if self.meta.get("blocker") == TECHNICAL_BLOCKER:
+            return self.local.get("technical_failure")
+        return None
+
+    def record_failure(self):
+        if (
+            not self.store._owned(self) or self.store._is_terminal(self) or self.local.get("pending")
+            or self.meta.get("status") == "needs_clarification"
+            or self.meta.get("implementation_status") == "blocked" and not self.technical_failure
+        ):
+            return
+        self.assert_current()
+        stage = self.technical_failure["stage"] if self.technical_failure else self.meta.get("implementation_status")
+        self.local["technical_failure"] = {"stage": stage, "retry_at": time() + RETRY_DELAY}
+        self.save_local()
+        self.update(implementation_status="blocked", blocker=TECHNICAL_BLOCKER)
+
+    def finish_work(self):
+        if not self.local.get("technical_failure"):
+            return
+        failure = self.technical_failure
+        if failure and not self.store._is_terminal(self):
+            self.update(implementation_status=failure["stage"], blocker=None)
+        self.local.pop("technical_failure")
+        self.save_local()
+
+
+class Store:
+    def __init__(self, config: dict, emit: Callable):
+        self.config = config
+        self.owner = config["owner"]
+        self.owners = {self.owner}
+        if config.get("legacy_owner"):
+            self.owners.add(config["legacy_owner"])
+        self.url = config.get("specs_url", "")
+        if self.url and not (self.url.startswith("https://") or Path(self.url).is_absolute()):
+            raise ValueError("specs_url must be an HTTPS URL or an absolute Git repository path")
+        self.records = Path(config["data_dir"]) / "assignments"
+        self.records.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.records.mkdir(mode=0o700, exist_ok=True)
+        self.allowed = {pattern.lower() for pattern in config["allowed_repos"]}
+        self.emit = emit
+        self.known_issue_urls = set()
+
+    @contextmanager
+    def _git(self):
+        with tempfile.TemporaryDirectory(prefix="coordination-", dir=self.records.parent) as directory:
+            yield _Git(directory, self.url, self.config.get("specs_branch", "main"),
+                       self.config.get("git_timeout", 60))
+
+    def _record(self, key):
+        try:
+            raw = (self.records / f"{key}.json").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        record = json.loads(raw)
+        if not isinstance(record, dict) or not isinstance(record.get("local", {}), dict):
+            raise ValueError("invalid recovery record")
+        return record
+
+    def _save(self, key, record):
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self.records, delete=False,
+        ) as temporary:
+            try:
+                json.dump(record, temporary, sort_keys=True, default=str)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+                os.replace(temporary.name, self.records / f"{key}.json")
+                fd = os.open(self.records, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                Path(temporary.name).unlink(missing_ok=True)
+
+    def _meta(self, raw):
+        meta = dict(raw)
+        work_type = raw.get("work_type", "implementation")
+        if not isinstance(work_type, str) or not work_type:
+            raise ValueError("invalid work_type")
+        if work_type == "review":
+            work_type = REVIEW
+        issue_url = raw.get("source_issue_url")
+        pr_url = raw.get("source_pr_url")
+        source_repo = _repo(raw["source_repo"]).lower() if raw.get("source_repo") is not None else None
+        for field, kind, url in (("source_issue", "issues", issue_url), ("source_pr", "pull", pr_url)):
+            number = raw.get(field)
+            if number is None:
+                continue
+            if isinstance(number, bool) or not re.fullmatch(r"[1-9][0-9]*", str(number)):
+                raise ValueError(f"invalid {field}")
+            if not source_repo and not url:
+                raise ValueError(f"{field} requires source_repo or a source URL")
+            if url:
+                if _source(url, kind).rsplit("/", 1)[-1] != str(number):
+                    raise ValueError(f"{field} disagrees with source URL")
+            elif kind == "issues":
+                issue_url = f"https://github.com/{source_repo}/{kind}/{number}"
+            else:
+                pr_url = f"https://github.com/{source_repo}/{kind}/{number}"
+        if issue_url is not None:
+            meta["source_issue_url"] = _source(issue_url, "issues")
+            source = SOURCE.fullmatch(meta["source_issue_url"])[1]
+            self._check_allowed(source, "source")
+        if pr_url is not None:
+            meta["source_pr_url"] = _source(pr_url, "pull")
+        if source_repo is not None and any(
+            not meta[field].startswith(f"https://github.com/{source_repo}/")
+            for field in ("source_issue_url", "source_pr_url") if field in meta
+        ):
+            raise ValueError("source repository disagrees with source URL")
+        repo = raw.get("target_repo") or raw.get("repository") or raw.get("repo")
+        if not repo and work_type == REVIEW and pr_url:
+            repo = meta["source_pr_url"].split("/pull/")[0].split("github.com/")[1]
+        repo = _repo(repo).lower()
+        self._check_allowed(repo, "target")
+        if work_type == REVIEW and (not pr_url or not meta["source_pr_url"].startswith(
+            f"https://github.com/{repo}/pull/"
+        )):
+            raise ValueError("review requires a source PR in its target repository")
+        request_url = raw.get("review_request_url")
+        if request_url is not None:
+            if work_type != REVIEW or not isinstance(request_url, str):
+                raise ValueError("review_request_url requires a review assignment")
+            pull, _, anchor = request_url.partition("#")
+            if _source(pull, "pull") != meta["source_pr_url"] or not re.fullmatch(
+                r"issuecomment-[1-9][0-9]*", anchor,
+            ):
+                raise ValueError("review request must link to a comment on its source PR")
+            meta["review_request_url"] = f"{meta['source_pr_url']}#{anchor}"
+        for field in CONTROL:
+            value = meta.get(field)
+            if value is None:
+                continue
+            if field == "review_history":
+                valid = isinstance(value, list) and all(isinstance(item, dict) for item in value)
+            elif field == "review_round":
+                valid = type(value) is int and value >= 0
+            elif field in {"claimed_at", "reviewed_at", "merged_at", "last_checked_at"}:
+                valid = isinstance(value, (str, datetime))
+            else:
+                valid = isinstance(value, str)
+            if not valid:
+                raise ValueError(f"invalid {field}")
+        if "publish_review" in meta and not isinstance(meta["publish_review"], bool):
+            raise ValueError("publish_review must be a boolean")
+        if meta.get("implementation_pr") and not _source(meta["implementation_pr"], "pull").startswith(
+            f"https://github.com/{repo}/pull/"
+        ):
+            raise ValueError("implementation PR is outside the target repository")
+        meta["target_repo"] = repo
+        meta["work_type"] = work_type
+        return meta
+
+    def _check_allowed(self, repo, role):
+        if repo not in self.allowed and f"{repo.split('/')[0]}/*" not in self.allowed:
+            raise ValueError(f"{role} repository {repo} is outside allowed_repos")
+
+    @staticmethod
+    def _identity(meta):
+        if meta["work_type"] == REVIEW:
+            # Keep follow-up rounds tied to one PR unless intake identifies a distinct request.
+            request = meta.get("review_request_id") or meta.get("source_review_request_id") or ""
+            if not isinstance(request, (str, int)) or isinstance(request, bool):
+                raise ValueError("invalid review request identity")
+            if meta.get("review_request_url"):
+                request = meta["review_request_url"].split("#", 1)[1]
+            return f"review:{meta['source_pr_url']}:{request}"
+        if meta.get("source_issue_url"):
+            return f"issue:{meta['source_issue_url']}"
+        return None
+
+    def _queued(self, git):
+        jobs = []
+        counts = Counter()
+        self.known_issue_urls.clear()
+        for path in git.specs():
+            try:
+                spec = git.read(path)
+                meta = self._meta(spec.raw)
+                if not spec.body.strip():
+                    raise ValueError("assignment body is empty")
+                linked = self._identity(meta)
+                key = _sha(linked or f"queue:{path}")
+                job = Job(self, key, meta, spec.body, path)
+                if meta.get("source_issue_url"):
+                    self.known_issue_urls.add(meta["source_issue_url"])
+            except (ValueError, yaml.YAMLError) as error:
+                self.emit("invalid_spec", path=path, reason=_reason(error))
+                continue
+            jobs.append(job)
+            if not self._is_terminal(job):
+                counts[key] += 1
+        for job in jobs:
+            if counts[job.key] > 1:
+                self.emit("identity_conflict", path=job.path, reason="multiple active queue records")
+                continue
+            if (
+                self._owned(job) and job.meta["work_type"] not in WORK_TYPES
+                and job.meta.get("implementation_status") == "blocked"
+            ):
+                self._report_unsupported(job)
+            yield job
+
+    def _report_unsupported(self, job):
+        self.emit("assignment_blocked", path=job.path, assignment=job.key, reason=UNSUPPORTED)
+
+    @staticmethod
+    def _is_followup(job):
+        return job.meta["work_type"] == REVIEW and str(job.meta.get("review_outcome", "")).lower().replace(
+            "-", "_",
+        ) in {"changes_requested", "request_changes"}
+
+    @classmethod
+    def _is_terminal(cls, job):
+        status = job.meta.get("status")
+        stage = job.meta.get("implementation_status")
+        if cls._is_followup(job) and (status in {"reviewed", "blocked"} or stage in {"reviewed", "blocked"}):
+            return False
+        return status in TERMINAL or stage in TERMINAL or stage == "review_not_needed"
+
+    @staticmethod
+    def _sort(job):
+        date = job.meta.get("claimed_at") or job.meta.get("created_at") or ""
+        return str(date), job.path or job.key
+
+    def _owned(self, job):
+        return job.meta.get("claimed_by") in self.owners
+
+    @classmethod
+    def _monitorable(cls, job):
+        stage = (job.technical_failure["stage"] if job.technical_failure
+                 else job.meta.get("implementation_status"))
+        status = job.meta.get("status")
+        return job.meta["work_type"] in WORK_TYPES and not cls._is_terminal(job) and (
+            stage in {"pr_open", "merge_ready", "review_followup"}
+            or cls._is_followup(job)
+            or bool(job.meta.get("implementation_pr"))
+            or job.meta["work_type"] == REVIEW
+            and (status == "needs_clarification" or status == ACTIVE and stage == "blocked")
+        )
+
+    def _ready(self, job):
+        return job.meta.get("status") == READY and (
+            not job.meta.get("claimed_by") or self._owned(job)
+        )
+
+    def _runnable(self, job):
+        return (
+            job.meta["work_type"] in WORK_TYPES and self._owned(job)
+            and not self._is_terminal(job) and not self._monitorable(job)
+            and job.meta.get("status") in {ACTIVE, "needs_clarification"}
+        )
+
+    def _claim(self, git, job):
+        review = job.meta["work_type"] == REVIEW
+        stage = "reviewing" if review else "planning"
+        fields = dict(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(), implementation_status=stage)
+        if job.meta["work_type"] not in WORK_TYPES:
+            fields.update(status="blocked", implementation_status="blocked", blocker=UNSUPPORTED)
+        if job.record.get("manual") and fields["status"] == ACTIVE:
+            manual = job.record["manual"]["meta"]
+            for field in CONTROL:
+                if field not in {"claimed_by", "claimed_at", "last_checked_at"} and field in manual:
+                    fields[field] = manual[field]
+        fields["last_checked_at"] = _now()
+        spec = git.read(job.path)
+        if not self._write(git, job.path, spec, fields):
+            return False
+        job.meta.update(fields)
+        self.emit("assignment_claimed", path=job.path, assignment=job.key, stage=fields["implementation_status"])
+        if job.meta["work_type"] not in WORK_TYPES:
+            self._report_unsupported(job)
+        return True
+
+    def _manual_can_transfer(self, candidate):
+        manual = candidate.record.get("manual")
+        if not manual:
+            return True
+        job = Job(self, candidate.key, manual["meta"], manual["body"], record=candidate.record)
+        try:
+            return not self._is_terminal(job) and not self._check_manual_file(job, manual)
+        except (RuntimeError, ValueError) as error:
+            self.emit("assignment_deferred", assignment=candidate.key, reason=str(error))
+            return False
+
+    def next_job(self, manual: Path | None = None, eligible=lambda job: True):
+        if manual is not None:
+            return self._manual(Path(manual), eligible)
+        if not self.url:
+            return None
+        with self._git() as git:
+            for _ in range(5):
+                jobs = sorted(self._queued(git), key=self._sort)
+                for job in jobs:
+                    if self._runnable(job) and not job.technical_failure and eligible(job):
+                        return job
+                for job in jobs:
+                    if self._ready(job) and self._manual_can_transfer(job) and eligible(job):
+                        if self._claim(git, job):
+                            if self._runnable(job):
+                                return job
+                            continue
+                        break
+                else:
+                    retries = sorted(
+                        (job for job in jobs if self._runnable(job) and job.technical_failure and self._retry_due(job)),
+                        key=lambda job: job.technical_failure["retry_at"],
+                    )
+                    return next((job for job in retries if eligible(job)), None)
+        raise RuntimeError("coordination branch changed repeatedly during claim")
+
+    def _update(self, job, fields):
+        fields.pop("last_checked_at", None)
+        if not fields:
+            return
+        if job.path is None:
+            if not self._owned(job):
+                raise RuntimeError("manual assignment owner changed")
+            if all(job.meta.get(key) == value for key, value in fields.items()):
+                return
+            fields = {**fields, "claimed_by": self.owner, "last_checked_at": _now()}
+            updated = {**job.meta, **fields}
+            job.meta = {key: value for key, value in updated.items() if key not in fields or value is not None}
+            job.record["manual"]["meta"] = job.meta
+            job.save_local()
+            return
+        with self._git() as git:
+            for _ in range(5):
+                spec, meta = self._same_assignment(git, job, fields)
+                changes = {key: value for key, value in fields.items() if spec.raw.get(key) != value}
+                if not changes:
+                    job.meta = meta
+                    return
+                if self._owned(job):
+                    changes["claimed_by"] = self.owner
+                changes["last_checked_at"] = _now()
+                if self._write(git, job.path, spec, changes):
+                    updated = {**spec.raw, **changes}
+                    job.meta = self._meta({
+                        key: value for key, value in updated.items() if key not in changes or value is not None
+                    })
+                    return
+        raise RuntimeError("coordination branch changed repeatedly during update")
+
+    def _write(self, git, path, spec, changes):
+        contents = spec.changed(changes)
+        try:
+            self._meta(_Spec.read(contents).raw)
+        except (ValueError, yaml.YAMLError) as error:
+            raise ValueError(f"{path}: {_reason(error)}") from error
+        return git.write(path, contents)
+
+    def _same_assignment(self, git, job, fields=()):
+        spec = git.read(job.path)
+        meta = self._meta(spec.raw)
+        identity = self._identity(meta) or f"queue:{job.path}"
+        if _sha(identity) != job.key or (
+            meta["target_repo"], meta["work_type"],
+        ) != (job.meta["target_repo"], job.meta["work_type"]):
+            raise RuntimeError(f"assignment identity changed for {job.path}")
+        for key in set(CONTROL).union(fields):
+            if meta.get(key) != job.meta.get(key):
+                raise RuntimeError(f"assignment {key} changed for {job.path}")
+        if meta.get("claimed_by") not in self.owners:
+            raise RuntimeError(f"assignment owner changed for {job.path}")
+        return spec, meta
+
+    def _assert_current(self, job):
+        if job.path:
+            with self._git() as git:
+                spec, _ = self._same_assignment(git, job)
+                if spec.body != job.body:
+                    raise RuntimeError(f"assignment requirements changed for {job.path}")
+                if self._identity(job.meta) and any(
+                    other.path != job.path and not self._is_terminal(other)
+                    for other in self._queued_for_identity(git, job.key)
+                ):
+                    raise RuntimeError(f"assignment identity conflict for {job.path}")
+            return
+        manual = job.record["manual"]
+        if not self._owned(job):
+            raise RuntimeError("manual assignment owner changed")
+        self._meta(job.meta)
+        if self._check_manual_file(job, manual):
+            raise RuntimeError("manual assignment was withdrawn")
+        if self._identity(job.meta) and self.url:
+            with self._git() as git:
+                if any(not self._is_terminal(other) for other in self._queued_for_identity(git, job.key)):
+                    raise RuntimeError("manual assignment now has a coordination record; rerun to reconcile")
+
+    def _match_manual(self, git, job, eligible):
+        for _ in range(5):
+            # Inspect the records directly so a duplicate cannot become authorization.
+            matching = [candidate for candidate in self._queued_for_identity(git, job.key)]
+            if not matching:
+                return job
+            if len(matching) > 1:
+                raise RuntimeError(f"manual assignment identity conflict with {matching[0].path}")
+            candidate = matching[0]
+            if self._owned(candidate) and candidate.record.get("manual"):
+                if candidate.meta.get("status") != READY:
+                    return candidate
+            if not self._ready(candidate) or not candidate.record.get("manual"):
+                raise RuntimeError(f"manual assignment identity conflict with {candidate.path}")
+            if not eligible(candidate):
+                return None
+            if self._claim(git, candidate):
+                return candidate
+        raise RuntimeError("coordination branch changed repeatedly during manual adoption")
+
+    def _queued_for_identity(self, git, key):
+        for path in git.specs():
+            try:
+                spec = git.read(path)
+                meta = self._meta(spec.raw)
+                identity = self._identity(meta)
+                if identity and _sha(identity) == key:
+                    yield Job(self, key, meta, spec.body, path)
+            except (ValueError, yaml.YAMLError):
+                continue
+
+    def _manual(self, path, eligible):
+        path = path.resolve()
+        try:
+            contents = path.read_bytes().decode("utf-8")
+            spec = _Spec.read(contents)
+            meta = self._meta(spec.raw)
+            if meta["work_type"] not in WORK_TYPES:
+                raise ValueError(UNSUPPORTED)
+            if not spec.body.strip():
+                raise ValueError("assignment body is empty")
+            identity = self._identity(meta)
+        except (ValueError, yaml.YAMLError) as error:
+            raise ValueError(f"{path}: {_reason(error)}") from error
+        key = _sha(identity or f"manual:{path}")
+        record = self._record(key)
+        existing = record.get("manual")
+        if existing:
+            job = Job(self, key, existing["meta"], existing["body"], record=record)
+            if path != Path(existing["path"]):
+                raise RuntimeError(f"manual assignment identity conflict with {existing['path']}")
+            if self._check_manual_file(job, existing, contents, meta, revision=spec):
+                return None
+        else:
+            if meta.get("status") == "withdrawn" or meta.get("withdrawn") is True:
+                return None
+            for previous in self._manual_jobs():
+                if previous.record["manual"]["path"] == str(path) and not self._is_terminal(previous):
+                    raise RuntimeError(f"active manual assignment changed: {path}")
+            meta.update(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(),
+                        implementation_status="reviewing" if meta["work_type"] == REVIEW else "planning",
+                        last_checked_at=_now())
+            digest = _sha(contents)
+            record["manual"] = {"path": str(path), "digest": digest, "original": contents,
+                                "original_digest": digest, "meta": meta, "body": spec.body}
+            job = Job(self, key, meta, spec.body, record=record)
+        if identity and self.url:
+            with self._git() as git:
+                job = self._match_manual(git, job, eligible)
+                if job is None:
+                    return None
+        if (self._runnable(job) or self._monitorable(job)) and eligible(job):
+            if job.path is None:
+                job.save_local()
+            return job
+        return None
+
+    def _check_manual_file(self, job, manual, contents=None, meta=None, *, revision=None):
+        path = Path(manual["path"])
+        if contents is None:
+            try:
+                contents = path.read_bytes().decode("utf-8")
+            except FileNotFoundError:
+                # The private copy remains authoritative when an input file is moved.
+                return False
+        digest = _sha(contents)
+        if digest == manual["digest"]:
+            return False
+        if self._is_terminal(job):
+            return True
+        if meta is None:
+            try:
+                meta = self._meta(_Spec.read(contents).raw)
+            except (ValueError, yaml.YAMLError) as error:
+                raise ValueError(f"{path}: {_reason(error)}") from error
+        if job.meta["work_type"] == REVIEW and self._identity(meta) == self._identity(job.meta) and (
+            meta.get("status") == "withdrawn" or meta.get("withdrawn") is True
+        ):
+            job.update(status="completed", implementation_status="review_not_needed",
+                       review_not_needed_reason="manual assignment withdrawn")
+            self.emit("assignment_withdrawn", assignment=job.key)
+            return True
+        if revision is not None and self._accept_clarification(job, manual, revision, contents, digest):
+            return False
+        raise RuntimeError(f"active manual assignment changed: {path}")
+
+    def _accept_clarification(self, job, manual, revision, contents, digest):
+        if (
+            not self._owned(job) or job.meta["work_type"] != "implementation" or self._identity(job.meta)
+            or job.meta.get("status") != "needs_clarification"
+            or job.meta.get("implementation_status") != "blocked"
+            or job.local.get("pending") or job.local.get("head") or job.meta.get("implementation_pr")
+        ):
+            return False
+        original = _Spec.read(manual["original"])
+        if (revision.opening, revision.header, revision.closing) != (
+            original.opening, original.header, original.closing,
+        ):
+            return False
+        manual.setdefault("original_digest", _sha(manual["original"]))
+        manual.setdefault("revisions", []).append({"input": contents, "digest": digest, "accepted_at": _now()})
+        manual.update(digest=digest, body=revision.body)
+        job.body = revision.body
+        job.save_local()
+        self.emit("assignment_clarified", assignment=job.key)
+        return True
+
+    def _manual_jobs(self):
+        for path in sorted(self.records.glob("*.json")):
+            if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+                continue
+            record = self._record(path.stem)
+            manual = record.get("manual")
+            if manual:
+                yield Job(self, path.stem, manual["meta"], manual["body"], record=record)
+
+    @staticmethod
+    def _retry_due(job):
+        return not job.technical_failure or job.local.get("pending") or time() >= job.technical_failure["retry_at"]
+
+    def monitor_jobs(self):
+        queued_keys = set()
+        manuals = list(self._manual_jobs())
+        if self.url:
+            try:
+                with self._git() as git:
+                    queued = list(self._queued(git))
+                    for manual in manuals:
+                        if not self._monitorable(manual) or not self._identity(manual.meta):
+                            continue
+                        try:
+                            matching = list(self._queued_for_identity(git, manual.key))
+                            if matching:
+                                queued_keys.add(manual.key)
+                                if not self._manual_can_transfer(matching[0]):
+                                    continue
+                                adopted = self._match_manual(git, manual, lambda job: True)
+                                queued = [job for job in queued if job.key != adopted.key] + [adopted]
+                        except RuntimeError as error:
+                            self.emit("assignment_deferred", assignment=manual.key, reason=str(error))
+                    queued_keys.update(job.key for job in queued)
+                    for job in sorted(queued, key=self._sort):
+                        if self._monitorable(job) and self._owned(job) and self._retry_due(job):
+                            yield job
+            except RuntimeError as error:
+                self.emit("coordination_unavailable", reason=str(error))
+                queued_keys.update(job.key for job in manuals if self._identity(job.meta))
+        for job in manuals:
+            if job.key in queued_keys or not self._monitorable(job) or not self._owned(job) or not self._retry_due(job):
+                continue
+            try:
+                if not self._check_manual_file(job, job.record["manual"]):
+                    yield job
+            except (RuntimeError, ValueError) as error:
+                self.emit("assignment_deferred", assignment=job.key, reason=str(error))

@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule Arondir run
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=15min
+Unit=arondir@run.service
+
+[Install]
+WantedBy=timers.target

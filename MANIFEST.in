@@ -1,0 +1,5 @@
+include config.example.toml
+include assets/icon.svg
+recursive-include examples *.md
+recursive-include systemd *.timer *.service
+recursive-include docs *.md
