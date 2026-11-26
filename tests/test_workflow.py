@@ -434,3 +434,33 @@ class ClarificationRecoveryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_retargeted_pr_invalidates_saved_verdict(tmp_path):
+    from unittest.mock import Mock
+
+    github = Mock()
+    job = Job()
+    job.meta = {"source_pr_url": "https://github.com/example/project/pull/2", "work_type": "pr_review"}
+    head = "f" * 40
+    base = {"ref": "main", "sha": "a" * 40}
+    current = {"head": {"sha": head}, "base": base, "state": "open",
+               "requested_reviewers": [{"login": "worker"}]}
+    github.pull.side_effect = [current, {**current, "base": {**base, "ref": "release"}}]
+    github.login.return_value = "worker"
+    job.local = {"pending": {"kind": "review", "marker": "m", "sha": head, "base": base,
+                             "outcome": "changes_requested", "payload": {}}}
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["example/*"]},
+                      None, lambda *a, **k: None, github=github)
+    worker._submit_review(job, "example/project", 2, [])
+    github.review.assert_not_called()
+    assert "pending" not in job.local
+
+
+def test_changed_base_commit_reopens_review_evidence(tmp_path):
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["example/*"]},
+                      None, lambda *a, **k: None)
+    evidence = dict.fromkeys(("prior_reviews", "inline", "thread_state", "checks", "required_checks", "thread"), [])
+    def digest(base):
+        return worker._review_fingerprint(Job(), "f" * 40, {"base": {"ref": "main", "sha": base}}, evidence)
+    assert digest("a" * 40) != digest("b" * 40)

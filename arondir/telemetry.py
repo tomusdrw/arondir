@@ -96,7 +96,10 @@ class Alerts:
     def _ledger(self):
         conn = sqlite3.connect(self.path)
         try:
-            conn.execute("CREATE TABLE IF NOT EXISTS alerts (source TEXT PRIMARY KEY, fingerprint TEXT)")
+            conn.execute("CREATE TABLE IF NOT EXISTS alerts (source TEXT PRIMARY KEY, fingerprint TEXT, accepted TEXT)")
+            # Existing installations recorded a row only after delivery to all recipients.
+            if "accepted" not in {row[1] for row in conn.execute("PRAGMA table_info(alerts)")}:
+                conn.execute("ALTER TABLE alerts ADD COLUMN accepted TEXT")
             with conn:
                 yield conn
         finally:
@@ -122,8 +125,8 @@ class Alerts:
         source = self.trace.clean(source)
         fingerprint = hashlib.sha256((kind + "\0" + (cause or detail)).encode()).hexdigest()
         with self._ledger() as db:
-            row = db.execute("SELECT fingerprint FROM alerts WHERE source = ?", (source,)).fetchone()
-            if row == (fingerprint,):
+            row = db.execute("SELECT fingerprint, accepted FROM alerts WHERE source = ?", (source,)).fetchone()
+            if row == (fingerprint, None):
                 self.trace.emit("alert.suppressed", reason="already delivered")
                 return
             msg = EmailMessage()
@@ -132,13 +135,25 @@ class Alerts:
             msg["To"] = ", ".join(self.config["to"])
             msg.set_content(f"{detail}\n\nAssignment: {source}\n" + (f"{url}\n" if url else "") +
                             f"Run: {self.trace.run_id}\nDiagnostic log: {self.trace.path.name}\n")
+            accepted = set(json.loads(row[1])) if row and row[0] == fingerprint else set()
+            recipients = [addr for addr in msg["To"].addresses if addr.addr_spec not in accepted]
             try:
-                self._send(msg)
+                if recipients:
+                    msg.replace_header("To", tuple(recipients))
+                    refused = self._send(msg)
+                    if refused:
+                        accepted.update(addr.addr_spec for addr in recipients if addr.addr_spec not in refused)
+                        db.execute("INSERT OR REPLACE INTO alerts (source, fingerprint, accepted) VALUES (?, ?, ?)",
+                                   (source, fingerprint, json.dumps(sorted(accepted))))
+                        self.trace.emit("alert.failed", error="SMTP recipient refusal", refused_count=len(refused))
+                        print("Arondir could not deliver the email alert to every recipient. See the run log.",
+                              file=sys.stderr)
+                        return
             except (OSError, RuntimeError, ValueError) as exc:
                 self.trace.emit("alert.failed", error=str(exc), error_type=type(exc).__name__)
                 print("Arondir could not deliver the email alert. See the run log.", file=sys.stderr)
                 return
-            db.execute("INSERT OR REPLACE INTO alerts VALUES (?, ?)", (source, fingerprint))
+            db.execute("INSERT OR REPLACE INTO alerts (source, fingerprint) VALUES (?, ?)", (source, fingerprint))
         self.trace.emit("alert.delivered", kind=kind)
 
     def _send(self, msg):
@@ -156,6 +171,4 @@ class Alerts:
                 if not password:
                     raise RuntimeError("SMTP password environment variable is unset")
                 client.login(c["username"], password)
-            refused = client.send_message(msg)
-            if refused:
-                raise RuntimeError("SMTP server refused at least one recipient")
+            return client.send_message(msg)

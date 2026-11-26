@@ -647,6 +647,20 @@ class Workflow:
                      and item.get("commit_id") == pending["sha"]
                      and pending["marker"] in (item.get("body") or "")), None)
 
+    @staticmethod
+    def _review_base(pull):
+        base = pull["base"]
+        return {"ref": base["ref"], "sha": base["sha"]}
+
+    def _current_review_snapshot(self, job, repo, number, sha, base):
+        pull = self.github.pull(repo, number)
+        head = self._pull_head(pull)
+        if head == sha and base is not None and self._review_base(pull) == base:
+            return pull
+        self._clear(job)
+        self._event(job, "reviewing", head=head, next_condition="inspect the current PR diff")
+        return None
+
     def _submit_review(self, job, repo, number, reviews):
         pending = job.local["pending"]
         submitted = self._own_review(reviews, pending)
@@ -655,10 +669,8 @@ class Workflow:
             self._event(job, "reviewing", reason="prior submission was dismissed", next_condition="new review")
             return
         if not submitted:
-            current = self.github.pull(repo, number)
-            if self._pull_head(current) != pending["sha"]:
-                self._clear(job)
-                self._event(job, "reviewing", head=self._pull_head(current), next_condition="re-review changed head")
+            current = self._current_review_snapshot(job, repo, number, pending["sha"], pending.get("base"))
+            if current is None:
                 return
             self._login()
             if problem := self._review_permission(job, repo, number, current):
@@ -670,10 +682,8 @@ class Workflow:
                 self._event(job, "review_waiting", head=pending["sha"], next_condition="passing required checks")
                 return
             self._assert_current(job)
-            latest = self.github.pull(repo, number)
-            if self._pull_head(latest) != pending["sha"]:
-                self._clear(job)
-                self._event(job, "reviewing", head=self._pull_head(latest), next_condition="re-review changed head")
+            latest = self._current_review_snapshot(job, repo, number, pending["sha"], pending.get("base"))
+            if latest is None:
                 return
             if problem := self._review_permission(job, repo, number, latest):
                 self._review_problem(job, problem)
@@ -804,6 +814,8 @@ class Workflow:
                            {"APPROVED", "DISMISSED", "CHANGES_REQUESTED", "COMMENTED"}), None)
         if (equivalent and equivalent["state"].casefold() == outcomes[verdict]
                 and (job.local.get("review_evidence") is None or verdict == "APPROVE")):
+            if self._current_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
+                return
             self._review_result(job, equivalent, outcomes[verdict], sha, result.get("terminal") is True)
             job.local["review_evidence"] = fingerprint
             job.save_local()
@@ -816,7 +828,7 @@ class Workflow:
         self._private_content(job, summary)
         marker = f"<!-- arondir-review:{digest([job.key, sha, fingerprint])[:24]} -->"
         payload = {"event": verdict, "body": f"{summary}\n\n{marker}", "commit_id": sha, "comments": comments}
-        self._intent(job, "review", sha=sha, marker=marker, evidence=fingerprint,
+        self._intent(job, "review", sha=sha, base=self._review_base(pull), marker=marker, evidence=fingerprint,
                      terminal=result.get("terminal") is True, outcome=outcomes[verdict], payload=payload)
         self._submit_review(job, repo, number, reviews)
 
@@ -843,7 +855,7 @@ class Workflow:
             and not (source == "inline" and item["id"] in own_inline)
         ]
         return digest([
-            sha, job.body, pull.get("title"), pull.get("body"),
+            sha, self._review_base(pull), job.body, pull.get("title"), pull.get("body"),
             [pull.get("state"), pull.get("draft")],
             sorted((self._check_shape(item) for item in evidence["checks"]), key=str),
             evidence["required_checks"], thread_state, relevant_comments,

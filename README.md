@@ -50,7 +50,7 @@ Verify the round trip with a fixture from the previous file format.
 
 `arondir run` resumes or claims one assignment. The claim must reach the remote branch before development begins. A missing work type means implementation. `arondir monitor` revisits owned PRs and active reviews, with a configurable batch size. Repeated invocations retain job state. Merge-ready PRs await the operator.
 
-A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and evidence before submitting a verdict. A manual review file can explicitly authorize publication with `publish_review: true`.
+A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
 
 ## Local toolchains
 
@@ -69,7 +69,7 @@ arondir logs RUN_ID
 
 Logs expire after `retention_days` (default 30) on a subsequent invocation. They can contain repository names, operational details and bounded diagnostics. Keep the data directory private. Arondir redacts recognized credentials and excludes prompt and spec body fields from structured logging.
 
-Enable the `[email]` table for fault notifications. Supply the password through the named environment variable. SMTP supports STARTTLS and implicit TLS. A blocker email includes the decision needed. Technical failure emails identify the stage, exception type, assignment and run ID. The detailed diagnostic stays in the private trace. Identical delivered faults are suppressed until the assignment recovers or the reason changes. Delivery failures appear in the trace and leave the alert eligible on the next observation. SMTP delivery is best effort across crashes.
+Enable the `[email]` table for fault notifications. Supply the password through the named environment variable. SMTP supports STARTTLS and implicit TLS. A blocker email includes the decision needed. Technical failure emails identify the stage, exception type, assignment and run ID. The detailed diagnostic stays in the private trace. Identical delivered faults are suppressed until the assignment recovers or the reason changes. Delivery failures appear as `alert.failed` in the trace. If SMTP accepts only some recipients, Arondir records who received the alert and retries the remaining recipients the next time it observes the same fault. SMTP delivery is best effort across crashes.
 
 ## Schedule
 
@@ -99,5 +99,16 @@ ARONDIR_REQUIRE_SANDBOX_TESTS=1 ARONDIR_REQUIRE_OPENCODE_TESTS=1 uv run pytest -
 ```
 
 Those tests run the installed OpenCode binary against a temporary loopback server that produces a tool call. The delivery test uses a temporary Git remote and a simulated GitHub response lost immediately after PR creation. A production trial still needs the operator's model and a disposable GitHub target.
+
+For a recovery bug, start with the action's boundary:
+
+| What happened | Where to look | Regression test |
+|---|---|---|
+| A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
+| GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py) and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
+| A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) | [Sandbox integration](tests/test_harness.py) |
+| A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [SMTP delivery and retry](tests/test_telemetry.py) |
+
+When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
 The [design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary.

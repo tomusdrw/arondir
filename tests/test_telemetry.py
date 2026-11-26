@@ -74,3 +74,37 @@ def test_email_transport_uses_tls_environment_password_and_deliverable_message(t
     alerts.issue("test-job", "failed", "integration failure: supersecretvalue")
     assert events == [("connect", "smtp.example.org", 587), "tls", "login", "sent"]
     assert "alert.delivered" in trace.path.read_text()
+
+
+def test_smtp_partial_acceptance_retries_only_remaining_recipients(tmp_path, monkeypatch):
+    calls = []
+    config = {"enabled": True, "from": "worker@example.org",
+              "to": ["First <one@example.org>", "Second <two@example.org>"]}
+    def relay(message):
+        calls.append([address.addr_spec for address in message["To"].addresses])
+        return {"two@example.org": (450, b"busy")} if len(calls) == 1 else {}
+
+    for _ in range(3):
+        alerts = Alerts(tmp_path, config, Trace(tmp_path, "run"))
+        monkeypatch.setattr(alerts, "_send", relay)
+        alerts.issue("job", "failed", "Verification timed out")
+    assert calls == [["one@example.org", "two@example.org"], ["two@example.org"]]
+
+
+def test_upgrade_preserves_previously_delivered_alert(tmp_path, monkeypatch):
+    import hashlib
+    import sqlite3
+
+    fingerprint = hashlib.sha256(b"failed\0verification error").hexdigest()
+    with sqlite3.connect(tmp_path / "alerts.sqlite3") as conn:
+        conn.execute("CREATE TABLE alerts (source TEXT PRIMARY KEY, fingerprint TEXT)")
+        conn.execute("INSERT INTO alerts VALUES (?, ?)", ("job", fingerprint))
+
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]},
+                    Trace(tmp_path, "monitor"))
+    sent = []
+    monkeypatch.setattr(alerts, "_send", lambda message: sent.append(message))
+    alerts.issue("job", "failed", "verification error")
+    assert not sent
+    alerts.issue("job", "failed", "different error")
+    assert len(sent) == 1
