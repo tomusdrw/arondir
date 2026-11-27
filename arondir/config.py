@@ -2,11 +2,25 @@
 
 import re
 import tomllib
+from email import policy
+from email.errors import HeaderParseError
 from pathlib import Path
 from urllib.parse import urlsplit
 
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
+
+
+def _mailbox(value):
+    if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+        return False
+    try:
+        header = policy.default.header_factory("To", value)
+        return (not header.defects and len(header.addresses) == 1
+                and header.groups[0].display_name is None
+                and bool(header.addresses[0].username and header.addresses[0].domain))
+    except (HeaderParseError, ValueError, IndexError):
+        return False
 
 
 def load(path: Path) -> dict:
@@ -48,14 +62,24 @@ def load(path: Path) -> dict:
     if type(email.get("enabled", False)) is not bool:
         raise ValueError("email.enabled must be a boolean")
     if email.get("enabled"):
-        if not all(isinstance(email.get(k), str) and email[k].strip() for k in ("host", "from")):
-            raise ValueError("email.host and email.from are required")
+        backend = email.get("backend", "smtp")
+        if backend not in ("smtp", "resend"):
+            raise ValueError("email.backend must be smtp or resend")
+        if not _mailbox(email.get("from")):
+            raise ValueError("email.from must be a sender address")
         if not isinstance(email.get("to"), list) or not email["to"] or not all(
-            isinstance(v, str) and v.strip() and "\n" not in v and "\r" not in v for v in email["to"]
+            _mailbox(v) for v in email["to"]
         ):
             raise ValueError("email.to must be a list of recipient addresses")
-        if email.get("security", "starttls") not in {"tls", "starttls"}:
-            raise ValueError("email.security must be tls or starttls")
-        if email.get("username") and not email.get("password_env"):
-            raise ValueError("set email.password_env to the name of the SMTP password variable")
+        if backend == "resend":
+            key_env = email.setdefault("resend_api_key_env", "RESEND_API_KEY")
+            if not isinstance(key_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
+                raise ValueError("email.resend_api_key_env must name an environment variable")
+        else:
+            if not isinstance(email.get("host"), str) or not email["host"].strip():
+                raise ValueError("email.host is required for SMTP")
+            if email.get("security", "starttls") not in {"tls", "starttls"}:
+                raise ValueError("email.security must be tls or starttls")
+            if email.get("username") and not email.get("password_env"):
+                raise ValueError("set email.password_env to the name of the SMTP password variable")
     return config

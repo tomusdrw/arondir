@@ -5,6 +5,7 @@
 !LICENSE
 !arondir/
 !arondir/*.py
+!arondir/logo.png
 !deploy/
 !deploy/container-entrypoint
 !deploy/licenses/

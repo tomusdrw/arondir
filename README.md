@@ -1,14 +1,31 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/arondir-logo.png" width="220" height="220" alt="Arondir, a woodland elf holding a plan and pencil">
 
 # Arondir
 
 A self-hosted developer for GitHub repositories. Give Arondir a Markdown specification and it can plan the change, implement it with OpenCode against a local model, run the project's checks, and open a pull request. It also takes explicit review assignments and follows up on CI and review feedback. A person or a separate tool supplies the requirements.
 
+## Companion projects
+
+Arondir implements externally written specs. Two companion tools cover dependency maintenance and deployment:
+
+- [Sadoc](https://github.com/tomusdrw/sadoc) updates dependencies, opens pull requests and follows their checks.
+- [Nori](https://github.com/tomusdrw/nori) manages self-hosted Docker services and can deploy Arondir from GHCR. See the [Arondir deployment guide](deploy/README.md).
+
 ## Install
 
-Use Linux with Python 3.11+, Git, the GitHub CLI (`gh`), bubblewrap (`bwrap`) with working unprivileged namespaces, a self-contained OpenCode executable on PATH, and a local OpenAI-compatible chat completions endpoint listening on loopback. Arondir was exercised with OpenCode v2.2.5. Install the build tools needed by the repositories you plan to work on. The GitHub account belongs to the controller. Give it read/write access to the private coordination repository and the target permissions needed to push branches, open PRs, submit reviews, read checks and rerun eligible Actions jobs.
+The container image includes OpenCode, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, a GitHub worker account and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
 
-From the source checkout:
+| Source install requirement | How Arondir uses it |
+| --- | --- |
+| **OpenCode v2.2.5** | Required for every model stage. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
+| **GitHub CLI (`gh`) and Git** | The controller calls `gh api` for GitHub REST and GraphQL operations and `gh search issues` for assignment reconciliation. Git fetches and pushes over HTTPS using `gh auth git-credential` for target repositories. |
+| **Linux, Python 3.11+, bubblewrap (`bwrap`)** | The controller runs OpenCode and repository checks in separate sandboxes. The host must permit unprivileged user namespaces. |
+
+### GitHub authentication
+
+Set `owner` to the dedicated worker's GitHub login. Give the account read/write access to the private specs repository when using a queue, and access to the allowed targets to push branches, open PRs, post reviews, read checks and rerun eligible Actions jobs. The controller holds the credentials. The model and repository checks run with a separate environment.
+
+For a container, set `GH_TOKEN` to the worker account's token in the service environment. The image configures the GitHub Git credential helper. For an interactive source install, authenticate and configure the helper under the account running Arondir:
 
 ```sh
 uv tool install .
@@ -16,6 +33,7 @@ mkdir -p ~/.config/arondir
 cp config.example.toml ~/.config/arondir/config.toml
 gh auth login --hostname github.com
 gh auth setup-git
+gh api --hostname github.com user --jq .login  # must match owner
 ```
 
 Edit the [example configuration](config.example.toml) for your login, repository allowlist, private specs remote, model endpoint and verification commands. The default config path is `~/.config/arondir/config.toml`. Override it with `ARONDIR_CONFIG` or `arondir --config FILE …`. Use a dedicated private data directory and one active controller per worker identity. Stop earlier schedules that implement or maintain assignments for that identity before enabling Arondir. An external spec writer can keep running.
@@ -69,7 +87,14 @@ arondir logs RUN_ID
 
 Logs expire after `retention_days` (default 30) on a subsequent invocation. They can contain repository names, operational details and bounded diagnostics. Keep the data directory private. Arondir redacts recognized credentials and excludes prompt and spec body fields from structured logging.
 
-Enable the `[email]` table for fault notifications. Supply the password through the named environment variable. SMTP supports STARTTLS and implicit TLS. A blocker email includes the decision needed. Technical failure emails identify the stage, exception type, assignment and run ID. The detailed diagnostic stays in the private trace. Identical delivered faults are suppressed until the assignment recovers or the reason changes. Verification alert comparisons ignore elapsed-time summaries, pytest phase timings, and generated Arondir and pytest temporary directory names. Delivery failures appear as `alert.failed` in the trace. If SMTP accepts only some recipients, Arondir records who received the alert and retries the remaining recipients the next time it observes the same fault. Arondir commits delivery intent before contacting SMTP. If it stops after the relay accepts a message but before it records acceptance, a retry can send a duplicate.
+Set `enabled = true` in `[email]` and configure the sender and recipients in the [example configuration](config.example.toml).
+
+- **Resend** (`backend = "resend"`) sends alerts through the HTTPS API. Use a sender on a verified domain and supply the API key in the worker's `RESEND_API_KEY` environment variable. Set `resend_api_key_env` to use a different variable. [Resend email API](https://resend.com/docs/api-reference/emails/send-email)
+- **SMTP** (`backend = "smtp"`, also the default when omitted) supports STARTTLS and implicit TLS. Supply the relay host and, for authenticated SMTP, a username and the environment variable named by `password_env`.
+
+Both transports send a parchment-styled HTML report with an embedded ranger emblem and a plain-text alternative. A blocker email includes the decision needed. Technical failure emails identify the stage, exception type, assignment and run ID. The detailed diagnostic stays in the private trace. Identical delivered faults are suppressed until the assignment recovers or the reason changes. Verification alert comparisons ignore elapsed-time summaries, pytest phase timings, and generated Arondir and pytest temporary directory names.
+
+Delivery failures appear as `alert.failed` in the trace and are retried the next time Arondir observes the same fault. For partial SMTP delivery, only refused recipients are retried. Arondir commits delivery intent before contacting the provider. If it stops after the provider accepts a message but before it records acceptance, a retry can send a duplicate.
 
 ## Schedule
 
@@ -107,7 +132,7 @@ For a recovery bug, start with the action's boundary:
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
 | GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py) and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) | [Sandbox integration](tests/test_harness.py) |
-| A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [SMTP delivery and retry](tests/test_telemetry.py) |
+| A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
 
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 

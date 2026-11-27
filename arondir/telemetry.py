@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -15,7 +17,10 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.message import EmailMessage
+from importlib.resources import files
 from pathlib import Path
+
+from .email_template import LOGO_CID, render_alert
 
 _SENSITIVE = re.compile(r"password|passwd|secret|token|api[_-]?key|authorization|cookie", re.IGNORECASE)
 _RAW = {"prompt", "body", "spec", "messages", "diff", "environment", "env"}
@@ -134,20 +139,25 @@ class Alerts:
                 db.execute("INSERT OR REPLACE INTO alerts (source, fingerprint, accepted) VALUES (?, ?, '[]')",
                            (source, fingerprint))
 
+        repo = self.trace.clean(repo) if repo else ""
+        url = self.trace.clean(url) if url else ""
         msg = EmailMessage()
         msg["Subject"] = f"Arondir {kind}" + (f" in {repo}" if repo else "")
         msg["From"] = self.config["from"]
         msg["To"] = ", ".join(self.config["to"])
         msg.set_content(f"{detail}\n\nAssignment: {source}\n" + (f"{url}\n" if url else "") +
                         f"Run: {self.trace.run_id}\nDiagnostic log: {self.trace.path.name}\n")
+        msg.add_alternative(render_alert(kind, detail, source, repo, url, self.trace.run_id, self.trace.path.name),
+                            subtype="html")
         recipients = [addr for addr in msg["To"].addresses if addr.addr_spec not in accepted]
         refused = {}
+        backend = self.config.get("backend", "smtp")
         try:
             if recipients:
                 msg.replace_header("To", tuple(recipients))
                 refused = self._send(msg) or {}
-        except (OSError, RuntimeError, ValueError) as exc:
-            self.trace.emit("alert.failed", error=str(exc), error_type=type(exc).__name__)
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
+            self.trace.emit("alert.failed", backend=backend, error=str(exc), error_type=type(exc).__name__)
             print("Arondir could not deliver the email alert. See the run log.", file=sys.stderr)
             return
 
@@ -156,13 +166,19 @@ class Alerts:
             db.execute("UPDATE alerts SET accepted = ? WHERE source = ? AND fingerprint = ?",
                        (json.dumps(sorted(accepted)) if refused else None, source, fingerprint))
         if refused:
-            self.trace.emit("alert.failed", error="SMTP recipient refusal", refused_count=len(refused))
+            self.trace.emit("alert.failed", backend=backend, error="SMTP recipient refusal", refused_count=len(refused))
             print("Arondir could not deliver the email alert to every recipient. See the run log.", file=sys.stderr)
             return
-        self.trace.emit("alert.delivered", kind=kind)
+        self.trace.emit("alert.delivered", backend=backend, kind=kind)
 
     def _send(self, msg):
         c = self.config
+        logo = files("arondir").joinpath("logo.png").read_bytes()
+        if c.get("backend") == "resend":
+            self._send_resend(msg, logo)
+            return {}
+        msg.get_body(("html",)).add_related(logo, maintype="image", subtype="png", cid=f"<{LOGO_CID}>",
+                                            filename="arondir.png", disposition="inline")
         secure = c.get("security", "starttls")
         port = c.get("port", 465 if secure == "tls" else 587)
         tls = ssl.create_default_context()
@@ -177,3 +193,32 @@ class Alerts:
                     raise RuntimeError("SMTP password environment variable is unset")
                 client.login(c["username"], password)
             return client.send_message(msg)
+
+    def _send_resend(self, msg, logo):
+        key_env = self.config["resend_api_key_env"]
+        key = os.environ.get(key_env)
+        if not key:
+            raise RuntimeError(f"Resend API key environment variable {key_env} is unset")
+        payload = {"from": str(msg["From"]), "to": [addr.addr_spec for addr in msg["To"].addresses],
+                   "subject": str(msg["Subject"]), "text": msg.get_body(("plain",)).get_content(),
+                   "html": msg.get_body(("html",)).get_content(),
+                   "attachments": [{"filename": "arondir.png", "content_type": "image/png",
+                                    "content_id": LOGO_CID, "content": base64.b64encode(logo).decode("ascii")}]}
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": "arondir"}
+        connection = http.client.HTTPSConnection("api.resend.com", timeout=30)
+        try:
+            connection.request("POST", "/emails", body=json.dumps(payload).encode(), headers=headers)
+            response = connection.getresponse()
+            if not 200 <= response.status < 300:
+                # The single-email endpoint rejects the whole message on validation errors.
+                # Keep only the provider's diagnostic, never the full response or request.
+                reason = ""
+                try:
+                    error = json.loads(response.read(4096))
+                    if isinstance(error, dict) and isinstance(error.get("message"), str):
+                        reason = self.trace.clean(error["message"])[:500]
+                except (ValueError, RecursionError):
+                    pass
+                raise RuntimeError(f"Resend returned HTTP {response.status}" + (f": {reason}" if reason else ""))
+        finally:
+            connection.close()

@@ -17,5 +17,8 @@ arondir = "arondir.cli:main"
 [tool.setuptools]
 packages = ["arondir"]
 
+[tool.setuptools.package-data]
+arondir = ["logo.png"]
+
 [dependency-groups]
 dev = ["pytest>=8"]
