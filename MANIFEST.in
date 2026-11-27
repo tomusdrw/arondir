@@ -1,5 +1,5 @@
 include config.example.toml
-include assets/icon.svg
+include assets/icon.svg assets/arondir-logo.png
 recursive-include examples *.md
 recursive-include systemd *.timer *.service
 recursive-include docs *.md

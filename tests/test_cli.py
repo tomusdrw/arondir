@@ -1,8 +1,11 @@
+import base64
 import http.client
 import json
 import os
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 from arondir import cli
 
@@ -14,7 +17,8 @@ def configuration(tmp_path):
     return p
 
 
-def test_resend_alert_retries_then_suppresses_accepted_fault(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(("status", "provider_reason"), [(422, "Invalid recipient"), (429, "Too many requests")])
+def test_resend_alert_retries_then_suppresses_accepted_fault(tmp_path, monkeypatch, capsys, status, provider_reason):
     config = configuration(tmp_path)
     with config.open("a") as file:
         file.write('[email]\nenabled = true\nbackend = "resend"\nfrom = "Worker <worker@example.org>"\n'
@@ -24,7 +28,9 @@ def test_resend_alert_retries_then_suppresses_accepted_fault(tmp_path, monkeypat
     https = Mock()
     monkeypatch.setattr(http.client, "HTTPSConnection", https)
     connection = https.return_value
-    connection.getresponse.side_effect = [Mock(status=429), Mock(status=200)]
+    rejected = Mock(status=status)
+    rejected.read.return_value = json.dumps({"message": f"{provider_reason}: {secret}"}).encode()
+    connection.getresponse.side_effect = [rejected, Mock(status=200)]
 
     def fail(*args):
         raise RuntimeError("test incident: " + os.environ.get("MAIL_CREDENTIAL", "[redacted]"))
@@ -53,7 +59,15 @@ def test_resend_alert_retries_then_suppresses_accepted_fault(tmp_path, monkeypat
     assert "test incident: [redacted]" in message["text"]
     logs = "".join(log.read_text() for log in (tmp_path / "state/logs").glob("*.jsonl"))
     assert secret not in logs + message["text"] + capsys.readouterr().err
-    assert "429" in logs
+    assert f"Resend returned HTTP {status}: {provider_reason}: [redacted]" in logs
+    first_request = json.loads(connection.request.call_args_list[0].kwargs["body"])
+    assert first_request["to"] == message["to"]
+    assert secret not in message["html"]
+    assert "test incident: [redacted]" in message["html"]
+    logo, = message["attachments"]
+    assert f'cid:{logo["content_id"]}' in message["html"]
+    assert base64.b64decode(logo["content"], validate=True).startswith(b"\x89PNG")
+    assert logo["content_type"] == "image/png"
     events = [json.loads(line)["event"] for line in logs.splitlines()]
     assert events.count("alert.failed") == 2
     assert events.count("alert.delivered") == 1
@@ -145,7 +159,7 @@ def test_verification_alert_distinguishes_failures_with_same_exit_code(tmp_path,
     trace = Trace(tmp_path, "run")
     alerts = Alerts(tmp_path, {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]}, trace)
     sent = []
-    monkeypatch.setattr(alerts, "_send", lambda message: sent.append(message.get_content()))
+    monkeypatch.setattr(alerts, "_send", lambda message: sent.append(message.get_body(("plain",)).get_content()))
     for run, pytest_run, duration, code, expected in [
         ("a123", 5, "0.35", 17, 1),
         ("a123", 6, "0.35", 17, 1),
@@ -160,3 +174,13 @@ def test_verification_alert_distinguishes_failures_with_same_exit_code(tmp_path,
         assert not cli.process_job(job, fail, trace, alerts)
         assert len(sent) == expected
     assert "private-failure" not in trace.path.read_text() + capsys.readouterr().err + "".join(sent)
+
+
+@pytest.mark.parametrize("bad_address", ["not-an-address", "user@", "Group:;", "a@example.org, b@example.org"])
+def test_email_rejects_malformed_recipient_at_startup(tmp_path, bad_address):
+    path = configuration(tmp_path)
+    with path.open("a") as config:
+        config.write('[email]\nenabled = true\nbackend = "resend"\nfrom = "Worker <w@example.org>"\n'
+                     f'to = ["Ops <ops@example.org>", "{bad_address}"]\n')
+    with pytest.raises(ValueError, match="email.to"):
+        cli.load(path)

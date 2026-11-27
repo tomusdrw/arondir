@@ -1,8 +1,15 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/arondir-logo.png" width="220" height="220" alt="Arondir, a woodland elf holding a plan and pencil">
 
 # Arondir
 
 A self-hosted developer for GitHub repositories. Give Arondir a Markdown specification and it can plan the change, implement it with OpenCode against a local model, run the project's checks, and open a pull request. It also takes explicit review assignments and follows up on CI and review feedback. A person or a separate tool supplies the requirements.
+
+## Companion projects
+
+Arondir implements externally written specs. Two companion tools cover dependency maintenance and deployment:
+
+- [Sadoc](https://github.com/tomusdrw/sadoc) updates dependencies, opens pull requests and follows their checks.
+- [Nori](https://github.com/tomusdrw/nori) manages self-hosted Docker services and can deploy Arondir from GHCR. See the [Arondir deployment guide](deploy/README.md).
 
 ## Install
 
@@ -85,7 +92,7 @@ Set `enabled = true` in `[email]` and configure the sender and recipients in the
 - **Resend** (`backend = "resend"`) sends alerts through the HTTPS API. Use a sender on a verified domain and supply the API key in the worker's `RESEND_API_KEY` environment variable. Set `resend_api_key_env` to use a different variable. [Resend email API](https://resend.com/docs/api-reference/emails/send-email)
 - **SMTP** (`backend = "smtp"`, also the default when omitted) supports STARTTLS and implicit TLS. Supply the relay host and, for authenticated SMTP, a username and the environment variable named by `password_env`.
 
-A blocker email includes the decision needed. Technical failure emails identify the stage, exception type, assignment and run ID. The detailed diagnostic stays in the private trace. Identical delivered faults are suppressed until the assignment recovers or the reason changes. Verification alert comparisons ignore elapsed-time summaries, pytest phase timings, and generated Arondir and pytest temporary directory names.
+Both transports send a parchment-styled HTML report with an embedded ranger emblem and a plain-text alternative. A blocker email includes the decision needed. Technical failure emails identify the stage, exception type, assignment and run ID. The detailed diagnostic stays in the private trace. Identical delivered faults are suppressed until the assignment recovers or the reason changes. Verification alert comparisons ignore elapsed-time summaries, pytest phase timings, and generated Arondir and pytest temporary directory names.
 
 Delivery failures appear as `alert.failed` in the trace and are retried the next time Arondir observes the same fault. For partial SMTP delivery, only refused recipients are retried. Arondir commits delivery intent before contacting the provider. If it stops after the provider accepts a message but before it records acceptance, a retry can send a duplicate.
 

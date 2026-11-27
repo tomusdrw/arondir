@@ -36,7 +36,7 @@ def test_email_failures_retry_then_deduplicate_until_cleared(tmp_path, monkeypat
         monkeypatch.setattr(alerts, "_send", send)
         alerts.issue("job1", "blocked", "decision needed")
     assert len(notified) == 2
-    assert trace.run_id in notified[-1].get_content()
+    assert trace.run_id in notified[-1].get_body(("plain",)).get_content()
     alerts.clear("job1")
     alerts.issue("job1", "blocked", "decision needed")
     assert len(notified) == 3
@@ -61,7 +61,16 @@ def test_email_transport_uses_tls_environment_password_and_deliverable_message(t
             assert msg["From"] == "worker@example.org"
             assert msg["To"] == "ops@example.org"
             assert "supersecretvalue" not in msg.as_string()
-            assert "integration failure" in msg.get_content()
+            plain = msg.get_body(("plain",)).get_content()
+            html = msg.get_body(("html",)).get_content()
+            logo, = [part for part in msg.walk() if part.get_content_type() == "image/png"]
+            assert logo.get_content_disposition() == "inline"
+            assert f'cid:{logo["Content-ID"].strip("<>")}' in html
+            assert logo.get_payload(decode=True).startswith(b"\x89PNG")
+            assert "<test> [redacted]" in plain
+            assert "&lt;test&gt; [redacted]" in html
+            assert "supersecretvalue" not in html
+            assert trace.run_id in html and trace.path.name in html
             events.append("sent")
             return {}
 
@@ -71,7 +80,7 @@ def test_email_transport_uses_tls_environment_password_and_deliverable_message(t
     config = {"enabled": True, "host": "smtp.example.org", "from": "worker@example.org",
               "to": ["ops@example.org"], "username": "worker", "password_env": "MAIL_CREDENTIAL"}
     alerts = Alerts(tmp_path, config, trace)
-    alerts.issue("test-job", "failed", "integration failure: supersecretvalue")
+    alerts.issue("test-job", "failed", "integration failure: <test> supersecretvalue")
     assert events == [("connect", "smtp.example.org", 587), "tls", "login", "sent"]
     assert "alert.delivered" in trace.path.read_text()
 
@@ -123,3 +132,18 @@ def test_delivery_intent_is_committed_before_smtp(tmp_path, monkeypatch):
 
     monkeypatch.setattr(alerts, "_send", relay)
     alerts.issue("job", "failed", "check failed")
+
+
+def test_blocked_report_links_only_to_github_work_items(tmp_path, monkeypatch):
+    trace = Trace(tmp_path, "monitor")
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]}, trace)
+    messages = []
+    monkeypatch.setattr(alerts, "_send", messages.append)
+    url = "https://github.com/example/widget/pull/42"
+    for assignment, target in (("first", url), ("second", "javascript:alert(1)")):
+        alerts.issue(assignment, "blocked", "Choose <A> or B", repo="example/widget", url=target)
+    report, unsafe = [msg.get_body(("html",)).get_content() for msg in messages]
+    assert 'Decision needed' in report
+    assert "Choose &lt;A&gt; or B" in report
+    assert f'href="{url}"' in report and "Open pull request #42" in report
+    assert 'href=' not in unsafe and 'javascript:' not in unsafe

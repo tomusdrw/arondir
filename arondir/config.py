@@ -2,11 +2,25 @@
 
 import re
 import tomllib
+from email import policy
+from email.errors import HeaderParseError
 from pathlib import Path
 from urllib.parse import urlsplit
 
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
+
+
+def _mailbox(value):
+    if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+        return False
+    try:
+        header = policy.default.header_factory("To", value)
+        return (not header.defects and len(header.addresses) == 1
+                and header.groups[0].display_name is None
+                and bool(header.addresses[0].username and header.addresses[0].domain))
+    except (HeaderParseError, ValueError, IndexError):
+        return False
 
 
 def load(path: Path) -> dict:
@@ -51,10 +65,10 @@ def load(path: Path) -> dict:
         backend = email.get("backend", "smtp")
         if backend not in ("smtp", "resend"):
             raise ValueError("email.backend must be smtp or resend")
-        if not isinstance(email.get("from"), str) or not email["from"].strip() or any(c in email["from"] for c in "\r\n"):
+        if not _mailbox(email.get("from")):
             raise ValueError("email.from must be a sender address")
         if not isinstance(email.get("to"), list) or not email["to"] or not all(
-            isinstance(v, str) and v.strip() and "\n" not in v and "\r" not in v for v in email["to"]
+            _mailbox(v) for v in email["to"]
         ):
             raise ValueError("email.to must be a list of recipient addresses")
         if backend == "resend":
