@@ -1,14 +1,68 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
 : "${SERVICE:?Nori service name is required}" "${TARGET_IMAGE:?Nori image digest is required}"
-: "${ENV_FILE:?Nori service environment is required}" "${ARONDIR_CONFIG_PATH:?Set a Docker host config path}"
+: "${ENV_FILE:?Nori service environment is required}" "${ARONDIR_CONFIG_PATH:?Set a host config path}"
 [[ "$TARGET_IMAGE" == *@sha256:* ]] || { echo "Expected Nori's digest-pinned image" >&2; exit 2; }
 
 docker pull "$TARGET_IMAGE"
+
+engine=(docker)
+flags=()
+podman_mode=false
+podman_remote=${ARONDIR_PODMAN_REMOTE:-/config/podman-remote}
+engine_mode=${ARONDIR_CONTAINER_ENGINE:-auto}
+url=${DOCKER_HOST:-unix:///var/run/docker.sock}
+
+case "$engine_mode" in
+  docker)
+    ;;
+  podman)
+    [[ "$url" == unix://* ]] || { echo "Podman mode requires a local Unix socket." >&2; exit 1; }
+    [[ -x "$podman_remote" ]] || { echo "Missing executable podman-remote at $podman_remote." >&2; exit 1; }
+    [[ $("$podman_remote" --url "$url" info --format '{{.Host.Security.Rootless}}') == true ]] ||
+      { echo "Podman mode requires a rootless Podman service." >&2; exit 1; }
+    podman_mode=true
+    ;;
+  auto)
+    if [[ "$url" == unix://* && -x "$podman_remote" ]] &&
+      [[ $("$podman_remote" --url "$url" info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true) == true ]]; then
+      podman_mode=true
+    fi
+    ;;
+  *)
+    echo "ARONDIR_CONTAINER_ENGINE must be auto, docker, or podman." >&2
+    exit 2
+    ;;
+esac
+
+profile=${ARONDIR_SECCOMP_PROFILE:-}
+if [[ -z "$profile" ]]; then
+  if [[ -f /config/arondir-seccomp.json ]]; then
+    profile=/config/arondir-seccomp.json
+  else
+    profile=unconfined
+  fi
+fi
+
+if [[ "$podman_mode" == true ]]; then
+  # Docker CLI rejects --userns=keep-id before contacting the engine.
+  # Use the native remote client on the same socket Nori already manages.
+  engine=("$podman_remote" --url "$url")
+  flags=(--pull=never "--userns=keep-id:uid=10001,gid=10001" --user=10001:10001)
+  if [[ "$profile" == /config/* ]]; then
+    [[ -f "$profile" ]] || { echo "Missing seccomp profile at $profile." >&2; exit 1; }
+    # Podman resolves seccomp profiles on the daemon host.
+    config_source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}' "$HOSTNAME")
+    [[ -n "$config_source" ]] || { echo "Missing host /config mount source for seccomp profile." >&2; exit 1; }
+    profile="$config_source/${profile#/config/}"
+  fi
+fi
+
 docker volume create "${SERVICE}-state" >/dev/null
 options=(
   --network host --cap-drop ALL --security-opt no-new-privileges
-  --security-opt seccomp=unconfined --security-opt systempaths=unconfined
+  --security-opt "seccomp=$profile" --security-opt systempaths=unconfined
   --mount "type=bind,source=$ARONDIR_CONFIG_PATH,target=/etc/arondir/config.toml,readonly"
   --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir"
   --env-file "$ENV_FILE"
@@ -16,13 +70,63 @@ options=(
 if [[ -n "${ARONDIR_APPARMOR_PROFILE:-}" ]]; then
   options+=(--security-opt "apparmor=$ARONDIR_APPARMOR_PROFILE")
 fi
+
 # Verify the new image, mounts and sandbox before stopping the current worker.
-docker run --rm "${options[@]}" "$TARGET_IMAGE" preflight
+"${engine[@]}" run --rm "${flags[@]}" "${options[@]}" "$TARGET_IMAGE" preflight
+
+previous=
+previous_running=false
 if docker container inspect "$SERVICE" >/dev/null 2>&1; then
   owner=$(docker inspect --format '{{ index .Config.Labels "nori.service" }}' "$SERVICE")
   [[ "$owner" == "$SERVICE" ]] || { echo "Container name belongs to another service" >&2; exit 1; }
-  docker stop --time 30 "$SERVICE" >/dev/null
-  docker rm "$SERVICE" >/dev/null
+  previous_running=$(docker inspect --format '{{.State.Running}}' "$SERVICE")
+  previous=$(docker inspect --format '{{.Id}}' "$SERVICE")
 fi
-docker run -d --restart unless-stopped --name "$SERVICE" --label "nori.service=$SERVICE" \
-  "${options[@]}" "$TARGET_IMAGE"
+
+# Create with all final mounts and options while the current worker is running.
+candidate=$("${engine[@]}" create "${flags[@]}" --label "nori.service=$SERVICE" --restart unless-stopped \
+  "${options[@]}" "$TARGET_IMAGE")
+
+restore() {
+  local result=$?
+  trap - EXIT
+  docker rm -f "$candidate" >/dev/null 2>&1 || true
+  if [[ -n "$previous" ]]; then
+    docker rename "$previous" "$SERVICE" 2>/dev/null || true
+    if [[ "$previous_running" == true ]]; then
+      docker start "$previous" >/dev/null 2>&1 || true
+    fi
+  fi
+  exit "$result"
+}
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ -n "$previous" ]]; then
+  docker stop --time 60 "$previous" >/dev/null
+  docker rename "$previous" "${SERVICE}-previous-${previous:0:12}"
+fi
+docker rename "$candidate" "$SERVICE"
+docker start "$candidate" >/dev/null
+
+# Confirm the candidate survives startup preflight and stays running.
+ready=false
+for _ in 1 2 3; do
+  sleep 1
+  state=$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$candidate" 2>/dev/null || echo "false 1")
+  if [[ "$state" != "true 0" ]]; then
+    echo "The candidate failed to stay running after startup ($state)." >&2
+    exit 1
+  fi
+  ready=true
+done
+if [[ "$ready" != true ]]; then
+  echo "The candidate did not become ready." >&2
+  exit 1
+fi
+
+trap - EXIT INT TERM
+if [[ -n "$previous" ]]; then
+  docker rm "$previous" >/dev/null
+fi
