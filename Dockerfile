@@ -1,4 +1,4 @@
-FROM python:3.13-slim-trixie AS build
+FROM python:3.15-slim-trixie AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
@@ -17,7 +17,7 @@ COPY README.md LICENSE pyproject.toml ./
 COPY arondir ./arondir
 RUN pip wheel --no-cache-dir --wheel-dir /wheels .
 
-FROM python:3.13-slim-trixie
+FROM python:3.15-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bubblewrap ca-certificates git gh python3 tini \
     && rm -rf /var/lib/apt/lists/* \
