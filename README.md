@@ -47,7 +47,7 @@ arondir run ./my-spec.md
 arondir monitor
 ```
 
-These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and `checks` supplies the verification commands (a repository-specific entry or a `"*"` default). Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
+These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and Arondir uses the configured or discovered verification commands. Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
 
 If an unlinked manual implementation asks for clarification, answer in the Markdown body and run the same file again. Keep the YAML frontmatter exactly as it was. Arondir accepts the revision while the assignment is waiting for clarification and before publication, and retains both versions in the private assignment record.
 
@@ -69,6 +69,20 @@ Verify the round trip with a fixture from the previous file format.
 `arondir run` resumes or claims one assignment. The claim must reach the remote branch before development begins. A missing work type means implementation. `arondir monitor` revisits owned PRs and active reviews, with a configurable batch size. Repeated invocations retain job state. Merge-ready PRs await the operator.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
+
+## Automatic project preparation
+
+For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir reads the root manifests, version files and GitHub Actions workflows before implementation. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts. Arondir discovers root verification scripts from CI and falls back to conventional script names. A repository-specific `[checks]` entry or the `"*"` entry takes precedence.
+
+Preparation runs in three steps:
+
+1. A separate process with an empty temporary home downloads the Linux Node runtime and pnpm from their official endpoints. It prepares public npm packages from the v9 lockfile using their integrity hashes. The checkout and its scripts stay outside the package-download sandbox.
+2. Before planning, Arondir replays a frozen offline install in a disposable copy of the clean Git snapshot. Planning and implementation can use the prepared binaries. For verification, Arondir installs again into a fresh copy of the candidate tree and runs the required checks there. The sandbox mounts the runtime and package store read-only and has no external network.
+3. The private worker volume retains runtime and dependency caches under `data_dir/project-cache`, scoped to the target repository and platform. A changed lockfile prepares another store. To reclaim space, stop the worker and remove unused project caches. A subsequent cold start repopulates them.
+
+Missing inputs or unsupported dependencies create an actionable blocker in the private assignment and an email when alerts are enabled. Arondir retries through its existing queue after the retry delay. If a project needs a private registry, prepare a credential-free offline bundle outside Arondir. Place `bin/node`, `bin/pnpm`, the files those executables need, and the pnpm `store/` in the exact `data_dir/provided-runtimes/…` directory named in the blocker. The next attempt validates it by running the same frozen offline install. Keep registry credentials out of the bundle. Transient download failures can recover automatically.
+
+Other project types can use operator-provided checks and toolchains. Set the top-level `auto_prepare = false` to use that path for pnpm projects too.
 
 ## Local toolchains
 

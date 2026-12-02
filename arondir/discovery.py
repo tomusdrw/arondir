@@ -1,0 +1,313 @@
+"""Discover Node/pnpm preparation inputs from a target checkout."""
+
+import hashlib
+import json
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+
+class PreparationBlocked(RuntimeError):
+    """Project metadata does not supply a supported preparation recipe."""
+
+
+@dataclass(frozen=True)
+class Recipe:
+    node: str
+    pnpm: str
+    lock_digest: str
+    checks: tuple[str, ...]
+    requires_private_registry: bool = False
+
+
+_NODE_VERSION = re.compile(r"v?([0-9]+(?:\.[0-9]+){0,2})(?:\.[x*])?")
+_PNPM_VERSION = re.compile(
+    r"([0-9]+\.[0-9]+\.[0-9]+)(?:\+sha(?:224|256|384|512)\.[0-9a-fA-F]+)?"
+)
+_VERSION_FILE = re.compile(r"[A-Za-z0-9._/-]{1,256}")
+_CI_CHECK = re.compile(r"pnpm[ \t]+(?:run[ \t]+)?([A-Za-z0-9:_-]+)")
+_PUBLIC_REGISTRIES = ("https://registry.npmjs.org", "https://registry.npmjs.org/")
+_LOCAL_NPM_SETTINGS = {
+    "auto-install-peers",
+    "engine-strict",
+    "ignore-scripts",
+    "link-workspace-packages",
+    "node-linker",
+    "package-manager-strict",
+    "prefer-workspace-packages",
+    "public-hoist-pattern",
+    "shamefully-hoist",
+    "strict-peer-dependencies",
+}
+_LOCAL_CHECKS = (
+    "docs:check",
+    "lint",
+    "typecheck",
+    "type-check",
+    "check",
+    "verify",
+    "test:unit",
+    "test",
+)
+
+
+def _entry(root, relative):
+    """Inspect path components before accessing a repository file."""
+    path = root
+    for part in relative.parts:
+        path = path / part
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise PreparationBlocked(
+                "Cannot inspect project preparation metadata."
+            ) from None
+        if stat.S_ISLNK(mode):
+            raise PreparationBlocked(
+                "Replace the symbolic link in project preparation metadata with a regular file or directory."
+            )
+    return path, mode
+
+
+def _read(root, name, limit=1024 * 1024):
+    entry = _entry(root, Path(name))
+    if entry is None:
+        return None
+    path, mode = entry
+    if not stat.S_ISREG(mode):
+        raise PreparationBlocked("Project preparation metadata must be a regular file.")
+    try:
+        with path.open("rb") as stream:
+            content = stream.read(limit + 1)
+    except OSError:
+        raise PreparationBlocked("Cannot read project preparation metadata.") from None
+    if len(content) > limit:
+        raise PreparationBlocked(
+            "Project preparation metadata exceeds the supported size."
+        )
+    return content
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _requires_private_registry(root):
+    npmrc = _read(root, ".npmrc")
+    if npmrc is not None:
+        # A lockfile may omit registry URLs. Unknown INI settings can include
+        # credentials or routing, so only recognize a small set of local settings.
+        for line in npmrc.decode("utf-8-sig", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            key, separator, value = line.partition("=")
+            key = key.strip().lower()
+            if separator and key == "registry" and value.strip() in _PUBLIC_REGISTRIES:
+                continue
+            if not separator or key not in _LOCAL_NPM_SETTINGS:
+                return True
+
+    workspace = _read(root, "pnpm-workspace.yaml")
+    if workspace is None:
+        return False
+    try:
+        settings = yaml.safe_load(workspace)
+    except (yaml.YAMLError, RecursionError, ValueError):
+        return True
+    if settings is None:
+        return False
+    if not isinstance(settings, dict):
+        return True
+    for key, value in settings.items():
+        if not isinstance(key, str):
+            return True
+        normalized = key.lower().replace("-", "").replace("_", "")
+        if normalized == "registry":
+            if value not in _PUBLIC_REGISTRIES:
+                return True
+        elif normalized.endswith(("registry", "registries")) or normalized in {
+            "auth",
+            "authtoken",
+            "npmregistryserver",
+            "npmscopes",
+        }:
+            return True
+    return False
+
+
+def _version(pattern, value):
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    match = pattern.fullmatch(str(value).strip())
+    return match.group(1) if match else None
+
+
+def _node_file(root, name):
+    content = _read(root, name)
+    if content is None:
+        return None
+    node = _version(_NODE_VERSION, content.decode("ascii", errors="replace"))
+    if node is None:
+        raise PreparationBlocked("Set the Node version file to a numeric Node version.")
+    return node
+
+
+def _workflow_steps(root):
+    workflows = Path(".github/workflows")
+    entry = _entry(root, workflows)
+    if entry is None:
+        return
+    path, mode = entry
+    if not stat.S_ISDIR(mode):
+        raise PreparationBlocked(
+            "Put GitHub Actions workflows in a regular .github/workflows directory."
+        )
+    try:
+        paths = sorted(path.iterdir())
+    except OSError:
+        raise PreparationBlocked("Cannot list GitHub Actions workflows.") from None
+    for path in paths:
+        if path.suffix not in {".yaml", ".yml"}:
+            continue
+        data = _read(root, workflows / path.name)
+        if data is None:
+            continue
+        try:
+            workflow = _mapping(yaml.safe_load(data))
+        except (yaml.YAMLError, RecursionError):
+            continue
+        workflow_run = _mapping(_mapping(workflow.get("defaults")).get("run"))
+        for raw_job in _mapping(workflow.get("jobs")).values():
+            job = _mapping(raw_job)
+            job_run = _mapping(_mapping(job.get("defaults")).get("run"))
+            default_directory = job_run.get(
+                "working-directory",
+                workflow_run.get("working-directory", "."),
+            )
+            steps = job.get("steps")
+            if isinstance(steps, list):
+                for raw_step in steps:
+                    step = _mapping(raw_step)
+                    yield step, step.get("working-directory", default_directory)
+
+
+def _ci_inputs(root, scripts, *, infer_node, infer_pnpm):
+    nodes, pnpms, checks = set(), set(), []
+    for step, directory in _workflow_steps(root):
+        uses = step.get("uses")
+        options = _mapping(step.get("with"))
+        if (
+            infer_node
+            and isinstance(uses, str)
+            and uses.startswith("actions/setup-node@")
+        ):
+            node = _version(_NODE_VERSION, options.get("node-version"))
+            filename = options.get("node-version-file")
+            if (
+                node is None
+                and isinstance(filename, str)
+                and _VERSION_FILE.fullmatch(filename)
+            ):
+                path = Path(filename)
+                if path.parts and not path.is_absolute() and ".." not in path.parts:
+                    node = _node_file(root, path)
+            if node:
+                nodes.add(node)
+        if (
+            infer_pnpm
+            and isinstance(uses, str)
+            and uses.startswith("pnpm/action-setup@")
+        ):
+            pnpm = _version(_PNPM_VERSION, options.get("version"))
+            if pnpm:
+                pnpms.add(pnpm)
+        run = step.get("run")
+        if directory not in (".", "./") or not isinstance(run, str):
+            continue
+        match = _CI_CHECK.fullmatch(run.strip())
+        if match and match[1] in scripts and match[1] not in checks:
+            checks.append(match[1])
+    return nodes, pnpms, tuple(checks)
+
+
+def discover(checkout: Path) -> Recipe | None:
+    lockfile = _read(checkout, "pnpm-lock.yaml", limit=64 * 1024 * 1024)
+    workspace = _entry(checkout, Path("pnpm-workspace.yaml"))
+    content = _read(checkout, "package.json")
+    if content is None:
+        if lockfile is None and workspace is None:
+            return None
+        raise PreparationBlocked("Add a root package.json for the pnpm project.")
+    try:
+        manifest = json.loads(content)
+    except (UnicodeError, ValueError, RecursionError):
+        raise PreparationBlocked("Fix the invalid JSON in package.json.") from None
+    if not isinstance(manifest, dict):
+        raise PreparationBlocked("Set package.json to a JSON object.")
+
+    manager = manifest.get("packageManager")
+    uses_pnpm = isinstance(manager, str) and (
+        manager == "pnpm" or manager.startswith("pnpm@")
+    )
+    if lockfile is None:
+        if not uses_pnpm and workspace is None:
+            return None
+        raise PreparationBlocked(
+            "Commit pnpm-lock.yaml to enable a frozen dependency install."
+        )
+    if not lockfile.strip():
+        raise PreparationBlocked("Regenerate the empty pnpm-lock.yaml and commit it.")
+    pnpm = _version(_PNPM_VERSION, manager[5:]) if uses_pnpm else None
+    if manager is not None and pnpm is None:
+        raise PreparationBlocked(
+            "Pin an exact pnpm version in package.json packageManager."
+        )
+
+    node = _node_file(checkout, ".node-version") or _node_file(checkout, ".nvmrc")
+    scripts = {
+        name
+        for name, value in _mapping(manifest.get("scripts")).items()
+        if name in _LOCAL_CHECKS and isinstance(value, str) and value.strip()
+    }
+    nodes, pnpms, checks = _ci_inputs(
+        checkout,
+        scripts,
+        infer_node=node is None,
+        infer_pnpm=pnpm is None,
+    )
+    if pnpm is None:
+        pnpm = next(iter(pnpms)) if len(pnpms) == 1 else None
+        pnpm = pnpm or _version(
+            _PNPM_VERSION, _mapping(manifest.get("engines")).get("pnpm")
+        )
+        if pnpm is None:
+            raise PreparationBlocked(
+                "Pin an exact pnpm version in package.json packageManager."
+            )
+    if node is None:
+        node = next(iter(nodes)) if len(nodes) == 1 else None
+        node = node or _version(
+            _NODE_VERSION, _mapping(manifest.get("engines")).get("node")
+        )
+        if node is None:
+            raise PreparationBlocked(
+                "Pin a numeric Node version in .node-version or .nvmrc."
+            )
+
+    if not checks:
+        if "test:unit" in scripts:
+            scripts.discard("test")
+        checks = tuple(script for script in _LOCAL_CHECKS if script in scripts)
+    return Recipe(
+        node=node,
+        pnpm=pnpm,
+        lock_digest=hashlib.sha256(lockfile).hexdigest(),
+        checks=tuple(f"pnpm {script}" for script in checks),
+        requires_private_registry=_requires_private_registry(checkout),
+    )

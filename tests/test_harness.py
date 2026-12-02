@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from arondir.discovery import PreparationBlocked
 from arondir.harness import Harness, HarnessError, _answer, _model_socket
 
 
@@ -57,6 +58,108 @@ class SyntheticModel(BaseHTTPRequestHandler):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_prepared_runtime_is_available_only_to_model_stages_that_request_it(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            checkout, runtime = path / "work", path / "runtime"
+            checkout.mkdir()
+            (runtime / "bin").mkdir(parents=True)
+            (runtime / "store").mkdir()
+            for name in ("node", "pnpm"):
+                executable = runtime / "bin" / name
+                executable.write_text("#!/bin/sh\necho prepared\n")
+                executable.chmod(0o755)
+            opencode = path / "opencode"
+            opencode.write_text(
+                "#!/bin/sh\nset -eu\n"
+                "if grep -q '^With runtime$' /model/assignment.md; then\n"
+                "  test \"$(pnpm --version)\" = prepared\n"
+                "  test \"$npm_config_offline\" = true\n"
+                "  test ! -w /project-runtime/store\n"
+                "else\n"
+                "  test ! -e /project-runtime\n"
+                "fi\n"
+                "test ! -e node_modules\n"
+                """printf '%s\\n' '{"type":"text","part":{"text":"ok"}}' '{"type":"step_finish","part":{"reason":"stop"}}'\n"""
+            )
+            opencode.chmod(0o755)
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
+                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+            which = shutil.which
+            with patch("arondir.harness.shutil.which",
+                       side_effect=lambda name: str(opencode) if name == "opencode" else which(name)):
+                self.assertEqual(harness.ask("planning", checkout, "With runtime", runtime=runtime), "ok")
+                self.assertEqual(harness.ask("reviewing", checkout, "Without runtime"), "ok")
+            self.assertFalse((checkout / "node_modules").exists())
+
+    def test_project_checks_install_offline_and_write_only_to_temporary_checkout(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            checkout, runtime = path / "work", path / "runtime"
+            checkout.mkdir()
+            (checkout / "candidate").write_text("candidate")
+            (checkout / "candidate-link").symlink_to("candidate")
+            (checkout / "node_modules").mkdir()
+            (checkout / "node_modules" / "stale").touch()
+            (checkout / ".git").mkdir()
+            (checkout / ".git" / "config").touch()
+            (runtime / "bin").mkdir(parents=True)
+            (runtime / "store").mkdir()
+            (runtime / "bin" / "node").write_text("#!/bin/sh\necho v24.22.2\n")
+            (runtime / "bin" / "node").chmod(0o755)
+            pnpm = runtime / "bin" / "pnpm"
+            pnpm.write_text(
+                "#!/bin/sh\nset -eu\n"
+                "test \"$1\" = install\n"
+                "case \" $* \" in *' --offline '*) ;; *) exit 2 ;; esac\n"
+                "case \" $* \" in *' --frozen-lockfile '*) ;; *) exit 3 ;; esac\n"
+                "test \"$npm_config_manage_package_manager_versions\" = false\n"
+                "test \"$npm_config_use_node_version\" = 24.22.2\n"
+                "test ! -w /project-runtime/store\n"
+                "test ! -e node_modules/stale\n"
+                "printf 'installed' > candidate\n"
+            )
+            pnpm.chmod(0o755)
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
+                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+            command = "test ! -e .git/config && test \"$(node --version)\" = v24.22.2 && cat candidate-link"
+            results = []
+            harness.project_checks(checkout, runtime, [command],
+                                   lambda number, command, run: results.append((number, command, run())))
+            self.assertEqual(results, [(1, command, "installed")])
+            self.assertEqual((checkout / "candidate").read_text(), "candidate")
+            self.assertTrue((checkout / "node_modules" / "stale").exists())
+            with self.assertRaisesRegex(HarnessError, "exited with status 7"):
+                harness.project_checks(checkout, runtime, ["exit 7"], lambda number, command, run: run())
+
+            marker = path / "host-marker"
+            marker.write_text("outside checkout")
+            (checkout / "outside").symlink_to("../host-marker")
+            with self.assertRaisesRegex(PreparationBlocked, "stay inside the verification checkout"):
+                harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
+
+    def test_project_install_failure_is_distinct_from_a_check_failure(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            checkout, runtime = path / "work", path / "runtime"
+            checkout.mkdir()
+            (runtime / "bin").mkdir(parents=True)
+            (runtime / "store").mkdir()
+            for name in ("node", "pnpm"):
+                executable = runtime / "bin" / name
+                script = ("echo v24.22.2" if name == "node"
+                          else "echo 'ERR_PNPM_NO_OFFLINE_TARBALL private diagnostic' >&2\nexit 1")
+                executable.write_text(f"#!/bin/sh\n{script}\n")
+                executable.chmod(0o755)
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
+                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+            with self.assertRaisesRegex(PreparationBlocked, "Populate the prepared store") as blocked:
+                harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
+            self.assertNotIn("private diagnostic", str(blocked.exception))
+
     def test_nonlocal_endpoint_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             for endpoint in ("https://example.test/v1", "http://127.0.0.1.evil.test/v1",

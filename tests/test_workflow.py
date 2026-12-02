@@ -518,3 +518,32 @@ def test_identity_cache_is_per_scan_instance_and_never_authorizes_publication(tm
     github.login.return_value = "worker"
     assert next_run.eligible(job)
     assert github.login.call_count == 4
+
+
+def test_environment_request_resumes_with_operator_supplied_offline_tools(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import pytest
+    from arondir.discovery import PreparationBlocked
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "package.json").write_text('{"packageManager":"pnpm@10.9.0","scripts":{"lint":"checker"}}')
+    (checkout / ".node-version").write_text("24")
+    (checkout / "pnpm-lock.yaml").write_text('lockfileVersion: "9.0"\n')
+    root = tmp_path / "state"
+    provisioner = Mock(side_effect=PreparationBlocked("Registry unavailable"))
+    monkeypatch.setattr("arondir.workflow.prepare_runtime", provisioner)
+    worker = Workflow({"data_dir": str(root), "owner": "worker"}, Mock(), Mock())
+    job = Job()
+    job.local = {}
+    with pytest.raises(PreparationBlocked) as exc:
+        worker._environment(job, "example/project", checkout)
+    relative = str(exc.value).split("under data_dir/")[1].split(". Arondir")[0]
+    runtime = root / relative
+    runtime.mkdir(parents=True)
+    found, commands = worker._environment(job, "example/project", checkout)
+    assert found == runtime and commands == ["pnpm lint"]
+    provisioner.assert_called_once()
+    (checkout / ".node-version").write_text("22")
+    with pytest.raises(PreparationBlocked):
+        worker._environment(job, "example/project", checkout)

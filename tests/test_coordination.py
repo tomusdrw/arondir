@@ -462,3 +462,47 @@ def test_monitor_reuses_queue_snapshot_and_defers_duplicate_identity(tmp_path, m
     queue.write(REL, manual.read_text())
     queue.write("other/requirements/duplicate.md", manual.read_text())
     assert list(store.monitor_jobs()) == []
+
+
+def test_environment_request_retries_and_clears_after_recovery(tmp_path, monkeypatch):
+    queue = Queue(tmp_path)
+    store = queue.store()
+    monkeypatch.setattr("arondir.coordination.time", lambda: 1000)
+    job = store.next_job()
+    request = "Provide an offline toolchain for the requested package manager."
+    job.record_failure(blocker=request)
+    assert job.meta["blocker"] == request
+    assert store.next_job() is None
+    monkeypatch.setattr("arondir.coordination.time", lambda: 10000)
+    retry = store.next_job()
+    assert retry.key == job.key
+    retry.finish_work()
+    assert retry.meta["implementation_status"] == "planning"
+    assert not retry.meta.get("blocker")
+
+
+def test_preparation_blocker_is_emailed_once_and_cleared_on_retry(tmp_path, monkeypatch):
+    from arondir.cli import process_job
+    from arondir.discovery import PreparationBlocked
+    from arondir.telemetry import Alerts, Trace
+
+    store = Queue(tmp_path).store()
+    trace = Trace(tmp_path, "run")
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    messages = []
+    monkeypatch.setattr(alerts, "_send", messages.append)
+    request = "Provide an offline package store."
+    def missing(job):
+        raise PreparationBlocked(request)
+    for clock in (1000, 10000):
+        monkeypatch.setattr("arondir.coordination.time", lambda: clock)
+        job = store.next_job()
+        assert not process_job(job, missing, trace, alerts)
+        assert job.meta["blocker"] == request
+    assert len(messages) == 1
+    assert request in messages[0].get_body(("plain",)).get_content()
+    monkeypatch.setattr("arondir.coordination.time", lambda: 20000)
+    recovered = store.next_job()
+    assert process_job(recovered, lambda job: None, trace, alerts)
+    assert recovered.meta["implementation_status"] == "planning"
+    assert not recovered.meta.get("blocker")

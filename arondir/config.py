@@ -50,6 +50,8 @@ def load(path: Path) -> dict:
     for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    if type(config.setdefault("auto_prepare", True)) is not bool:
+        raise ValueError("auto_prepare must be a boolean")
     checks = config.setdefault("checks", {})
     if not isinstance(checks, dict) or not all(
         isinstance(cmds, list) and cmds and all(isinstance(c, str) and c.strip() for c in cmds)

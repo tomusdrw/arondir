@@ -13,10 +13,13 @@ model = "local-coder"
 timeout = 900
 monitor_limit = 20
 retention_days = 30
+# Discover and prepare a frozen offline environment for pnpm projects.
+auto_prepare = true
+
 # Optional directory names beneath data_dir/toolchains, in sandbox PATH order.
 toolchains = []
 
-# Commands are selected by the operator and run in the sandbox.
+# Optional overrides for discovered checks. Other projects can specify their own checks here.
 [checks]
 "example-org/widget" = ["python3 -m unittest discover -s tests"]
 # "*" = ["make test"]
