@@ -6,7 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .discovery import PreparationBlocked, Recipe
+from .discovery import PreparationBlocked, ProjectMetadataError, Recipe
 from .provision import provision
 
 
@@ -30,6 +30,8 @@ def prepare_runtime(recipe, checkout, cache, emit):
     result = json.loads(process.stdout)
     for event, fields in result["events"]:
         emit(event, **fields)
+    if "metadata_error" in result:
+        raise ProjectMetadataError(result["metadata_error"])
     if "request" in result:
         raise PreparationBlocked(result["request"])
     return Path(result["runtime"])
@@ -44,6 +46,8 @@ def main():
         runtime = provision(recipe, Path(request["checkout"]), Path(request["cache"]),
                             lambda event, **fields: events.append((event, fields)))
         result["runtime"] = str(runtime)
+    except ProjectMetadataError as exc:
+        result["metadata_error"] = str(exc)
     except PreparationBlocked as exc:
         result["request"] = str(exc)
     print(json.dumps(result))

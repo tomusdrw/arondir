@@ -24,7 +24,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 import yaml
 
-from .discovery import PreparationBlocked
+from .discovery import PreparationBlocked, ProjectMetadataError
 
 
 class ProvisionError(PreparationBlocked):
@@ -129,6 +129,8 @@ def _read_lock(checkout, expected):
 def _packages(lockfile):
     try:
         lock = yaml.load(lockfile, Loader=_LockLoader)
+    except (yaml.parser.ParserError, yaml.scanner.ScannerError) as error:
+        raise ProjectMetadataError("Fix the invalid YAML in pnpm-lock.yaml.") from error
     except (yaml.YAMLError, RecursionError, ValueError) as error:
         raise ProvisionError("Could not parse pnpm-lock.yaml") from error
     if not isinstance(lock, dict) or lock.get("lockfileVersion") != "9.0":

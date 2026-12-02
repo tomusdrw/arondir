@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .discovery import PreparationBlocked
+from .discovery import PreparationBlocked, ProjectMetadataError
 
 
 class HarnessError(RuntimeError):
@@ -448,7 +448,9 @@ class Harness:
                 elif any(code in output for code in (
                     "ERR_PNPM_OUTDATED_LOCKFILE", "ERR_PNPM_FROZEN_LOCKFILE", "ERR_PNPM_LOCKFILE",
                 )):
-                    detail = "Update the candidate pnpm lockfile and repopulate the prepared store."
+                    raise ProjectMetadataError(
+                        "Update pnpm-lock.yaml to match the project manifests and pnpm settings."
+                    ) from None
                 elif output.startswith("Sandbox project_setup exceeded"):
                     detail = "Check the sandbox timeout and output limits."
                 else:

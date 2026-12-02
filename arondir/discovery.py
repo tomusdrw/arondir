@@ -11,7 +11,11 @@ import yaml
 
 
 class PreparationBlocked(RuntimeError):
-    """Project metadata does not supply a supported preparation recipe."""
+    """Preparation needs an environment change or an operator-provided runtime."""
+
+
+class ProjectMetadataError(PreparationBlocked):
+    """The repository files themselves need correction before preparation can proceed."""
 
 
 @dataclass(frozen=True)
@@ -68,7 +72,7 @@ def _entry(root, relative):
                 "Cannot inspect project preparation metadata."
             ) from None
         if stat.S_ISLNK(mode):
-            raise PreparationBlocked(
+            raise ProjectMetadataError(
                 "Replace the symbolic link in project preparation metadata with a regular file or directory."
             )
     return path, mode
@@ -80,7 +84,7 @@ def _read(root, name, limit=1024 * 1024):
         return None
     path, mode = entry
     if not stat.S_ISREG(mode):
-        raise PreparationBlocked("Project preparation metadata must be a regular file.")
+        raise ProjectMetadataError("Project preparation metadata must be a regular file.")
     try:
         with path.open("rb") as stream:
             content = stream.read(limit + 1)
@@ -154,7 +158,7 @@ def _node_file(root, name):
         return None
     node = _version(_NODE_VERSION, content.decode("ascii", errors="replace"))
     if node is None:
-        raise PreparationBlocked("Set the Node version file to a numeric Node version.")
+        raise ProjectMetadataError("Set the Node version file to a numeric Node version.")
     return node
 
 
@@ -165,7 +169,7 @@ def _workflow_steps(root):
         return
     path, mode = entry
     if not stat.S_ISDIR(mode):
-        raise PreparationBlocked(
+        raise ProjectMetadataError(
             "Put GitHub Actions workflows in a regular .github/workflows directory."
         )
     try:
@@ -243,13 +247,13 @@ def discover(checkout: Path) -> Recipe | None:
     if content is None:
         if lockfile is None and workspace is None:
             return None
-        raise PreparationBlocked("Add a root package.json for the pnpm project.")
+        raise ProjectMetadataError("Add a root package.json for the pnpm project.")
     try:
         manifest = json.loads(content)
     except (UnicodeError, ValueError, RecursionError):
-        raise PreparationBlocked("Fix the invalid JSON in package.json.") from None
+        raise ProjectMetadataError("Fix the invalid JSON in package.json.") from None
     if not isinstance(manifest, dict):
-        raise PreparationBlocked("Set package.json to a JSON object.")
+        raise ProjectMetadataError("Set package.json to a JSON object.")
 
     manager = manifest.get("packageManager")
     uses_pnpm = isinstance(manager, str) and (
@@ -258,14 +262,14 @@ def discover(checkout: Path) -> Recipe | None:
     if lockfile is None:
         if not uses_pnpm and workspace is None:
             return None
-        raise PreparationBlocked(
+        raise ProjectMetadataError(
             "Commit pnpm-lock.yaml to enable a frozen dependency install."
         )
     if not lockfile.strip():
-        raise PreparationBlocked("Regenerate the empty pnpm-lock.yaml and commit it.")
+        raise ProjectMetadataError("Regenerate the empty pnpm-lock.yaml and commit it.")
     pnpm = _version(_PNPM_VERSION, manager[5:]) if uses_pnpm else None
     if manager is not None and pnpm is None:
-        raise PreparationBlocked(
+        raise ProjectMetadataError(
             "Pin an exact pnpm version in package.json packageManager."
         )
 
@@ -287,7 +291,7 @@ def discover(checkout: Path) -> Recipe | None:
             _PNPM_VERSION, _mapping(manifest.get("engines")).get("pnpm")
         )
         if pnpm is None:
-            raise PreparationBlocked(
+            raise ProjectMetadataError(
                 "Pin an exact pnpm version in package.json packageManager."
             )
     if node is None:
@@ -296,7 +300,7 @@ def discover(checkout: Path) -> Recipe | None:
             _NODE_VERSION, _mapping(manifest.get("engines")).get("node")
         )
         if node is None:
-            raise PreparationBlocked(
+            raise ProjectMetadataError(
                 "Pin a numeric Node version in .node-version or .nvmrc."
             )
 

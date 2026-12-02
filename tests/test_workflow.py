@@ -537,13 +537,14 @@ def test_environment_request_resumes_with_operator_supplied_offline_tools(tmp_pa
     job = Job()
     job.local = {}
     with pytest.raises(PreparationBlocked) as exc:
-        worker._environment(job, "example/project", checkout)
+        worker._check(job, "example/project", checkout)
     relative = str(exc.value).split("under data_dir/")[1].split(". Arondir")[0]
     runtime = root / relative
     runtime.mkdir(parents=True)
-    found, commands = worker._environment(job, "example/project", checkout)
-    assert found == runtime and commands == ["pnpm lint"]
+    worker._check(job, "example/project", checkout)
+    checked_tree, found, commands, _ = worker.harness.project_checks.call_args.args
+    assert (checked_tree, found, commands) == (checkout, runtime, ["pnpm lint"])
     provisioner.assert_called_once()
     (checkout / ".node-version").write_text("22")
     with pytest.raises(PreparationBlocked):
-        worker._environment(job, "example/project", checkout)
+        worker._check(job, "example/project", checkout)

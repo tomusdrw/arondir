@@ -162,3 +162,15 @@ def test_download_worker_environment_and_private_registry_gate(tmp_path, monkeyp
         assert prepare_runtime(public, tmp_path, tmp_path, lambda *a, **k: None) == tmp_path
         assert set(launch.call_args.kwargs["env"]) == {"HOME", "LANG", "PATH"}
         assert "test-controller-token" not in launch.call_args.kwargs["input"]
+
+
+def test_malformed_lockfile_round_trips_as_metadata_error(tmp_path):
+    from arondir.discovery import ProjectMetadataError, Recipe
+    from arondir.prepare_worker import prepare_runtime
+
+    lockfile = b"packages: [unfinished\n"
+    (tmp_path / "pnpm-lock.yaml").write_bytes(lockfile)
+    recipe = Recipe("24", "10.9.0", sha256(lockfile).hexdigest(), ())
+    with pytest.raises(ProjectMetadataError, match="Fix the invalid YAML") as failed:
+        prepare_runtime(recipe, tmp_path, tmp_path / "cache", lambda *a, **k: None)
+    assert "unfinished" not in str(failed.value)

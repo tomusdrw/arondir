@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from arondir.discovery import PreparationBlocked
+from arondir.discovery import PreparationBlocked, ProjectMetadataError
 from arondir.harness import Harness, HarnessError, _answer, _model_socket
 
 
@@ -158,7 +158,15 @@ class HarnessTests(unittest.TestCase):
                                    timeout=5, data_dir=directory), lambda *a, **k: None)
             with self.assertRaisesRegex(PreparationBlocked, "Populate the prepared store") as blocked:
                 harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
+            self.assertNotIsInstance(blocked.exception, ProjectMetadataError)
             self.assertNotIn("private diagnostic", str(blocked.exception))
+
+            (runtime / "bin/pnpm").write_text(
+                "#!/bin/sh\necho 'ERR_PNPM_OUTDATED_LOCKFILE private diagnostic'\nexit 1\n"
+            )
+            with self.assertRaisesRegex(ProjectMetadataError, "Update pnpm-lock.yaml") as invalid:
+                harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
+            self.assertNotIn("private diagnostic", str(invalid.exception))
 
     def test_nonlocal_endpoint_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

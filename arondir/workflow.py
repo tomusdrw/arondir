@@ -4,9 +4,10 @@ import json
 import platform
 import re
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 
-from .discovery import PreparationBlocked, discover
+from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .harness import HarnessError
 from .prepare_worker import prepare_runtime
@@ -360,6 +361,7 @@ class Workflow:
         self._clear(job)
         self._event(job, "pr_open", branch=branch, pull_request=url, next_condition="CI or review")
 
+    @contextmanager
     def _environment(self, job, repo, checkout, *, baseline=False):
         recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
         checks = self.config.get("checks", {})
@@ -368,44 +370,44 @@ class Workflow:
             required = () if baseline else job.local.get("baseline_checks", ())
             detected = recipe.checks if recipe else ()
             commands = list(dict.fromkeys((*required, *detected)))
-        runtime = None
-        if recipe:
-            self._event(job, "preparing", node=recipe.node, pnpm=recipe.pnpm, lock_digest=recipe.lock_digest)
-            root = Path(self.config["data_dir"])
-            key = digest([platform.machine(), recipe.node, recipe.pnpm, recipe.lock_digest])
-            relative = Path("provided-runtimes") / repo.lower() / key
+        if not commands and (recipe or not baseline):
+            raise PreparationBlocked("Configure checks for this repository or add a supported verification script.")
+        if not recipe:
+            yield None, commands
+            return
+        self._event(job, "preparing", node=recipe.node, pnpm=recipe.pnpm, lock_digest=recipe.lock_digest)
+        root = Path(self.config["data_dir"])
+        key = digest([platform.machine(), recipe.node, recipe.pnpm, recipe.lock_digest])
+        relative = Path("provided-runtimes") / repo.lower() / key
+        try:
             if (root / relative).is_dir():
                 runtime = root / relative
                 self.emit("preparation_operator_runtime", lock_digest=recipe.lock_digest)
             else:
-                try:
-                    runtime = prepare_runtime(recipe, checkout, root / "project-cache" / repo.lower(), self.emit)
-                except PreparationBlocked as error:
-                    raise PreparationBlocked(
-                        f"{error}. Fix the cause or supply bin/node, bin/pnpm and an offline store/ "
-                        f"under data_dir/{relative}. Arondir will retry."
-                    ) from error
-        return runtime, commands
+                runtime = prepare_runtime(recipe, checkout, root / "project-cache" / repo.lower(), self.emit)
+            yield runtime, commands
+        except ProjectMetadataError:
+            raise
+        except PreparationBlocked as error:
+            raise PreparationBlocked(
+                f"{str(error).rstrip('.')}. Fix the cause or supply bin/node, bin/pnpm and an offline store/ "
+                f"under data_dir/{relative}. Arondir will retry."
+            ) from error
 
     def _prepare_base(self, job, repo, target, sha):
         # target.control is the clean Git snapshot, including on an implementation retry.
         # Save its required scripts before the model can modify CI or the manifest.
-        runtime, commands = self._environment(job, repo, target.control, baseline=True)
-        if runtime and not commands:
-            raise PreparationBlocked("Configure checks for this repository or add a supported verification script.")
-        if job.local.get("preparation_base") == sha:
-            return runtime
-        if runtime:
-            self.harness.project_checks(target.control, runtime, (), None)
+        with self._environment(job, repo, target.control, baseline=True) as (runtime, commands):
+            if job.local.get("preparation_base") == sha:
+                return runtime
+            if runtime:
+                self.harness.project_checks(target.control, runtime, (), None)
         job.local["baseline_checks"] = list(commands) if runtime else []
         job.local["preparation_base"] = sha
         job.save_local()
         return runtime
 
     def _check(self, job, repo, checkout):
-        runtime, commands = self._environment(job, repo, checkout)
-        if not commands:
-            raise PreparationBlocked("Configure verification checks and provide the tools required by this repository.")
         results = []
 
         def run_check(number, command, execute):
@@ -424,11 +426,12 @@ class Workflow:
             results.append({"command": command, "output": str(output)[-4000:]})
             self._event(job, "verification", check_number=number, exit_status=0)
 
-        if runtime:
-            self.harness.project_checks(checkout, runtime, commands, run_check)
-        else:
-            for number, command in enumerate(commands, 1):
-                run_check(number, command, lambda: self.harness.check(checkout, command))
+        with self._environment(job, repo, checkout) as (runtime, commands):
+            if runtime:
+                self.harness.project_checks(checkout, runtime, commands, run_check)
+            else:
+                for number, command in enumerate(commands, 1):
+                    run_check(number, command, lambda: self.harness.check(checkout, command))
         job.local["verification"] = results
         job.save_local()
 
@@ -506,7 +509,12 @@ class Workflow:
             raise WorkflowError("No target changes to publish")
         if before:
             self._private_content(job, before.decode("utf-8", errors="replace"))
-        self._check(job, repo, target.work)
+        try:
+            self._check(job, repo, target.work)
+        except ProjectMetadataError as error:
+            # The clean base passed preparation. Route candidate metadata errors
+            # through the same repair path as failing verification commands.
+            raise VerificationFailure("Candidate project metadata failed verification", str(error)) from error
         after = target.stage()
         if before != after:
             raise WorkflowError("Verification modified the files proposed for publication")
