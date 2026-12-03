@@ -156,10 +156,10 @@ def test_download_worker_environment_and_private_registry_gate(tmp_path, monkeyp
     monkeypatch.setenv("GH_TOKEN", "test-controller-token")
     with patch("arondir.prepare_worker.subprocess.run") as launch:
         with pytest.raises(PreparationBlocked, match="operator-provided"):
-            prepare_runtime(private, tmp_path, tmp_path, lambda *a, **k: None)
+            prepare_runtime(private, tmp_path, tmp_path, "example/project", lambda *a, **k: None)
         launch.assert_not_called()
         launch.return_value = SimpleNamespace(returncode=0, stdout=json.dumps({"runtime": str(tmp_path), "events": []}))
-        assert prepare_runtime(public, tmp_path, tmp_path, lambda *a, **k: None) == tmp_path
+        assert prepare_runtime(public, tmp_path, tmp_path, "example/project", lambda *a, **k: None) == tmp_path
         assert set(launch.call_args.kwargs["env"]) == {"HOME", "LANG", "PATH"}
         assert "test-controller-token" not in launch.call_args.kwargs["input"]
 
@@ -172,5 +172,5 @@ def test_malformed_lockfile_round_trips_as_metadata_error(tmp_path):
     (tmp_path / "pnpm-lock.yaml").write_bytes(lockfile)
     recipe = Recipe("24", "10.9.0", sha256(lockfile).hexdigest(), ())
     with pytest.raises(ProjectMetadataError, match="Fix the invalid YAML") as failed:
-        prepare_runtime(recipe, tmp_path, tmp_path / "cache", lambda *a, **k: None)
+        prepare_runtime(recipe, tmp_path, tmp_path / "cache", "example/project", lambda *a, **k: None)
     assert "unfinished" not in str(failed.value)

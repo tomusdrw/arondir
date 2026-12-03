@@ -1,29 +1,31 @@
 """Run registry access in a separate process with a clean environment."""
 
+import fcntl
 import json
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from .cache import cache_lock
 from .discovery import PreparationBlocked, ProjectMetadataError, Recipe
 from .provision import provision
 
 
-def prepare_runtime(recipe, checkout, cache, emit):
+def prepare_runtime(recipe, checkout, cache_root, repo, emit):
     if recipe.registry_blocker:
         raise PreparationBlocked(recipe.registry_blocker)
     request = {
-        "checkout": str(checkout.resolve()), "cache": str(cache.resolve()),
+        "checkout": str(checkout.resolve()), "cache": str((cache_root / repo).resolve()),
         "node": recipe.node, "pnpm": recipe.pnpm, "lock_digest": recipe.lock_digest,
     }
     # The downloader sees neither the controller's GitHub/mail credentials nor
     # project-specific Python startup files, proxy settings or package-manager config.
-    with tempfile.TemporaryDirectory(prefix="arondir-download-") as home:
+    with cache_lock(cache_root, fcntl.LOCK_SH) as lock, tempfile.TemporaryDirectory(prefix="arondir-download-") as home:
         process = subprocess.run(
             [sys.executable, "-I", "-m", "arondir.prepare_worker"], cwd=home,
             env={"HOME": home, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-            input=json.dumps(request), text=True, capture_output=True,
+            input=json.dumps(request), text=True, capture_output=True, pass_fds=(lock,),
         )
     if process.returncode:
         raise PreparationBlocked("The preparation process stopped. Check worker storage and runtime installation.")
