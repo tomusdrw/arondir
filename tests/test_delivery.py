@@ -3,7 +3,10 @@
 import json
 import subprocess
 
+import pytest
+
 from arondir import cli
+from arondir.discovery import PreparationBlocked
 from arondir.coordination import Store
 from arondir.targetgit import TargetGit
 from arondir.workflow import Workflow
@@ -13,10 +16,16 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
 
-def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prepared", [False, True])
+def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch, prepared):
     source = tmp_path / "project"
     source.mkdir()
     git(source, "init", "-b", "main")
+    if prepared:
+        (source / "package.json").write_text('{"packageManager":"pnpm@10.9.0","scripts":{"lint":"checker"}}')
+        (source / ".node-version").write_text("24")
+        (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+        git(source, "add", ".")
     git(source, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
         "commit", "--allow-empty", "-m", "Initial commit")
     remote = tmp_path / "remote.git"
@@ -40,8 +49,21 @@ endpoint = "http://127.0.0.1:8000/v1"
             return super().git("-c", "protocol.file.allow=always", *args, **kwargs)
 
     stages = []
+    runtime = tmp_path / "prepared-runtime"
+    setup_attempts = []
+    monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: runtime)
     class Model:
-        def ask(self, stage, checkout, prompt):
+        def project_checks(self, checkout, selected, commands, on_check):
+            assert prepared and selected == runtime
+            if commands:
+                setup_attempts.append(checkout)
+                if len(setup_attempts) == 1:
+                    raise PreparationBlocked("Add the missing package to the offline store.")
+                for number, command in enumerate(commands, 1):
+                    on_check(number, command, lambda: self.check(checkout, command))
+
+        def ask(self, stage, checkout, prompt, *, runtime=None):
+            assert (runtime is not None) == prepared
             stages.append(stage)
             if stage == "planning":
                 plan = checkout / "docs/plans/greeting.md"
@@ -49,6 +71,13 @@ endpoint = "http://127.0.0.1:8000/v1"
                 plan.write_text("Add greeting.txt and check its contents.\n")
                 return json.dumps({"plan_path": "docs/plans/greeting.md", "public_title": "Add greeting"})
             if stage == "implementing":
+                if prepared:
+                    lock = checkout / "pnpm-lock.yaml"
+                    if stages.count("implementing") == 1:
+                        lock.unlink()
+                    else:
+                        assert "pnpm-lock.yaml" in prompt
+                        lock.write_text("lockfileVersion: '9.0'\n")
                 (checkout / "greeting.txt").write_text("Hello!\n")
                 return json.dumps({"public_summary": "Includes a plain text greeting."})
             if stage == "maintaining":
@@ -111,13 +140,20 @@ endpoint = "http://127.0.0.1:8000/v1"
     monkeypatch.setattr(cli, "components", components)
 
     args = ["--config", str(config), "run", str(spec)]
+    if prepared:
+        assert cli.main(args) == 1
+        assert not forge.published
+        record, = (data / "assignments").glob("*.json")
+        blocker = json.loads(record.read_text())["manual"]["meta"]["blocker"]
+        assert "missing package" in blocker
+        assert "data_dir/provided-runtimes/example/project/" in blocker
     assert cli.main(args) == 1
     assert len(forge.published) == 1
     branch = forge.published[0]["head"]["ref"]
     assert git(remote, "show", branch + ":greeting.txt") == "Hello!"
     assert cli.main(args) == 0
     assert len(forge.published) == 1
-    assert stages.count("implementing") == 1
+    assert stages.count("implementing") == (2 if prepared else 1)
     (record,) = (data / "assignments").glob("*.json")
     assert json.loads(record.read_text())["manual"]["meta"]["implementation_pr"] == forge.published[0]["html_url"]
     # Repair one observed failing check on the original branch, then inspect it twice.

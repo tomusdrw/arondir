@@ -245,11 +245,12 @@ class Job:
 
     @property
     def technical_failure(self):
-        if self.meta.get("blocker") == TECHNICAL_BLOCKER:
-            return self.local.get("technical_failure")
+        failure = self.local.get("technical_failure")
+        if failure and self.meta.get("blocker") == failure.get("blocker", TECHNICAL_BLOCKER):
+            return failure
         return None
 
-    def record_failure(self):
+    def record_failure(self, *, blocker=TECHNICAL_BLOCKER):
         if (
             not self.store._owned(self) or self.store._is_terminal(self) or self.local.get("pending")
             or self.meta.get("status") == "needs_clarification"
@@ -258,9 +259,9 @@ class Job:
             return
         self.assert_current()
         stage = self.technical_failure["stage"] if self.technical_failure else self.meta.get("implementation_status")
-        self.local["technical_failure"] = {"stage": stage, "retry_at": time() + RETRY_DELAY}
+        self.local["technical_failure"] = {"stage": stage, "retry_at": time() + RETRY_DELAY, "blocker": blocker}
         self.save_local()
-        self.update(implementation_status="blocked", blocker=TECHNICAL_BLOCKER)
+        self.update(implementation_status="blocked", blocker=blocker)
 
     def finish_work(self):
         if not self.local.get("technical_failure"):

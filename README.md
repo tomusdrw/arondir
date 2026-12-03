@@ -47,7 +47,7 @@ arondir run ./my-spec.md
 arondir monitor
 ```
 
-These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and `checks` supplies the verification commands (a repository-specific entry or a `"*"` default). Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
+These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and Arondir uses the configured or discovered verification commands. Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
 
 If an unlinked manual implementation asks for clarification, answer in the Markdown body and run the same file again. Keep the YAML frontmatter exactly as it was. Arondir accepts the revision while the assignment is waiting for clarification and before publication, and retains both versions in the private assignment record.
 
@@ -69,6 +69,22 @@ Verify the round trip with a fixture from the previous file format.
 `arondir run` resumes or claims one assignment. The claim must reach the remote branch before development begins. A missing work type means implementation. `arondir monitor` revisits owned PRs and active reviews, with a configurable batch size. Repeated invocations retain job state. Merge-ready PRs await the operator.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
+
+## Automatic project preparation
+
+For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir reads the root manifests, version files and GitHub Actions workflows before implementation. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts. Arondir discovers root verification scripts from CI and falls back to conventional script names. A repository-specific `[checks]` entry or the `"*"` entry takes precedence.
+
+Preparation runs in three steps:
+
+1. A separate process with an empty temporary home downloads the Linux Node runtime and pnpm from their official endpoints. It prepares public npm packages from the v9 lockfile using their integrity hashes. The checkout and its scripts stay outside the package-download sandbox.
+2. Before planning, Arondir replays a frozen offline install in a disposable copy of the clean Git snapshot. Planning and implementation can use the prepared binaries. For verification, Arondir installs again into a fresh copy of the candidate tree and runs the required checks there. The sandbox mounts the runtime and package store read-only and has no external network.
+3. The private worker volume retains runtime and dependency caches under `data_dir/project-cache`, scoped to the target repository and platform. A changed lockfile prepares another store. To reclaim space, stop the worker and remove unused project caches. A subsequent cold start repopulates them.
+
+Missing inputs or unsupported dependencies create an actionable blocker in the private assignment and an email when alerts are enabled. Arondir retries through its existing queue after the retry delay. If a project needs a private registry, prepare a credential-free offline bundle outside Arondir. Place `bin/node`, `bin/pnpm`, the files those executables need, and the pnpm `store/` in the exact `data_dir/provided-runtimes/…` directory named in the blocker. The next attempt validates it by running the same frozen offline install. Keep registry credentials out of the bundle. Transient download failures can recover automatically.
+
+If the clean base has a missing or inconsistent lockfile, fix it on the target branch. A queued implementation becomes eligible for retry after 15 minutes. For a manual assignment, rerun `arondir run path/to/spec.md`. When the model introduces a missing, malformed, or out-of-date lockfile during implementation, Arondir passes the diagnostic back to the model for repair. If verification instead needs a missing package from an offline store, Arondir saves the candidate and resumes verification after the store is supplied.
+
+Other project types can use operator-provided checks and toolchains. Set the top-level `auto_prepare = false` to use that path for pnpm projects too.
 
 ## Local toolchains
 
@@ -131,6 +147,7 @@ For a recovery bug, start with the action's boundary:
 |---|---|---|
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
 | GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py) and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
+| Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) | [Sandbox integration](tests/test_harness.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
 

@@ -13,6 +13,7 @@ import traceback
 from pathlib import Path
 
 from .config import load
+from .discovery import PreparationBlocked
 from .telemetry import Alerts, Trace
 
 
@@ -85,14 +86,21 @@ def process_job(job, action, trace, alerts):
             detail = trace.clean(str(exc) or type(exc).__name__)
             trace.emit("job.failed", **error_fields(exc),
                        stage=job.meta.get("implementation_status"))
+            environment_request = isinstance(exc, PreparationBlocked)
             try:
                 if record_failure := getattr(job, "record_failure", None):
-                    record_failure()
+                    if environment_request:
+                        record_failure(blocker=detail)
+                    else:
+                        record_failure()
             except Exception as record_error:
                 trace.emit("job.failure_state_error", **error_fields(record_error))
             failed_stage = trace.last_stage.get("stage") or job.meta.get("implementation_status") or "assignment"
             summary = f"{type(exc).__name__} during {failed_stage}. See the private run log for details."
-            alerts.issue(job.key, "failed", summary, repo=repo, cause=getattr(exc, "alert_cause", detail))
+            if environment_request:
+                alerts.issue(job.key, "blocked", detail, repo=repo)
+            else:
+                alerts.issue(job.key, "failed", summary, repo=repo, cause=getattr(exc, "alert_cause", detail))
             print(f"{job.key}: {detail} (run {trace.run_id})", file=sys.stderr)
             return False
         stage = job.meta.get("implementation_status", "inspected")

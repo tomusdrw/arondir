@@ -20,9 +20,14 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .discovery import PreparationBlocked, ProjectMetadataError
+
 
 class HarnessError(RuntimeError):
     pass
+
+
+_PROJECT_RUNTIME = "/project-runtime"
 
 
 # The listener is inside the network namespace. Its only upstream is the
@@ -317,7 +322,7 @@ class Harness:
                 if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
                     raise HarnessError(f"Prepared toolchain {root.name} contains a special file")
 
-    def ask(self, stage, checkout, prompt):
+    def ask(self, stage, checkout, prompt, *, runtime: Path | None = None):
         opencode = shutil.which("opencode")
         if not opencode:
             raise HarnessError("OpenCode must be installed for model stages")
@@ -329,6 +334,7 @@ class Harness:
         if review:
             permissions["edit"] = "deny"
             permissions["write"] = "deny"
+        project_mounts = self._project_mounts(runtime) if runtime is not None and not review else []
         provider = {
             "npm": "@ai-sdk/openai-compatible",
             "name": "Arondir local model",
@@ -358,6 +364,7 @@ class Harness:
                     "--setenv", "OPENCODE_DISABLE_MODELS_FETCH", "1",
                     "--setenv", "OPENCODE_DISABLE_FREE_MODELS", "1",
                     "--setenv", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1",
+                    *project_mounts,
                 ]
                 command = [
                     "/usr/bin/python3", "-I", "-c", _LAUNCH, "/opt/opencode", "run",
@@ -379,6 +386,105 @@ class Harness:
 
     def check(self, checkout, command):
         return self._run("verification", checkout, [], ["/bin/bash", "-c", command], limit=65536)
+
+    def _project_mounts(self, runtime):
+        for path in (runtime, runtime / "bin", runtime / "store"):
+            if path.is_symlink() or not path.is_dir():
+                raise PreparationBlocked("Rebuild the prepared runtime with its bin and store directories.")
+        try:
+            self._check_toolchain(runtime)
+        except (HarnessError, OSError):
+            raise PreparationBlocked("Rebuild the prepared runtime with regular files and directories.") from None
+        for name in ("node", "pnpm"):
+            executable = runtime / "bin" / name
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                raise PreparationBlocked(f"Rebuild the prepared runtime with an executable {name}.")
+        paths = [f"{_PROJECT_RUNTIME}/bin", *(f"/toolchain/{name}/bin" for name, _ in self.toolchains),
+                 "/usr/bin", "/bin"]
+        mounts = ["--ro-bind", str(runtime), _PROJECT_RUNTIME, "--setenv", "PATH", ":".join(paths)]
+        for name, value in {
+            "npm_config_manage_package_manager_versions": "false",
+            "npm_config_pm_on_fail": "error",
+            "pnpm_config_pm_on_fail": "error",
+            "pnpm_config_runtime_on_fail": "error",
+            "npm_config_offline": "true",
+            "npm_config_store_dir": f"{_PROJECT_RUNTIME}/store",
+            "pnpm_config_store_dir": f"{_PROJECT_RUNTIME}/store",
+            "npm_config_side_effects_cache_readonly": "true",
+            "COREPACK_ENABLE_NETWORK": "0",
+        }.items():
+            mounts.extend(("--setenv", name, value))
+        return mounts
+
+    def project_checks(self, checkout: Path, runtime: Path, commands, on_check):
+        mounts = self._project_mounts(runtime)
+        with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
+            workspace = Path(directory) / "workspace"
+            try:
+                shutil.copytree(checkout, workspace, symlinks=True,
+                                ignore=self._verification_copy_filter(checkout), copy_function=shutil.copy)
+                node_version = self._run("project_setup", workspace, mounts,
+                                         [f"{_PROJECT_RUNTIME}/bin/node", "--version"], limit=65536).strip()
+                if not re.fullmatch(r"v\d+\.\d+\.\d+", node_version):
+                    raise PreparationBlocked("Rebuild the prepared runtime with a Node release.")
+            except (HarnessError, OSError):
+                raise PreparationBlocked(
+                    "Could not set up sandboxed verification. Check Bubblewrap, the runtime, and workspace permissions."
+                ) from None
+            mounts.extend(("--setenv", "npm_config_use_node_version", node_version[1:]))
+            try:
+                self._run(
+                    "project_setup", workspace, mounts,
+                    [f"{_PROJECT_RUNTIME}/bin/pnpm", "install", "--offline", "--frozen-lockfile",
+                     f"--store-dir={_PROJECT_RUNTIME}/store", "--package-import-method=copy",
+                     "--side-effects-cache-readonly"],
+                    limit=65536,
+                )
+            except HarnessError as exc:
+                # pnpm diagnostics can contain repository text or credentials.
+                output = str(exc)
+                if "ERR_PNPM_NO_OFFLINE" in output:
+                    detail = "Populate the prepared store with the packages and metadata from the candidate lockfile."
+                elif any(code in output for code in (
+                    "ERR_PNPM_OUTDATED_LOCKFILE", "ERR_PNPM_FROZEN_LOCKFILE", "ERR_PNPM_LOCKFILE",
+                )):
+                    raise ProjectMetadataError(
+                        "Update pnpm-lock.yaml to match the project manifests and pnpm settings."
+                    ) from None
+                elif output.startswith("Sandbox project_setup exceeded"):
+                    detail = "Check the sandbox timeout and output limits."
+                else:
+                    detail = "Check the candidate lockfile, prepared store, and install scripts."
+                raise PreparationBlocked(f"Offline pnpm install failed. {detail}") from None
+            except OSError:
+                raise PreparationBlocked("Could not start offline pnpm install. Check the sandbox runtime.") from None
+
+            for number, command in enumerate(commands, 1):
+                on_check(number, command, lambda command=command: self._run(
+                    "verification", workspace, mounts, ["/bin/bash", "-c", command], limit=65536,
+                ))
+
+    @staticmethod
+    def _verification_copy_filter(checkout):
+        root = checkout.resolve(strict=True)
+
+        def ignore(directory, names):
+            ignored = {name for name in names if name.lower() in {".git", "node_modules", ".pnpm-store"}}
+            for name in set(names) - ignored:
+                path = Path(directory) / name
+                mode = path.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    try:
+                        target = path.resolve()
+                    except (OSError, RuntimeError):
+                        raise PreparationBlocked("Fix the invalid symlink in the verification checkout.") from None
+                    if Path(os.readlink(path)).is_absolute() or not target.is_relative_to(root):
+                        raise PreparationBlocked("Use relative symlinks that stay inside the verification checkout.")
+                elif not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise PreparationBlocked("Remove the special file from the verification checkout.")
+            return ignored
+
+        return ignore
 
     def _run(self, stage, checkout, mounts, command, *, limit, readonly=False):
         bwrap = shutil.which("bwrap")
@@ -458,7 +564,7 @@ class Harness:
                   duration_ms=int((time.monotonic() - start) * 1000))
         if status:
             message = f"Sandbox {stage} exited with status {status}"
-            if stage == "verification" or stderr.startswith("bwrap:"):
+            if stage in {"verification", "project_setup"} or stderr.startswith("bwrap:"):
                 message += "\n" + (stderr or stdout)[-4000:]
             raise HarnessError(message)
         return stdout + stderr if stage == "verification" and stderr else stdout

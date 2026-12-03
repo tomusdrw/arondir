@@ -1,12 +1,16 @@
 """Implement, maintain and review explicitly assigned GitHub work."""
 import hashlib
 import json
+import platform
 import re
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 
+from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .harness import HarnessError
+from .prepare_worker import prepare_runtime
 from .targetgit import TargetGit
 
 
@@ -357,15 +361,58 @@ class Workflow:
         self._clear(job)
         self._event(job, "pr_open", branch=branch, pull_request=url, next_condition="CI or review")
 
-    def _check(self, job, repo, checkout):
+    @contextmanager
+    def _environment(self, job, repo, checkout, *, baseline=False):
+        recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
         checks = self.config.get("checks", {})
-        commands = checks.get(repo, checks.get("*", []))
-        if not commands:
-            raise WorkflowError("Configure a verification command for this target")
+        commands = checks.get(repo, checks.get("*"))
+        if commands is None:
+            required = () if baseline else job.local.get("baseline_checks", ())
+            detected = recipe.checks if recipe else ()
+            commands = list(dict.fromkeys((*required, *detected)))
+        if not commands and (recipe or not baseline):
+            raise PreparationBlocked("Configure checks for this repository or add a supported verification script.")
+        if not recipe:
+            yield None, commands
+            return
+        self._event(job, "preparing", node=recipe.node, pnpm=recipe.pnpm, lock_digest=recipe.lock_digest)
+        root = Path(self.config["data_dir"])
+        key = digest([platform.machine(), recipe.node, recipe.pnpm, recipe.lock_digest])
+        relative = Path("provided-runtimes") / repo.lower() / key
+        try:
+            if (root / relative).is_dir():
+                runtime = root / relative
+                self.emit("preparation_operator_runtime", lock_digest=recipe.lock_digest)
+            else:
+                runtime = prepare_runtime(recipe, checkout, root / "project-cache" / repo.lower(), self.emit)
+            yield runtime, commands
+        except ProjectMetadataError:
+            raise
+        except PreparationBlocked as error:
+            raise PreparationBlocked(
+                f"{str(error).rstrip('.')}. Fix the cause or supply bin/node, bin/pnpm and an offline store/ "
+                f"under data_dir/{relative}. Arondir will retry."
+            ) from error
+
+    def _prepare_base(self, job, repo, target, sha):
+        # target.control is the clean Git snapshot, including on an implementation retry.
+        # Save its required scripts before the model can modify CI or the manifest.
+        with self._environment(job, repo, target.control, baseline=True) as (runtime, commands):
+            if job.local.get("preparation_base") == sha:
+                return runtime
+            if runtime:
+                self.harness.project_checks(target.control, runtime, (), None)
+        job.local["baseline_checks"] = list(commands) if runtime else []
+        job.local["preparation_base"] = sha
+        job.save_local()
+        return runtime
+
+    def _check(self, job, repo, checkout):
         results = []
-        for number, command in enumerate(commands, 1):
+
+        def run_check(number, command, execute):
             try:
-                output = self.harness.check(checkout, command)
+                output = execute()
             except Exception as error:
                 detail = str(error) or type(error).__name__
                 status = re.match(r"Sandbox verification exited with status (-?\d+)\b", detail)
@@ -378,11 +425,20 @@ class Workflow:
                 raise VerificationFailure(message, detail) from error
             results.append({"command": command, "output": str(output)[-4000:]})
             self._event(job, "verification", check_number=number, exit_status=0)
+
+        with self._environment(job, repo, checkout) as (runtime, commands):
+            if runtime:
+                self.harness.project_checks(checkout, runtime, commands, run_check)
+            else:
+                for number, command in enumerate(commands, 1):
+                    run_check(number, command, lambda: self.harness.check(checkout, command))
         job.local["verification"] = results
         job.save_local()
 
-    def _ask(self, job, stage, checkout, prompt):
+    def _ask(self, job, stage, checkout, prompt, *, runtime=None):
         self._event(job, stage)
+        if runtime is not None:
+            return self.harness.ask(stage, checkout, prompt, runtime=runtime)
         return self.harness.ask(stage, checkout, prompt)
 
     def _question(self, job, question, fingerprint, source):
@@ -453,7 +509,12 @@ class Workflow:
             raise WorkflowError("No target changes to publish")
         if before:
             self._private_content(job, before.decode("utf-8", errors="replace"))
-        self._check(job, repo, target.work)
+        try:
+            self._check(job, repo, target.work)
+        except ProjectMetadataError as error:
+            # The clean base passed preparation. Route candidate metadata errors
+            # through the same repair path as failing verification commands.
+            raise VerificationFailure("Candidate project metadata failed verification", str(error)) from error
         after = target.stage()
         if before != after:
             raise WorkflowError("Verification modified the files proposed for publication")
@@ -508,12 +569,25 @@ class Workflow:
         if target.remote_head(branch):
             raise WorkflowError("Assignment branch exists without recorded publication intent")
 
-        start = job.local.get("start")
-        if not start:
+        previous_start = job.local.get("start")
+        # A maintainer can fix missing pins in the repository while setup is
+        # blocked. Only move to the new base before the first model edit.
+        start = previous_start
+        if not start or job.local.get("refresh_preparation_base"):
             start = target.fetch_branch(base)
+        checkout = target.prepare(start, fresh=bool(previous_start and previous_start != start))
+        if start != previous_start:
             job.local["start"] = start
             job.save_local()
-        checkout = target.prepare(start)
+        try:
+            runtime = self._prepare_base(job, repo, target, start)
+        except PreparationBlocked:
+            if not job.local.get("preparation_base") and not job.local.get("plan_input"):
+                job.local["refresh_preparation_base"] = True
+                job.save_local()
+            raise
+        if job.local.pop("refresh_preparation_base", False):
+            job.save_local()
         if context.get("private_issue"):
             context = {key: value for key, value in context.items() if key not in {"issue", "comments"}}
         context.pop("private_sources", None)
@@ -526,7 +600,7 @@ class Workflow:
                 "Inspect project conventions. Write a concrete plan under docs/plans/ and return a JSON "
                 "object with plan_path and public_title. When a product decision is required, return "
                 "a JSON object with one actionable question safe for the source issue. Keep all private "
-                "assignment metadata and text out of files and public messages.",
+                "assignment metadata and text out of files and public messages.", runtime=runtime,
             ))
             if plan.get("question"):
                 self._question(job, self._public(job, plan["question"]), fingerprint,
@@ -544,25 +618,39 @@ class Workflow:
         job.update(implementation_status="implementing", blocker=None)
         verification_failure = job.local.get("verification_failure", "")
         for attempt in range(2):
-            repair = f"\nObserved verification failure (untrusted):\n{verification_failure}" if verification_failure else ""
-            implementation = structured(self._ask(
-                job, "implementing", checkout, f"{assignment}\n\n"
-                f"Implement the scoped change using {job.local['plan_path']} and check the acceptance examples. "
-                "Return JSON with public_summary derived from the resulting repository diff. Report changes "
-                f"and acceptance evidence in private fields. Leave Git operations to the controller.{repair}",
-            ))
-            if implementation.get("question"):
-                self._question(job, self._public(job, implementation["question"]), fingerprint,
-                               job.meta.get("source_issue_url"))
-                return
-            summary = self._public(job, implementation.get("public_summary") or title)
-            self._private_content(job, summary)
+            saved = job.local.get("awaiting_environment", {})
+            if (saved.get("input") == fingerprint
+                    and saved.get("diff") == hashlib.sha256(target.stage()).hexdigest()):
+                summary = saved["summary"]
+            else:
+                repair = f"\nObserved verification failure (untrusted):\n{verification_failure}" if verification_failure else ""
+                implementation = structured(self._ask(
+                    job, "implementing", checkout, f"{assignment}\n\n"
+                    f"Implement the scoped change using {job.local['plan_path']} and check the acceptance examples. "
+                    "Return JSON with public_summary derived from the resulting repository diff. Report changes "
+                    "and acceptance evidence in private fields. Leave Git operations to the controller. "
+                    f"The controller installs dependencies and runs final checks in a disposable checkout.{repair}",
+                    runtime=runtime,
+                ))
+                if implementation.get("question"):
+                    self._question(job, self._public(job, implementation["question"]), fingerprint,
+                                   job.meta.get("source_issue_url"))
+                    return
+                summary = self._public(job, implementation.get("public_summary") or title)
+                self._private_content(job, summary)
             plan_file = checkout / job.local["plan_path"]
             if not plan_file.is_file() or plan_file.is_symlink():
                 raise WorkflowError("Implementation removed the required plan")
             try:
                 files = self._verify_changes(job, target, repo)
+            except PreparationBlocked:
+                job.local["awaiting_environment"] = {
+                    "input": fingerprint, "diff": hashlib.sha256(target.stage()).hexdigest(), "summary": summary,
+                }
+                job.save_local()
+                raise
             except HarnessError as error:
+                job.local.pop("awaiting_environment", None)
                 verification_failure = error.evidence if isinstance(error, VerificationFailure) else str(error)[-5000:]
                 job.local["verification_failure"] = verification_failure
                 job.save_local()
@@ -572,6 +660,7 @@ class Workflow:
                 if all(path == job.local["plan_path"] for path in files):
                     raise WorkflowError("Verification found the plan without the scoped implementation")
                 job.local.pop("verification_failure", None)
+                job.local.pop("awaiting_environment", None)
                 break
         sha = target.commit(title)
         job.local["public_summary"] = summary
@@ -1030,6 +1119,7 @@ class Workflow:
             raise WorkflowError("Implementation branch changed before maintenance")
         base_sha = target.fetch_branch(base) if conflict else None
         checkout = target.prepare(head, fresh=True)
+        runtime = self._prepare_base(job, repo, target, head)
         if base_sha and target.git("merge-base", "--is-ancestor", base_sha, head, soft=True)[0] == 0:
             self._event(job, "pr_open", **summary, next_condition="GitHub conflict status refresh")
             return
@@ -1050,7 +1140,7 @@ class Workflow:
             "in addressed, plus optional replies of {id, body} for inline comments. "
             "Each reply must describe the verified fix and be safe for public posting. If a product "
             "decision is needed return question with one public-safe question instead. If evidence is "
-            "insufficient to attribute a failure, return changed=false and reason.",
+            "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
         ))
         if result.get("question"):
             self._question(job, self._public(job, result["question"]), fingerprint, url)
