@@ -24,7 +24,7 @@ class Recipe:
     pnpm: str
     lock_digest: str
     checks: tuple[str, ...]
-    requires_private_registry: bool = False
+    registry_blocker: str | None = None
 
 
 _NODE_VERSION = re.compile(r"v?([0-9]+(?:\.[0-9]+){0,2})(?:\.[x*])?")
@@ -35,14 +35,18 @@ _VERSION_FILE = re.compile(r"[A-Za-z0-9._/-]{1,256}")
 _CI_CHECK = re.compile(r"pnpm[ \t]+(?:run[ \t]+)?([A-Za-z0-9:_-]+)")
 _PUBLIC_REGISTRIES = ("https://registry.npmjs.org", "https://registry.npmjs.org/")
 _LOCAL_NPM_SETTINGS = {
+    "audit",
     "auto-install-peers",
     "engine-strict",
+    "fund",
     "ignore-scripts",
+    "legacy-peer-deps",
     "link-workspace-packages",
     "node-linker",
     "package-manager-strict",
     "prefer-workspace-packages",
     "public-hoist-pattern",
+    "save-exact",
     "shamefully-hoist",
     "strict-peer-dependencies",
 }
@@ -101,12 +105,13 @@ def _mapping(value):
     return value if isinstance(value, dict) else {}
 
 
-def _requires_private_registry(root):
+def _registry_blocker(root):
     npmrc = _read(root, ".npmrc")
     if npmrc is not None:
         # A lockfile may omit registry URLs. Unknown INI settings can include
         # credentials or routing, so only recognize a small set of local settings.
-        for line in npmrc.decode("utf-8-sig", errors="replace").splitlines():
+        lines = npmrc.decode("utf-8-sig", errors="replace").splitlines()
+        for number, line in enumerate(lines, 1):
             line = line.strip()
             if not line or line.startswith(("#", ";")):
                 continue
@@ -114,35 +119,39 @@ def _requires_private_registry(root):
             key = key.strip().lower()
             if separator and key == "registry" and value.strip() in _PUBLIC_REGISTRIES:
                 continue
+            if key == "registry" or key.endswith(":registry"):
+                return f"Registry routing in .npmrc line {number} requires an operator-provided offline store."
             if not separator or key not in _LOCAL_NPM_SETTINGS:
-                return True
+                # A key may itself contain a private host, scope, or credential.
+                return (f"Automatic preparation cannot interpret .npmrc line {number}. "
+                        "Remove the setting if unnecessary or provide an offline store.")
 
     workspace = _read(root, "pnpm-workspace.yaml")
     if workspace is None:
-        return False
+        return None
     try:
         settings = yaml.safe_load(workspace)
     except (yaml.YAMLError, RecursionError, ValueError):
-        return True
+        raise ProjectMetadataError("Fix the invalid YAML in pnpm-workspace.yaml.") from None
     if settings is None:
-        return False
+        return None
     if not isinstance(settings, dict):
-        return True
+        raise ProjectMetadataError("Set pnpm-workspace.yaml to a mapping of workspace settings.")
     for key, value in settings.items():
         if not isinstance(key, str):
-            return True
+            raise ProjectMetadataError("Use string setting names in pnpm-workspace.yaml.")
         normalized = key.lower().replace("-", "").replace("_", "")
         if normalized == "registry":
             if value not in _PUBLIC_REGISTRIES:
-                return True
+                return "Check the registry settings in pnpm-workspace.yaml or provide an offline store."
         elif normalized.endswith(("registry", "registries")) or normalized in {
             "auth",
             "authtoken",
             "npmregistryserver",
             "npmscopes",
         }:
-            return True
-    return False
+            return "Check the registry settings in pnpm-workspace.yaml or provide an offline store."
+    return None
 
 
 def _version(pattern, value):
@@ -313,5 +322,5 @@ def discover(checkout: Path) -> Recipe | None:
         pnpm=pnpm,
         lock_digest=hashlib.sha256(lockfile).hexdigest(),
         checks=tuple(f"pnpm {script}" for script in checks),
-        requires_private_registry=_requires_private_registry(checkout),
+        registry_blocker=_registry_blocker(checkout),
     )

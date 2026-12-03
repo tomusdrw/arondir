@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from arondir.discovery import PreparationBlocked, Recipe, discover
+from arondir.discovery import PreparationBlocked, ProjectMetadataError, Recipe, discover
 
 
 def write_package(checkout, **fields):
@@ -116,7 +116,7 @@ def test_private_registry_still_produces_recipe_for_offline_runtime(
     (tmp_path / ".node-version").write_text("24\n")
     (tmp_path / filename).write_text(config + "\n")
 
-    assert discover(tmp_path).requires_private_registry is True
+    assert filename in discover(tmp_path).registry_blocker
 
 
 def test_standard_public_registry_settings_allow_automatic_preparation(tmp_path):
@@ -125,9 +125,27 @@ def test_standard_public_registry_settings_allow_automatic_preparation(tmp_path)
     (tmp_path / ".node-version").write_text("24\n")
     (tmp_path / ".npmrc").write_text(
         "# registry=https://old.example.com\nregistry=https://registry.npmjs.org/\nengine-strict=true\n"
+        "fund=false\naudit=false\nsave-exact=true\nlegacy-peer-deps=true\n"
     )
     (tmp_path / "pnpm-workspace.yaml").write_text(
         "ignoredBuiltDependencies:\n  - sharp\n"
     )
 
-    assert discover(tmp_path).requires_private_registry is False
+    assert discover(tmp_path).registry_blocker is None
+
+
+def test_unknown_npm_setting_reports_location_without_echoing_credentials(tmp_path):
+    write_package(tmp_path, packageManager="pnpm@10.9.0", engines={"node": "24"})
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (tmp_path / ".npmrc").write_text("audit=false\n\n//private.example/:_authToken=secret-value\n")
+    reason = discover(tmp_path).registry_blocker
+    assert ".npmrc line 3" in reason
+    assert "private.example" not in reason and "secret-value" not in reason
+
+
+def test_malformed_workspace_can_be_repaired_by_the_model(tmp_path):
+    write_package(tmp_path, packageManager="pnpm@10.9.0", engines={"node": "24"})
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    (tmp_path / "pnpm-workspace.yaml").write_text("packages: [unfinished")
+    with pytest.raises(ProjectMetadataError, match="invalid YAML in pnpm-workspace.yaml"):
+        discover(tmp_path)

@@ -151,7 +151,7 @@ def test_download_worker_environment_and_private_registry_gate(tmp_path, monkeyp
     import json
     from unittest.mock import patch
 
-    private = Recipe("24", "10.9.0", "a" * 64, (), requires_private_registry=True)
+    private = Recipe("24", "10.9.0", "a" * 64, (), registry_blocker="Registry routing requires an operator-provided offline store.")
     public = Recipe("24", "10.9.0", "a" * 64, ())
     monkeypatch.setenv("GH_TOKEN", "test-controller-token")
     with patch("arondir.prepare_worker.subprocess.run") as launch:

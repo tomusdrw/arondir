@@ -11,8 +11,8 @@ from .provision import provision
 
 
 def prepare_runtime(recipe, checkout, cache, emit):
-    if recipe.requires_private_registry:
-        raise PreparationBlocked("This project requires an operator-provided registry store")
+    if recipe.registry_blocker:
+        raise PreparationBlocked(recipe.registry_blocker)
     request = {
         "checkout": str(checkout.resolve()), "cache": str(cache.resolve()),
         "node": recipe.node, "pnpm": recipe.pnpm, "lock_digest": recipe.lock_digest,
