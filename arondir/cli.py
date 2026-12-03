@@ -12,6 +12,7 @@ import sys
 import traceback
 from pathlib import Path
 
+from .cache import prune
 from .config import load
 from .discovery import PreparationBlocked
 from .telemetry import Alerts, Trace
@@ -207,7 +208,10 @@ def main(argv=None):
             print(f"Arondir run {trace.run_id}", file=sys.stderr)
             try:
                 events = QueueEvents(trace, alerts)
-                success = supervise(args, config, trace, alerts, events)
+                try:
+                    success = supervise(args, config, trace, alerts, events)
+                finally:
+                    prune(root / "project-cache", config["project_cache_limit_mib"] * 1024**2, trace.emit)
                 if args.command == "monitor" and not events.unavailable:
                     alerts.finish_scan(events.observed)
                 success = success and not events.observed

@@ -174,6 +174,7 @@ def _cache_lock(target):
     target.parent.mkdir(parents=True, exist_ok=True)
     with (target.parent / f".{target.name}.lock").open("a") as lockfile:
         fcntl.flock(lockfile, fcntl.LOCK_EX)
+        os.utime(lockfile.fileno())
         yield
 
 

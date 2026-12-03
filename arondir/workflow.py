@@ -384,7 +384,7 @@ class Workflow:
                 runtime = root / relative
                 self.emit("preparation_operator_runtime", lock_digest=recipe.lock_digest)
             else:
-                runtime = prepare_runtime(recipe, checkout, root / "project-cache" / repo.lower(), self.emit)
+                runtime = prepare_runtime(recipe, checkout, root / "project-cache", repo.lower(), self.emit)
             yield runtime, commands
         except ProjectMetadataError:
             raise

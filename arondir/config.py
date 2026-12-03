@@ -47,7 +47,8 @@ def load(path: Path) -> dict:
             raise ValueError("specs_url must be a credential-free HTTPS URL or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
-    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20)):
+    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20),
+                         ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
     if type(config.setdefault("auto_prepare", True)) is not bool:

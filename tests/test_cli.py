@@ -184,3 +184,17 @@ def test_email_rejects_malformed_recipient_at_startup(tmp_path, bad_address):
                      f'to = ["Ops <ops@example.org>", "{bad_address}"]\n')
     with pytest.raises(ValueError, match="email.to"):
         cli.load(path)
+
+
+def test_idle_run_enforces_configured_cache_limit(tmp_path, monkeypatch):
+    cfg = configuration(tmp_path)
+    cfg.write_text(cfg.read_text() + "project_cache_limit_mib = 1\n")
+    entry = tmp_path / "state/project-cache/org/repo/runtimes-v1/linux-x64-node-24-pnpm-10.9.0"
+    entry.mkdir(parents=True)
+    (tmp_path / "state").chmod(0o700)
+    (entry / "node").write_bytes(b"x" * (2 * 1024**2))
+    monkeypatch.setattr(cli, "supervise", lambda *args: True)
+    assert cli.main(["--config", str(cfg), "run"]) == 0
+    assert not entry.exists()
+    cfg.write_text(cfg.read_text().replace("limit_mib = 1", "limit_mib = 0"))
+    assert cli.main(["--config", str(cfg), "run"]) == 2
