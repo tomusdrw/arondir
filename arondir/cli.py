@@ -208,10 +208,7 @@ def main(argv=None):
             print(f"Arondir run {trace.run_id}", file=sys.stderr)
             try:
                 events = QueueEvents(trace, alerts)
-                try:
-                    success = supervise(args, config, trace, alerts, events)
-                finally:
-                    prune(root / "project-cache", config["project_cache_limit_mib"] * 1024**2, trace.emit)
+                success = supervise(args, config, trace, alerts, events)
                 if args.command == "monitor" and not events.unavailable:
                     alerts.finish_scan(events.observed)
                 success = success and not events.observed
@@ -222,6 +219,11 @@ def main(argv=None):
                 alerts.issue("command:" + args.command, "failed", detail)
                 print(f"{detail} (run {trace.run_id})", file=sys.stderr)
                 success = False
+            try:
+                prune(root / "project-cache", config["project_cache_limit_mib"] * 1024**2, trace.emit)
+            except OSError as exc:
+                print(f"Cache cleanup failed: {trace.clean(str(exc))} (run {trace.run_id})", file=sys.stderr)
+                trace.emit("preparation_cache_prune_failed", **error_fields(exc))
             trace.emit("run.finished", success=success)
             return 0 if success else 1
     except (ValueError, OSError, TypeError) as exc:

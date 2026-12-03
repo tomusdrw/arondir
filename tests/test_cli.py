@@ -198,3 +198,29 @@ def test_idle_run_enforces_configured_cache_limit(tmp_path, monkeypatch):
     assert not entry.exists()
     cfg.write_text(cfg.read_text().replace("limit_mib = 1", "limit_mib = 0"))
     assert cli.main(["--config", str(cfg), "run"]) == 2
+
+
+@pytest.mark.parametrize("command_fails", [False, True])
+def test_prune_error_preserves_command_outcome(tmp_path, monkeypatch, capsys, command_fails):
+    config = configuration(tmp_path)
+    supervise = Mock(return_value=True)
+    if command_fails:
+        supervise.side_effect = RuntimeError("coordination fetch failed")
+    monkeypatch.setattr(cli, "supervise", supervise)
+    monkeypatch.setattr(cli, "prune", Mock(side_effect=OSError("cache write failed")))
+    alerts = Mock()
+    monkeypatch.setattr(cli, "Alerts", lambda *args: alerts)
+
+    assert cli.main(["--config", str(config), "monitor"]) == int(command_fails)
+    log, = (tmp_path / "state/logs").glob("run-*.jsonl")
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    cleanup, = [r for r in records if r["event"] == "preparation_cache_prune_failed"]
+    assert cleanup["error"] == "cache write failed"
+    assert "cache write failed" in capsys.readouterr().err
+    assert records[-1]["success"] is (not command_fails)
+    if command_fails:
+        alerts.issue.assert_called_once_with("command:monitor", "failed", "coordination fetch failed")
+    else:
+        alerts.finish_scan.assert_called_once_with(set())
+        alerts.clear.assert_called_once_with("command:monitor")
+        alerts.issue.assert_not_called()
