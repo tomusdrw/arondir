@@ -15,6 +15,8 @@ For a local build use `docker build -t arondir:local .`. The Dockerfile selects 
 
 ## Activity dashboard
 
-Create a second custom image-watching service with the worker image and [nori-dashboard.sh](nori-dashboard.sh). Set `ARONDIR_STATE_VOLUME` to the worker's existing named volume. Start the worker once so its `logs` directory exists. Enable **Publish HTTP port**, set the container port to **8765**, and keep **Require authentication** enabled. Open the dashboard using the published port shown by Nori. The script joins Nori's publish network and uses its target port. The worker keeps its host network for model access.
+Enable **Publish HTTP port** on the worker service, select container port **8765** and keep **Require authentication** enabled. On the next deployment the worker script starts both containers from one digest. Open the published port shown in Nori. The dashboard joins the publish network and reads only the logs subdirectory of the worker volume. It receives no worker credentials. The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
-The dashboard mounts only the logs subdirectory read-only and needs no worker credentials. The engine must support volume subpath mounts. For rootless Podman deployments using keep-id, use the same Podman remote executable and socket as the worker.
+The engine must support volume subpath mounts. On rootless Podman the deployment uses keep-id and the native remote client at `/config/podman-remote` (override with `ARONDIR_PODMAN_REMOTE`). It probes the dashboard HTTP endpoint before replacing the worker.
+
+To migrate from the former separate dashboard service, pause automatic updates on that service and release its published port. Enable publishing on the worker and deploy the combined script. Confirm login and run history on the assigned port before removing the old dashboard service. Keep the existing worker service name and state volume.
