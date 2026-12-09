@@ -50,3 +50,16 @@ def test_http_errors_and_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["dashboard", "--logs", str(logs), "--port", "0"])
     monkeypatch.setattr(dashboard.ThreadingHTTPServer, "serve_forever", exercise)
     dashboard.main()
+
+
+def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
+    run_id = "b" * 32
+    events = [
+        {"event": "job.finished", "repo": "example/service", "blocker": "Needs input"},
+        {"event": "run.finished", "command": "run", "success": True},
+    ]
+    (tmp_path / f"run-{run_id}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    overview = render(tmp_path, "/")
+    assert "example/service" in overview
+    assert '<span class="pill attention">Attention</span>' in overview
+    assert "Needs input" in render(tmp_path, f"/runs/{run_id}")
