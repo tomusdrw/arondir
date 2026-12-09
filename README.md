@@ -94,6 +94,8 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
+The [activity dashboard](deploy/README.md#activity-dashboard) shows the 30 most recent runs and the latest events in each. It refreshes every 15 seconds. To view local traces, run `python -m arondir.dashboard --logs /path/to/data_dir/logs` and open `http://127.0.0.1:8765/`.
+
 Every invocation that acquires the worker lock writes a private JSON Lines trace under `data_dir/logs/`. The run ID printed to stderr correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace:
 
 ```sh

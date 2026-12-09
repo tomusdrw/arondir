@@ -12,3 +12,9 @@ The controller runs as UID 10001, drops all Linux capabilities, and has no Docke
 Arondir runs one assignment and one monitoring pass sequentially, then sleeps for `ARONDIR_POLL_SECONDS` (default 600). Each run retains its normal process lock. Stop other schedulers for the same worker identity at cutover. The named volume `<service>-state` persists checkouts, action intents, manual specs, logs, and alert deduplication across image updates. Back it up as private data. Verification tools and offline dependencies can be staged under its `toolchains/` directory.
 
 For a local build use `docker build -t arondir:local .`. The Dockerfile selects a checksum-verified OpenCode release for amd64 or arm64. The published image and CI smoke test currently target amd64.
+
+## Activity dashboard
+
+Create a second custom image-watching service with the worker image and [nori-dashboard.sh](nori-dashboard.sh). Set `ARONDIR_STATE_VOLUME` to the worker's existing named volume. Start the worker once so its `logs` directory exists. Enable **Publish HTTP port**, set the container port to **8765**, and keep **Require authentication** enabled. Open the dashboard using the published port shown by Nori. The script joins Nori's publish network and uses its target port. The worker keeps its host network for model access.
+
+The dashboard mounts only the logs subdirectory read-only and needs no worker credentials. The engine must support volume subpath mounts. For rootless Podman deployments using keep-id, use the same Podman remote executable and socket as the worker.
