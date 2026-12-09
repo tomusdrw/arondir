@@ -48,7 +48,7 @@ def render(logs, route):
         paths = [logs / f"run-{selected[1]}.jsonl"]
     else:
         entries = []
-        for path in logs.glob("run-*.jsonl"):
+        for path in logs.iterdir():
             if RUN.fullmatch(path.name) and not path.is_symlink():
                 try:
                     entries.append((path.stat().st_mtime_ns, path))
@@ -103,7 +103,16 @@ def main():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            page = render(args.logs, urlsplit(self.path).path)
+            try:
+                route = urlsplit(self.path).path
+            except ValueError:
+                self.send_error(400)
+                return
+            try:
+                page = render(args.logs, route)
+            except OSError:
+                self.send_error(500)
+                return
             if page is None:
                 self.send_error(404)
                 return

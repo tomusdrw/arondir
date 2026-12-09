@@ -17,3 +17,36 @@ def test_run_views(tmp_path):
     path.unlink()
     assert render(tmp_path, f"/runs/{run_id}") is None
     assert "No run events" in render(tmp_path, "/")
+
+
+def test_http_errors_and_recovery(tmp_path, monkeypatch):
+    from http.client import HTTPConnection
+    from threading import Thread
+
+    from arondir import dashboard
+
+    logs = tmp_path / "logs"
+
+    def exercise(server):
+        def request(target):
+            client = HTTPConnection(*server.server_address, timeout=5)
+            try:
+                thread = Thread(target=server.handle_request, daemon=True)
+                thread.start()
+                client.request("GET", target, headers={"Host": "localhost"})
+                response = client.getresponse()
+                response.read()
+                thread.join(5)
+                return response.status
+            finally:
+                client.close()
+
+        assert request("http://[x") == 400
+        assert request("/") == 500
+        logs.mkdir()
+        assert request("/unknown") == 404
+        assert request("/") == 200
+
+    monkeypatch.setattr("sys.argv", ["dashboard", "--logs", str(logs), "--port", "0"])
+    monkeypatch.setattr(dashboard.ThreadingHTTPServer, "serve_forever", exercise)
+    dashboard.main()
