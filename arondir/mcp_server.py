@@ -63,11 +63,15 @@ def _intersect_repo_patterns(
     if session_repos is None:
         return list(server_repos)
     effective: list[str] = []
-    for pat in session_repos:
-        if isinstance(pat, str) and _pattern_within(pat, server_repos) and pat not in effective:
-            effective.append(pat)
-    for pat in server_repos:
-        if isinstance(pat, str) and _pattern_within(pat, session_repos) and pat not in effective:
+    seen: set[str] = set()
+    for pat in (*session_repos, *server_repos):
+        if not isinstance(pat, str):
+            continue
+        low = pat.lower()
+        if low in seen:
+            continue
+        if _pattern_within(pat, server_repos) and _pattern_within(pat, session_repos):
+            seen.add(low)
             effective.append(pat)
     return effective
 
@@ -157,7 +161,10 @@ def create_mcp_server(
             raise PermissionError("authentication required")
         if auth_provider is None:
             raise PermissionError("authentication provider is not configured")
-        ctx = auth_provider.get_session_context(access_token.token)
+        try:
+            ctx = auth_provider.get_session_context(access_token.token)
+        except OSError as exc:
+            raise RuntimeError("authentication store unavailable") from exc
         if ctx is None:
             raise PermissionError("invalid or revoked session")
         return ctx
@@ -469,14 +476,19 @@ def create_mcp_server(
         if raw_repo is not None:
             clean_payload["target_repo"] = _check_repo(raw_repo, session, caps, role="target")
 
-        raw_pr = clean_payload.get("pr_url") or clean_payload.get("source_pr_url")
-        if raw_pr is not None:
-            canonical_pr, pr_repo = _canonical_github_url(raw_pr, "pull")
-            _check_repo(pr_repo, session, caps, role="target")
-            if "pr_url" in clean_payload:
-                clean_payload["pr_url"] = canonical_pr
-            else:
-                clean_payload["source_pr_url"] = canonical_pr
+        pr_repo_seen: str | None = None
+        canonical_pr_seen: str | None = None
+        for pr_key in ("pr_url", "source_pr_url"):
+            if clean_payload.get(pr_key) is not None:
+                canonical_pr, pr_repo = _canonical_github_url(clean_payload[pr_key], "pull")
+                _check_repo(pr_repo, session, caps, role="target")
+                clean_payload[pr_key] = canonical_pr
+                pr_repo_seen = pr_repo
+                canonical_pr_seen = canonical_pr
+        if pr_repo_seen is not None and clean_payload.get("target_repo") is None:
+            clean_payload["target_repo"] = pr_repo_seen
+        if canonical_pr_seen is not None and clean_payload.get("pr_url") is None:
+            clean_payload["pr_url"] = canonical_pr_seen
 
         if clean_payload.get("source_issue_url") is not None:
             canonical_issue, issue_repo = _canonical_github_url(clean_payload["source_issue_url"], "issues")
@@ -486,7 +498,7 @@ def create_mcp_server(
         if (
             session.get("repos") is not None
             and clean_payload.get("target_repo") is None
-            and raw_pr is None
+            and pr_repo_seen is None
         ):
             raise PermissionError("target_repo is required for repository-restricted sessions")
 

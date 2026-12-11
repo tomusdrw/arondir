@@ -513,3 +513,40 @@ def test_policy_flags_disarm_and_source_issue_repo_checks(tmp_path: Path):
     )
     assert disarm["status"] == "queued"
 
+
+def test_submit_job_validates_both_pr_url_keys_and_sets_target_repo(tmp_path: Path):
+    _, _, _, inbox, _ = _make_env(tmp_path, allowed_repos=["example/*"])
+    mcp = create_mcp_server(
+        inbox=inbox,
+        fixed_session={
+            "session_id": "sess-pr",
+            "scopes": ["jobs:read", "jobs:submit"],
+            "repos": ["example/allowed"],
+        },
+    )
+    # Disallowed source_pr_url must still be rejected even when pr_url is valid
+    with pytest.raises(ToolError, match="session"):
+        _call_tool(
+            mcp,
+            "submit_job",
+            {
+                "job_type": "pr_maintenance",
+                "payload": {
+                    "pr_url": "https://github.com/example/allowed/pull/1",
+                    "source_pr_url": "https://github.com/example/other/pull/2",
+                },
+            },
+        )
+    # source_pr_url-only submit populates target_repo so repo-restricted session can read it back
+    res = _call_tool(
+        mcp,
+        "submit_job",
+        {
+            "job_type": "pr_maintenance",
+            "payload": {"source_pr_url": "https://github.com/example/allowed/pull/5/"},
+        },
+    )
+    job = _call_tool(mcp, "get_job", {"job_id": res["job_id"]})
+    assert job["target_repo"] == "example/allowed"
+    assert job["pr_url"] == "https://github.com/example/allowed/pull/5"
+
