@@ -15,7 +15,7 @@ _SAFE_WORK_GIT_CONFIG = (
     "\trepositoryformatversion = 0\n"
     "\tfilemode = true\n"
     "\tbare = false\n"
-    "\tlogallrefupdates = true\n"
+    "\tlogallrefupdates = false\n"
     "\thooksPath = /dev/null\n"
     "\tfsmonitor = false\n"
     "[commit]\n"
@@ -143,24 +143,36 @@ class TargetGit:
     @staticmethod
     def _write_safe_work_config(git_dir: Path) -> None:
         config_path = git_dir / "config"
-        if config_path.is_symlink():
-            raise TargetGitError("Symbolic link in disposable Git metadata")
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=git_dir,
-            prefix=".config.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            try:
-                os.chmod(tmp_path, 0o600)
-                tmp.write(_SAFE_WORK_GIT_CONFIG)
-                tmp.flush()
-                os.replace(tmp_path, config_path)
-            finally:
-                tmp_path.unlink(missing_ok=True)
+        try:
+            cfg_mode = config_path.lstat().st_mode
+        except FileNotFoundError:
+            cfg_mode = None
+        except OSError as exc:
+            raise TargetGitError("Cannot inspect disposable Git config") from exc
+        if cfg_mode is not None:
+            if stat.S_ISLNK(cfg_mode):
+                raise TargetGitError("Symbolic link in disposable Git metadata")
+            if not stat.S_ISREG(cfg_mode):
+                raise TargetGitError("Invalid disposable Git config entry")
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=git_dir,
+                prefix=".config.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                    tmp.write(_SAFE_WORK_GIT_CONFIG)
+                    tmp.flush()
+                    os.replace(tmp_path, config_path)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise TargetGitError("Cannot write disposable Git config") from exc
 
     def _sanitize_disposable_git(self) -> Path:
         if self.work.is_symlink() or not self.work.is_dir():
@@ -168,11 +180,18 @@ class TargetGit:
         git_dir = self.work / ".git"
         if git_dir.is_symlink() or not git_dir.is_dir():
             raise TargetGitError("Missing disposable Git repository in work")
-        for directory, dirs, files in os.walk(git_dir):
+
+        def unreadable(error: OSError) -> None:
+            raise TargetGitError("Cannot inspect disposable Git metadata") from error
+
+        for directory, dirs, files in os.walk(git_dir, onerror=unreadable):
             cur = Path(directory)
             for name in (*dirs, *files):
                 entry = cur / name
-                mode = entry.lstat().st_mode
+                try:
+                    mode = entry.lstat().st_mode
+                except OSError as exc:
+                    raise TargetGitError("Cannot inspect disposable Git metadata") from exc
                 if stat.S_ISLNK(mode):
                     raise TargetGitError("Symbolic link in disposable Git metadata")
                 if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
@@ -184,9 +203,13 @@ class TargetGit:
             git_dir / "commondir",
             git_dir / "gitdir",
         ):
-            if forbidden.exists() or forbidden.is_symlink():
-                raise TargetGitError(f"Unsupported disposable Git metadata: {forbidden.name}")
-        os.chmod(git_dir, 0o700)
+            try:
+                forbidden.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise TargetGitError(f"Cannot inspect disposable Git metadata: {forbidden.name}") from exc
+            raise TargetGitError(f"Unsupported disposable Git metadata: {forbidden.name}")
         self._write_safe_work_config(git_dir)
         return git_dir
 
@@ -195,7 +218,11 @@ class TargetGit:
         if source.is_symlink():
             raise TargetGitError("Repository work directory must not be a symbolic link")
         source_root = source.resolve(strict=True)
-        for directory, dirs, files in os.walk(source):
+
+        def unreadable(error: OSError) -> None:
+            raise TargetGitError("Cannot inspect repository work directory") from error
+
+        for directory, dirs, files in os.walk(source, onerror=unreadable):
             directory = Path(directory)
             if directory == source and skip_top is not None:
                 dirs[:] = [name for name in dirs if not skip_top(name)]

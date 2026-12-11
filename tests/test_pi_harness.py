@@ -684,7 +684,56 @@ def test_reset_work_commit_sanitizes_tampered_git_metadata(tmp_path):
     # init_disposable_git also sanitizes pre-existing work/.git/config and rejects links.
     (work / ".git" / "config").write_text(f"[core]\n\tworktree = {victim_dir}\n", encoding="utf-8")
     target.init_disposable_git()
-    assert "worktree =" not in (work / ".git" / "config").read_text(encoding="utf-8")
+    sanitized_init_cfg = (work / ".git" / "config").read_text(encoding="utf-8")
+    assert "worktree =" not in sanitized_init_cfg
+    assert "logallrefupdates = false" in sanitized_init_cfg
+
+
+def test_reset_work_commit_rejects_unreadable_git_dirs_and_dir_config(tmp_path):
+    target, work, _base_sha = _setup_repo_and_target(tmp_path)
+    target.init_disposable_git()
+    (work / "app.py").write_text("value = 2\n", encoding="utf-8")
+    _git(work, "add", "--all", "--", ".")
+    _git(work, "commit", "--no-verify", "-m", "kept")
+    kept_sha = _git(work, "rev-parse", "HEAD")
+
+    victim_file = tmp_path / "victim.txt"
+    victim_file.write_text("precious\n", encoding="utf-8")
+
+    # Unreadable .git/logs (chmod 0100) hiding a planted symlink must fail closed with TargetGitError.
+    logs_dir = work / ".git" / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    hidden_link = logs_dir / "HEAD"
+    hidden_link.unlink(missing_ok=True)
+    hidden_link.symlink_to(victim_file)
+    os.chmod(logs_dir, 0o100)
+    try:
+        with pytest.raises(TargetGitError):
+            target.reset_work_commit(kept_sha)
+        assert victim_file.read_text(encoding="utf-8") == "precious\n"
+    finally:
+        os.chmod(logs_dir, 0o700)
+        hidden_link.unlink()
+
+    # Non-searchable .git/objects/info (chmod 0000) must raise TargetGitError, not PermissionError or silent skip.
+    obj_info = work / ".git" / "objects" / "info"
+    obj_info.mkdir(parents=True, exist_ok=True)
+    os.chmod(obj_info, 0o000)
+    try:
+        with pytest.raises(TargetGitError):
+            target.reset_work_commit(kept_sha)
+    finally:
+        os.chmod(obj_info, 0o700)
+
+    # A directory planted at .git/config must raise TargetGitError, not IsADirectoryError.
+    cfg_path = work / ".git" / "config"
+    cfg_path.unlink()
+    cfg_path.mkdir()
+    try:
+        with pytest.raises(TargetGitError):
+            target.reset_work_commit(kept_sha)
+    finally:
+        cfg_path.rmdir()
 
 
 def test_pi_harness_does_not_mount_home_or_dot_local_bundle(tmp_path, monkeypatch):
