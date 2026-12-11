@@ -429,12 +429,12 @@ class PiHarness:
         self.emit("pi_event", stage="autoresearch", **fields)
 
     def _resolve_sandbox_inputs(self, resolved_checkout: Path, runtime: Path | None) -> dict:
-        bwrap = shutil.which("bwrap")
-        if not bwrap:
-            raise HarnessError("Bubblewrap must be installed for sandboxed execution")
         pi_mounts, sandbox_pi, extra_bin, opt_pi_root = self._resolve_pi_bin(resolved_checkout)
         sandbox_node = _resolve_sandbox_node(sandbox_pi, opt_pi_root)
         ext_mounts, sandbox_ext = self._resolve_extension_path(opt_pi_root)
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            raise HarnessError("Bubblewrap must be installed for sandboxed execution")
         project_mounts = project_runtime_mounts(runtime, self.harness.toolchains) if runtime is not None else []
         return {
             "bwrap": bwrap,

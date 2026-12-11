@@ -1,6 +1,6 @@
 FROM python:3.15-slim-trixie AS build
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libatomic1 && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     case "$(dpkg --print-architecture)" in \
       amd64) arch=x64; digest=09f44302c10fd036912f59c81fd1aef5df45dd06f649197f9dfc9bbe2a79614e ;; \
@@ -50,7 +50,7 @@ RUN pip wheel --no-cache-dir --wheel-dir /wheels .
 
 FROM python:3.15-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bubblewrap ca-certificates git gh python3 tini \
+      bubblewrap ca-certificates git gh libatomic1 python3 tini \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system credential.https://github.com.helper '!gh auth git-credential' \
     && useradd --uid 10001 --create-home --shell /bin/bash arondir \

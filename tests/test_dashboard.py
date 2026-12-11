@@ -686,7 +686,12 @@ def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
             headers={"Content-Type": "application/json"},
         )
         assert st_deep_json == 400
-        assert json.loads(body_deep_json)["error"] == "Invalid JSON payload"
+        # Python <3.15 hits RecursionError -> "Invalid JSON payload"; Python 3.15+ parses iteratively
+        # and fails submission validation cleanly with 400.
+        assert json.loads(body_deep_json)["error"] in {
+            "Invalid JSON payload",
+            "repo must be a valid owner/repository",
+        }
 
         # Symlinked inbox job file -> 404
         sym_inbox_id = "e" * 32
