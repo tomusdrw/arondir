@@ -664,6 +664,9 @@ class PiHarness:
         if checkout_path.is_symlink():
             raise HarnessError("Autoresearch checkout must not be a symbolic link")
         resolved_checkout = checkout_path.resolve(strict=True)
+        git_dir = resolved_checkout / ".git"
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            raise HarnessError("Autoresearch checkout requires a real disposable .git directory")
 
         effective_deadline = float(deadline_seconds) if deadline_seconds is not None else float(max_minutes) * 60.0
         if effective_deadline <= 0:
