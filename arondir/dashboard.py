@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
+CSP_HEADER = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
 STYLE = """
 *{box-sizing:border-box}
 body{margin:0;background:#f4f4ed;color:#172e27;font:15px/1.5 "Inter",system-ui,sans-serif}
@@ -16,6 +17,7 @@ header{background:#102e27;color:#fbf6df;border-bottom:3px solid #c1a668}
 .wrap,main{max-width:980px;margin:auto;padding:0 clamp(16px,5vw,52px)}
 .wrap{display:flex;align-items:center;gap:12px;min-height:76px}.brand{font:600 26px Georgia,serif;letter-spacing:-.7px}
 .wrap img{width:48px;height:48px;object-fit:contain}.refresh{margin-left:auto;color:#c9d8c9;font-size:12px}
+.nav{display:flex;align-items:center;gap:14px;margin-left:16px}.nav a{color:#fbf6df;text-decoration:none;font-size:13px;font-weight:600;opacity:.9}.nav a:hover,.nav a:focus-visible{opacity:1;text-decoration:underline}
 main{padding-top:32px;padding-bottom:48px}h1{font:500 clamp(32px,5vw,49px)/1.1 Georgia,serif;letter-spacing:-1.6px;margin:12px 0 24px}
 h2{font-size:17px;margin:28px 0 12px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
 .stat,.panel{background:#fffefa;border:1px solid #ccd4c9;border-radius:12px}.stat{padding:14px 18px;border-top:3px solid #496e61}
@@ -56,7 +58,7 @@ def recent_events(path):
     return records
 
 
-def render(logs, route):
+def render(logs, route, *, nav_links=None):
     selected = re.fullmatch(r"/runs/([0-9a-f]{32})", route)
     if route != "/" and not selected:
         return None
@@ -129,11 +131,15 @@ def render(logs, route):
         ) + '</div>'
         heading = "Run history"
     content = "".join(rows) or '<p class="empty">No run events yet.</p>'
+    nav_html = ""
+    if nav_links:
+        links = "".join(f'<a href="{escape(href)}">{escape(label)}</a>' for label, href in nav_links)
+        nav_html = f'<nav class="nav">{links}</nav>'
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="15">'
             f'<title>{title} · Arondir</title><style>{STYLE}</style><header><div class="wrap">'
             '<img src="/logo.png" alt=""><span class="brand">Arondir</span>'
-            '<span class="refresh">Refreshes every 15s</span></div></header>'
+            f'{nav_html}<span class="refresh">Refreshes every 15s</span></div></header>'
             f'<main>{intro}<h1>{title}</h1>{summary}<h2>{heading}</h2><div class="panel">{content}</div></main></html>')
 
 
@@ -176,7 +182,7 @@ def main():
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", CSP_HEADER)
             self.end_headers()
             self.wfile.write(body)
 

@@ -1,0 +1,719 @@
+import base64
+import hashlib
+import json
+import re
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from starlette.testclient import TestClient
+
+
+def _write_capabilities(public_state_dir: Path, **overrides) -> None:
+    public_state_dir.mkdir(parents=True, exist_ok=True)
+    caps = {
+        "schema_version": 1,
+        "allowed_repos": ["acme/app"],
+        "supported_job_types": ["implementation", "pr_review", "pr_maintenance"],
+        "allow_auto_merge": True,
+        "auto_merge_require_checks": True,
+        "allow_pr_maintenance": True,
+        "merge_check_settle_seconds": 60,
+        "allowed_merge_methods": ["squash", "merge", "rebase"],
+        "default_merge_method": "squash",
+        "max_scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+        "worker_busy": False,
+        "worker_ready": True,
+    }
+    caps.update(overrides)
+    (public_state_dir / "capabilities.json").write_text(json.dumps(caps), encoding="utf-8")
+
+
+def _extract_input_value(html_text: str, name: str) -> str:
+    patterns = [
+        rf'<input[^>]*name="{re.escape(name)}"[^>]*value="([^"]*)"',
+        rf'<input[^>]*value="([^"]*)"[^>]*name="{re.escape(name)}"',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, html_text)
+        if match:
+            return match.group(1)
+    raise AssertionError(f"Could not find input name={name!r} in HTML:\n{html_text}")
+
+
+def _parse_mcp_response(resp) -> dict:
+    content_type = resp.headers.get("content-type", "")
+    if "application/json" in content_type:
+        return resp.json()
+    messages = []
+    for line in resp.text.splitlines():
+        if line.startswith("data:"):
+            raw = line[len("data:"):].strip()
+            if raw:
+                messages.append(json.loads(raw))
+    assert messages, f"Expected JSON-RPC payload in SSE response, got:\n{resp.text}"
+    return messages[-1]
+
+
+def _mcp_headers(token: str, session_id: str | None = None) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    if session_id:
+        headers["mcp-session-id"] = session_id
+    return headers
+
+
+def _mcp_initialize(client: TestClient, token: str) -> str:
+    init_resp = client.post(
+        "/mcp",
+        headers=_mcp_headers(token),
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test-client", "version": "1.0"},
+            },
+        },
+    )
+    assert init_resp.status_code == 200, init_resp.text
+    payload = _parse_mcp_response(init_resp)
+    assert "result" in payload
+    session_id = init_resp.headers.get("mcp-session-id")
+    assert session_id
+
+    notif_resp = client.post(
+        "/mcp",
+        headers=_mcp_headers(token, session_id),
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    assert notif_resp.status_code in (200, 202), notif_resp.text
+    return session_id
+
+
+def _mcp_call_tool(client: TestClient, token: str, session_id: str, req_id: int, name: str, arguments: dict) -> dict:
+    resp = client.post(
+        "/mcp",
+        headers=_mcp_headers(token, session_id),
+        json={
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    payload = _parse_mcp_response(resp)
+    assert "result" in payload, payload
+    result = payload["result"]
+    assert not result.get("isError", False), result
+    if "structuredContent" in result and result["structuredContent"] is not None:
+        return result["structuredContent"]
+    content = result.get("content", [])
+    assert content and content[0]["type"] == "text"
+    return json.loads(content[0]["text"])
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = "test-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _register_client(client: TestClient, redirect_uri: str = "http://127.0.0.1:43210/callback") -> dict:
+    resp = client.post(
+        "/register",
+        json={
+            "client_name": "Test MCP Client",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "client_secret_post",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+def test_dashboard_routes_and_healthz_preserved(tmp_path):
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    run_id = "a" * 32
+    (logs_dir / f"run-{run_id}.jsonl").write_text(
+        json.dumps({"command": "run", "event": "run.finished", "repo": "acme/app", "stage": "done", "success": True})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    app = create_app(logs_dir=logs_dir, mcp_enabled=False)
+    with TestClient(app) as client:
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        assert health.json() == {"ok": True}
+
+        index = client.get("/")
+        assert index.status_code == 200
+        assert "acme/app" in index.text
+        assert index.headers.get("cache-control") == "no-store"
+        assert "default-src 'none'" in index.headers.get("content-security-policy", "")
+        assert "frame-ancestors 'none'" in index.headers.get("content-security-policy", "")
+        assert "/mcp/sessions" not in index.text
+
+        run_page = client.get(f"/runs/{run_id}")
+        assert run_page.status_code == 200
+        assert run_id in run_page.text
+        assert run_page.headers.get("cache-control") == "no-store"
+        assert "default-src 'none'" in run_page.headers.get("content-security-policy", "")
+
+        missing = client.get("/runs/" + ("b" * 32))
+        assert missing.status_code == 404
+
+        logo = client.get("/logo.png")
+        assert logo.status_code == 200
+        assert logo.headers["content-type"].startswith("image/png")
+        assert logo.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # When MCP is enabled, dashboard header links to /mcp/sessions.
+    _write_capabilities(tmp_path / "public-state")
+    mcp_app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=tmp_path / "public-state",
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=tmp_path / "mcp-auth",
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+    )
+    with TestClient(mcp_app) as client:
+        index = client.get("/")
+        assert index.status_code == 200
+        assert 'href="/mcp/sessions"' in index.text
+
+
+def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_path):
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    _write_capabilities(tmp_path / "public-state")
+
+    app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=tmp_path / "public-state",
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=tmp_path / "mcp-auth",
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+        admin_password="secret",
+    )
+
+    with TestClient(app) as client:
+        # Browser routes redirect to /login.
+        r_root = client.get("/", follow_redirects=False)
+        assert r_root.status_code in (302, 303)
+        assert r_root.headers["location"].startswith("/login")
+
+        r_sessions = client.get("/mcp/sessions", follow_redirects=False)
+        assert r_sessions.status_code in (302, 303)
+        assert r_sessions.headers["location"].startswith("/login")
+
+        r_consent = client.get("/oauth/consent?request=abc", follow_redirects=False)
+        assert r_consent.status_code in (302, 303)
+        assert r_consent.headers["location"].startswith("/login")
+
+        # Non-browser / OAuth / MCP endpoints MUST NOT redirect to /login.
+        health = client.get("/healthz", follow_redirects=False)
+        assert health.status_code == 200
+        assert health.json() == {"ok": True}
+
+        meta = client.get("/.well-known/oauth-authorization-server", follow_redirects=False)
+        assert meta.status_code == 200
+        assert meta.json()["issuer"].rstrip("/") == "https://arondir.example.ts.net"
+
+        pr_meta = client.get("/.well-known/oauth-protected-resource", follow_redirects=False)
+        assert pr_meta.status_code == 200
+
+        pr_mcp_meta = client.get("/.well-known/oauth-protected-resource/mcp", follow_redirects=False)
+        assert pr_mcp_meta.status_code == 200
+
+        mcp_unauth = client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream", "Content-Type": "application/json"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            follow_redirects=False,
+        )
+        assert mcp_unauth.status_code == 401
+        assert "www-authenticate" in {k.lower() for k in mcp_unauth.headers}
+
+        # Wrong password fails with 401.
+        bad_login = client.post("/login", data={"password": "wrong", "next": "/mcp/sessions"}, follow_redirects=False)
+        assert bad_login.status_code == 401
+
+        # Open redirect in next is rejected (falls back to "/").
+        good_open = client.post(
+            "/login",
+            data={"password": "secret", "next": "//evil.example/steal"},
+            follow_redirects=False,
+        )
+        assert good_open.status_code in (302, 303)
+        assert good_open.headers["location"] == "/"
+        set_cookie = good_open.headers.get("set-cookie", "").lower()
+        assert "httponly" in set_cookie
+        assert "samesite=lax" in set_cookie
+
+        # Authenticated session can access protected browser routes.
+        assert client.get("/").status_code == 200
+        assert client.get("/mcp/sessions").status_code == 200
+
+        # Logout clears session cookie.
+        out = client.post("/logout", follow_redirects=False)
+        assert out.status_code in (302, 303)
+        assert client.get("/", follow_redirects=False).status_code in (302, 303)
+
+
+def test_full_oauth_pkce_consent_and_streamable_http_mcp_call(tmp_path):
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    inbox_dir = tmp_path / "inbox"
+    public_state_dir = tmp_path / "public-state"
+    mcp_auth_dir = tmp_path / "mcp-auth"
+    _write_capabilities(public_state_dir, allow_auto_merge=True)
+
+    app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=public_state_dir,
+        inbox_dir=inbox_dir,
+        mcp_auth_dir=mcp_auth_dir,
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+    )
+
+    with TestClient(app) as client:
+        redirect_uri = "http://127.0.0.1:43210/callback"
+        reg = _register_client(client, redirect_uri=redirect_uri)
+        client_id = reg["client_id"]
+        client_secret = reg.get("client_secret")
+
+        verifier, challenge = _pkce_pair()
+        auth_resp = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "xyz-state",
+                "scope": "jobs:read jobs:submit jobs:merge",
+            },
+            follow_redirects=False,
+        )
+        assert auth_resp.status_code == 302, auth_resp.text
+        consent_location = auth_resp.headers["location"]
+        assert consent_location.startswith("/oauth/consent?request=")
+
+        consent_page = client.get(consent_location)
+        assert consent_page.status_code == 200
+        assert "Test MCP Client" in consent_page.text
+        assert redirect_uri in consent_page.text
+
+        # Verify jobs:merge checkbox is present, unchecked by default, and marked high-privilege.
+        merge_input = re.search(r'<input[^>]*value="jobs:merge"[^>]*>', consent_page.text)
+        assert merge_input is not None, consent_page.text
+        assert "checked" not in merge_input.group(0).lower()
+        assert "high" in consent_page.text.lower() or "privilege" in consent_page.text.lower()
+
+        request_id = _extract_input_value(consent_page.text, "request_id")
+        csrf_token = _extract_input_value(consent_page.text, "csrf_token")
+
+        approve_resp = client.post(
+            "/oauth/consent",
+            data={
+                "request_id": request_id,
+                "csrf_token": csrf_token,
+                "action": "approve",
+                "scopes": ["jobs:read", "jobs:submit"],
+            },
+            follow_redirects=False,
+        )
+        assert approve_resp.status_code in (302, 303), approve_resp.text
+        callback_url = urlsplit(approve_resp.headers["location"])
+        assert f"{callback_url.scheme}://{callback_url.netloc}{callback_url.path}" == redirect_uri
+        qs = parse_qs(callback_url.query)
+        assert qs["state"] == ["xyz-state"]
+        auth_code = qs["code"][0]
+
+        token_data = {
+            "grant_type": "authorization_code",
+            "code": auth_code,
+            "redirect_uri": redirect_uri,
+            "client_id": client_id,
+            "code_verifier": verifier,
+        }
+        if client_secret:
+            token_data["client_secret"] = client_secret
+        token_resp = client.post("/token", data=token_data)
+        assert token_resp.status_code == 200, token_resp.text
+        access_token = token_resp.json()["access_token"]
+        assert access_token
+
+        session_id = _mcp_initialize(client, access_token)
+        caps = _mcp_call_tool(client, access_token, session_id, 2, "arondir_capabilities", {})
+        assert caps["scopes"] == ["jobs:read", "jobs:submit"]
+        assert caps["allowed_repos"] == ["acme/app"]
+        assert caps["auto_merge_available"] is False
+
+        submitted = _mcp_call_tool(
+            client,
+            access_token,
+            session_id,
+            3,
+            "submit_implementation",
+            {"target_repo": "acme/app", "spec": "# Build feature X\nAdd tests.", "title": "Feature X"},
+        )
+        assert submitted["status"] == "queued"
+        pending_files = list((inbox_dir / "pending").glob("*.json"))
+        assert len(pending_files) == 1
+        envelope = json.loads(pending_files[0].read_text(encoding="utf-8"))
+        assert envelope["job_id"] == submitted["job_id"]
+        assert envelope["payload"]["target_repo"] == "acme/app"
+
+
+def test_consent_post_rejects_missing_or_invalid_csrf(tmp_path):
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    public_state_dir = tmp_path / "public-state"
+    mcp_auth_dir = tmp_path / "mcp-auth"
+    _write_capabilities(public_state_dir, allow_auto_merge=False)
+
+    app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=public_state_dir,
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=mcp_auth_dir,
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+    )
+
+    with TestClient(app) as client:
+        redirect_uri = "http://127.0.0.1:43210/callback"
+        reg = _register_client(client, redirect_uri=redirect_uri)
+        _, challenge = _pkce_pair()
+        auth_resp = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg["client_id"],
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "csrf-test",
+                "scope": "jobs:read jobs:merge",
+            },
+            follow_redirects=False,
+        )
+        consent_url = auth_resp.headers["location"]
+        consent_page = client.get(consent_url)
+        assert consent_page.status_code == 200
+        request_id = _extract_input_value(consent_page.text, "request_id")
+
+        # When allow_auto_merge=False, jobs:merge checkbox must be disabled or omitted.
+        merge_input = re.search(r'<input[^>]*value="jobs:merge"[^>]*>', consent_page.text)
+        if merge_input is not None:
+            assert "disabled" in merge_input.group(0).lower()
+            assert "checked" not in merge_input.group(0).lower()
+
+        # Missing CSRF token is rejected.
+        missing_csrf = client.post(
+            "/oauth/consent",
+            data={"request_id": request_id, "action": "approve", "scopes": ["jobs:read"]},
+            follow_redirects=False,
+        )
+        assert missing_csrf.status_code in (400, 403)
+        codes_file = mcp_auth_dir / "codes.json"
+        if codes_file.exists():
+            assert json.loads(codes_file.read_text(encoding="utf-8")).get("codes", {}) == {}
+
+        # Invalid CSRF token is rejected.
+        bad_csrf = client.post(
+            "/oauth/consent",
+            data={
+                "request_id": request_id,
+                "csrf_token": "not-the-real-token",
+                "action": "approve",
+                "scopes": ["jobs:read"],
+            },
+            follow_redirects=False,
+        )
+        assert bad_csrf.status_code in (400, 403)
+        if codes_file.exists():
+            assert json.loads(codes_file.read_text(encoding="utf-8")).get("codes", {}) == {}
+
+        # Deny with valid CSRF redirects back with access_denied and issues no code.
+        valid_csrf = _extract_input_value(consent_page.text, "csrf_token")
+        denied = client.post(
+            "/oauth/consent",
+            data={
+                "request_id": request_id,
+                "csrf_token": valid_csrf,
+                "action": "deny",
+            },
+            follow_redirects=False,
+        )
+        assert denied.status_code in (302, 303)
+        qs = parse_qs(urlsplit(denied.headers["location"]).query)
+        assert qs["error"] == ["access_denied"]
+        assert qs["state"] == ["csrf-test"]
+        assert "code" not in qs
+
+
+def test_consent_with_admin_login_redirect_and_repo_restriction(tmp_path):
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    public_state_dir = tmp_path / "public-state"
+    _write_capabilities(public_state_dir, allowed_repos=["acme/app", "acme/other"])
+
+    app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=public_state_dir,
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=tmp_path / "mcp-auth",
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+        admin_password="secret",
+    )
+    assert all(m.cls is not BaseHTTPMiddleware for m in app.user_middleware)
+
+    with TestClient(app) as client:
+        redirect_uri = "http://127.0.0.1:43210/callback"
+        # /register is never gated by admin_password.
+        reg = _register_client(client, redirect_uri=redirect_uri)
+        verifier, challenge = _pkce_pair()
+        auth_resp = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg["client_id"],
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "login-next",
+                "scope": "jobs:read",
+            },
+            follow_redirects=False,
+        )
+        assert auth_resp.status_code == 302
+        consent_url = auth_resp.headers["location"]
+
+        # Unauthenticated browser hitting /oauth/consent redirects to /login?next=...
+        unauth = client.get(consent_url, follow_redirects=False)
+        assert unauth.status_code == 303
+        assert unauth.headers["location"].startswith("/login?next=")
+
+        login_page = client.get(unauth.headers["location"])
+        assert login_page.status_code == 200
+        next_val = _extract_input_value(login_page.text, "next")
+        assert next_val == consent_url
+
+        # Logging in redirects straight back to the consent page.
+        logged_in = client.post(
+            "/login",
+            data={"password": "secret", "next": next_val},
+            follow_redirects=False,
+        )
+        assert logged_in.status_code == 303
+        assert logged_in.headers["location"] == consent_url
+
+        consent_page = client.get(consent_url)
+        assert consent_page.status_code == 200
+        request_id = _extract_input_value(consent_page.text, "request_id")
+        csrf_token = _extract_input_value(consent_page.text, "csrf_token")
+
+        approve = client.post(
+            "/oauth/consent",
+            data={
+                "request_id": request_id,
+                "csrf_token": csrf_token,
+                "action": "approve",
+                "scopes": ["jobs:read"],
+                "repos": ["acme/app"],
+            },
+            follow_redirects=False,
+        )
+        assert approve.status_code == 303
+        code = parse_qs(urlsplit(approve.headers["location"]).query)["code"][0]
+
+        # /token and /revoke work without any browser admin cookie.
+        client.cookies.clear()
+        token_data = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": reg["client_id"],
+            "code_verifier": verifier,
+        }
+        if reg.get("client_secret"):
+            token_data["client_secret"] = reg["client_secret"]
+        tok = client.post("/token", data=token_data)
+        assert tok.status_code == 200, tok.text
+        access_token = tok.json()["access_token"]
+
+        sid = _mcp_initialize(client, access_token)
+        caps = _mcp_call_tool(client, access_token, sid, 2, "arondir_capabilities", {})
+        assert caps["allowed_repos"] == ["acme/app"]
+
+        revoke_data = {"token": access_token, "client_id": reg["client_id"]}
+        if reg.get("client_secret"):
+            revoke_data["client_secret"] = reg["client_secret"]
+        rev = client.post("/revoke", data=revoke_data)
+        assert rev.status_code == 200, rev.text
+
+        after_rev = client.post(
+            "/mcp",
+            headers=_mcp_headers(access_token, sid),
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "arondir_capabilities", "arguments": {}},
+            },
+        )
+        assert after_rev.status_code == 401
+
+
+def test_sessions_ui_creates_and_revokes_static_token(tmp_path):
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    public_state_dir = tmp_path / "public-state"
+    mcp_auth_dir = tmp_path / "mcp-auth"
+    _write_capabilities(public_state_dir, allow_auto_merge=False)
+
+    app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=public_state_dir,
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=mcp_auth_dir,
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+    )
+
+    with TestClient(app) as client:
+        page = client.get("/mcp/sessions")
+        assert page.status_code == 200
+        csrf_token = _extract_input_value(page.text, "csrf_token")
+
+        # Reject missing CSRF.
+        no_csrf = client.post(
+            "/mcp/sessions",
+            data={"action": "create", "label": "NoCSRF", "scopes": ["jobs:read"]},
+            follow_redirects=False,
+        )
+        assert no_csrf.status_code in (400, 403)
+
+        # Create static token.
+        created = client.post(
+            "/mcp/sessions",
+            data={
+                "action": "create",
+                "csrf_token": csrf_token,
+                "label": "CLI Helper",
+                "scopes": ["jobs:read", "jobs:submit"],
+            },
+        )
+        assert created.status_code == 200
+        token_match = re.search(r"arondir_[A-Za-z0-9_-]{20,}", created.text)
+        assert token_match is not None, created.text
+        static_token = token_match.group(0)
+
+        sid_match = re.search(r"sess-[A-Za-z0-9_-]{10,}", created.text)
+        assert sid_match is not None, created.text
+        session_id_val = sid_match.group(0)
+
+        # Static token works against Streamable HTTP /mcp.
+        mcp_sid = _mcp_initialize(client, static_token)
+        caps = _mcp_call_tool(client, static_token, mcp_sid, 2, "arondir_capabilities", {})
+        assert caps["session_id"] == session_id_val
+        assert caps["scopes"] == ["jobs:read", "jobs:submit"]
+
+        # Revoke session via UI.
+        revoke_csrf = _extract_input_value(created.text, "csrf_token")
+        revoked = client.post(
+            "/mcp/sessions",
+            data={
+                "action": "revoke",
+                "csrf_token": revoke_csrf,
+                "session_id": session_id_val,
+            },
+        )
+        assert revoked.status_code == 200
+
+        # /mcp immediately rejects revoked token with 401.
+        rejected = client.post(
+            "/mcp",
+            headers=_mcp_headers(static_token),
+            json={"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}},
+        )
+        assert rejected.status_code == 401
+
+
+def test_cli_main_reads_env_and_disables_proxy_headers(tmp_path, monkeypatch):
+    from arondir import web
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    _write_capabilities(tmp_path / "public-state")
+
+    captured = {}
+
+    def fake_uvicorn_run(app, **kwargs):
+        captured["app"] = app
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(web.uvicorn, "run", fake_uvicorn_run)
+    monkeypatch.setenv("ARONDIR_MCP_ENABLED", "true")
+    monkeypatch.setenv("ARONDIR_MCP_PUBLIC_URL", "https://arondir.example.ts.net")
+    monkeypatch.setenv("ARONDIR_ADMIN_PASSWORD", "pw-123")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "arondir.web",
+            "--logs",
+            str(logs_dir),
+            "--public-state",
+            str(tmp_path / "public-state"),
+            "--inbox",
+            str(tmp_path / "inbox"),
+            "--mcp-auth",
+            str(tmp_path / "mcp-auth"),
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            "8765",
+        ],
+    )
+
+    web.main()
+    assert captured["kwargs"]["host"] == "0.0.0.0"
+    assert captured["kwargs"]["port"] == 8765
+    assert captured["kwargs"]["proxy_headers"] is False
+    with TestClient(captured["app"]) as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/.well-known/oauth-authorization-server").status_code == 200
+        assert client.get("/", follow_redirects=False).status_code in (302, 303)
