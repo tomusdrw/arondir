@@ -17,7 +17,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .autoresearch_store import parse_experiment_log
-from .harness import _LAUNCH, Harness, HarnessError, _label, _model_socket
+from .harness import Harness
+from .sandbox import (
+    _LAUNCH,
+    _PROJECT_RUNTIME,
+    HarnessError,
+    _label,
+    _model_socket,
+    build_base_bwrap,
+    check_tree,
+    project_runtime_mounts,
+)
 
 _DEFAULT_PI_BIN = Path("/opt/pi/bin/pi")
 _DEFAULT_EXTENSION_PATH = Path("/opt/pi/pi-autoresearch")
@@ -35,27 +45,6 @@ class PiRunResult:
     best_commit: str | None
     log: dict
     error_detail: str = ""
-
-
-def _check_tree(path: Path, label: str) -> None:
-    """Reject special files/sockets in a file or directory tree mounted into bwrap."""
-    try:
-        mode = path.lstat().st_mode
-    except OSError as exc:
-        raise HarnessError(f"Cannot inspect {label}") from exc
-    if stat.S_ISREG(mode):
-        return
-    if not stat.S_ISDIR(mode):
-        raise HarnessError(f"{label} contains a special file")
-
-    def unreadable(error: OSError) -> None:
-        raise HarnessError(f"Cannot inspect {label}") from error
-
-    for directory, dirs, files in os.walk(path, onerror=unreadable):
-        for entry in (*dirs, *files):
-            entry_mode = (Path(directory) / entry).lstat().st_mode
-            if not (stat.S_ISDIR(entry_mode) or stat.S_ISREG(entry_mode) or stat.S_ISLNK(entry_mode)):
-                raise HarnessError(f"{label} contains a special file")
 
 
 def _uses_node_shebang(path: Path) -> bool:
@@ -186,7 +175,7 @@ class PiHarness:
             and pi_path.is_relative_to(opt_pi)
             and (pi_resolved.is_relative_to(opt_pi) or pi_resolved.is_relative_to(Path("/usr")))
         ):
-            _check_tree(opt_pi, "pi runtime")
+            check_tree(opt_pi, "pi runtime")
             return ["--ro-bind", str(opt_pi), "/opt/pi"], str(pi_path), "/opt/pi/bin", opt_pi.resolve()
 
         usr = Path("/usr")
@@ -228,7 +217,7 @@ class PiHarness:
                 and not resolved_checkout.is_relative_to(bundle_resolved)
                 and pi_resolved.is_relative_to(bundle_resolved)
             ):
-                _check_tree(bundle_resolved, "pi runtime")
+                check_tree(bundle_resolved, "pi runtime")
                 return (
                     ["--ro-bind", str(bundle_resolved), "/opt/pi"],
                     f"/opt/pi/bin/{candidate.name}",
@@ -254,7 +243,7 @@ class PiHarness:
             ext_resolved = ext_path.resolve(strict=True)
         except OSError as exc:
             raise HarnessError(f"pi-autoresearch extension is not accessible: {ext_path}") from exc
-        _check_tree(ext_resolved, "pi-autoresearch extension")
+        check_tree(ext_resolved, "pi-autoresearch extension")
 
         if opt_pi_bound_root is not None and ext_resolved.is_relative_to(opt_pi_bound_root):
             return [], "/opt/pi/" + str(ext_resolved.relative_to(opt_pi_bound_root))
@@ -445,7 +434,7 @@ class PiHarness:
         pi_mounts, sandbox_pi, extra_bin, opt_pi_root = self._resolve_pi_bin(resolved_checkout)
         sandbox_node = _resolve_sandbox_node(sandbox_pi, opt_pi_root)
         ext_mounts, sandbox_ext = self._resolve_extension_path(opt_pi_root)
-        project_mounts = self.harness._project_mounts(runtime) if runtime is not None else []
+        project_mounts = project_runtime_mounts(runtime, self.harness.toolchains) if runtime is not None else []
         return {
             "bwrap": bwrap,
             "pi_mounts": pi_mounts,
@@ -474,69 +463,28 @@ class PiHarness:
         sandbox_ext = resolved_inputs["sandbox_ext"]
         project_mounts = resolved_inputs["project_mounts"]
 
-        sandbox = [
+        sandbox, toolchain_paths = build_base_bwrap(
             bwrap,
-            "--unshare-all",
-            "--unshare-user",
-            "--disable-userns",
-            "--die-with-parent",
-            "--new-session",
-            "--clearenv",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--dir",
-            "/home/sandbox",
+            checkout,
+            self.harness.toolchains,
+            readonly=False,
+            mask_git=False,
+        )
+
+        mounts = [
             "--dir",
             "/home/sandbox/.pi",
             "--dir",
             "/home/sandbox/.pi/agent",
-            "--dir",
-            "/etc",
-            "--bind",
-            str(checkout),
-            "/workspace",
-            "--chdir",
-            "/workspace",
-            "--setenv",
-            "HOME",
-            "/home/sandbox",
             "--setenv",
             "PI_CODING_AGENT_DIR",
             "/home/sandbox/.pi/agent",
-            "--setenv",
-            "LANG",
-            "C.UTF-8",
-            "--setenv",
-            "CI",
-            "true",
             "--setenv",
             "PI_OFFLINE",
             "1",
             "--setenv",
             "PI_SKIP_VERSION_CHECK",
             "1",
-        ]
-        toolchain_paths: list[str] = []
-        for name, source in self.harness.toolchains:
-            destination = f"/toolchain/{name}"
-            toolchain_paths.append(f"{destination}/bin")
-            sandbox.extend(("--ro-bind", str(source), destination))
-        for sys_path in ("/bin", "/sbin", "/lib", "/lib64"):
-            p = Path(sys_path)
-            if p.exists():
-                if p.is_symlink():
-                    sandbox.extend(("--symlink", os.readlink(p), sys_path))
-                else:
-                    sandbox.extend(("--ro-bind", sys_path, sys_path))
-
-        mounts = [
             "--ro-bind",
             str(models_path),
             "/home/sandbox/.pi/agent/models.json",
@@ -549,7 +497,7 @@ class PiHarness:
         ]
         path_parts: list[str] = []
         if runtime is not None:
-            path_parts.append("/project-runtime/bin")
+            path_parts.append(f"{_PROJECT_RUNTIME}/bin")
         if extra_bin and extra_bin not in path_parts:
             path_parts.append(extra_bin)
         path_parts.extend([*toolchain_paths, "/usr/bin", "/bin"])
