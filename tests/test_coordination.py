@@ -506,3 +506,334 @@ def test_preparation_blocker_is_emailed_once_and_cleared_on_retry(tmp_path, monk
     assert process_job(recovered, lambda job: None, trace, alerts)
     assert recovered.meta["implementation_status"] == "planning"
     assert not recovered.meta.get("blocker")
+
+
+def test_autoresearch_spec_frontmatter_validation_and_clamping(tmp_path):
+    from arondir import autoresearch_store
+    from arondir.coordination import AUTORESEARCH, WORK_TYPES
+
+    assert AUTORESEARCH == "autoresearch"
+    assert AUTORESEARCH in WORK_TYPES
+
+    queue = Queue(tmp_path)
+    ar_cfg = {
+        "enabled": True,
+        "default_max_iterations": 12,
+        "max_iterations_limit": 30,
+        "default_max_minutes": 20,
+        "max_minutes_limit": 90,
+        "default_open_pr": False,
+    }
+    valid_id = "a" * 32
+    valid_spec = """---
+target_repo: example/project
+work_type: autoresearch
+status: ready_for_implementation
+base_branch: feature/bench-suite
+public_title: Optimize hot parser loop
+max_iterations: 999
+max_minutes: 500
+open_pr: true
+measure_cmd: pytest -q --benchmark
+checks_cmd: pytest -q
+metric_name: latency_ms
+metric_unit: ms
+metric_direction: lower
+job_id: """ + valid_id + """
+---
+# Goal
+
+Reduce parser allocations by at least 20%.
+"""
+    queue.write(REL, valid_spec)
+    queued_store = queue.store(autoresearch=ar_cfg)
+    queued_job = queued_store.next_job()
+    assert queued_job is not None
+    assert queued_job.meta["work_type"] == "autoresearch"
+    assert queued_job.meta["implementation_status"] == "researching"
+    assert queued_job.meta["base_branch"] == "feature/bench-suite"
+    assert queued_job.meta["public_title"] == "Optimize hot parser loop"
+    assert queued_job.meta["max_iterations"] == 30
+    assert queued_job.meta["max_minutes"] == 90
+    assert queued_job.meta["open_pr"] is True
+    assert queued_job.meta["measure_cmd"] == "pytest -q --benchmark"
+    assert queued_job.meta["checks_cmd"] == "pytest -q"
+    assert queued_job.meta["metric_name"] == "latency_ms"
+    assert queued_job.meta["metric_unit"] == "ms"
+    assert queued_job.meta["metric_direction"] == "lower"
+    assert queued_job.meta["job_id"] == valid_id
+
+    manual_defaults = tmp_path / "manual-defaults.md"
+    manual_defaults.write_text(
+        "---\ntarget_repo: example/project\nwork_type: autoresearch\n---\nOptimize memory usage.\n",
+        encoding="utf-8",
+    )
+    manual_store = queue.store("manual-worker", specs_url="", autoresearch=ar_cfg)
+    manual_job = manual_store.next_job(manual_defaults)
+    assert manual_job is not None
+    assert manual_job.meta["work_type"] == "autoresearch"
+    assert manual_job.meta["implementation_status"] == "researching"
+    assert manual_job.meta["max_iterations"] == 12
+    assert manual_job.meta["max_minutes"] == 20
+    assert manual_job.meta["open_pr"] is False
+
+    invalid_fields = [
+        ("base_branch", "../escape"),
+        ("base_branch", "-flag"),
+        ("base_branch", "bad.lock"),
+        ("base_branch", "has space"),
+        ("base_branch", 123),
+        ("public_title", ""),
+        ("public_title", 42),
+        ("public_title", "line1\nline2"),
+        ("max_iterations", 0),
+        ("max_iterations", -5),
+        ("max_iterations", True),
+        ("max_iterations", "10"),
+        ("max_minutes", 0),
+        ("max_minutes", -1),
+        ("max_minutes", False),
+        ("max_minutes", "60"),
+        ("open_pr", "yes"),
+        ("open_pr", 1),
+        ("measure_cmd", ""),
+        ("measure_cmd", 123),
+        ("checks_cmd", "   "),
+        ("checks_cmd", False),
+        ("metric_name", ""),
+        ("metric_name", "bad\nname"),
+        ("metric_unit", ""),
+        ("metric_unit", 99),
+        ("metric_direction", "sideways"),
+        ("metric_direction", True),
+        ("job_id", "not-hex"),
+        ("job_id", "A" * 32),
+    ]
+    for idx, (field, bad_value) in enumerate(invalid_fields):
+        bad_manual = tmp_path / f"bad-{idx}.md"
+        import yaml
+
+        frontmatter = yaml.safe_dump(
+            {"target_repo": "example/project", "work_type": "autoresearch", field: bad_value},
+            sort_keys=False,
+        )
+        bad_manual.write_text(f"---\n{frontmatter}---\nOptimize.\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            manual_store.next_job(bad_manual)
+
+        queue.write(f"project/requirements/bad-{idx}.md", f"---\n{frontmatter}status: ready_for_implementation\n---\nOptimize.\n")
+
+    events = []
+    scan_store = queue.store("scanner", autoresearch=ar_cfg)
+    scan_store.emit = lambda event, **fields: events.append((event, fields))
+    # Existing valid REL is already claimed by "controller", and invalid specs are skipped cleanly.
+    assert scan_store.next_job() is None
+    invalid_paths = {fields["path"] for event, fields in events if event == "invalid_spec"}
+    assert len(invalid_paths) == len(invalid_fields)
+    assert autoresearch_store.JOB_ID_RE.fullmatch(valid_id)
+
+
+def test_inbox_job_claimed_and_prioritized_over_idle_git_queue(tmp_path):
+    from arondir import autoresearch_store
+
+    queue = Queue(tmp_path)
+    store = queue.store()
+    data_dir = tmp_path / "controller"
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    inbox_dir = data_dir / "inbox"
+    enqueued = autoresearch_store.enqueue_job(
+        inbox_dir,
+        {
+            "repo": "example/project",
+            "goal": "Speed up JSON serialization without changing wire output.",
+            "public_title": "Speed up serialization",
+            "measure_cmd": "pytest -q",
+        },
+        meta,
+    )
+    job_id = enqueued["job_id"]
+    inbox_file = inbox_dir / f"job-{job_id}.json"
+    assert inbox_file.is_file()
+
+    # Prioritized ahead of Git queue (which currently has an untouched SPEC).
+    job = store.next_job()
+    assert job is not None
+    assert job.source == "inbox"
+    assert job.is_manual
+    assert job.meta["work_type"] == "autoresearch"
+    assert job.meta["job_id"] == job_id
+    assert job.meta["target_repo"] == "example/project"
+    assert job.meta["implementation_status"] == "researching"
+    assert job.meta["status"] == "in_progress"
+    assert not inbox_file.exists()
+    assignment_file = data_dir / "assignments" / f"{job.key}.json"
+    assert assignment_file.is_file()
+    assert (assignment_file.stat().st_mode & 0o777) == 0o600
+    assert (assignment_file.parent.stat().st_mode & 0o777) == 0o700
+    assert "status: ready_for_implementation" in queue.spec()
+
+    # Subsequent next_job() resumes the already-claimed in-progress inbox job.
+    job.local["pi_started"] = True
+    job.save_local()
+    resumed = store.next_job()
+    assert resumed is not None
+    assert resumed.key == job.key
+    assert resumed.source == "inbox"
+    assert resumed.meta["job_id"] == job_id
+    assert resumed.local["pi_started"] is True
+    resumed.assert_current()
+    resumed.update(implementation_status="verifying")
+    assert resumed.meta["implementation_status"] == "verifying"
+
+    # Specific claim_inbox_job claims targeted job out of multiple pending entries.
+    resumed.update(status="completed", implementation_status="completed")
+    first = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "First goal"}, meta)
+    second = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Second goal"}, meta)
+    assert store.claim_inbox_job(second["job_id"], eligible=lambda j: False) is None
+    assert (inbox_dir / f"job-{second['job_id']}.json").is_file()
+    targeted = store.claim_inbox_job(second["job_id"])
+    assert targeted is not None
+    assert targeted.source == "inbox"
+    assert targeted.meta["job_id"] == second["job_id"]
+    assert not (inbox_dir / f"job-{second['job_id']}.json").exists()
+    assert (inbox_dir / f"job-{first['job_id']}.json").is_file()
+    assert store.claim_inbox_job(second["job_id"]).key == targeted.key
+
+    # Invalid job_id and symlinked inbox/assignment entries are rejected.
+    with pytest.raises(ValueError):
+        store.claim_inbox_job("../bad")
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text('{"repo": "example/project", "goal": "Symlinked"}', encoding="utf-8")
+    symlink_id = "f" * 32
+    (inbox_dir / f"job-{symlink_id}.json").symlink_to(decoy)
+    with pytest.raises(ValueError, match="symbolic link"):
+        store.claim_inbox_job(symlink_id)
+
+    # An invalid inbox entry emits invalid_spec without blocking valid entries behind it.
+    targeted.update(status="completed", implementation_status="completed")
+    bad_id = "e" * 32
+    (inbox_dir / f"job-{bad_id}.json").write_text(
+        '{"job_id": "' + bad_id + '", "repo": "forbidden/repo", "goal": "Bad repo"}',
+        encoding="utf-8",
+    )
+    events = []
+    store.emit = lambda event, **fields: events.append((event, fields))
+    claimed_first = store.next_job()
+    assert claimed_first is not None
+    assert claimed_first.meta["job_id"] == first["job_id"]
+    assert any(event == "invalid_spec" and bad_id in fields.get("path", "") for event, fields in events)
+
+
+def test_autoresearch_terminal_failed_and_cancelled_not_retried(tmp_path, monkeypatch):
+    from arondir import autoresearch_store
+
+    queue = Queue(tmp_path)
+    store = queue.store(specs_url="")
+    data_dir = tmp_path / "controller"
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    inbox_dir = data_dir / "inbox"
+
+    first = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Job one"}, meta)
+    job_failed = store.claim_inbox_job(first["job_id"])
+    assert job_failed is not None
+
+    # Pre-pi_started failure still records retryable technical_failure and retries once due.
+    monkeypatch.setattr("arondir.coordination.time", lambda: 1_000)
+    job_failed.record_failure(blocker="Pre-run preparation needed.")
+    assert job_failed.technical_failure is not None
+    assert job_failed.meta["implementation_status"] == "blocked"
+    assert store.next_job() is None
+
+    monkeypatch.setattr("arondir.coordination.time", lambda: 10_000)
+    retried = store.next_job()
+    assert retried is not None and retried.key == job_failed.key
+
+    # Once pi_started is truthy, record_failure transitions to terminal failed without technical_failure.
+    retried.update(implementation_status="researching", blocker=None)
+    retried.local["pi_started"] = True
+    retried.save_local()
+    retried.record_failure(blocker="Verification failed after run.")
+    assert retried.technical_failure is None
+    assert "technical_failure" not in retried.local
+    assert retried.meta["status"] == "failed"
+    assert retried.meta["implementation_status"] == "failed"
+    assert retried.meta["blocker"] == "Verification failed after run."
+    assert store._is_terminal(retried) is True
+
+    second = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Job two"}, meta)
+    job_cancelled = store.claim_inbox_job(second["job_id"])
+    assert job_cancelled is not None
+    job_cancelled.update(status="cancelled", implementation_status="cancelled")
+    assert store._is_terminal(job_cancelled) is True
+
+    third = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Job three"}, meta)
+    job_stage_failed = store.claim_inbox_job(third["job_id"])
+    assert job_stage_failed is not None
+    job_stage_failed.update(implementation_status="failed")
+    assert store._is_terminal(job_stage_failed) is True
+
+    monkeypatch.setattr("arondir.coordination.time", lambda: 20_000)
+    assert store.next_job() is None
+    assert list(store.monitor_jobs()) == []
+
+
+def test_autoresearch_pr_open_is_monitorable(tmp_path):
+    from arondir import autoresearch_store
+
+    queue = Queue(tmp_path)
+    store = queue.store()
+    data_dir = tmp_path / "controller"
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    enqueued = autoresearch_store.enqueue_job(
+        data_dir / "inbox",
+        {"repo": "example/project", "goal": "Optimize query plan"},
+        meta,
+    )
+    inbox_job = store.claim_inbox_job(enqueued["job_id"])
+    assert inbox_job is not None
+    inbox_job.update(
+        implementation_pr="https://github.com/example/project/pull/42",
+        implementation_status="pr_open",
+    )
+
+    queue.write(
+        REL,
+        "---\ntarget_repo: example/project\nwork_type: autoresearch\nstatus: ready_for_implementation\n---\nOptimize cache.\n",
+    )
+    queued_job = store.next_job()
+    assert queued_job is not None
+    assert queued_job.meta["work_type"] == "autoresearch"
+    queued_job.update(
+        implementation_pr="https://github.com/example/project/pull/43",
+        implementation_status="pr_open",
+    )
+
+    monitored = {job.key: job for job in store.monitor_jobs()}
+    assert set(monitored) == {inbox_job.key, queued_job.key}
+    assert monitored[inbox_job.key].meta["implementation_pr"] == "https://github.com/example/project/pull/42"
+    assert monitored[queued_job.key].meta["implementation_pr"] == "https://github.com/example/project/pull/43"
+    assert store.next_job() is None
