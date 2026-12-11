@@ -719,3 +719,211 @@ def test_cli_main_reads_env_and_disables_proxy_headers(tmp_path, monkeypatch):
         assert client.get("/healthz").status_code == 200
         assert client.get("/.well-known/oauth-authorization-server").status_code == 200
         assert client.get("/", follow_redirects=False).status_code in (302, 303)
+
+
+def test_end_to_end_http_mcp_to_worker_and_logs_back(tmp_path):
+    """Full vertical slice: OAuth consent -> Streamable HTTP /mcp handoff_pr -> Store + cli.process_job + Workflow auto-merge -> get_job + get_job_logs."""
+    from arondir import cli
+    from arondir.coordination import Store, WORK_TYPES
+    from arondir.inbox import InboxWorker
+    from arondir.telemetry import Alerts, Trace
+    from arondir.web import create_app
+    from arondir.workflow import Workflow
+
+    data_dir = tmp_path / "state"
+    data_dir.mkdir(mode=0o700)
+    worker_inbox = InboxWorker(data_dir)
+    worker_inbox.ensure_dirs()
+
+    config = {
+        "data_dir": str(data_dir),
+        "owner": "worker-bot",
+        "specs_url": "",
+        "specs_branch": "main",
+        "allowed_repos": ["acme/app"],
+        "model": "test-model",
+        "endpoint": "http://127.0.0.1:8000/v1",
+        "timeout": 60,
+        "retention_days": 7,
+        "monitor_limit": 20,
+        "project_cache_limit_mib": 1024,
+        "auto_prepare": False,
+        "checks": {"*": ["true"]},
+        "email": {"enabled": False},
+        "mcp": {
+            "enabled": True,
+            "allow_auto_merge": True,
+            "auto_merge_require_checks": True,
+            "merge_check_settle_seconds": 0,
+            "allow_pr_maintenance": True,
+            "default_merge_method": "squash",
+            "allowed_merge_methods": ["squash", "merge", "rebase"],
+            "max_scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+            "monitor_interval_seconds": 60,
+        },
+    }
+    worker_inbox.write_capabilities(config, sorted(WORK_TYPES), worker_busy=False)
+
+    app = create_app(
+        logs_dir=data_dir / "logs",
+        public_state_dir=data_dir / "public-state",
+        inbox_dir=data_dir / "inbox",
+        mcp_auth_dir=data_dir / "mcp-auth",
+        mcp_enabled=True,
+        public_url="https://arondir.tailnet.ts.net",
+    )
+
+    head_sha = "a" * 40
+    base_sha = "b" * 40
+
+    class _FakeE2EGitHub:
+        def __init__(self):
+            self.merged_at = None
+            self.merge_calls = []
+
+        def login(self):
+            return "worker-bot"
+
+        def pull(self, repo, number):
+            return {
+                "html_url": f"https://github.com/{repo}/pull/{number}",
+                "state": "closed" if self.merged_at else "open",
+                "draft": False,
+                "merged": bool(self.merged_at),
+                "merged_at": self.merged_at,
+                "mergeable": True,
+                "labels": [],
+                "user": {"login": "alice"},
+                "head": {"ref": "feature/e2e", "sha": head_sha, "repo": {"full_name": repo}},
+                "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": repo}},
+            }
+
+        def checks(self, repo, sha):
+            return [{"name": "ci", "status": "completed", "conclusion": "success"}]
+
+        def required_checks(self, repo, number):
+            return ["ci"]
+
+        def decision(self, repo, number):
+            return {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
+
+        def reviews(self, repo, number):
+            return []
+
+        def review_comments(self, repo, number):
+            return []
+
+        def review_threads(self, repo, number):
+            return []
+
+        def comments(self, repo, number):
+            return [{"id": 101, "body": "Pre-handoff author note", "user": {"login": "alice"}, "author_association": "OWNER"}]
+
+        def merge_pull(self, repo, number, *, sha, method="squash"):
+            self.merge_calls.append((repo, number, sha, method))
+            self.merged_at = "2026-12-11T12:00:00Z"
+            return {"merged": True, "sha": sha}
+
+    with TestClient(app) as client:
+        # 1. Dynamic client registration + OAuth 2.1 PKCE consent granting jobs:merge.
+        redirect_uri = "http://127.0.0.1:49999/cb"
+        reg = client.post(
+            "/register",
+            json={
+                "client_name": "E2E Agent",
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        assert reg.status_code == 201
+        client_id = reg.json()["client_id"]
+        verifier = "e2e-pkce-verifier-0123456789abcdefghijklmnopqrstuvwxyz"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+
+        auth_resp = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "e2e-state",
+                "scope": "jobs:read jobs:submit jobs:steer jobs:merge",
+            },
+            follow_redirects=False,
+        )
+        assert auth_resp.status_code == 302
+        consent = client.get(auth_resp.headers["location"])
+        assert consent.status_code == 200
+        approve = client.post(
+            "/oauth/consent",
+            data={
+                "request_id": _extract_input_value(consent.text, "request_id"),
+                "csrf_token": _extract_input_value(consent.text, "csrf_token"),
+                "action": "approve",
+                "scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+            },
+            follow_redirects=False,
+        )
+        assert approve.status_code in (302, 303)
+        code = parse_qs(urlsplit(approve.headers["location"]).query)["code"][0]
+        token_resp = client.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "code_verifier": verifier,
+            },
+        )
+        assert token_resp.status_code == 200
+        access_token = token_resp.json()["access_token"]
+
+        # 2. Submit handoff_pr(auto_merge=True) over Streamable HTTP /mcp.
+        mcp_sid = _mcp_initialize(client, access_token)
+        submitted = _mcp_call_tool(
+            client,
+            access_token,
+            mcp_sid,
+            2,
+            "handoff_pr",
+            {
+                "pr_url": "https://github.com/acme/app/pull/55",
+                "context": "Preserve public HTTP API.",
+                "auto_merge": True,
+                "merge_method": "squash",
+            },
+        )
+        job_id = submitted["job_id"]
+        assert submitted["status"] == "queued"
+
+        # 3. Worker ingests inbox and runs cli.process_job -> Workflow._maintain -> guarded auto-merge.
+        trace = Trace(data_dir, "run", 7, [])
+        alerts = Alerts(data_dir, config["email"], trace)
+        events = cli.QueueEvents(trace, alerts)
+        store = Store(config, events)
+        fake_gh = _FakeE2EGitHub()
+        workflow = Workflow(config, None, events, github=fake_gh)
+
+        job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+        assert job is not None
+        assert job.mcp_id == job_id
+        assert cli.process_job(job, workflow.run, trace, alerts) is True
+        assert fake_gh.merge_calls == [("acme/app", 55, head_sha, "squash")]
+
+        # 4. External agent reads back merged projection and worker trace logs over /mcp.
+        fetched = _mcp_call_tool(client, access_token, mcp_sid, 3, "get_job", {"job_id": job_id})
+        assert fetched["status"] == "completed"
+        assert fetched["stage"] == "merged"
+        assert fetched["pr_url"] == "https://github.com/acme/app/pull/55"
+        assert fetched["branch"] == "feature/e2e"
+        assert fetched["head_sha"] == head_sha
+
+        logs = _mcp_call_tool(client, access_token, mcp_sid, 4, "get_job_logs", {"job_id": job_id, "tail": 50})
+        event_names = [entry.get("event") for entry in logs["entries"]]
+        assert "job.started" in event_names
+        assert "job.finished" in event_names

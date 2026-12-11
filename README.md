@@ -70,6 +70,50 @@ Verify the round trip with a fixture from the previous file format.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
 
+## MCP server for external coding agents
+
+External coding agents (Claude Code, Codex, OpenCode) can delegate long-running tasks directly to Arondir over MCP without round-tripping through GitHub issues or the specs repository.
+
+Enable `[mcp]` in `config.toml` (see [config.example.toml](config.example.toml)):
+
+```toml
+[mcp]
+enabled = true
+allow_auto_merge = false
+auto_merge_require_checks = true
+merge_check_settle_seconds = 60
+allow_pr_maintenance = true
+default_merge_method = "squash"
+allowed_merge_methods = ["squash", "merge", "rebase"]
+max_scopes = ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"]
+monitor_interval_seconds = 60
+```
+
+Run the worker with `arondir serve` (default in the container image) so inbox commands wake the worker within 2 seconds while Git queue polling remains on `ARONDIR_POLL_SECONDS` (default 600s).
+
+### Connecting an agent
+
+- **Remote Streamable HTTP + OAuth 2.1 (recommended on Nori over Tailscale):** Point your MCP client at `https://<your-host>.<tailnet>.ts.net/mcp`. Connecting opens `/oauth/consent` in your browser where you toggle session scopes (`jobs:read`, `jobs:submit`, `jobs:steer`, and opt-in `jobs:merge` — unchecked by default) and can restrict allowed repositories. Manage or revoke sessions and static Bearer tokens at `/mcp/sessions` or via `arondir mcp-token {create,list,revoke}`. See [Exposing MCP over Tailscale](deploy/README.md#exposing-mcp-over-tailscale).
+- **Local `stdio` (same host, no HTTP):** Configure your agent to run `arondir mcp` (defaults to `jobs:read,jobs:submit,jobs:steer`; pass `--scopes` to opt into `jobs:merge` and `--repos` to restrict targets):
+
+```json
+{
+  "mcpServers": {
+    "arondir": {
+      "command": "arondir",
+      "args": ["mcp", "--config", "/path/to/config.toml"]
+    }
+  }
+}
+```
+
+### Tools
+
+- **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope for future runners).
+- **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job`, `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job`.
+
+Auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
+
 ## Automatic project preparation
 
 For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir reads the root manifests, version files and GitHub Actions workflows before implementation. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts. Arondir discovers root verification scripts from CI and falls back to conventional script names. A repository-specific `[checks]` entry or the `"*"` entry takes precedence.
@@ -152,10 +196,12 @@ For a recovery bug, start with the action's boundary:
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) | [Sandbox integration](tests/test_harness.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
+| An MCP tool call, OAuth consent, or token revocation behaved unexpectedly | [Web ASGI server](arondir/web.py), [OAuth provider](arondir/mcp_auth.py), [FastMCP server](arondir/mcp_server.py), and [Inbox bridge](arondir/inbox.py) | [Web/OAuth E2E](tests/test_web.py), [OAuth/revocation](tests/test_mcp_auth.py), [MCP tools](tests/test_mcp_server.py), [Inbox protocol](tests/test_inbox.py) |
+| An MCP job, `pr_maintenance`, steering, or `auto_merge` gate stalled or misfired | [Coordination store](arondir/coordination.py) and [Workflow](arondir/workflow.py) (`Workflow.register_handler`) | [MCP coordination](tests/test_mcp_coordination.py), [MCP workflow & auto-merge](tests/test_mcp_workflow.py) |
 
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
-The [design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary.
+The [core design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary; the [MCP server design](docs/superpowers/specs/2026-12-11-arondir-mcp-server-design.md) covers OAuth 2.1 scoping, the volume-subpath inbox/state boundary, `pr_maintenance`, steering, guarded `auto_merge`, and extensible job types.
 
 ## Container deployment
 
