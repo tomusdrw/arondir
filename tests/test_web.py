@@ -323,6 +323,8 @@ def test_full_oauth_pkce_consent_and_streamable_http_mcp_call(tmp_path):
 
         consent_page = client.get(consent_location)
         assert consent_page.status_code == 200
+        # Consent POST redirects 303 to an external OAuth redirect_uri; CSP must not emit form-action 'self'.
+        assert "form-action" not in consent_page.headers.get("content-security-policy", "").lower()
         assert "Test MCP Client" in consent_page.text
         assert redirect_uri in consent_page.text
 

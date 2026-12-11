@@ -437,9 +437,15 @@ def create_app(
         )
         return resp
 
-    async def logout_endpoint(_request: Request) -> Response:
+    async def logout_endpoint(request: Request) -> Response:
         resp = RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
-        resp.delete_cookie(ADMIN_COOKIE_NAME, path="/")
+        resp.delete_cookie(
+            ADMIN_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=(request.url.scheme == "https"),
+        )
         return resp
 
     # ---- MCP OAuth Consent & Sessions UI ----
@@ -503,6 +509,7 @@ def create_app(
                 mcp_enabled=True,
                 admin_enabled=admin_secret is not None,
                 authenticated=True,
+                form_page=False,
             )
             if is_new_cookie:
                 _set_csrf_cookie(resp, request, cookie_val)
