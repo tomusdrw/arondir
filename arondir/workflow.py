@@ -1392,7 +1392,7 @@ class Workflow:
             refreshed = self.github.pull(repo, number)
             if isinstance(refreshed, dict) and refreshed.get("merged_at"):
                 merged_at = refreshed["merged_at"]
-        except Exception:
+        except GitHubError:
             pass
         job.local.pop("auto_merge_newly_enabled", None)
         self._clear(job)
@@ -1529,6 +1529,9 @@ class Workflow:
             self._event(job, "blocked", **summary, next_condition="clarification or new PR evidence")
             return
         if not (failed or conflict or candidates or blocking or pending_steering):
+            if job.meta.get("status") in {"needs_clarification", "blocked"}:
+                self._event(job, "blocked", **summary, next_condition="clarification or blocker")
+                return
             checks_pending = any(
                 item.get("status") in {"in_progress", "queued", "pending", "waiting", "requested"}
                 or item.get("state") == "pending"
@@ -1598,6 +1601,8 @@ class Workflow:
         checkout = target.prepare(head, fresh=True)
         runtime = self._prepare_base(job, repo, target, head)
         if base_sha and target.git("merge-base", "--is-ancestor", base_sha, head, soft=True)[0] == 0:
+            if job.meta.get("implementation_status") in {"queued", "planning"}:
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
             self._event(job, "pr_open", **summary, next_condition="GitHub conflict status refresh")
             return
         conflicts = target.merge(base_sha) if base_sha else ""
@@ -1696,7 +1701,7 @@ class Workflow:
                 detail = str(error).lower()
                 if any(tok in detail for tok in (
                     "permission", "403", "denied", "protected branch", "not permitted",
-                    "authentication failed", "could not read username",
+                    "authentication failed", "could not read username", "hook declined", "rule",
                 )):
                     self._clear(job)
                     job.local.pop("maintenance_actions", None)
@@ -1705,7 +1710,10 @@ class Workflow:
                     job.update(status="blocked", implementation_status="blocked", blocker=blocker)
                     self._event(job, "blocked", pull_request=url, branch=branch, reason=blocker)
                     return
-                if any(tok in detail for tok in ("stale info", "fetch first", "non-fast-forward", "rejected")):
+                if (
+                    any(tok in detail for tok in ("stale info", "fetch first", "non-fast-forward"))
+                    or ("rejected" in detail and target.remote_head(branch) != head)
+                ):
                     self._clear(job)
                     job.local.pop("maintenance_actions", None)
                     job.save_local()

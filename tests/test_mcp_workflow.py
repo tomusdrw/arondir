@@ -1521,6 +1521,25 @@ def test_auto_merge_succeeds_and_recovers_idempotently_after_crash(tmp_path: Pat
     assert job_403.meta["status"] == "blocked"
     assert job_403.meta["implementation_status"] == "blocked"
     assert "permission" in job_403.meta["blocker"].lower()
+    # Subsequent monitor pass preserves the blocked state and does NOT retry merge_pull.
+    wf_403.monitor(job_403)
+    assert len(gh_403.merge_calls) == 1
+    assert job_403.meta["status"] == "blocked"
+    assert job_403.meta["implementation_status"] == "blocked"
+    assert "permission" in job_403.meta["blocker"].lower()
+
+    # 2b. Unanswered needs_clarification stays blocked across monitor passes even if checks change.
+    _, cfg_clar, job_clar = make_job("clar", 73)
+    gh_clar = _FakeMaintainGitHub(remote, number=73, branch="feature/merge-recover", pr_author="alice")
+    job_clar.update(status="needs_clarification", implementation_status="blocked", blocker="Confirm API contract?")
+    job_clar.local["waiting"] = "stale-fingerprint-before-checks-changed"
+    job_clar.save_local()
+    wf_clar = Workflow(cfg_clar, None, lambda *a, **k: None, github=gh_clar)
+    wf_clar.monitor(job_clar)
+    wf_clar.monitor(job_clar)
+    assert gh_clar.merge_calls == []
+    assert job_clar.meta["status"] == "needs_clarification"
+    assert job_clar.meta["blocker"] == "Confirm API contract?"
 
     # 3. Intent persisted before merge_pull + idempotent crash recovery after GitHub merged.
     _, cfg_ok, job_ok = make_job("crash", 72)
