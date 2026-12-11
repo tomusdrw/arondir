@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -634,9 +635,17 @@ class InboxClient:
         """Return JSONL trace entries strictly matching a known MCP job_id."""
         if not _is_valid_id(job_id):
             return []
-        if self.get_job(job_id, include_events=False, include_artifacts=False) is None:
+        job_proj = self.get_job(job_id, include_events=False, include_artifacts=False)
+        if job_proj is None:
             return []
-        if isinstance(tail, bool) or not isinstance(tail, (int, float)) or tail <= 0 or not self.logs_dir.is_dir():
+        if (
+            isinstance(tail, bool)
+            or not isinstance(tail, (int, float))
+            or not math.isfinite(tail)
+            or tail <= 0
+            or (isinstance(tail, float) and not tail.is_integer())
+            or not self.logs_dir.is_dir()
+        ):
             return []
         bounded_tail = max(1, min(int(tail), 500))
 
@@ -646,18 +655,32 @@ class InboxClient:
             candidate = self.logs_dir / f"run-{run_id}.jsonl"
             log_paths = [candidate] if candidate.is_file() and not candidate.is_symlink() else []
         else:
-            entries: list[tuple[int, str, Path]] = []
+            entries_by_name: dict[str, tuple[int, str, Path]] = {}
             for path in self.logs_dir.iterdir():
                 if not _RUN_LOG_RE.fullmatch(path.name) or path.is_symlink() or not path.is_file():
                     continue
                 try:
-                    entries.append((path.stat().st_mtime_ns, path.name, path))
+                    entries_by_name[path.name] = (path.stat().st_mtime_ns, path.name, path)
                 except FileNotFoundError:
                     continue
-            # Scan newest files first and cap the number of files inspected per call.
-            log_paths = [
-                path for _, _, path in sorted(entries, reverse=True)[:MAX_LOG_FILES_SCAN]
-            ]
+            # Scan newest files first (bounded by MAX_LOG_FILES_SCAN) and always include
+            # known run files recorded on this job so idle serve() passes never hide them.
+            selected: dict[str, tuple[int, str, Path]] = {
+                name: entry
+                for entry in sorted(entries_by_name.values(), reverse=True)[:MAX_LOG_FILES_SCAN]
+                for name in (entry[1],)
+            }
+            raw_run_ids = job_proj.get("run_ids")
+            if isinstance(raw_run_ids, list):
+                for rid in raw_run_ids[-MAX_LOG_FILES_SCAN:]:
+                    if not isinstance(rid, str) or not _RUN_ID_RE.fullmatch(rid):
+                        continue
+                    fname = f"run-{rid}.jsonl"
+                    if fname in selected:
+                        continue
+                    if fname in entries_by_name:
+                        selected[fname] = entries_by_name[fname]
+            log_paths = [path for _, _, path in sorted(selected.values(), reverse=True)]
 
         collected: list[dict] = []
         for path in log_paths:
@@ -669,7 +692,12 @@ class InboxClient:
                     start = max(0, end - MAX_LOG_READ_BYTES)
                     stream.seek(start)
                     if start > 0:
-                        stream.readline(end - start)
+                        # Skip only a partial leading line; keep it when start is line-aligned.
+                        stream.seek(start - 1)
+                        aligned = stream.read(1) == b"\n"
+                        stream.seek(start)
+                        if not aligned:
+                            stream.readline(end - start)
                     chunk = stream.read(MAX_LOG_READ_BYTES)
             except OSError:
                 continue
@@ -777,7 +805,7 @@ class InboxWorker:
         safe_key = sub_key if _is_valid_id(sub_key) else f"rej-{uuid.uuid4().hex[:24]}"
         _atomic_write_json(self.submissions_dir / f"{safe_key}.json", rejection)
 
-    def drain_pending(self, handler: Callable[[dict], tuple[bool, str | None]]) -> int:
+    def drain_pending(self, handler: Callable[[dict], tuple[bool | None, str | None]]) -> int:
         """Drain pending commands, quarantining malformed JSON or rejected commands."""
         _mkdir_private(self.processed_dir)
         _mkdir_private(self.rejected_dir)
@@ -842,10 +870,13 @@ class InboxWorker:
             except Exception as exc:
                 accepted, reason = False, f"handler failed: {type(exc).__name__}: {exc}"
 
-            if accepted:
+            if accepted is True:
                 os.replace(path, self.processed_dir / path.name)
                 _fsync_dir(self.processed_dir)
                 accepted_count += 1
+            elif accepted is None:
+                # Transient deferral (e.g. coordination store unavailable): leave in pending/ for retry.
+                continue
             else:
                 payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
                 ctype = cmd.get("command_type")

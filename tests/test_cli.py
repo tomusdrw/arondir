@@ -606,6 +606,19 @@ def test_process_job_emits_mcp_job_id_readable_via_get_job_logs(tmp_path):
 
     assert cli.process_job(job, fake_action, trace, alerts) is True
 
+    proj = client.get_job(job_id)
+    assert proj is not None
+    assert trace.run_id in proj.get("run_ids", [])
+
+    # Even after >50 newer unrelated run logs accumulate, job logs remain accessible via recorded run_ids.
+    from arondir.inbox import MAX_LOG_FILES_SCAN
+    logs_dir = tmp_path / "state" / "logs"
+    for idx in range(MAX_LOG_FILES_SCAN + 5):
+        pad = logs_dir / f"run-{idx + 1000:032x}.jsonl"
+        pad.write_text(json.dumps({"event": "unrelated"}) + "\n", encoding="utf-8")
+        ts = 2_000_000_000 + idx
+        os.utime(pad, (ts, ts))
+
     entries = client.get_job_logs(job_id)
     events = [entry["event"] for entry in entries]
     assert "job.started" in events

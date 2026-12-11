@@ -126,6 +126,7 @@ class McpStoreMixin:
             "review_result": job.local.get("review_result"),
             "idempotency_key": mcp.get("idempotency_key"),
             "command_id": mcp.get("command_id"),
+            "run_ids": [rid for rid in (mcp.get("run_ids") or []) if isinstance(rid, str)][-50:],
             "created_at": mcp.get("created_at") or job.meta.get("created_at"),
             "updated_at": now,
         }
@@ -137,7 +138,7 @@ class McpStoreMixin:
             return 0
         return self.inbox.drain_pending(self._handle_inbox_command)
 
-    def _handle_inbox_command(self, cmd: dict) -> tuple[bool, str | None]:
+    def _handle_inbox_command(self, cmd: dict) -> tuple[bool | None, str | None]:
         if not self._mcp_config().get("enabled", False):
             job_id = cmd.get("job_id")
             if cmd.get("command_type") == "submit" and _is_valid_id(job_id):
@@ -179,7 +180,7 @@ class McpStoreMixin:
                 accepted, reason = self._apply_inbox_submit(cmd, effective_scopes)
             except (ValueError, InboxError) as exc:
                 accepted, reason = False, str(exc)
-            if not accepted:
+            if accepted is False:
                 staged = self.inbox.attachments_dir / job_id
                 if staged.exists() and not staged.is_symlink():
                     shutil.rmtree(staged, ignore_errors=True)
@@ -196,7 +197,7 @@ class McpStoreMixin:
         self,
         cmd: dict,
         effective_scopes: set[str],
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[bool | None, str | None]:
         c = _coord()
         if "jobs:submit" not in effective_scopes:
             return False, "missing required scope: jobs:submit"
@@ -340,7 +341,8 @@ class McpStoreMixin:
                                 return False, f"identity conflict with active queue record {other.path}"
             except RuntimeError as error:
                 self.emit("coordination_unavailable", reason=str(error))
-                return False, f"coordination store unavailable: {error}"
+                # Signal retry-later so drain_pending leaves the command in pending/.
+                return None, f"coordination store unavailable: {error}"
 
         att_dest = self.attachments_dir / key
         if att_dest.is_symlink():

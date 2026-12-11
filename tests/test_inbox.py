@@ -558,17 +558,52 @@ def test_get_job_logs_bounded_newest_first_and_invalid_tail(tmp_path: Path):
     assert client.get_job_logs(job_id, tail=0) == []
     assert client.get_job_logs(job_id, tail=-5) == []
     assert client.get_job_logs(job_id, tail=True) == []
+    assert client.get_job_logs(job_id, tail=float("nan")) == []
+    assert client.get_job_logs(job_id, tail=float("inf")) == []
+    assert client.get_job_logs(job_id, tail=float("-inf")) == []
+    assert client.get_job_logs(job_id, tail=1.5) == []
 
     # Tail=3 walks newest-first across log_new then log_old, returning chronological order.
     tail_3 = client.get_job_logs(job_id, tail=3)
     assert [entry["stage"] for entry in tail_3] == ["old-2", "new-1", "new-2"]
 
-    # Bounded file scan stops after MAX_LOG_FILES_SCAN newest files.
+    # Exact line-boundary alignment at end - MAX_LOG_READ_BYTES must preserve the edge record.
+    edge_job = "mcp-edgealign112233445"
+    worker.write_job_projection({
+        "job_id": edge_job,
+        "job_type": "implementation",
+        "status": "in_progress",
+        "target_repo": "example/app",
+    })
+    edge_run_id = "f" * 32
+    edge_log = tmp_path / "logs" / f"run-{edge_run_id}.jsonl"
+    edge_record = (json.dumps({"event": "workflow", "job_id": edge_job, "stage": "exact-edge"}) + "\n").encode("utf-8")
+    tail_record = (json.dumps({"event": "workflow", "job_id": edge_job, "stage": "after-edge"}) + "\n").encode("utf-8")
+    spacer_needed = MAX_LOG_READ_BYTES - len(edge_record) - len(tail_record)
+    assert spacer_needed > 0
+    # Prefix ends with '\n' so `end - MAX_LOG_READ_BYTES` lands on the exact first byte of edge_record.
+    prefix = b"x" * 1023 + b"\n"
+    middle = (b"y" * (spacer_needed - 1)) + b"\n"
+    edge_log.write_bytes(prefix + edge_record + middle + tail_record)
+    edge_entries = client.get_job_logs(edge_job, run_id=edge_run_id, tail=10)
+    assert [e["stage"] for e in edge_entries] == ["exact-edge", "after-edge"]
+
+    # Bounded file scan stops after MAX_LOG_FILES_SCAN newest files when run_ids are unknown...
     for idx in range(MAX_LOG_FILES_SCAN + 5):
         pad_log = tmp_path / "logs" / f"run-{idx + 100:032x}.jsonl"
         pad_log.write_text(json.dumps({"event": "other"}) + "\n", encoding="utf-8")
         ts = 1_700_001_000 + idx
         os.utime(pad_log, (ts, ts))
-    # Oldest files fall outside MAX_LOG_FILES_SCAN window, so scan remains bounded and fast.
     assert client.get_job_logs(job_id, tail=10) == []
+
+    # ...but when run_ids are recorded on the job projection, those run files remain discoverable.
+    worker.write_job_projection({
+        "job_id": job_id,
+        "job_type": "implementation",
+        "status": "completed",
+        "target_repo": "example/app",
+        "run_ids": ["0" * 31 + "1", "0" * 31 + "2"],
+    })
+    recovered = client.get_job_logs(job_id, tail=3)
+    assert [entry["stage"] for entry in recovered] == ["old-2", "new-1", "new-2"]
 

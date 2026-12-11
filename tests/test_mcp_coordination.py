@@ -565,6 +565,8 @@ def test_resubmit_same_identity_clears_stale_attachments(tmp_path: Path):
 
 
 def test_identity_submit_fails_closed_when_coordination_git_unavailable(tmp_path: Path):
+    from contextlib import contextmanager
+
     store, client, _ = _make_store(tmp_path, specs_url="https://github.com/example/private-specs.git")
     job_id = "mcp-gitfail11223344556"
     client.enqueue_command(
@@ -577,17 +579,34 @@ def test_identity_submit_fails_closed_when_coordination_git_unavailable(tmp_path
             "job_type": "handoff_pr",
             "pr_url": "https://github.com/example/app/pull/42",
         },
-        attachments=[{"path": "note.txt", "content": "cleaned on reject"}],
+        attachments=[{"path": "note.txt", "content": "kept for retry"}],
     )
 
     def fail_git():
         raise RuntimeError("coordination repo fetch timed out")
 
     store._git = fail_git
+    # Transient coordination failure leaves command pending + attachments intact (never rejected).
     assert store.ingest_inbox() == 0
-    assert not (tmp_path / "state" / "inbox" / "attachments" / job_id).exists()
-    rejected = client.get_job(job_id)
-    assert rejected is not None
-    assert rejected["status"] == "rejected"
-    assert "coordination store unavailable" in rejected["reason"]
+    assert len(store.inbox.pending_files()) == 1
+    assert list(store.inbox.rejected_dir.glob("*.json")) == []
+    assert (tmp_path / "state" / "inbox" / "attachments" / job_id / "note.txt").is_file()
+    queued = client.get_job(job_id)
+    assert queued is not None
+    assert queued["status"] == "queued"
+    assert store._find_mcp_job(job_id) is None
+
+    # Once coordination store recovers, the deferred pending submit ingests cleanly with its attachment.
+    @contextmanager
+    def ok_git():
+        yield object()
+
+    store._git = ok_git
+    store._queued_for_identity = lambda git, key: []
+    store._queued = lambda git: []
+    assert store.ingest_inbox() == 1
+    assert store.inbox.pending_files() == []
+    job = store._find_mcp_job(job_id)
+    assert job is not None
+    assert (store.attachments_dir / job.key / "note.txt").read_text(encoding="utf-8") == "kept for retry"
 

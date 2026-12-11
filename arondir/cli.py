@@ -87,6 +87,14 @@ def process_job(job, action, trace, alerts):
     mcp_id = getattr(job, "mcp_id", None)
     if mcp_id:
         scope_fields["job_id"] = mcp_id
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if isinstance(mcp, dict) and getattr(trace, "run_id", None):
+            run_ids = [rid for rid in (mcp.get("run_ids") or []) if isinstance(rid, str) and rid != trace.run_id]
+            run_ids.append(trace.run_id)
+            mcp["run_ids"] = run_ids[-50:]
+            if save_local := getattr(job, "save_local", None):
+                save_local()
     with trace.scope(**scope_fields):
         trace.last_stage = {}
         trace.emit("job.started", work_type=job.meta.get("work_type", "implementation"),
