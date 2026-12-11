@@ -428,3 +428,46 @@ def test_state_snapshot_roundtrip_symlink_rejection_and_pruning(tmp_path):
         autoresearch_store.read_state(state_dir, symlink_id)
     with pytest.raises(ValueError):
         autoresearch_store.write_state(state_dir, symlink_id, {"status": "queued"})
+
+
+def test_prune_cancel_markers_and_shared_metric_formatters(tmp_path):
+    inbox_dir = tmp_path / "inbox"
+    state_dir = tmp_path / "autoresearch-state"
+    meta = {
+        "allowed_repos": ["example/one"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    queued = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/one", "goal": "Keep queued"}, meta)
+    id_queued = queued["job_id"]
+    id_active = "1" * 32
+    id_done = "2" * 32
+    id_recent = "3" * 32
+    autoresearch_store.write_state(state_dir, id_active, {"repo": "example/one", "status": "researching"})
+    autoresearch_store.write_state(state_dir, id_done, {"repo": "example/one", "status": "completed"})
+
+    c_queued = autoresearch_store.request_cancel(inbox_dir, id_queued)
+    c_active = autoresearch_store.request_cancel(inbox_dir, id_active)
+    c_done = autoresearch_store.request_cancel(inbox_dir, id_done)
+    c_recent = autoresearch_store.request_cancel(inbox_dir, id_recent)
+
+    old_ts = time.time() - 40 * 86400
+    for marker in (c_queued, c_active, c_done):
+        os.utime(marker, (old_ts, old_ts))
+
+    assert autoresearch_store.prune_cancel_markers(inbox_dir, state_dir, retention_days=30) == 1
+    assert not c_done.exists()
+    assert c_queued.exists()
+    assert c_active.exists()
+    assert c_recent.exists()
+
+    assert autoresearch_store.format_metric_number(1000.0) == "1000"
+    assert autoresearch_store.format_metric_number(float("nan")) == "-"
+    assert autoresearch_store.format_metric_number(True) == "-"
+    assert autoresearch_store.format_delta_pct(-28.0) == "-28.0%"
+    assert autoresearch_store.format_delta_pct(-28.25) == "-28.25%"
+    assert autoresearch_store.format_delta_pct(float("inf")) == ""

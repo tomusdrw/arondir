@@ -17,6 +17,7 @@ from .config import REPO_NAME
 
 JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
 _INBOX_JOB_RE = re.compile(r"job-([0-9a-f]{32})\.json\Z")
+_CANCEL_FILE_RE = re.compile(r"cancel-([0-9a-f]{32})\.json\Z")
 _STATE_FILE_RE = re.compile(r"([0-9a-f]{32})\.json\Z")
 _ACTIVE_STATUSES = frozenset({"queued", "researching", "verifying"})
 _MAX_GOAL_BYTES = 32 * 1024
@@ -667,3 +668,63 @@ def prune_states(state_dir: Path, retention_days: int) -> int:
         entry.unlink(missing_ok=True)
         removed += 1
     return removed
+
+
+def prune_cancel_markers(inbox_dir: Path, state_dir: Path, retention_days: int) -> int:
+    """Delete stale cancel-<job_id>.json markers older than retention_days for non-active jobs."""
+    if type(retention_days) is not int or retention_days < 0:
+        raise ValueError("retention_days must be a non-negative integer")
+    directory = Path(inbox_dir)
+    _check_not_symlink(directory)
+    if not directory.exists():
+        return 0
+    if not directory.is_dir():
+        raise ValueError(f"expected directory: {directory}")
+    cutoff = time.time() - retention_days * 86400
+    removed = 0
+    for entry in directory.iterdir():
+        match = _CANCEL_FILE_RE.fullmatch(entry.name)
+        if not match or entry.is_symlink():
+            continue
+        try:
+            stat = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.st_mtime >= cutoff:
+            continue
+        job_id = match[1]
+        if (directory / f"job-{job_id}.json").exists():
+            continue
+        try:
+            snapshot = read_state(state_dir, job_id)
+        except ValueError:
+            continue
+        if snapshot and str(snapshot.get("status") or "").lower() in _ACTIVE_STATUSES:
+            continue
+        entry.unlink(missing_ok=True)
+        removed += 1
+    return removed
+
+
+def format_metric_number(value) -> str:
+    """Format a finite numeric metric value cleanly for CLI, PR, and dashboard display."""
+    if value is None or isinstance(value, bool):
+        return "-"
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return "-"
+        if value.is_integer():
+            return str(int(value))
+        return f"{value:.6g}"
+    return str(value)
+
+
+def format_delta_pct(delta_pct) -> str:
+    """Format a finite percentage delta with a leading sign."""
+    if delta_pct is None or isinstance(delta_pct, bool) or not isinstance(delta_pct, (int, float)):
+        return ""
+    if not math.isfinite(delta_pct):
+        return ""
+    if round(delta_pct, 1) == round(delta_pct, 2):
+        return f"{delta_pct:+.1f}%"
+    return f"{delta_pct:+.2f}%"

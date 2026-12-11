@@ -9,7 +9,15 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .autoresearch_store import JOB_ID_RE, is_cancelled, parse_experiment_log, read_state, write_state
+from .autoresearch_store import (
+    JOB_ID_RE,
+    format_delta_pct,
+    format_metric_number,
+    is_cancelled,
+    parse_experiment_log,
+    read_state,
+    write_state,
+)
 from .coordination import AUTORESEARCH
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
@@ -794,23 +802,8 @@ class Workflow:
             "delta_pct": raw_metric.get("delta_pct"),
         }
 
-    @staticmethod
-    def _format_metric_number(value):
-        if value is None:
-            return "-"
-        if isinstance(value, float) and value.is_integer():
-            return str(int(value))
-        if isinstance(value, float):
-            return f"{value:.6g}"
-        return str(value)
-
-    @staticmethod
-    def _format_delta_pct(delta_pct):
-        if delta_pct is None:
-            return ""
-        if round(delta_pct, 1) == round(delta_pct, 2):
-            return f"{delta_pct:+.1f}%"
-        return f"{delta_pct:+.2f}%"
+    _format_metric_number = staticmethod(format_metric_number)
+    _format_delta_pct = staticmethod(format_delta_pct)
 
     def _autoresearch_snapshot(
         self,

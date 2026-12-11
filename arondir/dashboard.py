@@ -14,6 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 from .autoresearch_store import (
     JOB_ID_RE,
     enqueue_job,
+    format_delta_pct,
+    format_metric_number,
     is_cancelled,
     list_inbox_jobs,
     list_states,
@@ -123,26 +125,8 @@ def _finite_or_none(value) -> int | float | None:
     return value
 
 
-def _format_metric_number(value) -> str:
-    if value is None or isinstance(value, bool):
-        return "-"
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return "-"
-        if value.is_integer():
-            return str(int(value))
-        return f"{value:.6g}"
-    return str(value)
-
-
-def _format_delta_pct(delta_pct) -> str:
-    if delta_pct is None or isinstance(delta_pct, bool) or not isinstance(delta_pct, (int, float)):
-        return ""
-    if not math.isfinite(delta_pct):
-        return ""
-    if round(delta_pct, 1) == round(delta_pct, 2):
-        return f"{delta_pct:+.1f}%"
-    return f"{delta_pct:+.2f}%"
+_format_metric_number = format_metric_number
+_format_delta_pct = format_delta_pct
 
 
 def _format_metric_summary(metric: dict) -> str:

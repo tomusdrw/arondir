@@ -507,3 +507,20 @@ def test_process_job_autoresearch_completion_notification_and_terminal_failure(t
     ) is True
     assert len(sent1) == 1
 
+
+def test_autoresearch_status_list_shows_cancelling_for_active_state(tmp_path, capsys):
+    from arondir.autoresearch_store import request_cancel, write_state
+
+    data_dir = tmp_path / "state"
+    data_dir.mkdir(mode=0o700)
+    jid = "a" * 32
+    write_state(
+        data_dir / "autoresearch-state",
+        jid,
+        {"repo": "example/widget", "status": "researching", "iterations_completed": 2, "max_iterations": 10},
+    )
+    request_cancel(data_dir / "inbox", jid)
+    assert cli.show_autoresearch_status(data_dir, None) == 0
+    out = capsys.readouterr().out
+    assert f"{jid} researching [cancelling] example/widget" in out
+

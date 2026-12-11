@@ -16,9 +16,12 @@ from pathlib import Path
 from .autoresearch_store import (
     JOB_ID_RE,
     enqueue_job,
+    format_delta_pct,
+    format_metric_number,
     is_cancelled,
     list_inbox_jobs,
     list_states,
+    prune_cancel_markers,
     prune_states,
     read_state,
     request_cancel,
@@ -153,24 +156,6 @@ def _resolve_data_dir(config, trace, alerts) -> Path | None:
     return None
 
 
-def _format_metric_number(value) -> str:
-    if value is None:
-        return "-"
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    if isinstance(value, float):
-        return f"{value:.6g}"
-    return str(value)
-
-
-def _format_delta_pct(delta_pct) -> str:
-    if delta_pct is None:
-        return ""
-    if round(delta_pct, 1) == round(delta_pct, 2):
-        return f"{delta_pct:+.1f}%"
-    return f"{delta_pct:+.2f}%"
-
-
 def _format_metric_summary(metric: dict) -> str:
     if not isinstance(metric, dict):
         return ""
@@ -179,9 +164,9 @@ def _format_metric_summary(metric: dict) -> str:
     if baseline is None or best is None:
         return ""
     unit = metric.get("unit") or ""
-    b_str = f"{_format_metric_number(baseline)}{unit}"
-    best_str = f"{_format_metric_number(best)}{unit}"
-    delta = _format_delta_pct(metric.get("delta_pct"))
+    b_str = f"{format_metric_number(baseline)}{unit}"
+    best_str = f"{format_metric_number(best)}{unit}"
+    delta = format_delta_pct(metric.get("delta_pct"))
     delta_part = f" ({delta})" if delta else ""
     name = metric.get("name")
     label = f"Metric ({name})" if name else "Metric"
@@ -389,11 +374,16 @@ def show_autoresearch_status(root: Path, job_id: str | None) -> int:
     for snap in states:
         jid = snap["job_id"]
         status = snap.get("status", "unknown")
+        cancel_tag = (
+            "[cancelling]"
+            if status in {"queued", "researching", "verifying"} and is_cancelled(inbox_dir, jid)
+            else ""
+        )
         repo = snap.get("repo", "")
         iters = snap.get("iterations_completed", 0)
         max_iters = snap.get("max_iterations")
         iter_str = f"iter={iters}/{max_iters}" if max_iters is not None else f"iter={iters}"
-        parts = [jid, status, repo, iter_str, f"kept={snap.get('kept_count', 0)}"]
+        parts = [jid, f"{status} {cancel_tag}".strip(), repo, iter_str, f"kept={snap.get('kept_count', 0)}"]
         if metric_str := _format_metric_summary(snap.get("metric") or {}):
             parts.append(metric_str)
         if snap.get("pr_url"):
@@ -528,6 +518,7 @@ def main(argv=None):
                 trace.emit("preparation_cache_prune_failed", **error_fields(exc))
             try:
                 prune_states(root / "autoresearch-state", config["retention_days"])
+                prune_cancel_markers(root / "inbox", root / "autoresearch-state", config["retention_days"])
             except (OSError, ValueError) as exc:
                 print(f"Autoresearch state cleanup failed: {trace.clean(str(exc))} (run {trace.run_id})", file=sys.stderr)
                 trace.emit("autoresearch_state_prune_failed", **error_fields(exc))

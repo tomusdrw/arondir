@@ -87,7 +87,7 @@ arondir autoresearch status [JOB_ID]
 arondir autoresearch cancel JOB_ID
 ```
 
-Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/inbox/` for the worker to claim; with `--now`, it runs immediately under `worker.lock`. You can also queue or run Markdown specs with `work_type: autoresearch` and the same optional frontmatter fields (`base_branch`, `public_title`, `max_iterations`, `max_minutes`, `open_pr`, `measure_cmd`, `checks_cmd`, `metric_name`, `metric_unit`, `metric_direction`).
+Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/inbox/` for the worker to claim; with `--now`, it runs immediately under `worker.lock`. You can also queue or run Markdown specs like [the example autoresearch spec](examples/autoresearch.md) with `work_type: autoresearch` and the same optional frontmatter fields (`base_branch`, `public_title`, `max_iterations`, `max_minutes`, `open_pr`, `measure_cmd`, `checks_cmd`, `metric_name`, `metric_unit`, `metric_direction`).
 
 When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting `pi`, and opens a PR only if an improvement is kept and passes verification. Interrupted runs finalize already-kept commits on the next `arondir run`, and post-launch harness or verification failures end in terminal `failed` rather than auto-retrying.
 
@@ -196,7 +196,7 @@ For a recovery bug, start with the action's boundary:
 
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
-The [design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary.
+The [core design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary. The [pi-autoresearch design](docs/superpowers/specs/2026-12-11-pi-autoresearch-design.md) describes the disposable `.git` sandbox, volume-isolated `inbox/` / `autoresearch-state/` / `meta/` contract, dashboard routes, and PR privacy rules.
 
 ## Container deployment
 

@@ -1099,3 +1099,100 @@ def test_autoresearch_higher_direction_without_log_direction_picks_max_commit(tm
     assert state_res["metric"]["best"] == 250.0
     assert state_res["metric"]["delta_pct"] == 150.0
 
+
+def test_end_to_end_dashboard_submit_to_worker_pr_and_dashboard_read(tmp_path):
+    import io
+    from email.message import Message
+
+    from arondir.dashboard import DashboardApp
+
+    def make_headers(mapping: dict[str, str]) -> Message:
+        msg = Message()
+        for key, value in mapping.items():
+            msg[key] = value
+        return msg
+
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir, checks={"example/project": ["true"]})
+    autoresearch_store.write_meta(data_dir, config)
+
+    app = DashboardApp(
+        logs=data_dir / "logs",
+        state=data_dir / "autoresearch-state",
+        meta=data_dir / "meta",
+        inbox=data_dir / "inbox",
+    )
+
+    # 1. Submit via Dashboard JSON API
+    raw_body = json.dumps(
+        {
+            "repo": "example/project",
+            "goal": "Speed up widget parser",
+            "public_title": "Speed up widget parser",
+            "max_iterations": 5,
+            "max_minutes": 15,
+            "open_pr": True,
+            "metric_name": "parse_ms",
+            "metric_unit": "ms",
+            "metric_direction": "lower",
+        }
+    ).encode("utf-8")
+    status, _, payload_bytes, _ = app.handle_post(
+        "/api/autoresearch/jobs",
+        make_headers(
+            {"Host": "localhost:8765", "Content-Type": "application/json", "Content-Length": str(len(raw_body))}
+        ),
+        io.BytesIO(raw_body),
+    )
+    assert status == 201
+    created = json.loads(payload_bytes.decode("utf-8"))
+    job_id = created["job_id"]
+    assert created["status"] == "queued"
+
+    # 2. Worker claims via Store.next_job() and executes Workflow.run()
+    store = Store(config, lambda *a, **kw: None)
+    github = _FakeGitHub(remote)
+
+    def pi_fast(checkout, prompt, *, on_progress=None, default_direction=None, **_):
+        sha1 = _work_commit(checkout, "app.py", "def run():\n    return 'v1'\n", "baseline")
+        sha2 = _work_commit(checkout, "app.py", "def run():\n    return 'v2'\n", "faster")
+        _write_log(
+            checkout,
+            [
+                {"status": "keep", "metric": 200.0, "commit": sha1, "description": "Baseline parser"},
+                {"status": "keep", "metric": 120.0, "commit": sha2, "description": "Avoid redundant copy"},
+            ],
+        )
+        parsed = PiHarness._parse_log(checkout, default_direction=default_direction)
+        if on_progress:
+            on_progress(parsed)
+        return PiRunResult(stop_reason="completed", exit_status=0, best_commit=sha2, log=parsed)
+
+    wf = _make_workflow(config, remote, github, _FakeHarness(), _FakePiHarness(pi_fast), [])
+    job = store.next_job(eligible=wf.eligible)
+    assert job is not None
+    assert job.meta["job_id"] == job_id
+    wf.run(job)
+
+    # 3. Dashboard JSON API and HTML detail page reflect final PR and metric progression
+    status_get, _, detail_json, _ = app.handle_get(
+        f"/api/autoresearch/jobs/{job_id}", make_headers({"Host": "localhost:8765"})
+    )
+    assert status_get == 200
+    snap = json.loads(detail_json.decode("utf-8"))
+    assert snap["status"] == "pr_open"
+    assert snap["pr_url"] == "https://github.com/example/project/pull/1"
+    assert snap["metric"]["baseline"] == 200.0
+    assert snap["metric"]["best"] == 120.0
+    assert snap["metric"]["delta_pct"] == -40.0
+
+    status_html, _, html_bytes, _ = app.handle_get(
+        f"/autoresearch/{job_id}", make_headers({"Host": "localhost:8765"})
+    )
+    assert status_html == 200
+    page = html_bytes.decode("utf-8")
+    assert "200ms → 120ms (-40.0%)" in page
+    assert "https://github.com/example/project/pull/1" in page
+    assert "<svg" in page
+
