@@ -1,0 +1,630 @@
+"""Tests for disposable workspace Git helpers and sandboxed PiHarness."""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from arondir.harness import Harness, HarnessError
+from arondir.pi_harness import PiHarness, PiRunResult
+from arondir.targetgit import TargetGit, TargetGitError
+
+
+def _git(directory: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
+
+
+def _require_sandbox() -> None:
+    require = os.getenv("ARONDIR_REQUIRE_SANDBOX_TESTS") == "1"
+    if not shutil.which("bwrap"):
+        reason = "integration requires Bubblewrap"
+        if require:
+            pytest.fail(reason)
+        pytest.skip(reason)
+    probe = subprocess.run(
+        ["bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--ro-bind", "/", "/", "--", "/usr/bin/true"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    if probe.returncode:
+        reason = f"namespace probe failed: {probe.stderr.strip()}"
+        if require:
+            pytest.fail(reason)
+        pytest.skip(reason)
+
+
+class _LocalTarget(TargetGit):
+    def git(self, *args, cwd=None, soft=False, **kwargs):
+        if cwd is None:
+            args = [str(self._local_remote) if arg == self.remote else arg for arg in args]
+            return super().git("-c", "protocol.file.allow=always", *args, cwd=cwd, soft=soft, **kwargs)
+        return super().git(*args, cwd=cwd, soft=soft, **kwargs)
+
+
+def _setup_repo_and_target(tmp_path: Path):
+    source = tmp_path / "source"
+    source.mkdir(parents=True)
+    _git(source, "init", "-b", "main")
+    (source / "app.py").write_text("value = 1\n", encoding="utf-8")
+    (source / "obsolete.txt").write_text("old\n", encoding="utf-8")
+    _git(source, "add", ".")
+    _git(
+        source,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "Initial commit",
+    )
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "clone", "--bare", str(source), str(remote))
+    base_sha = _git(source, "rev-parse", "HEAD")
+
+    target = _LocalTarget(tmp_path / "target", "example/repo", "example-bot")
+    target._local_remote = remote
+    fetched_sha = target.fetch_branch("main")
+    assert fetched_sha == base_sha
+    work = target.prepare(base_sha, fresh=True)
+    return target, work, base_sha
+
+
+def _make_fake_pi(script_path: Path, body: str) -> Path:
+    script_path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+    script_path.chmod(0o755)
+    return script_path
+
+
+def _make_extension(ext_dir: Path) -> Path:
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    (ext_dir / "index.ts").write_text("export default function() {}\n", encoding="utf-8")
+    return ext_dir
+
+
+class _MockModelHandler(BaseHTTPRequestHandler):
+    seen_models: list[str] = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        length = int(self.headers["Content-Length"])
+        payload = json.loads(self.rfile.read(length))
+        self.__class__.seen_models.append(payload.get("model"))
+        body = json.dumps(
+            {
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            }
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_disposable_git_isolation_reset_and_clean_stage(tmp_path):
+    target, work, _base_sha = _setup_repo_and_target(tmp_path)
+
+    baseline_sha = target.init_disposable_git()
+    assert len(baseline_sha) == 40
+    assert _git(work, "rev-parse", "HEAD") == baseline_sha
+    assert _git(work, "remote") == ""
+    assert _git(work, "config", "--local", "--get", "core.hooksPath") == "/dev/null"
+    exclude_text = (work / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert ".auto/" in exclude_text
+    assert ".pi-session/" in exclude_text
+    assert _git(work, "status", "--porcelain") == ""
+
+    # Kept commit modifies a file, adds a file, and removes an old file.
+    (work / "app.py").write_text("value = 2\n", encoding="utf-8")
+    (work / "new.txt").write_text("kept\n", encoding="utf-8")
+    (work / "obsolete.txt").unlink()
+    _git(work, "add", "--all", "--", ".")
+    _git(work, "commit", "--no-verify", "-m", "kept experiment")
+    kept_sha = _git(work, "rev-parse", "HEAD")
+
+    # Dirty edits + runtime artifacts that must not leak or block reset.
+    (work / "app.py").write_text("value = 999\n", encoding="utf-8")
+    (work / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+    (work / "dirty_dir").mkdir()
+    (work / "dirty_dir" / "junk.txt").write_text("junk\n", encoding="utf-8")
+    (work / ".auto").mkdir()
+    (work / ".auto" / "log.jsonl").write_text('{"status":"keep","metric":10}\n', encoding="utf-8")
+    (work / ".pi-session").mkdir()
+    (work / ".pi-session" / "state.json").write_text("{}", encoding="utf-8")
+
+    # Supports abbreviated SHA from experiment logs and discards dirty edits while preserving .auto/.
+    target.reset_work_commit(kept_sha[:7])
+    assert (work / "app.py").read_text(encoding="utf-8") == "value = 2\n"
+    assert (work / "new.txt").read_text(encoding="utf-8") == "kept\n"
+    assert not (work / "obsolete.txt").exists()
+    assert not (work / "dirty.txt").exists()
+    assert not (work / "dirty_dir").exists()
+    assert (work / ".auto" / "log.jsonl").read_text(encoding="utf-8") == '{"status":"keep","metric":10}\n'
+
+    # Invalid SHAs are rejected.
+    for bad_sha in ("../bad", "-flag", "zzzzzzz", "abc", "0" * 41):
+        with pytest.raises(TargetGitError):
+            target.reset_work_commit(bad_sha)
+
+    # Recreate .pi* artifacts to verify stage_autoresearch strips top-level .git, .auto, and .pi*.
+    (work / ".pi-session").mkdir(exist_ok=True)
+    (work / ".pi-session" / "state.json").write_text("secret", encoding="utf-8")
+    (work / ".pi").mkdir()
+    (work / ".pi" / "runtime.json").write_text("secret", encoding="utf-8")
+    (work / ".pi-marker").write_text("secret", encoding="utf-8")
+
+    diff = target.stage_autoresearch()
+    assert b"value = 2" in diff
+    assert b".auto" not in diff
+    assert b".pi-session" not in diff
+    assert b".pi" not in diff
+    assert target.changed_files() == ["app.py", "new.txt", "obsolete.txt"]
+    assert (target.control / "app.py").read_text(encoding="utf-8") == "value = 2\n"
+    assert not (target.control / ".auto").exists()
+    assert not (target.control / ".pi-session").exists()
+    assert not (target.control / ".pi").exists()
+    assert not (target.control / ".pi-marker").exists()
+
+    # Nested .git beneath root must still fail with TargetGitError.
+    (work / "sub" / ".git").mkdir(parents=True)
+    with pytest.raises(TargetGitError):
+        target.stage_autoresearch()
+    shutil.rmtree(work / "sub")
+
+    # Escaping symlink must fail with TargetGitError.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (work / "escape").symlink_to("../outside.txt")
+    with pytest.raises(TargetGitError):
+        target.stage_autoresearch()
+    (work / "escape").unlink()
+
+    # Symlinked top-level .git must raise TargetGitError.
+    shutil.rmtree(work / ".git")
+    (work / ".git").symlink_to(target.control / ".git")
+    with pytest.raises(TargetGitError):
+        target.stage_autoresearch()
+
+    # Work git commands must never pass credential.helper=!gh auth git-credential or protocol.https.allow=always.
+    seen_work_argvs = []
+    orig_run = subprocess.run
+
+    def spy_run(argv, *args, **kwargs):
+        seen_work_argvs.append(argv)
+        return orig_run(argv, *args, **kwargs)
+
+    shutil.rmtree(work)
+    target.prepare(_base_sha, fresh=True)
+    with patch("arondir.targetgit.subprocess.run", side_effect=spy_run):
+        baseline2_sha = target.init_disposable_git()
+        target.reset_work_commit(baseline2_sha)
+    assert seen_work_argvs
+    for argv in seen_work_argvs:
+        assert "credential.helper=!gh auth git-credential" not in argv
+        assert "protocol.https.allow=always" not in argv
+        assert "core.hooksPath=/dev/null" in argv
+        assert "protocol.allow=never" in argv
+
+
+def test_pi_harness_rpc_loop_live_progress_and_sandbox_isolation(tmp_path):
+    _require_sandbox()
+    _MockModelHandler.seen_models = []
+
+    target, checkout, _base_sha = _setup_repo_and_target(tmp_path)
+    target.init_disposable_git()
+
+    runtime = tmp_path / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "store").mkdir()
+    for name in ("node", "pnpm"):
+        tool = runtime / "bin" / name
+        tool.write_text("#!/bin/sh\necho prepared\n", encoding="utf-8")
+        tool.chmod(0o755)
+
+    tools = tmp_path / "state" / "toolchains" / "fx" / "bin"
+    tools.mkdir(parents=True)
+    fx_tool = tools / "fx-tool"
+    fx_tool.write_text("#!/bin/sh\necho fx-ok\n", encoding="utf-8")
+    fx_tool.chmod(0o755)
+
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), _MockModelHandler) as model_server,
+        socket.socket() as host_probe,
+    ):
+        host_probe.bind(("127.0.0.1", 0))
+        host_probe.listen()
+        forbidden_port = host_probe.getsockname()[1]
+
+        worker = threading.Thread(target=model_server.serve_forever, args=(0.05,), daemon=True)
+        worker.start()
+
+        pi_script = _make_fake_pi(
+            tmp_path / "pi",
+            f"""
+import json
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+args = sys.argv[1:]
+assert "--mode" in args and args[args.index("--mode") + 1] == "rpc", args
+assert "--no-session" in args, args
+assert "--provider" in args and args[args.index("--provider") + 1] == "arondir", args
+assert "--model" in args and args[args.index("--model") + 1] == "fixture-model", args
+assert "-e" in args, args
+
+models_file = pathlib.Path.home() / ".pi" / "agent" / "models.json"
+models = json.loads(models_file.read_text(encoding="utf-8"))
+provider = models["providers"]["arondir"]
+assert provider["baseUrl"] == "http://127.0.0.1:18491/v1"
+assert provider["api"] == "openai-completions"
+assert any(m["id"] == "fixture-model" for m in provider["models"])
+
+auto_cfg = json.loads(pathlib.Path("/workspace/.auto/config.json").read_text(encoding="utf-8"))
+assert auto_cfg == {{"maxIterations": 3}}
+
+# Runtime store is read-only and toolchain is executable; external host port is unreachable.
+assert not os.access("/project-runtime/store", os.W_OK)
+assert subprocess.check_output(["fx-tool"], text=True).strip() == "fx-ok"
+try:
+    with socket.create_connection(("127.0.0.1", {forbidden_port}), timeout=0.5):
+        raise AssertionError("external host port should not be reachable")
+except OSError:
+    pass
+
+# Verify prompt received on stdin.
+prompt_line = sys.stdin.readline()
+prompt_cmd = json.loads(prompt_line)
+assert prompt_cmd["type"] == "prompt"
+assert prompt_cmd["message"].startswith("/autoresearch ")
+assert "Optimize app.py" in prompt_cmd["message"]
+
+# Hit _model_socket relay.
+req = urllib.request.Request(
+    "http://127.0.0.1:18491/v1/chat/completions",
+    data=json.dumps({{"model": "fixture-model", "messages": [{{"role": "user", "content": "hi"}}]}}).encode(),
+    headers={{"Content-Type": "application/json"}},
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+    assert json.loads(resp.read())["choices"][0]["message"]["content"] == "ok"
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+emit({{"type": "response", "id": prompt_cmd.get("id"), "command": "prompt", "success": True, "data": {{"disposition": "handled"}}}})
+emit({{"type": "agent_start"}})
+emit({{"type": "turn_start"}})
+emit({{"type": "tool_execution_start", "toolCallId": "c1", "toolName": "bash", "args": {{"command": "secret_cmd"}}}})
+emit({{"type": "tool_execution_end", "toolCallId": "c1", "toolName": "bash", "isError": False, "durationMs": 12}})
+
+# Experiment 1: writable /workspace/.git
+pathlib.Path("/workspace/app.py").write_text("value = 2\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app.py"], check=True)
+subprocess.run(["git", "commit", "--no-verify", "-m", "exp1"], check=True, stdout=subprocess.DEVNULL)
+sha1 = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+with open("/workspace/.auto/log.jsonl", "a", encoding="utf-8") as logf:
+    logf.write(json.dumps({{"status": "keep", "metric": 100, "commit": sha1, "description": "exp 1"}}) + "\\n")
+
+emit({{"type": "message_end", "message": {{"role": "assistant", "stopReason": "stop", "content": [{{"type": "text", "text": "private response text"}}], "usage": {{"input": 10, "output": 5, "cacheRead": 2}}}}}})
+emit({{"type": "agent_end", "willRetry": False}})
+time.sleep(0.25)
+
+# Experiment 2
+pathlib.Path("/workspace/app.py").write_text("value = 3\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app.py"], check=True)
+subprocess.run(["git", "commit", "--no-verify", "-m", "exp2"], check=True, stdout=subprocess.DEVNULL)
+sha2 = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+with open("/workspace/.auto/log.jsonl", "a", encoding="utf-8") as logf:
+    logf.write(json.dumps({{"status": "keep", "metric": 75, "commit": sha2, "description": "exp 2"}}) + "\\n")
+
+emit({{"type": "agent_settled", "aborted": False}})
+# Wait for PiHarness to close stdin after agent_settled.
+assert sys.stdin.read() == ""
+""",
+        )
+
+        events = []
+        progress_snapshots = []
+        config = {
+            "endpoint": f"http://127.0.0.1:{model_server.server_port}/v1",
+            "model": "fixture-model",
+            "timeout": 10,
+            "data_dir": str(tmp_path / "state"),
+            "toolchains": ["fx"],
+            "autoresearch": {
+                "pi_bin": str(pi_script),
+                "extension_path": str(ext_path),
+            },
+        }
+        emit = lambda event, **fields: events.append((event, fields))
+        harness = Harness(config, emit)
+        pi_harness = PiHarness(config, harness, emit, poll_interval=0.05)
+
+        try:
+            result = pi_harness.run(
+                checkout,
+                "Optimize app.py latency",
+                max_iterations=3,
+                max_minutes=1,
+                runtime=runtime,
+                on_progress=progress_snapshots.append,
+            )
+        finally:
+            model_server.shutdown()
+            worker.join()
+
+    assert isinstance(result, PiRunResult)
+    assert result.stop_reason == "completed"
+    assert result.exit_status == 0
+    assert result.error_detail == ""
+    assert result.log["kept_count"] == 2
+    assert result.log["metric"]["best"] == 75.0
+    assert result.best_commit is not None
+    assert _MockModelHandler.seen_models == ["fixture-model"]
+
+    # Live progress callback fired and saw incremental progress.
+    assert len(progress_snapshots) >= 1
+    assert progress_snapshots[-1]["kept_count"] == 2
+
+    # Sanitized events emitted without leaking tool args or message text.
+    pi_events = [fields for name, fields in events if name == "pi_event"]
+    assert any(ev.get("kind") == "tool_execution_start" and ev.get("tool") == "bash" for ev in pi_events)
+    assert any(ev.get("kind") == "message_end" and ev.get("usage") == {"input": 10, "output": 5, "cache_read": 2} for ev in pi_events)
+    assert "secret_cmd" not in str(pi_events)
+    assert "private response text" not in str(pi_events)
+
+
+def test_pi_harness_graceful_cancel_and_timeout_preserve_kept_commit(tmp_path):
+    _require_sandbox()
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+    base_config = {
+        "endpoint": "http://127.0.0.1:9/v1",
+        "model": "fixture-model",
+        "timeout": 10,
+        "data_dir": str(tmp_path / "state"),
+    }
+
+    # 1. Graceful cancellation mid-run preserves kept commit and sends abort.
+    target_c, checkout_c, _ = _setup_repo_and_target(tmp_path / "cancel_case")
+    target_c.init_disposable_git()
+    pi_cancel = _make_fake_pi(
+        tmp_path / "pi_cancel",
+        """
+import json, pathlib, subprocess, sys
+sys.stdin.readline()
+pathlib.Path("/workspace/app.py").write_text("value = 10\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app.py"], check=True)
+subprocess.run(["git", "commit", "--no-verify", "-m", "kept"], check=True, stdout=subprocess.DEVNULL)
+sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+with open("/workspace/.auto/log.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps({"status": "keep", "metric": 50, "commit": sha, "description": "kept"}) + "\\n")
+print(json.dumps({"type": "agent_start"}), flush=True)
+line = sys.stdin.readline()
+cmd = json.loads(line)
+assert cmd["type"] == "abort"
+pathlib.Path("/workspace/.auto/abort-received").write_text("yes", encoding="utf-8")
+print(json.dumps({"type": "agent_settled", "aborted": True}), flush=True)
+""",
+    )
+    cfg_c = {**base_config, "autoresearch": {"pi_bin": str(pi_cancel), "extension_path": str(ext_path)}}
+    harness_c = Harness(cfg_c, lambda *a, **k: None)
+    pi_h_c = PiHarness(cfg_c, harness_c, lambda *a, **k: None, poll_interval=0.05, grace_seconds=2.0)
+
+    cancelled = False
+
+    def on_prog_cancel(snapshot):
+        nonlocal cancelled
+        if snapshot["kept_count"] >= 1:
+            cancelled = True
+
+    res_cancel = pi_h_c.run(
+        checkout_c,
+        "Cancel me",
+        max_iterations=5,
+        max_minutes=1,
+        on_progress=on_prog_cancel,
+        is_cancelled=lambda: cancelled,
+    )
+    assert res_cancel.stop_reason == "cancelled"
+    assert res_cancel.best_commit == _git(checkout_c, "rev-parse", "HEAD")
+    assert (checkout_c / ".auto" / "abort-received").exists()
+
+    # 2. Timeout sends abort and falls back to SIGKILL if process ignores abort.
+    target_t, checkout_t, _ = _setup_repo_and_target(tmp_path / "timeout_case")
+    target_t.init_disposable_git()
+    pi_timeout = _make_fake_pi(
+        tmp_path / "pi_timeout",
+        """
+import json, pathlib, subprocess, sys, time
+sys.stdin.readline()
+pathlib.Path("/workspace/app.py").write_text("value = 20\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app.py"], check=True)
+subprocess.run(["git", "commit", "--no-verify", "-m", "kept"], check=True, stdout=subprocess.DEVNULL)
+sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+with open("/workspace/.auto/log.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps({"status": "keep", "metric": 40, "commit": sha, "description": "kept"}) + "\\n")
+print(json.dumps({"type": "agent_start"}), flush=True)
+abort_line = sys.stdin.readline()
+if abort_line and json.loads(abort_line).get("type") == "abort":
+    pathlib.Path("/workspace/.auto/timeout-abort").write_text("yes", encoding="utf-8")
+time.sleep(10)
+""",
+    )
+    cfg_t = {**base_config, "autoresearch": {"pi_bin": str(pi_timeout), "extension_path": str(ext_path)}}
+    harness_t = Harness(cfg_t, lambda *a, **k: None)
+    pi_h_t = PiHarness(cfg_t, harness_t, lambda *a, **k: None, poll_interval=0.05, grace_seconds=0.2)
+
+    started = time.monotonic()
+    res_timeout = pi_h_t.run(
+        checkout_t,
+        "Time me out",
+        max_iterations=5,
+        max_minutes=1,
+        deadline_seconds=0.25,
+    )
+    elapsed = time.monotonic() - started
+    assert res_timeout.stop_reason == "timeout"
+    assert res_timeout.best_commit == _git(checkout_t, "rev-parse", "HEAD")
+    assert (checkout_t / ".auto" / "timeout-abort").exists()
+    assert elapsed < 3.0
+
+    # 3. Non-zero exit returns stop_reason="error".
+    target_e, checkout_e, _ = _setup_repo_and_target(tmp_path / "error_case")
+    target_e.init_disposable_git()
+    pi_err = _make_fake_pi(tmp_path / "pi_err", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)\n")
+    cfg_e = {**base_config, "autoresearch": {"pi_bin": str(pi_err), "extension_path": str(ext_path)}}
+    harness_e = Harness(cfg_e, lambda *a, **k: None)
+    pi_h_e = PiHarness(cfg_e, harness_e, lambda *a, **k: None, poll_interval=0.05)
+
+    res_err = pi_h_e.run(checkout_e, "Fail", max_iterations=5, max_minutes=1)
+    assert res_err.stop_reason == "error"
+    assert res_err.exit_status == 3
+    assert "3" in res_err.error_detail or "boom" in res_err.error_detail
+
+    # 4. Reaching max_iterations reports stop_reason="max_iterations".
+    target_m, checkout_m, _ = _setup_repo_and_target(tmp_path / "max_iter_case")
+    target_m.init_disposable_git()
+    pi_max = _make_fake_pi(
+        tmp_path / "pi_max",
+        """
+import json, pathlib, subprocess, sys
+sys.stdin.readline()
+for idx in (1, 2):
+    pathlib.Path("/workspace/app.py").write_text(f"value = {idx + 30}\\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], check=True)
+    subprocess.run(["git", "commit", "--no-verify", "-m", f"exp{idx}"], check=True, stdout=subprocess.DEVNULL)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    with open("/workspace/.auto/log.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"status": "keep", "metric": 30 - idx, "commit": sha}) + "\\n")
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+    )
+    cfg_m = {**base_config, "autoresearch": {"pi_bin": str(pi_max), "extension_path": str(ext_path)}}
+    harness_m = Harness(cfg_m, lambda *a, **k: None)
+    pi_h_m = PiHarness(cfg_m, harness_m, lambda *a, **k: None, poll_interval=0.05)
+
+    res_max = pi_h_m.run(checkout_m, "Hit cap", max_iterations=2, max_minutes=1)
+    assert res_max.stop_reason == "max_iterations"
+    assert res_max.exit_status == 0
+    assert res_max.log["kept_count"] == 2
+
+    # 5. Extension UI dialog requests are cancelled cleanly and prompt failure returns error.
+    target_u, checkout_u, _ = _setup_repo_and_target(tmp_path / "ui_prompt_fail")
+    target_u.init_disposable_git()
+    pi_ui = _make_fake_pi(
+        tmp_path / "pi_ui",
+        """
+import json, sys
+sys.stdin.readline()
+print(json.dumps({"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Proceed?"}), flush=True)
+resp = json.loads(sys.stdin.readline())
+assert resp == {"type": "extension_ui_response", "id": "ui-1", "cancelled": True}
+print(json.dumps({"id": "prompt-1", "type": "response", "command": "prompt", "success": False, "error": "bad"}), flush=True)
+""",
+    )
+    cfg_u = {**base_config, "autoresearch": {"pi_bin": str(pi_ui), "extension_path": str(ext_path)}}
+    harness_u = Harness(cfg_u, lambda *a, **k: None)
+    pi_h_u = PiHarness(cfg_u, harness_u, lambda *a, **k: None, poll_interval=0.05)
+
+    res_u = pi_h_u.run(checkout_u, "UI test", max_iterations=5, max_minutes=1)
+    assert res_u.stop_reason == "error"
+    assert "prompt" in res_u.error_detail.lower()
+
+
+def test_pi_harness_missing_binary_raises_harness_error(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    _git(checkout, "init", "--quiet")
+
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+    pi_bin = _make_fake_pi(tmp_path / "pi", "import sys\n")
+
+    # Missing pi_bin (neither configured, nor /opt/pi/bin/pi, nor on PATH).
+    cfg_no_pi = {
+        "endpoint": "http://127.0.0.1:9/v1",
+        "model": "fixture-model",
+        "timeout": 5,
+        "data_dir": str(tmp_path / "state"),
+        "autoresearch": {"extension_path": str(ext_path)},
+    }
+    harness = Harness(cfg_no_pi, lambda *a, **k: None)
+    pi_harness = PiHarness(cfg_no_pi, harness, lambda *a, **k: None)
+
+    orig_exists = Path.exists
+    orig_which = shutil.which
+
+    def no_opt_pi(self):
+        if str(self) in {"/opt/pi/bin/pi", "/opt/pi/pi-autoresearch"}:
+            return False
+        return orig_exists(self)
+
+    with (
+        patch("arondir.pi_harness.shutil.which", side_effect=lambda name: None if name == "pi" else orig_which(name)),
+        patch.object(Path, "exists", no_opt_pi),
+    ):
+        with pytest.raises(HarnessError, match="pi"):
+            pi_harness.run(checkout, "Optimize", max_iterations=5, max_minutes=1)
+
+    # Configured missing pi_bin.
+    cfg_bad_pi = {
+        **cfg_no_pi,
+        "autoresearch": {"pi_bin": str(tmp_path / "missing-pi"), "extension_path": str(ext_path)},
+    }
+    with pytest.raises(HarnessError, match="pi"):
+        PiHarness(cfg_bad_pi, harness, lambda *a, **k: None).run(checkout, "Optimize", max_iterations=5, max_minutes=1)
+
+    # Missing extension_path.
+    cfg_no_ext = {
+        **cfg_no_pi,
+        "autoresearch": {"pi_bin": str(pi_bin), "extension_path": str(tmp_path / "missing-ext")},
+    }
+    with pytest.raises(HarnessError, match="extension"):
+        PiHarness(cfg_no_ext, harness, lambda *a, **k: None).run(checkout, "Optimize", max_iterations=5, max_minutes=1)
+
+    # Special file (Unix socket) inside extension_path must be rejected.
+    bad_ext = tmp_path / "bad-ext"
+    bad_ext.mkdir()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(bad_ext / "evil.sock"))
+        cfg_sock_ext = {
+            **cfg_no_pi,
+            "autoresearch": {"pi_bin": str(pi_bin), "extension_path": str(bad_ext)},
+        }
+        with pytest.raises(HarnessError, match="special file"):
+            PiHarness(cfg_sock_ext, harness, lambda *a, **k: None).run(
+                checkout, "Optimize", max_iterations=5, max_minutes=1
+            )
+
+    # Symlinked .git in checkout must be rejected.
+    shutil.rmtree(checkout / ".git")
+    (checkout / ".git").symlink_to(tmp_path)
+    cfg_ok = {
+        **cfg_no_pi,
+        "autoresearch": {"pi_bin": str(pi_bin), "extension_path": str(ext_path)},
+    }
+    with pytest.raises(HarnessError, match=r"\.git"):
+        PiHarness(cfg_ok, harness, lambda *a, **k: None).run(checkout, "Optimize", max_iterations=5, max_minutes=1)
