@@ -1,0 +1,683 @@
+"""Core FastMCP tool server and local stdio transport for Arondir."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import AnyHttpUrl
+
+from arondir.config import MCP_SCOPES, MERGE_METHODS
+from arondir.inbox import InboxClient, InboxError, _is_valid_id, _repo_allowed
+from arondir.mcp_auth import ArondirOAuthProvider
+
+_REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\Z", re.ASCII)
+_GITHUB_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)/?\Z",
+    re.IGNORECASE | re.ASCII,
+)
+_TERMINAL_STATUSES = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn", "rejected"}
+_JOB_TYPE_ALIASES = {
+    "review": "pr_review",
+    "handoff_pr": "pr_maintenance",
+}
+
+
+def _normalize_repo(value: object) -> str:
+    if not isinstance(value, str) or not _REPO_RE.fullmatch(value) or value.split("/")[1] in {".", ".."}:
+        raise ValueError("expected a GitHub owner/repository")
+    return value.lower()
+
+
+def _canonical_github_url(value: object, expected_kind: str) -> tuple[str, str]:
+    match = _GITHUB_URL_RE.fullmatch(value) if isinstance(value, str) else None
+    if not match or match.group(2).lower() != expected_kind:
+        raise ValueError(f"expected a canonical GitHub {expected_kind} URL")
+    repo = _normalize_repo(match.group(1))
+    return f"https://github.com/{repo}/{expected_kind}/{match.group(3)}", repo
+
+
+def _pattern_within(pattern: str, allowed_patterns: list[str]) -> bool:
+    if not isinstance(pattern, str) or "/" not in pattern:
+        return False
+    pat_low = pattern.lower()
+    if pat_low.endswith("/*"):
+        owner = pat_low[:-2]
+        return any(
+            isinstance(allowed, str) and allowed.lower() == f"{owner}/*"
+            for allowed in allowed_patterns
+        )
+    return _repo_allowed(pat_low, allowed_patterns)
+
+
+def _intersect_repo_patterns(
+    server_repos: list[str],
+    session_repos: list[str] | None,
+) -> list[str]:
+    if session_repos is None:
+        return list(server_repos)
+    effective: list[str] = []
+    for pat in session_repos:
+        if isinstance(pat, str) and _pattern_within(pat, server_repos) and pat not in effective:
+            effective.append(pat)
+    for pat in server_repos:
+        if isinstance(pat, str) and _pattern_within(pat, session_repos) and pat not in effective:
+            effective.append(pat)
+    return effective
+
+
+def _intersect_scopes(
+    session_scopes: list[str],
+    *,
+    max_scopes: list[str],
+    allow_auto_merge: bool,
+) -> list[str]:
+    allowed = {s for s in max_scopes if isinstance(s, str) and s in MCP_SCOPES}
+    if not allow_auto_merge:
+        allowed.discard("jobs:merge")
+    effective: list[str] = []
+    for scope in session_scopes:
+        if isinstance(scope, str) and scope in allowed and scope not in effective:
+            effective.append(scope)
+    return effective
+
+
+def _validate_fixed_session(fixed_session: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(fixed_session, dict):
+        raise ValueError("fixed_session must be a dictionary")
+    session_id = fixed_session.get("session_id") or "stdio-local"
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("fixed_session.session_id must be a non-empty string")
+    scopes = fixed_session.get("scopes")
+    if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
+        raise ValueError("fixed_session.scopes must be a list of strings")
+    repos = fixed_session.get("repos")
+    if repos is not None and (not isinstance(repos, list) or not all(isinstance(r, str) for r in repos)):
+        raise ValueError("fixed_session.repos must be a list of strings or None")
+    return {
+        "session_id": session_id.strip(),
+        "scopes": list(scopes),
+        "repos": list(repos) if repos is not None else None,
+    }
+
+
+def _build_auth_settings(public_url: str) -> AuthSettings:
+    base_url = public_url.rstrip("/")
+    return AuthSettings(
+        issuer_url=AnyHttpUrl(base_url),
+        resource_server_url=AnyHttpUrl(f"{base_url}/mcp"),
+        required_scopes=["jobs:read"],
+        validate_token_resource=False,
+        client_registration_options=ClientRegistrationOptions(
+            enabled=True,
+            valid_scopes=list(MCP_SCOPES),
+            default_scopes=list(MCP_SCOPES),
+        ),
+        revocation_options=RevocationOptions(enabled=True),
+    )
+
+
+def create_mcp_server(
+    *,
+    inbox: InboxClient,
+    auth_provider: ArondirOAuthProvider | None = None,
+    public_url: str | None = None,
+    fixed_session: dict[str, Any] | None = None,
+) -> FastMCP:
+    """Create and configure the Arondir FastMCP server with all 11 tools."""
+    validated_fixed = _validate_fixed_session(fixed_session) if fixed_session is not None else None
+
+    if auth_provider is not None and not public_url:
+        raise ValueError("public_url is required when auth_provider is provided")
+    if public_url and auth_provider is None and validated_fixed is None:
+        raise ValueError("auth_provider is required when public_url is provided")
+
+    fastmcp_kwargs: dict[str, Any] = {
+        "name": "Arondir",
+        "streamable_http_path": "/mcp",
+        "transport_security": TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    }
+    if auth_provider is not None and public_url is not None:
+        fastmcp_kwargs["auth_server_provider"] = auth_provider
+        fastmcp_kwargs["auth"] = _build_auth_settings(public_url)
+
+    mcp = FastMCP(**fastmcp_kwargs)
+
+    def _resolve_session() -> dict[str, Any]:
+        if validated_fixed is not None:
+            return validated_fixed
+        access_token = get_access_token()
+        if access_token is None:
+            raise PermissionError("authentication required")
+        if auth_provider is None:
+            raise PermissionError("authentication provider is not configured")
+        ctx = auth_provider.get_session_context(access_token.token)
+        if ctx is None:
+            raise PermissionError("invalid or revoked session")
+        return ctx
+
+    def _load_context(required_scope: str) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+        session = _resolve_session()
+        try:
+            caps = inbox.capabilities()
+        except OSError as exc:
+            raise RuntimeError("capabilities unavailable") from exc
+        effective_scopes = _intersect_scopes(
+            session["scopes"],
+            max_scopes=list(caps.get("max_scopes", MCP_SCOPES)),
+            allow_auto_merge=bool(caps.get("allow_auto_merge", False)),
+        )
+        _require_scope(required_scope, effective_scopes, session["scopes"], caps)
+        return session, caps, effective_scopes
+
+    def _require_scope(
+        scope: str,
+        effective_scopes: list[str],
+        session_scopes: list[str],
+        caps: dict[str, Any],
+    ) -> None:
+        if scope in effective_scopes:
+            return
+        if scope == "jobs:merge" and "jobs:merge" in session_scopes and not caps.get("allow_auto_merge", False):
+            raise PermissionError("auto_merge is disabled by server policy")
+        raise PermissionError(f"missing required scope: {scope}")
+
+    def _check_repo(repo: object, session: dict[str, Any], caps: dict[str, Any], role: str = "target") -> str:
+        norm_repo = _normalize_repo(repo)
+        server_repos = list(caps.get("allowed_repos", []))
+        if not _repo_allowed(norm_repo, server_repos):
+            raise PermissionError(f"{role} repository {norm_repo} is not in allowed_repos")
+        session_repos = session.get("repos")
+        if session_repos is not None and not _repo_allowed(norm_repo, session_repos):
+            raise PermissionError(f"{role} repository {norm_repo} is outside session repository scope")
+        return norm_repo
+
+    def _validate_merge_options(
+        auto_merge: object,
+        merge_method: object,
+        *,
+        effective_scopes: list[str],
+        session: dict[str, Any],
+        caps: dict[str, Any],
+    ) -> tuple[bool, str]:
+        if type(auto_merge) is not bool:
+            raise ValueError("auto_merge must be a boolean")
+        if auto_merge:
+            _require_scope("jobs:merge", effective_scopes, session["scopes"], caps)
+        allowed_methods = list(caps.get("allowed_merge_methods", list(MERGE_METHODS)))
+        default_method = str(caps.get("default_merge_method", "squash"))
+        if merge_method is None:
+            return auto_merge, default_method
+        if not isinstance(merge_method, str) or merge_method not in allowed_methods:
+            raise ValueError(f"merge_method must be one of: {', '.join(allowed_methods)}")
+        return auto_merge, merge_method
+
+    def _check_job_type_supported(job_type: str, caps: dict[str, Any]) -> str:
+        if not isinstance(job_type, str) or not job_type.strip():
+            raise ValueError("job_type must be a non-empty string")
+        normalized = _JOB_TYPE_ALIASES.get(job_type, job_type)
+        if normalized == "pr_maintenance" and not caps.get("allow_pr_maintenance", True):
+            raise PermissionError("pr_maintenance is disabled by server policy")
+        supported = list(caps.get("supported_job_types", []))
+        if caps.get("worker_ready") and normalized not in supported:
+            raise ValueError(f"unsupported job_type: {job_type}")
+        return normalized
+
+    def _require_visible_job(
+        job_id: str,
+        session: dict[str, Any],
+        *,
+        include_events: bool = False,
+        include_artifacts: bool = False,
+    ) -> dict[str, Any]:
+        if not _is_valid_id(job_id):
+            raise ValueError("invalid job_id")
+        try:
+            entry = inbox.get_job(
+                job_id,
+                include_events=include_events,
+                include_artifacts=include_artifacts,
+            )
+        except OSError as exc:
+            raise RuntimeError("job state unavailable") from exc
+        if entry is None:
+            raise ValueError(f"unknown job_id: {job_id}")
+        session_repos = session.get("repos")
+        if session_repos is not None and not _repo_allowed(entry.get("target_repo"), session_repos):
+            raise PermissionError(f"job {job_id} is outside session repository scope")
+        return entry
+
+    def _enqueue(
+        command_type: str,
+        *,
+        job_id: str,
+        session: dict[str, Any],
+        effective_scopes: list[str],
+        payload: dict[str, Any],
+        idempotency_key: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return inbox.enqueue_command(
+                command_type,
+                job_id=job_id,
+                session_id=session["session_id"],
+                granted_scopes=effective_scopes,
+                session_repos=session.get("repos"),
+                payload=payload,
+                idempotency_key=idempotency_key,
+                attachments=attachments,
+            )
+        except InboxError as exc:
+            raise ValueError(str(exc)) from exc
+        except OSError as exc:
+            raise RuntimeError("inbox storage unavailable") from exc
+
+    @mcp.tool()
+    def arondir_capabilities() -> dict[str, Any]:
+        """Return effective session scopes, allowed repos, supported job types, and worker status."""
+        session, caps, effective_scopes = _load_context("jobs:read")
+        server_repos = list(caps.get("allowed_repos", []))
+        effective_repos = _intersect_repo_patterns(server_repos, session.get("repos"))
+        allow_auto_merge = bool(caps.get("allow_auto_merge", False))
+        return {
+            "session_id": session["session_id"],
+            "scopes": effective_scopes,
+            "allowed_repos": effective_repos,
+            "supported_job_types": list(caps.get("supported_job_types", [])),
+            "auto_merge_available": allow_auto_merge and ("jobs:merge" in effective_scopes),
+            "allow_auto_merge": allow_auto_merge,
+            "auto_merge_require_checks": bool(caps.get("auto_merge_require_checks", True)),
+            "allow_pr_maintenance": bool(caps.get("allow_pr_maintenance", True)),
+            "allowed_merge_methods": list(caps.get("allowed_merge_methods", list(MERGE_METHODS))),
+            "default_merge_method": str(caps.get("default_merge_method", "squash")),
+            "merge_check_settle_seconds": int(caps.get("merge_check_settle_seconds", 60)),
+            "worker_busy": bool(caps.get("worker_busy", False)),
+            "worker_ready": bool(caps.get("worker_ready", False)),
+        }
+
+    @mcp.tool()
+    def submit_implementation(
+        target_repo: str,
+        spec: str,
+        title: str | None = None,
+        base_branch: str | None = None,
+        source_issue_url: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        auto_merge: bool = False,
+        merge_method: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a Markdown spec implementation job to Arondir."""
+        session, caps, effective_scopes = _load_context("jobs:submit")
+        _check_job_type_supported("implementation", caps)
+        clean_auto_merge, clean_merge_method = _validate_merge_options(
+            auto_merge,
+            merge_method,
+            effective_scopes=effective_scopes,
+            session=session,
+            caps=caps,
+        )
+        if not isinstance(spec, str) or not spec.strip():
+            raise ValueError("spec must be a non-empty string")
+        norm_repo = _check_repo(target_repo, session, caps, role="target")
+
+        payload: dict[str, Any] = {
+            "job_type": "implementation",
+            "target_repo": norm_repo,
+            "spec": spec,
+            "auto_merge": clean_auto_merge,
+            "merge_method": clean_merge_method,
+        }
+        if title is not None:
+            if not isinstance(title, str) or not title.strip():
+                raise ValueError("title must be a non-empty string")
+            payload["title"] = title.strip()
+        if base_branch is not None:
+            if not isinstance(base_branch, str) or not base_branch.strip():
+                raise ValueError("base_branch must be a non-empty string")
+            payload["base_branch"] = base_branch.strip()
+        if source_issue_url is not None:
+            canonical_issue, issue_repo = _canonical_github_url(source_issue_url, "issues")
+            _check_repo(issue_repo, session, caps, role="source")
+            payload["source_issue_url"] = canonical_issue
+
+        return _enqueue(
+            "submit",
+            job_id=f"mcp-{uuid.uuid4().hex[:24]}",
+            session=session,
+            effective_scopes=effective_scopes,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            attachments=attachments,
+        )
+
+    @mcp.tool()
+    def handoff_pr(
+        pr_url: str,
+        context: str | None = None,
+        initial_instruction: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        auto_merge: bool = False,
+        merge_method: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Hand off an existing open GitHub pull request for Arondir maintenance."""
+        session, caps, effective_scopes = _load_context("jobs:submit")
+        _check_job_type_supported("pr_maintenance", caps)
+        clean_auto_merge, clean_merge_method = _validate_merge_options(
+            auto_merge,
+            merge_method,
+            effective_scopes=effective_scopes,
+            session=session,
+            caps=caps,
+        )
+        canonical_pr, pr_repo = _canonical_github_url(pr_url, "pull")
+        _check_repo(pr_repo, session, caps, role="target")
+
+        payload: dict[str, Any] = {
+            "job_type": "pr_maintenance",
+            "pr_url": canonical_pr,
+            "auto_merge": clean_auto_merge,
+            "merge_method": clean_merge_method,
+        }
+        if context is not None:
+            if not isinstance(context, str) or not context.strip():
+                raise ValueError("context must be a non-empty string")
+            payload["context"] = context
+        if initial_instruction is not None:
+            if not isinstance(initial_instruction, str) or not initial_instruction.strip():
+                raise ValueError("initial_instruction must be a non-empty string")
+            payload["initial_instruction"] = initial_instruction.strip()
+
+        return _enqueue(
+            "submit",
+            job_id=f"mcp-{uuid.uuid4().hex[:24]}",
+            session=session,
+            effective_scopes=effective_scopes,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            attachments=attachments,
+        )
+
+    @mcp.tool()
+    def submit_review(
+        pr_url: str,
+        scope: str,
+        publish_review: bool = False,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a pull request review job (private by default, or published to GitHub)."""
+        session, caps, effective_scopes = _load_context("jobs:submit")
+        _check_job_type_supported("pr_review", caps)
+        if type(publish_review) is not bool:
+            raise ValueError("publish_review must be a boolean")
+        if not isinstance(scope, str) or not scope.strip():
+            raise ValueError("scope must be a non-empty string")
+        canonical_pr, pr_repo = _canonical_github_url(pr_url, "pull")
+        _check_repo(pr_repo, session, caps, role="target")
+
+        payload = {
+            "job_type": "pr_review",
+            "pr_url": canonical_pr,
+            "scope": scope,
+            "publish_review": publish_review,
+        }
+        return _enqueue(
+            "submit",
+            job_id=f"mcp-{uuid.uuid4().hex[:24]}",
+            session=session,
+            effective_scopes=effective_scopes,
+            payload=payload,
+            idempotency_key=idempotency_key,
+        )
+
+    @mcp.tool()
+    def submit_job(
+        job_type: str,
+        target_repo: str | None = None,
+        payload: dict[str, Any] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a generic extensible job envelope (for example autoresearch) to Arondir."""
+        session, caps, effective_scopes = _load_context("jobs:submit")
+        normalized_type = _check_job_type_supported(job_type, caps)
+        if payload is None:
+            clean_payload: dict[str, Any] = {}
+        elif isinstance(payload, dict):
+            clean_payload = dict(payload)
+        else:
+            raise ValueError("payload must be an object")
+
+        if "auto_merge" in clean_payload or "merge_method" in clean_payload:
+            _validate_merge_options(
+                clean_payload.get("auto_merge", False),
+                clean_payload.get("merge_method"),
+                effective_scopes=effective_scopes,
+                session=session,
+                caps=caps,
+            )
+
+        raw_repo = target_repo if target_repo is not None else clean_payload.get("target_repo")
+        if raw_repo is not None:
+            clean_payload["target_repo"] = _check_repo(raw_repo, session, caps, role="target")
+
+        raw_pr = clean_payload.get("pr_url") or clean_payload.get("source_pr_url")
+        if raw_pr is not None:
+            canonical_pr, pr_repo = _canonical_github_url(raw_pr, "pull")
+            _check_repo(pr_repo, session, caps, role="target")
+            if "pr_url" in clean_payload:
+                clean_payload["pr_url"] = canonical_pr
+            else:
+                clean_payload["source_pr_url"] = canonical_pr
+
+        if clean_payload.get("source_issue_url") is not None:
+            canonical_issue, issue_repo = _canonical_github_url(clean_payload["source_issue_url"], "issues")
+            _check_repo(issue_repo, session, caps, role="source")
+            clean_payload["source_issue_url"] = canonical_issue
+
+        if (
+            session.get("repos") is not None
+            and clean_payload.get("target_repo") is None
+            and raw_pr is None
+        ):
+            raise PermissionError("target_repo is required for repository-restricted sessions")
+
+        clean_payload["job_type"] = normalized_type
+        return _enqueue(
+            "submit",
+            job_id=f"mcp-{uuid.uuid4().hex[:24]}",
+            session=session,
+            effective_scopes=effective_scopes,
+            payload=clean_payload,
+            idempotency_key=idempotency_key,
+            attachments=attachments,
+        )
+
+    @mcp.tool()
+    def list_jobs(
+        status: str | None = None,
+        job_type: str | None = None,
+        target_repo: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """List MCP-submitted jobs filtered by status, job_type, target_repo, and session repo scope."""
+        session, _, _ = _load_context("jobs:read")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        try:
+            jobs = inbox.list_jobs(
+                status=status,
+                job_type=job_type,
+                target_repo=target_repo,
+                allowed_repos=session.get("repos"),
+                limit=limit,
+            )
+        except OSError as exc:
+            raise RuntimeError("job state unavailable") from exc
+        return {"jobs": jobs, "count": len(jobs)}
+
+    @mcp.tool()
+    def get_job(
+        job_id: str,
+        include_events: bool = True,
+        include_artifacts: bool = True,
+    ) -> dict[str, Any]:
+        """Return full sanitized projection for an MCP job."""
+        session, _, _ = _load_context("jobs:read")
+        return _require_visible_job(
+            job_id,
+            session,
+            include_events=include_events,
+            include_artifacts=include_artifacts,
+        )
+
+    @mcp.tool()
+    def get_job_logs(
+        job_id: str,
+        run_id: str | None = None,
+        tail: int = 100,
+    ) -> dict[str, Any]:
+        """Return sanitized JSONL trace entries strictly filtered to an MCP job."""
+        session, _, _ = _load_context("jobs:read")
+        if type(tail) is not int or tail < 1:
+            raise ValueError("tail must be a positive integer")
+        _require_visible_job(job_id, session)
+        try:
+            entries = inbox.get_job_logs(job_id, run_id=run_id, tail=tail)
+        except OSError as exc:
+            raise RuntimeError("job logs unavailable") from exc
+        return {"job_id": job_id, "entries": entries, "count": len(entries)}
+
+    @mcp.tool()
+    def answer_clarification(
+        job_id: str,
+        answer: str,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Supply a Markdown clarification answer for a blocked MCP job."""
+        session, _, effective_scopes = _load_context("jobs:steer")
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("answer must be a non-empty string")
+        entry = _require_visible_job(job_id, session)
+        if entry.get("status") in _TERMINAL_STATUSES:
+            raise ValueError("cannot answer clarification for a terminal job")
+        return _enqueue(
+            "clarify",
+            job_id=job_id,
+            session=session,
+            effective_scopes=effective_scopes,
+            payload={"answer": answer.strip()},
+            idempotency_key=idempotency_key,
+        )
+
+    @mcp.tool()
+    def steer_job(
+        job_id: str,
+        instruction: str | None = None,
+        auto_merge: bool | None = None,
+        merge_method: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Send a follow-up instruction and/or update auto_merge settings for an active MCP job."""
+        session, caps, effective_scopes = _load_context("jobs:steer")
+        if instruction is None and auto_merge is None and merge_method is None:
+            raise ValueError("steer_job requires instruction, auto_merge, or merge_method")
+
+        payload: dict[str, Any] = {}
+        if instruction is not None:
+            if not isinstance(instruction, str) or not instruction.strip():
+                raise ValueError("instruction must be a non-empty string")
+            payload["instruction"] = instruction.strip()
+        if auto_merge is not None:
+            if type(auto_merge) is not bool:
+                raise ValueError("auto_merge must be a boolean")
+            if auto_merge:
+                _require_scope("jobs:merge", effective_scopes, session["scopes"], caps)
+            payload["auto_merge"] = auto_merge
+        if merge_method is not None:
+            allowed_methods = list(caps.get("allowed_merge_methods", list(MERGE_METHODS)))
+            if not isinstance(merge_method, str) or merge_method not in allowed_methods:
+                raise ValueError(f"merge_method must be one of: {', '.join(allowed_methods)}")
+            payload["merge_method"] = merge_method
+
+        entry = _require_visible_job(job_id, session)
+        if entry.get("status") in _TERMINAL_STATUSES:
+            raise ValueError("cannot steer a terminal job")
+
+        return _enqueue(
+            "steer",
+            job_id=job_id,
+            session=session,
+            effective_scopes=effective_scopes,
+            payload=payload,
+            idempotency_key=idempotency_key,
+        )
+
+    @mcp.tool()
+    def cancel_job(
+        job_id: str,
+        reason: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel a queued or active MCP job (non-destructive on GitHub)."""
+        session, _, effective_scopes = _load_context("jobs:steer")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("reason must be a string")
+        _require_visible_job(job_id, session)
+        payload: dict[str, Any] = {}
+        if isinstance(reason, str) and reason.strip():
+            payload["reason"] = reason.strip()
+        return _enqueue(
+            "cancel",
+            job_id=job_id,
+            session=session,
+            effective_scopes=effective_scopes,
+            payload=payload,
+            idempotency_key=idempotency_key,
+        )
+
+    return mcp
+
+
+def run_stdio(
+    config: dict[str, Any],
+    *,
+    scopes: list[str],
+    repos: list[str] | None = None,
+) -> None:
+    """Run the Arondir MCP server over local stdio transport with a fixed scoped session."""
+    data_dir = Path(config["data_dir"])
+    mcp_cfg = config.get("mcp") if isinstance(config.get("mcp"), dict) else {}
+    effective_scopes = _intersect_scopes(
+        list(scopes),
+        max_scopes=list(mcp_cfg.get("max_scopes", MCP_SCOPES)),
+        allow_auto_merge=bool(mcp_cfg.get("allow_auto_merge", False)),
+    )
+    if not effective_scopes:
+        raise ValueError("no permitted scopes remain after applying server policy")
+    clean_repos: list[str] | None = None
+    if repos is not None:
+        if not isinstance(repos, list) or not all(isinstance(r, str) and r.strip() for r in repos):
+            raise ValueError("repos must be a list of non-empty repository patterns or None")
+        clean_repos = list(dict.fromkeys(r.strip() for r in repos))
+
+    inbox = InboxClient(
+        data_dir / "inbox",
+        data_dir / "public-state",
+        data_dir / "logs",
+    )
+    fixed_session = {
+        "session_id": f"stdio-{uuid.uuid4().hex[:16]}",
+        "scopes": effective_scopes,
+        "repos": clean_repos,
+    }
+    server = create_mcp_server(inbox=inbox, fixed_session=fixed_session)
+    server.run(transport="stdio")
