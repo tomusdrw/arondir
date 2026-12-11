@@ -283,7 +283,8 @@ class _DbSession:
                         conn.execute("ROLLBACK")
                     except sqlite3.Error:
                         pass
-            self._store._chmod_db_files()
+            if exc_type is None:
+                self._store._chmod_db_files()
         finally:
             conn.close()
 
