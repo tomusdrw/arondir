@@ -72,7 +72,7 @@ def _atomic_write_json(directory: Path, filename: str, payload: dict) -> Path:
         tmp_path = Path(tmp.name)
         try:
             os.chmod(tmp_path, 0o600)
-            json.dump(payload, tmp, sort_keys=True, default=str)
+            json.dump(payload, tmp, sort_keys=True, default=str, allow_nan=False)
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
@@ -122,7 +122,7 @@ def _read_text_nofollow(path: Path) -> str:
 
 
 def _valid_branch(branch: str) -> bool:
-    if not isinstance(branch, str) or not branch or len(branch.encode("utf-8")) > 255:
+    if not isinstance(branch, str) or not branch or branch == "@" or len(branch.encode("utf-8")) > 255:
         return False
     if branch.startswith("-") or branch.startswith("/") or branch.endswith("/") or "//" in branch:
         return False
@@ -193,7 +193,8 @@ def validate_submission(payload: dict, meta: dict) -> dict:
         raise ValueError("submission payload must be a JSON object")
     if not isinstance(meta, dict):
         raise ValueError("meta must be a mapping")
-    if meta.get("enabled") is False:
+    ar_meta = meta.get("autoresearch") if isinstance(meta.get("autoresearch"), dict) else meta
+    if meta.get("enabled") is False or ar_meta.get("enabled") is False:
         raise ValueError("autoresearch is disabled")
 
     raw_repo = payload.get("repo") if "repo" in payload else payload.get("target_repo")
@@ -219,6 +220,7 @@ def validate_submission(payload: dict, meta: dict) -> dict:
         raise ValueError("goal exceeds 32 KiB limit")
 
     base_branch = payload.get("base_branch")
+    norm_branch = None
     if base_branch is None or base_branch == "":
         norm_branch = None
     elif _valid_branch(base_branch):
@@ -226,7 +228,6 @@ def validate_submission(payload: dict, meta: dict) -> dict:
     else:
         raise ValueError("invalid base_branch ref name")
 
-    ar_meta = meta.get("autoresearch") if isinstance(meta.get("autoresearch"), dict) else meta
     iter_limit = int(ar_meta.get("max_iterations_limit", 100))
     iter_default = min(int(ar_meta.get("default_max_iterations", 25)), iter_limit)
     min_limit = int(ar_meta.get("max_minutes_limit", 480))
@@ -343,6 +344,8 @@ def list_inbox_jobs(inbox_dir: Path) -> list[dict]:
         except (FileNotFoundError, ValueError, json.JSONDecodeError):
             continue
         data.setdefault("job_id", match[1])
+        if data.get("job_id") != match[1]:
+            continue
         items.append(((str(data.get("created_at") or ""), mtime_ns, match[1]), data))
     items.sort(key=lambda pair: pair[0])
     return [data for _, data in items]
@@ -367,6 +370,19 @@ def _finite_number(value: object) -> float | None:
         return None
     num = float(value)
     return num if math.isfinite(num) else None
+
+
+def _sanitize_timestamp(value: object) -> int | float | str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if abs(value) <= 10**20 else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped[:64] if stripped else None
+    return None
 
 
 def _normalize_status(raw: object) -> str:
@@ -442,7 +458,7 @@ def _extract_metric_value(
     return num, norm_name, norm_unit, direction
 
 
-def parse_experiment_log(work_dir: Path) -> dict:
+def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None) -> dict:
     """Parse .auto/log.jsonl (falling back to autoresearch.jsonl) tolerantly."""
     root = Path(work_dir)
     _check_not_symlink(root)
@@ -520,11 +536,11 @@ def parse_experiment_log(work_dir: Path) -> dict:
                     "commit": commit,
                     "description": description,
                     "duration_ms": duration_ms,
-                    "timestamp": record.get("timestamp"),
+                    "timestamp": _sanitize_timestamp(record.get("timestamp")),
                 }
             )
 
-    effective_direction = direction or "lower"
+    effective_direction = direction or _normalize_direction(default_direction) or "lower"
     kept_with_metric = [exp for exp in experiments if exp["status"] == "keep" and exp["metric"] is not None]
 
     baseline: float | None = None
@@ -546,7 +562,8 @@ def parse_experiment_log(work_dir: Path) -> dict:
         if baseline == 0.0:
             delta_pct = 0.0 if best == 0.0 else None
         else:
-            delta_pct = round(((best - baseline) / abs(baseline)) * 100.0, 2)
+            pct = round(((best - baseline) / abs(baseline)) * 100.0, 2)
+            delta_pct = pct if math.isfinite(pct) else None
     else:
         for exp in experiments:
             if exp["metric"] is not None:
@@ -643,8 +660,8 @@ def prune_states(state_dir: Path, retention_days: int) -> int:
         try:
             data = _read_json_file(entry)
             status = str(data.get("status") or "").lower()
-        except (FileNotFoundError, ValueError, json.JSONDecodeError):
-            pass
+        except (FileNotFoundError, ValueError):
+            continue
         if status in _ACTIVE_STATUSES:
             continue
         entry.unlink(missing_ok=True)

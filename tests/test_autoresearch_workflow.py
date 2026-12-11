@@ -1,5 +1,6 @@
 """End-to-end tests for autoresearch workflow, verification, PR publishing, and monitoring."""
 
+import inspect
 import json
 import subprocess
 from pathlib import Path
@@ -9,7 +10,7 @@ import pytest
 from arondir import autoresearch_store
 from arondir.coordination import Store
 from arondir.harness import HarnessError
-from arondir.pi_harness import PiRunResult
+from arondir.pi_harness import PiHarness, PiRunResult
 from arondir.targetgit import TargetGit
 from arondir.workflow import Workflow, WorkflowError
 
@@ -163,6 +164,7 @@ class _FakePiHarness:
         runtime=None,
         on_progress=None,
         is_cancelled=None,
+        default_direction=None,
     ) -> PiRunResult:
         self.calls.append(
             {
@@ -171,17 +173,22 @@ class _FakePiHarness:
                 "max_iterations": max_iterations,
                 "max_minutes": max_minutes,
                 "runtime": runtime,
+                "default_direction": default_direction,
             }
         )
-        return self.handler(
-            checkout,
-            prompt,
-            max_iterations=max_iterations,
-            max_minutes=max_minutes,
-            runtime=runtime,
-            on_progress=on_progress,
-            is_cancelled=is_cancelled,
-        )
+        kwargs = {
+            "max_iterations": max_iterations,
+            "max_minutes": max_minutes,
+            "runtime": runtime,
+            "on_progress": on_progress,
+            "is_cancelled": is_cancelled,
+        }
+        params = inspect.signature(self.handler).parameters
+        if "default_direction" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            kwargs["default_direction"] = default_direction
+        return self.handler(checkout, prompt, **kwargs)
 
 
 def _setup_remote(tmp_path: Path, files: dict[str, str] | None = None) -> Path:
@@ -541,9 +548,11 @@ def test_autoresearch_fail_fast_when_open_pr_without_checks_and_checks_cmd_fallb
     assert len(harness_no_pr.checked) == 0
     assert github_no_pr.create_calls == 0
     assert job_no_pr.meta["status"] == "completed"
+    assert "branch" not in job_no_pr.local
     state_no_pr = autoresearch_store.read_state(data_dir / "autoresearch-state", id_no_pr)
     assert state_no_pr["status"] == "completed"
     assert state_no_pr["stop_reason"] == "completed_no_pr"
+    assert state_no_pr["branch"] is None
     assert state_no_pr["pr_url"] is None
 
 
@@ -704,6 +713,30 @@ def test_autoresearch_finalize_on_restart_and_pr_recovery(tmp_path):
     state_fail = autoresearch_store.read_state(data_dir / "autoresearch-state", id_fail)
     assert state_fail["status"] == "failed"
     assert state_fail["stop_reason"] == "interrupted"
+
+    # 2b. Restart with pi_started=True, terminal pi_stop_reason (completed/max_iterations/timeout), and no keep -> completed (no_improvement).
+    for reason in ("completed", "max_iterations", "timeout"):
+        store_noimp, job_noimp, id_noimp = _enqueue_and_claim(
+            config,
+            {"repo": "example/project", "goal": f"Clean finish with no improvement ({reason})"},
+        )
+        target_noimp = _LocalTarget(data_dir / "targets" / job_noimp.key, "example/project", "worker")
+        target_noimp._local_remote = remote
+        base_noimp = target_noimp.fetch_branch("main")
+        work_noimp = target_noimp.prepare(base_noimp, fresh=True)
+        target_noimp.init_disposable_git()
+        _write_log(work_noimp, [{"status": "discard", "metric": 999, "description": "No improvement"}])
+        job_noimp.local.update(pi_started=True, pi_stop_reason=reason, base="main", start=base_noimp)
+        job_noimp.save_local()
+
+        wf_noimp = _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), pi_never, [])
+        wf_noimp.run(job_noimp)
+        assert job_noimp.meta["status"] == "completed"
+        assert job_noimp.meta["implementation_status"] == "completed"
+        assert store_noimp._is_terminal(job_noimp) is True
+        state_noimp = autoresearch_store.read_state(data_dir / "autoresearch-state", id_noimp)
+        assert state_noimp["status"] == "completed"
+        assert state_noimp["stop_reason"] == "no_improvement"
 
     # 3. Crash immediately after create_pull -> second run adopts PR cleanly without duplicate create_pull.
     _, job_pr_crash, id_pr_crash = _enqueue_and_claim(
@@ -887,3 +920,182 @@ def test_autoresearch_eligible_clamping_pnpm_no_pr_and_error_stop(tmp_path, monk
     blocked_job.record_failure(blocker="Offline store missing")
     assert blocked_job.technical_failure is not None
     assert blocked_job.meta["implementation_status"] == "blocked"
+
+
+def test_autoresearch_cancel_before_setup_and_immediate_initial_snapshot(tmp_path, monkeypatch):
+    remote = _setup_remote(
+        tmp_path,
+        files={
+            "package.json": '{"packageManager":"pnpm@10.9.0","scripts":{}}',
+            ".node-version": "24",
+            "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+            "app.py": "def run():\n    return 'baseline'\n",
+        },
+    )
+    data_dir = tmp_path / "data"
+
+    # (a) Inbox job with open_pr=True and no [checks] cancelled before setup finishes as cancelled
+    # without calling github.repository or failing missing_checks.
+    cfg_no_checks = _make_config(data_dir, checks={})
+    store_c, job_c, id_c = _enqueue_and_claim(
+        cfg_no_checks,
+        {"repo": "example/project", "goal": "Cancel before setup", "open_pr": True},
+    )
+    autoresearch_store.request_cancel(data_dir / "inbox", id_c)
+
+    class _NoRepoGitHub(_FakeGitHub):
+        def repository(self, repo):
+            raise AssertionError("github.repository must not be called when pre-cancelled")
+
+    pi_never = _FakePiHarness(lambda *a, **kw: pytest.fail("PiHarness must not run when cancelled"))
+    wf_c = _make_workflow(cfg_no_checks, remote, _NoRepoGitHub(remote), _FakeHarness(), pi_never, [])
+    wf_c.run(job_c)
+    assert job_c.meta["status"] == "cancelled"
+    assert job_c.meta["implementation_status"] == "cancelled"
+    assert store_c._is_terminal(job_c) is True
+    state_c = autoresearch_store.read_state(data_dir / "autoresearch-state", id_c)
+    assert state_c["status"] == "cancelled"
+    assert state_c["stop_reason"] == "cancelled"
+    assert state_c["branch"] is None
+
+    # (b) Initial researching state snapshot already exists BEFORE fetch_branch and prepare_runtime complete.
+    cfg_snap = _make_config(data_dir, checks={"*": ["true"]})
+    _, job_s, id_s = _enqueue_and_claim(
+        cfg_snap,
+        {"repo": "example/project", "goal": "Snapshot exists during slow setup", "open_pr": False},
+    )
+    observed_during_fetch = []
+    observed_during_prepare = []
+    state_dir = data_dir / "autoresearch-state"
+
+    runtime = tmp_path / "prepared-runtime"
+    runtime.mkdir()
+
+    def spy_prepare(*args, **kwargs):
+        snap = autoresearch_store.read_state(state_dir, id_s)
+        observed_during_prepare.append(snap["status"] if snap else None)
+        return runtime
+
+    monkeypatch.setattr("arondir.workflow.prepare_runtime", spy_prepare)
+
+    class _SpyTarget(_LocalTarget):
+        def fetch_branch(self, branch):
+            snap = autoresearch_store.read_state(state_dir, id_s)
+            observed_during_fetch.append(snap["status"] if snap else None)
+            return super().fetch_branch(branch)
+
+    def git_factory(root, repo, owner, timeout):
+        target = _SpyTarget(root, repo, owner, timeout)
+        target._local_remote = remote
+        return target
+
+    class _NoopPnpmHarness(_FakeHarness):
+        def project_checks(self, checkout, selected, commands, on_check):
+            pass
+
+    def pi_done(checkout, prompt, **_):
+        _write_log(checkout, [])
+        return PiRunResult(stop_reason="completed", exit_status=0, best_commit=None, log=autoresearch_store.parse_experiment_log(checkout))
+
+    wf_s = Workflow(
+        cfg_snap,
+        _NoopPnpmHarness(),
+        lambda *a, **k: None,
+        github=_FakeGitHub(remote),
+        git_factory=git_factory,
+        pi_harness=_FakePiHarness(pi_done),
+    )
+    wf_s.run(job_s)
+    assert observed_during_fetch == ["researching"]
+    assert observed_during_prepare == ["researching"]
+    assert "branch" not in job_s.local
+
+
+def test_autoresearch_higher_direction_without_log_direction_picks_max_commit(tmp_path):
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir, checks={"*": ["grep -q 'throughput_250' app.py"]})
+
+    # 1. Fresh run with metric_direction="higher" and directionless JSONL rows picks max kept commit (250).
+    _, job, job_id = _enqueue_and_claim(
+        config,
+        {
+            "repo": "example/project",
+            "goal": "Maximize throughput",
+            "metric_name": "throughput",
+            "metric_unit": "ops/s",
+            "metric_direction": "higher",
+        },
+    )
+
+    def pi_higher(checkout, prompt, *, default_direction=None, **_):
+        sha_low = _work_commit(checkout, "app.py", "def run():\n    return 'throughput_100'\n", "exp 1")
+        sha_max = _work_commit(checkout, "app.py", "def run():\n    return 'throughput_250'\n", "exp 2")
+        sha_mid = _work_commit(checkout, "app.py", "def run():\n    return 'throughput_180'\n", "exp 3")
+        _write_log(
+            checkout,
+            [
+                {"status": "keep", "metric": 100.0, "commit": sha_low, "description": "baseline"},
+                {"status": "keep", "metric": 250.0, "commit": sha_max, "description": "peak"},
+                {"status": "keep", "metric": 180.0, "commit": sha_mid, "description": "later"},
+            ],
+        )
+        parsed = PiHarness._parse_log(checkout, default_direction=default_direction)
+        return PiRunResult(stop_reason="completed", exit_status=0, best_commit=parsed["best_commit"], log=parsed)
+
+    github = _FakeGitHub(remote)
+    pi = _FakePiHarness(pi_higher)
+    wf = _make_workflow(config, remote, github, _FakeHarness(), pi, [])
+    wf.run(job)
+
+    assert pi.calls[0]["default_direction"] == "higher"
+    assert github.create_calls == 1
+    pushed_sha = _git(remote, "rev-parse", f"refs/heads/arondir/autoresearch-{job_id[:12]}")
+    assert _git(remote, "show", f"{pushed_sha}:app.py") == "def run():\n    return 'throughput_250'"
+    state = autoresearch_store.read_state(data_dir / "autoresearch-state", job_id)
+    assert state["metric"]["direction"] == "higher"
+    assert state["metric"]["best"] == 250.0
+    assert state["metric"]["delta_pct"] == 150.0
+
+    # 2. Resume interrupted run with metric_direction="higher" and directionless JSONL rows picks max kept commit (250).
+    _, job_res, id_res = _enqueue_and_claim(
+        config,
+        {
+            "repo": "example/project",
+            "goal": "Resume higher direction",
+            "metric_name": "throughput",
+            "metric_direction": "higher",
+        },
+    )
+    target_res = _LocalTarget(data_dir / "targets" / job_res.key, "example/project", "worker")
+    target_res._local_remote = remote
+    base_sha = target_res.fetch_branch("main")
+    work_res = target_res.prepare(base_sha, fresh=True)
+    target_res.init_disposable_git()
+    sha_r1 = _work_commit(work_res, "app.py", "def run():\n    return 'throughput_100'\n", "exp 1")
+    sha_r2 = _work_commit(work_res, "app.py", "def run():\n    return 'throughput_250'\n", "exp 2")
+    sha_r3 = _work_commit(work_res, "app.py", "def run():\n    return 'throughput_180'\n", "exp 3")
+    _write_log(
+        work_res,
+        [
+            {"status": "keep", "metric": 100.0, "commit": sha_r1, "description": "baseline"},
+            {"status": "keep", "metric": 250.0, "commit": sha_r2, "description": "peak"},
+            {"status": "keep", "metric": 180.0, "commit": sha_r3, "description": "later"},
+        ],
+    )
+    job_res.local.update(pi_started=True, base="main", start=base_sha)
+    job_res.save_local()
+
+    github_res = _FakeGitHub(remote)
+    pi_never = _FakePiHarness(lambda *a, **kw: pytest.fail("PiHarness must not run on restart recovery"))
+    wf_res = _make_workflow(config, remote, github_res, _FakeHarness(), pi_never, [])
+    wf_res.run(job_res)
+
+    assert github_res.create_calls == 1
+    pushed_res = _git(remote, "rev-parse", f"refs/heads/arondir/autoresearch-{id_res[:12]}")
+    assert _git(remote, "show", f"{pushed_res}:app.py") == "def run():\n    return 'throughput_250'"
+    state_res = autoresearch_store.read_state(data_dir / "autoresearch-state", id_res)
+    assert state_res["metric"]["direction"] == "higher"
+    assert state_res["metric"]["best"] == 250.0
+    assert state_res["metric"]["delta_pct"] == 150.0
+

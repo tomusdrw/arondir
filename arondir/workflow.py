@@ -757,13 +757,14 @@ class Workflow:
         return max_iterations, max_minutes, open_pr
 
     @staticmethod
-    def _empty_autoresearch_log():
+    def _empty_autoresearch_log(default_direction=None):
+        direction = default_direction if default_direction in {"lower", "higher"} else "lower"
         return {
             "experiments": [],
             "metric": {
                 "name": None,
                 "unit": None,
-                "direction": "lower",
+                "direction": direction,
                 "baseline": None,
                 "best": None,
                 "delta_pct": None,
@@ -774,13 +775,13 @@ class Workflow:
             "best_commit": None,
         }
 
-    def _safe_parse_work_log(self, work_dir):
+    def _safe_parse_work_log(self, work_dir, *, default_direction=None):
         if not Path(work_dir).is_dir():
-            return self._empty_autoresearch_log()
+            return self._empty_autoresearch_log(default_direction=default_direction)
         try:
-            return parse_experiment_log(work_dir)
+            return parse_experiment_log(work_dir, default_direction=default_direction)
         except ValueError:
-            return self._empty_autoresearch_log()
+            return self._empty_autoresearch_log(default_direction=default_direction)
 
     def _enriched_metric(self, job, log):
         raw_metric = dict((log or {}).get("metric") or {})
@@ -970,10 +971,6 @@ class Workflow:
         with self._recipe_runtime(job, repo, checkout, recipe) as runtime:
             yield runtime, commands
 
-    def _resolve_autoresearch_checks(self, job, repo, checkout, *, baseline=False):
-        with self._autoresearch_environment(job, repo, checkout, baseline=baseline) as pair:
-            return pair
-
     @staticmethod
     def _autoresearch_prompt(job, max_iterations, max_minutes):
         parts = [job.body.strip()]
@@ -1099,20 +1096,25 @@ class Workflow:
         return False
 
     def _resume_interrupted_autoresearch(self, job, target, inbox_dir, job_id, save_snapshot):
+        direction = job.meta.get("metric_direction")
         if is_cancelled(inbox_dir, job_id) or job.local.get("pi_stop_reason") == "cancelled":
-            log = self._safe_parse_work_log(target.work)
+            log = self._safe_parse_work_log(target.work, default_direction=direction)
             save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
             job.update(status="cancelled", implementation_status="cancelled", blocker=None)
             self._event(job, "cancelled", stop_reason="cancelled", kept_count=log["kept_count"])
             return None
         if job.local.get("pi_stop_reason") == "error":
-            log = self._safe_parse_work_log(target.work)
+            log = self._safe_parse_work_log(target.work, default_direction=direction)
             self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker="Autoresearch failed", log=log)
             return None
         if job.local.get("start"):
             target.reset(job.local["start"])
         try:
-            log = parse_experiment_log(target.work) if target.work.is_dir() else self._empty_autoresearch_log()
+            log = (
+                parse_experiment_log(target.work, default_direction=direction)
+                if target.work.is_dir()
+                else self._empty_autoresearch_log(default_direction=direction)
+            )
         except ValueError:
             self._fail_autoresearch(
                 job, save_snapshot, stop_reason="interrupted", blocker="Autoresearch experiment log is invalid",
@@ -1120,6 +1122,8 @@ class Workflow:
             return None
         best_commit = log.get("best_commit")
         if not best_commit:
+            if job.local.get("pi_stop_reason") in {"completed", "max_iterations", "timeout"}:
+                return log, None, job.local["pi_stop_reason"]
             self._fail_autoresearch(
                 job, save_snapshot, stop_reason="interrupted",
                 blocker="Autoresearch was interrupted before keeping any improvements", log=log,
@@ -1170,6 +1174,11 @@ class Workflow:
                     job, save_snapshot, stop_reason="error", blocker="Public title contains private or local data",
                 )
                 raise
+        if is_cancelled(inbox_dir, job_id):
+            save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), branch_val=None)
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled", kept_count=0)
+            return None
         checkout = target.prepare(start, fresh=True)
         target.init_disposable_git()
         job.local["pi_started"] = True
@@ -1178,6 +1187,7 @@ class Workflow:
         save_snapshot("researching")
         self._event(job, "researching", job_id=job_id)
 
+        direction = job.meta.get("metric_direction")
         prompt = self._autoresearch_prompt(job, max_iterations, max_minutes)
         try:
             result = self._pi().run(
@@ -1188,13 +1198,14 @@ class Workflow:
                 runtime=runtime,
                 on_progress=lambda parsed: save_snapshot("researching", log=parsed),
                 is_cancelled=lambda: is_cancelled(inbox_dir, job_id),
+                default_direction=direction,
             )
         except Exception:
-            log = self._safe_parse_work_log(target.work)
+            log = self._safe_parse_work_log(target.work, default_direction=direction)
             self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker="Autoresearch harness failed", log=log)
             raise
 
-        log = result.log or self._empty_autoresearch_log()
+        log = result.log or self._empty_autoresearch_log(default_direction=direction)
         stop_reason = result.stop_reason
         job.local["pi_stop_reason"] = stop_reason
         job.save_local()
@@ -1287,14 +1298,10 @@ class Workflow:
         job_id = self._autoresearch_job_id(job)
         state_dir, inbox_dir = self._autoresearch_state_dirs()
         max_iterations, max_minutes, open_pr = self._autoresearch_limits(job)
-        target = self._target(job, repo)
-        target.init()
-        branch = job.local.setdefault("branch", f"arondir/autoresearch-{job_id[:12]}")
-        if not job.local.get("base"):
-            job.local["base"] = job.meta.get("base_branch") or self.github.repository(repo)["default_branch"]
-        base = job.local["base"]
+        initial_base = job.local.get("base") or job.meta.get("base_branch") or ""
+        base = initial_base
+        branch = job.local.get("branch") or (f"arondir/autoresearch-{job_id[:12]}" if open_pr else None)
         started_at = job.local.setdefault("started_at", self._utc_now())
-        job.save_local()
 
         def save_snapshot(
             status,
@@ -1307,6 +1314,7 @@ class Workflow:
             pr_url=None,
             verification_summary=None,
         ):
+            current_base = job.local.get("base") or base
             resolved_branch = (
                 branch
                 if (branch_val is ... and open_pr)
@@ -1316,7 +1324,7 @@ class Workflow:
                 job,
                 job_id,
                 repo,
-                base,
+                current_base,
                 max_iterations=max_iterations,
                 max_minutes=max_minutes,
                 status=status,
@@ -1330,6 +1338,38 @@ class Workflow:
                 verification_summary=verification_summary,
             )
             write_state(state_dir, job_id, snapshot)
+
+        if (
+            not job.local.get("pi_started")
+            and not job.local.get("head")
+            and not job.meta.get("implementation_pr")
+            and is_cancelled(inbox_dir, job_id)
+        ):
+            job.save_local()
+            save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), branch_val=None)
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled", kept_count=0)
+            return
+
+        is_terminal = (
+            job.meta.get("status") in {"completed", "failed", "cancelled"}
+            or job.meta.get("implementation_status") in {"completed", "failed", "cancelled", "merged"}
+        )
+        wrote_initial = False
+        if not is_terminal and read_state(state_dir, job_id) is None:
+            save_snapshot("researching")
+            wrote_initial = True
+
+        target = self._target(job, repo)
+        target.init()
+        if open_pr:
+            job.local.setdefault("branch", branch)
+        if not job.local.get("base"):
+            job.local["base"] = job.meta.get("base_branch") or self.github.repository(repo)["default_branch"]
+        base = job.local["base"]
+        job.save_local()
+        if wrote_initial and base != initial_base:
+            save_snapshot("researching")
 
         if self._recover_autoresearch_publication(job, target, repo, branch, base, state_dir, job_id):
             return

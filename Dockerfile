@@ -34,10 +34,14 @@ COPY deploy/pi/package.json deploy/pi/package-lock.json /opt/pi/
 RUN set -eu; \
     cd /opt/pi; \
     PATH="/opt/pi/bin:$PATH" /opt/pi/bin/npm ci --ignore-scripts --omit=dev --no-audit --no-fund; \
-    ln -sf ../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js /opt/pi/bin/pi; \
+    rm -f /opt/pi/bin/pi; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      'exec /opt/pi/bin/node /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$@"' \
+      > /opt/pi/bin/pi; \
     rm -rf /opt/pi/lib/node_modules/npm /opt/pi/lib/node_modules/corepack \
       /opt/pi/bin/npm /opt/pi/bin/npx /opt/pi/bin/corepack /root/.npm; \
-    chmod 0755 /opt/pi/bin/node /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js; \
+    chmod 0755 /opt/pi/bin/node /opt/pi/bin/pi /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js; \
     chmod -R a+rX /opt/pi; \
     PATH="/opt/pi/bin:$PATH" test "$(/opt/pi/bin/pi --version)" = "1.9.1"
 COPY README.md LICENSE pyproject.toml ./

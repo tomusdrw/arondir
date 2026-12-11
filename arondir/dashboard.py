@@ -658,9 +658,11 @@ class DashboardApp:
     def _sanitize_state_snapshot(self, snap: dict, *, include_experiments: bool) -> dict:
         job_id = str(snap.get("job_id") or "")
         raw_metric = snap.get("metric") if isinstance(snap.get("metric"), dict) else {}
+        metric_name = raw_metric.get("name")
+        metric_unit = raw_metric.get("unit")
         metric = {
-            "name": raw_metric.get("name"),
-            "unit": raw_metric.get("unit"),
+            "name": str(metric_name) if metric_name not in (None, "") else None,
+            "unit": str(metric_unit) if metric_unit not in (None, "") else None,
             "direction": raw_metric.get("direction"),
             "baseline": _finite_or_none(raw_metric.get("baseline")),
             "best": _finite_or_none(raw_metric.get("best")),
@@ -696,6 +698,11 @@ class DashboardApp:
             for exp in snap.get("experiments") or []:
                 if not isinstance(exp, dict):
                     continue
+                ts = exp.get("timestamp")
+                if isinstance(ts, bool) or not isinstance(ts, (int, float, str)):
+                    ts = None
+                elif isinstance(ts, float) and not math.isfinite(ts):
+                    ts = None
                 exps.append(
                     {
                         "index": exp.get("index"),
@@ -704,7 +711,7 @@ class DashboardApp:
                         "commit": exp.get("commit"),
                         "description": exp.get("description"),
                         "duration_ms": _finite_or_none(exp.get("duration_ms")),
-                        "timestamp": exp.get("timestamp"),
+                        "timestamp": ts,
                     }
                 )
             data["experiments"] = exps
@@ -914,7 +921,7 @@ class DashboardApp:
             '<div class="stats">'
             f'<div class="stat"><strong>{escape(iter_disp)}</strong><span>Iterations</span></div>'
             f'<div class="stat"><strong>{escape(metric_disp)}</strong><span>Metric'
-            f'{escape(" (" + metric["name"] + ")") if metric.get("name") else ""}</span></div>'
+            f'{escape(" (" + str(metric["name"]) + ")") if metric.get("name") else ""}</span></div>'
             f'<div class="stat"><strong>{kept}</strong><span>Kept ({discarded} discarded, {crashed} crashed)</span></div>'
             "</div>"
         )
@@ -1022,8 +1029,10 @@ class DashboardApp:
         return _page_shell(f"Autoresearch {jid[:8]}", body, refresh_seconds=refresh, active_nav="autoresearch", show_nav=True)
 
     def _render_error_page(self, status: int, message: str) -> str:
+        back_href = "/autoresearch" if self.autoresearch_enabled else "/"
+        back_label = "← Back to Autoresearch" if self.autoresearch_enabled else "← Back to Activity"
         body = (
-            '<a class="back" href="/autoresearch">← Back to Autoresearch</a>'
+            f'<a class="back" href="{back_href}">{back_label}</a>'
             f"<h1>Request error ({status})</h1>"
             f'<div class="panel panel-pad"><p>{escape(message)}</p></div>'
         )
@@ -1052,7 +1061,7 @@ class DashboardApp:
             return {}
         try:
             payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise _HttpError(400, "Invalid JSON payload") from exc
         if not isinstance(payload, dict):
             raise _HttpError(400, "JSON payload must be an object")
@@ -1179,7 +1188,7 @@ def make_handler(app: DashboardApp):
                 body = json.dumps({"error": message}).encode("utf-8")
                 self._send_payload(status, "application/json; charset=utf-8", body, [])
                 return
-            if status in {400, 403, 411, 413, 415} and route.startswith("/autoresearch"):
+            if status in {400, 403, 404, 411, 413, 415} and route.startswith("/autoresearch"):
                 page = app._render_error_page(status, message)
                 self._send_payload(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
                 return

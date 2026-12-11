@@ -213,11 +213,16 @@ class TargetGit:
         self._write_safe_work_config(git_dir)
         return git_dir
 
-    def _copy_validated(self, source, destination, *, skip_top=None):
+    def _validate_copy_source(self, source, *, skip_top=None):
         source = Path(source)
         if source.is_symlink():
             raise TargetGitError("Repository work directory must not be a symbolic link")
-        source_root = source.resolve(strict=True)
+        try:
+            source_root = source.resolve(strict=True)
+        except OSError as exc:
+            raise TargetGitError("Missing repository work directory") from exc
+        if not source_root.is_dir():
+            raise TargetGitError("Missing repository work directory")
 
         def unreadable(error: OSError) -> None:
             raise TargetGitError("Cannot inspect repository work directory") from error
@@ -248,6 +253,10 @@ class TargetGit:
                         raise TargetGitError("Invalid repository symlink") from error
                 elif not entry.is_file() and not entry.is_dir():
                     raise TargetGitError("Unexpected special file in repository work")
+        return source
+
+    def _copy_validated(self, source, destination, *, skip_top=None):
+        source = self._validate_copy_source(source, skip_top=skip_top)
 
         def ignore(directory, names):
             cur = Path(directory)
@@ -311,9 +320,11 @@ class TargetGit:
         if code != 0 or not SHA.fullmatch(resolved):
             raise TargetGitError("Invalid checkout SHA")
         self._work_git("reset", "--hard", resolved)
-        self._work_git("clean", "-ffdx", "-e", ".auto")
+        self._work_git("clean", "-ffdx", "-e", "/.auto")
 
     def _stage_work(self, *, skip_top=None) -> bytes:
+        # Validate work/ before wiping controller/ so validation failures leave controller/ intact.
+        self._validate_copy_source(self.work, skip_top=skip_top)
         # Remove the controller worktree contents so deletions are carried across.
         for entry in self.control.iterdir():
             if entry.name == ".git":

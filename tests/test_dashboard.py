@@ -627,7 +627,7 @@ def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
             st_bad_id, _, _, _ = request("GET", bad_target)
             assert st_bad_id in (400, 404)
 
-        # Symlinked state file -> 404
+        # Symlinked state file -> 404 (HTML 404 under /autoresearch* uses strict CSP + nosniff + no-store)
         state.mkdir(parents=True, exist_ok=True)
         sym_id = "f" * 32
         secret_target = tmp_path / "secret.json"
@@ -635,8 +635,58 @@ def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
         (state / f"{sym_id}.json").symlink_to(secret_target)
         st_sym_api, _, _, _ = request("GET", f"/api/autoresearch/jobs/{sym_id}")
         assert st_sym_api == 404
-        st_sym_html, _, _, _ = request("GET", f"/autoresearch/{sym_id}")
+        st_sym_html, hdrs_sym_html, _, sym_html_body = request("GET", f"/autoresearch/{sym_id}")
         assert st_sym_html == 404
+        assert hdrs_sym_html.get("Content-Security-Policy") == "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+        assert hdrs_sym_html.get("X-Content-Type-Options") == "nosniff"
+        assert hdrs_sym_html.get("Cache-Control") == "no-store"
+        assert b"Request error (404)" in sym_html_body
+
+        # Missing autoresearch job HTML route -> 404 with strict security headers
+        st_missing_html, hdrs_missing_html, _, _ = request("GET", f"/autoresearch/{'9' * 32}")
+        assert st_missing_html == 404
+        assert hdrs_missing_html.get("Content-Security-Policy") == "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+        assert hdrs_missing_html.get("X-Content-Type-Options") == "nosniff"
+        assert hdrs_missing_html.get("Cache-Control") == "no-store"
+
+        # Non-string metric["name"] in state snapshot renders detail page cleanly
+        from arondir.autoresearch_store import write_state
+
+        num_metric_id = "c" * 32
+        write_state(
+            state,
+            num_metric_id,
+            {
+                "job_id": num_metric_id,
+                "repo": "acme/app",
+                "status": "completed",
+                "metric": {"name": 123, "unit": "ms", "direction": "lower", "baseline": 10.0, "best": 5.0},
+            },
+        )
+        st_num_metric, _, _, body_num_metric = request("GET", f"/autoresearch/{num_metric_id}")
+        assert st_num_metric == 200
+        assert b"Metric (123)" in body_num_metric
+
+        # 5000-digit integer JSON payload and deeply nested JSON payload return 400 cleanly
+        huge_int_body = ('{"repo":"acme/app","goal":"test","max_iterations":' + ("9" * 5000) + "}").encode("utf-8")
+        st_huge_int, _, _, body_huge_int = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=huge_int_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_huge_int == 400
+        assert json.loads(body_huge_int)["error"] == "Invalid JSON payload"
+
+        deep_json_body = (('{"a":' * 10000) + "1" + ("}" * 10000)).encode("utf-8")
+        st_deep_json, _, _, body_deep_json = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=deep_json_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_deep_json == 400
+        assert json.loads(body_deep_json)["error"] == "Invalid JSON payload"
 
         # Symlinked inbox job file -> 404
         sym_inbox_id = "e" * 32

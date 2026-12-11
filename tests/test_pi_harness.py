@@ -144,12 +144,14 @@ def test_disposable_git_isolation_reset_and_clean_stage(tmp_path):
     (work / "dirty.txt").write_text("untracked\n", encoding="utf-8")
     (work / "dirty_dir").mkdir()
     (work / "dirty_dir" / "junk.txt").write_text("junk\n", encoding="utf-8")
+    (work / "dirty_dir" / ".auto").mkdir()
+    (work / "dirty_dir" / ".auto" / "nested.txt").write_text("nested\n", encoding="utf-8")
     (work / ".auto").mkdir()
     (work / ".auto" / "log.jsonl").write_text('{"status":"keep","metric":10}\n', encoding="utf-8")
     (work / ".pi-session").mkdir()
     (work / ".pi-session" / "state.json").write_text("{}", encoding="utf-8")
 
-    # Supports abbreviated SHA from experiment logs and discards dirty edits while preserving .auto/.
+    # Supports abbreviated SHA from experiment logs and discards dirty edits while preserving top-level .auto/.
     target.reset_work_commit(kept_sha[:7])
     assert (work / "app.py").read_text(encoding="utf-8") == "value = 2\n"
     assert (work / "new.txt").read_text(encoding="utf-8") == "kept\n"
@@ -182,18 +184,20 @@ def test_disposable_git_isolation_reset_and_clean_stage(tmp_path):
     assert not (target.control / ".pi").exists()
     assert not (target.control / ".pi-marker").exists()
 
-    # Nested .git beneath root must still fail with TargetGitError.
+    # Nested .git beneath root must fail with TargetGitError without wiping controller/.
     (work / "sub" / ".git").mkdir(parents=True)
     with pytest.raises(TargetGitError):
         target.stage_autoresearch()
+    assert (target.control / "app.py").read_text(encoding="utf-8") == "value = 2\n"
     shutil.rmtree(work / "sub")
 
-    # Escaping symlink must fail with TargetGitError.
+    # Escaping symlink must fail with TargetGitError without wiping controller/.
     outside = tmp_path / "outside.txt"
     outside.write_text("secret", encoding="utf-8")
     (work / "escape").symlink_to("../outside.txt")
     with pytest.raises(TargetGitError):
         target.stage_autoresearch()
+    assert (target.control / "app.py").read_text(encoding="utf-8") == "value = 2\n"
     (work / "escape").unlink()
 
     # Symlinked top-level .git must raise TargetGitError.
@@ -963,7 +967,10 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     default_pi = Path("/opt/pi/bin/pi")
     default_ext = Path("/opt/pi/pi-autoresearch")
 
-    resolved_pi = env_pi or (str(default_pi) if default_pi.exists() else shutil.which("pi"))
+    if env_pi:
+        resolved_pi = env_pi if (os.sep in env_pi or (os.altsep and os.altsep in env_pi)) else shutil.which(env_pi)
+    else:
+        resolved_pi = str(default_pi) if default_pi.exists() else shutil.which("pi")
     resolved_ext = env_ext or (str(default_ext) if default_ext.exists() else None)
     if not resolved_pi or not Path(resolved_pi).exists():
         pytest.fail("pi executable must be installed at /opt/pi/bin/pi or ARONDIR_PI_BIN")
@@ -1118,7 +1125,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
         progress_snapshots = []
         autoresearch_cfg = {}
         if env_pi:
-            autoresearch_cfg["pi_bin"] = env_pi
+            autoresearch_cfg["pi_bin"] = resolved_pi
         elif not default_pi.exists():
             autoresearch_cfg["pi_bin"] = resolved_pi
         if env_ext:
@@ -1173,5 +1180,107 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     assert b"value = 2" in diff
     assert b".auto" not in diff
     assert not (target.control / ".auto").exists()
+
+
+def test_pi_harness_uses_colocated_node_over_shadowing_project_runtime(tmp_path):
+    _require_sandbox()
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+
+    runtime = tmp_path / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    (runtime / "store").mkdir()
+    runtime_node = runtime / "bin" / "node"
+    runtime_node.write_text("#!/bin/sh\necho v18.20.0-project\nexit 99\n", encoding="utf-8")
+    runtime_node.chmod(0o755)
+    runtime_pnpm = runtime / "bin" / "pnpm"
+    runtime_pnpm.write_text("#!/bin/sh\necho 9.0.0-project\n", encoding="utf-8")
+    runtime_pnpm.chmod(0o755)
+
+    # 1. Co-located bin/node + #!/usr/bin/env node bin/pi (both regular script and symlink into node_modules)
+    # executes pi via /opt/pi/bin/node while workspace node/pnpm remain /project-runtime/bin first.
+    node_stub = """#!/usr/bin/env python3
+import pathlib, sys
+script = pathlib.Path(sys.argv[1])
+assert sys.argv[1] == "/opt/pi/bin/pi", sys.argv
+sys.argv = sys.argv[1:]
+lines = script.read_text(encoding="utf-8").splitlines(keepends=True)
+assert lines[0].strip() == "#!/usr/bin/env node", lines[0]
+exec("".join(lines[1:]), {"__name__": "__main__", "__file__": str(script)})
+"""
+    pi_js_body = """#!/usr/bin/env node
+import json, pathlib, shutil, subprocess, sys
+assert shutil.which("node") == "/project-runtime/bin/node"
+assert shutil.which("pnpm") == "/project-runtime/bin/pnpm"
+node_proc = subprocess.run(["node", "--version"], capture_output=True, text=True)
+assert node_proc.returncode == 99
+assert node_proc.stdout.strip() == "v18.20.0-project"
+assert subprocess.check_output(["pnpm", "--version"], text=True).strip() == "9.0.0-project"
+sys.stdin.readline()
+pathlib.Path("/workspace/.auto/runtime-check.txt").write_text(
+    node_proc.stdout.strip() + ":" + subprocess.check_output(["pnpm", "--version"], text=True).strip(),
+    encoding="utf-8",
+)
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+"""
+    for case_name, use_symlink in (("direct_js", False), ("symlink_cli", True)):
+        bundle = tmp_path / f"pi_bundle_{case_name}"
+        (bundle / "bin").mkdir(parents=True)
+        bundle_node = bundle / "bin" / "node"
+        bundle_node.write_text(node_stub, encoding="utf-8")
+        bundle_node.chmod(0o755)
+        bundle_pi = bundle / "bin" / "pi"
+        if use_symlink:
+            cli = bundle / "node_modules" / "pi-agent" / "cli.js"
+            cli.parent.mkdir(parents=True)
+            cli.write_text(pi_js_body, encoding="utf-8")
+            cli.chmod(0o755)
+            bundle_pi.symlink_to("../node_modules/pi-agent/cli.js")
+        else:
+            bundle_pi.write_text(pi_js_body, encoding="utf-8")
+            bundle_pi.chmod(0o755)
+
+        target, checkout, _ = _setup_repo_and_target(tmp_path / f"repo_{case_name}")
+        target.init_disposable_git()
+        cfg = {
+            "endpoint": "http://127.0.0.1:9/v1",
+            "model": "fixture-model",
+            "timeout": 10,
+            "data_dir": str(tmp_path / f"state_{case_name}"),
+            "autoresearch": {"pi_bin": str(bundle_pi), "extension_path": str(ext_path)},
+        }
+        res = PiHarness(cfg, Harness(cfg, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
+            checkout, "Check bundled node", max_iterations=2, max_minutes=1, runtime=runtime
+        )
+        assert res.stop_reason == "completed", res.error_detail
+        assert (checkout / ".auto" / "runtime-check.txt").read_text(encoding="utf-8") == "v18.20.0-project:9.0.0-project"
+
+    # 2. Non-Node shebang (e.g. Python/sh wrapper) with co-located bin/node executes directly without prepending bin/node.
+    py_bundle = tmp_path / "pi_bundle_py"
+    (py_bundle / "bin").mkdir(parents=True)
+    bad_node = py_bundle / "bin" / "node"
+    bad_node.write_text("#!/bin/sh\nexit 88\n", encoding="utf-8")
+    bad_node.chmod(0o755)
+    py_pi = _make_fake_pi(
+        py_bundle / "bin" / "pi",
+        """
+import json, sys
+sys.stdin.readline()
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+    )
+    target_py, checkout_py, _ = _setup_repo_and_target(tmp_path / "repo_py")
+    target_py.init_disposable_git()
+    cfg_py = {
+        "endpoint": "http://127.0.0.1:9/v1",
+        "model": "fixture-model",
+        "timeout": 10,
+        "data_dir": str(tmp_path / "state_py"),
+        "autoresearch": {"pi_bin": str(py_pi), "extension_path": str(ext_path)},
+    }
+    res_py = PiHarness(cfg_py, Harness(cfg_py, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
+        checkout_py, "Check python wrapper", max_iterations=2, max_minutes=1, runtime=runtime
+    )
+    assert res_py.stop_reason == "completed", res_py.error_detail
+
 
 

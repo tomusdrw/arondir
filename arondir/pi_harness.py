@@ -58,6 +58,61 @@ def _check_tree(path: Path, label: str) -> None:
                 raise HarnessError(f"{label} contains a special file")
 
 
+def _uses_node_shebang(path: Path) -> bool:
+    """Return True if path begins with a #! shebang that invokes node."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.readline(256)
+    except OSError:
+        return False
+    if not head.startswith(b"#!"):
+        return False
+    line = head[2:].decode("utf-8", errors="replace").strip()
+    parts = line.split()
+    if not parts:
+        return False
+    interp = Path(parts[0]).name
+    if interp == "node":
+        return True
+    if interp == "env":
+        for token in parts[1:]:
+            if token.startswith("-") or "=" in token:
+                continue
+            return Path(token).name == "node"
+    return False
+
+
+def _resolve_sandbox_node(sandbox_pi: str, opt_pi_root: Path | None) -> str | None:
+    """Return a co-located sandbox node path when sandbox_pi is a node-shebang script."""
+    sandbox_pi_path = Path(sandbox_pi)
+    if opt_pi_root is not None and sandbox_pi_path.is_relative_to(Path("/opt/pi")):
+        host_pi = opt_pi_root / sandbox_pi_path.relative_to("/opt/pi")
+        host_node = opt_pi_root / "bin" / "node"
+        allowed_root = opt_pi_root
+        sandbox_node = "/opt/pi/bin/node"
+    elif opt_pi_root is None and sandbox_pi_path.is_relative_to(Path("/usr")):
+        host_pi = sandbox_pi_path
+        host_node = sandbox_pi_path.parent / "node"
+        allowed_root = Path("/usr")
+        sandbox_node = str(host_node)
+    else:
+        return None
+    try:
+        pi_target = host_pi.resolve(strict=True)
+        node_target = host_node.resolve(strict=True)
+    except OSError:
+        return None
+    if not _uses_node_shebang(pi_target):
+        return None
+    if (
+        not node_target.is_relative_to(allowed_root)
+        or not stat.S_ISREG(node_target.lstat().st_mode)
+        or not os.access(node_target, os.X_OK)
+    ):
+        return None
+    return sandbox_node
+
+
 def _extract_pi_usage(message: dict) -> dict[str, int]:
     usage = message.get("usage")
     if not isinstance(usage, dict):
@@ -259,9 +314,9 @@ class PiHarness:
         return None
 
     @staticmethod
-    def _parse_log(checkout: Path) -> dict:
+    def _parse_log(checkout: Path, *, default_direction: str | None = None) -> dict:
         try:
-            return parse_experiment_log(checkout)
+            return parse_experiment_log(checkout, default_direction=default_direction)
         except ValueError as exc:
             raise HarnessError(str(exc)) from exc
 
@@ -270,11 +325,13 @@ class PiHarness:
         checkout: Path,
         last_sig: tuple[str, int, int] | None,
         on_progress: Callable[[dict], None] | None,
+        *,
+        default_direction: str | None = None,
     ) -> tuple[tuple[str, int, int] | None, dict | None]:
         sig = self._log_signature(checkout)
         if sig is None or sig == last_sig:
             return last_sig, None
-        parsed = self._parse_log(checkout)
+        parsed = self._parse_log(checkout, default_direction=default_direction)
         if on_progress is not None:
             on_progress(parsed)
         return sig, parsed
@@ -386,12 +443,14 @@ class PiHarness:
         if not bwrap:
             raise HarnessError("Bubblewrap must be installed for sandboxed execution")
         pi_mounts, sandbox_pi, extra_bin, opt_pi_root = self._resolve_pi_bin(resolved_checkout)
+        sandbox_node = _resolve_sandbox_node(sandbox_pi, opt_pi_root)
         ext_mounts, sandbox_ext = self._resolve_extension_path(opt_pi_root)
         project_mounts = self.harness._project_mounts(runtime) if runtime is not None else []
         return {
             "bwrap": bwrap,
             "pi_mounts": pi_mounts,
             "sandbox_pi": sandbox_pi,
+            "sandbox_node": sandbox_node,
             "extra_bin": extra_bin,
             "ext_mounts": ext_mounts,
             "sandbox_ext": sandbox_ext,
@@ -409,6 +468,7 @@ class PiHarness:
         bwrap = resolved_inputs["bwrap"]
         pi_mounts = resolved_inputs["pi_mounts"]
         sandbox_pi = resolved_inputs["sandbox_pi"]
+        sandbox_node = resolved_inputs.get("sandbox_node")
         extra_bin = resolved_inputs["extra_bin"]
         ext_mounts = resolved_inputs["ext_mounts"]
         sandbox_ext = resolved_inputs["sandbox_ext"]
@@ -495,12 +555,13 @@ class PiHarness:
         path_parts.extend([*toolchain_paths, "/usr/bin", "/bin"])
         mounts.extend(("--setenv", "PATH", ":".join(path_parts)))
 
+        launch_argv = [sandbox_node, sandbox_pi] if sandbox_node else [sandbox_pi]
         command = [
             "/usr/bin/python3",
             "-I",
             "-c",
             _LAUNCH,
-            sandbox_pi,
+            *launch_argv,
             "--mode",
             "rpc",
             "--no-session",
@@ -550,6 +611,8 @@ class PiHarness:
         on_progress: Callable[[dict], None] | None,
         is_cancelled: Callable[[], bool] | None,
         state: dict,
+        *,
+        default_direction: str | None = None,
     ) -> tuple[int | None, bytes, tuple[str, int, int] | None]:
         assert process.stdout is not None and process.stderr is not None
         last_sig: tuple[str, int, int] | None = None
@@ -606,7 +669,9 @@ class PiHarness:
                                 del stderr_buf[:-_MAX_STDERR_BYTES]
                     if oversized:
                         break
-                    last_sig, _ = self._poll_progress(resolved_checkout, last_sig, on_progress)
+                    last_sig, _ = self._poll_progress(
+                        resolved_checkout, last_sig, on_progress, default_direction=default_direction
+                    )
 
             if stdout_buf and len(stdout_buf) <= _MAX_LINE_BYTES and not state.get("killed"):
                 raw_tail = bytes(stdout_buf).rstrip(b"\r")
@@ -641,6 +706,7 @@ class PiHarness:
         is_cancelled: Callable[[], bool] | None = None,
         deadline_seconds: float | None = None,
         grace_seconds: float | None = None,
+        default_direction: str | None = None,
     ) -> PiRunResult:
         """Run pi --mode rpc with pi-autoresearch inside an isolated bwrap sandbox."""
         if not isinstance(prompt, str) or not prompt.strip():
@@ -659,7 +725,7 @@ class PiHarness:
         self._seed_workspace(resolved_checkout, max_iterations)
 
         if is_cancelled is not None and is_cancelled():
-            log = self._parse_log(resolved_checkout)
+            log = self._parse_log(resolved_checkout, default_direction=default_direction)
             return PiRunResult(
                 stop_reason="cancelled",
                 exit_status=None,
@@ -721,6 +787,7 @@ class PiHarness:
                             on_progress,
                             is_cancelled,
                             state,
+                            default_direction=default_direction,
                         )
                     finished_status = state["stop_reason"] or status
                 finally:
@@ -729,8 +796,12 @@ class PiHarness:
                     duration_ms = int((self._clock() - start) * 1000)
                     self.emit("sandbox_finished", stage="autoresearch", status=finished_status, duration_ms=duration_ms)
 
-        _, polled = self._poll_progress(resolved_checkout, last_sig, on_progress)
-        final_log = polled if polled is not None else self._parse_log(resolved_checkout)
+        _, polled = self._poll_progress(
+            resolved_checkout, last_sig, on_progress, default_direction=default_direction
+        )
+        final_log = polled if polled is not None else self._parse_log(
+            resolved_checkout, default_direction=default_direction
+        )
 
         if state["stop_reason"] == "cancelled":
             return PiRunResult(

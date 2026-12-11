@@ -21,9 +21,9 @@ if state != Path("/var/lib/arondir"):
     raise SystemExit("Set data_dir to /var/lib/arondir for persistent container state")
 if state.stat().st_mode & 0o077:
     raise SystemExit("Persistent data directory requires mode 0700")
-write_meta(state, config)
 with tempfile.TemporaryDirectory(dir=state) as work:
     Harness(config, lambda *args, **kwargs: None).check(Path(work), "true")
+write_meta(state, config)
 PY
 [ "$1" != preflight ] || exit 0
 inbox_signature() {

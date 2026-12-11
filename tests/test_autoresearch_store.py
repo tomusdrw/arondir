@@ -132,6 +132,7 @@ def test_meta_and_inbox_submission_validation(tmp_path):
         {"repo": "example/widget", "goal": "Optimize", "max_minutes": 91},
         {"repo": "example/widget", "goal": "Optimize", "base_branch": "../bad"},
         {"repo": "example/widget", "goal": "Optimize", "base_branch": "-flag"},
+        {"repo": "example/widget", "goal": "Optimize", "base_branch": "@"},
         {"repo": "example/widget", "goal": "Optimize", "base_branch": "foo.lock"},
         {"repo": "example/widget", "goal": "   "},
         {"repo": "example/widget", "goal": "x" * (32 * 1024 + 1)},
@@ -141,6 +142,20 @@ def test_meta_and_inbox_submission_validation(tmp_path):
     for bad in invalid_payloads:
         with pytest.raises(ValueError):
             autoresearch_store.enqueue_job(inbox_dir, bad, meta)
+    assert autoresearch_store._valid_branch("@") is False
+    with pytest.raises(ValueError, match="disabled"):
+        autoresearch_store.validate_submission(
+            {"repo": "example/widget", "goal": "Optimize"},
+            {"allowed_repos": ["example/*"], "autoresearch": {"enabled": False}},
+        )
+
+    mismatched_id = "1" * 32
+    (inbox_dir / f"job-{mismatched_id}.json").write_text(
+        json.dumps({"job_id": "2" * 32, "repo": "example/widget", "goal": "Spoofed"}),
+        encoding="utf-8",
+    )
+    assert [item["job_id"] for item in autoresearch_store.list_inbox_jobs(inbox_dir)] == [job_id]
+    (inbox_dir / f"job-{mismatched_id}.json").unlink()
 
     assert not autoresearch_store.is_cancelled(inbox_dir, job_id)
     cancel_file = autoresearch_store.request_cancel(inbox_dir, job_id)
@@ -288,6 +303,70 @@ def test_parse_experiment_log_handles_auto_legacy_partial_and_directions(tmp_pat
         "delta_pct": 50.0,
     }
 
+    # Directionless rows respect default_direction="higher" and pick the maximum kept commit.
+    work_default_higher = tmp_path / "default_higher"
+    (work_default_higher / ".auto").mkdir(parents=True)
+    (work_default_higher / ".auto" / "log.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"status": "keep", "metric": 100.0, "commit": "111aaaa", "description": "baseline"}),
+                json.dumps({"status": "keep", "metric": 250.0, "commit": "222bbbb", "description": "peak"}),
+                json.dumps({"status": "keep", "metric": 180.0, "commit": "333cccc", "description": "regression kept"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    higher_parsed = autoresearch_store.parse_experiment_log(work_default_higher, default_direction="higher")
+    assert higher_parsed["metric"]["direction"] == "higher"
+    assert higher_parsed["metric"]["baseline"] == 100.0
+    assert higher_parsed["metric"]["best"] == 250.0
+    assert higher_parsed["metric"]["delta_pct"] == 150.0
+    assert higher_parsed["best_commit"] == "222bbbb"
+    # Explicit direction in log still overrides default_direction.
+    lower_override = autoresearch_store.parse_experiment_log(work_auto, default_direction="higher")
+    assert lower_override["metric"]["direction"] == "lower"
+    assert lower_override["best_commit"] == "4444444"
+
+    # Non-finite or container timestamps are sanitized so write_state(..., allow_nan=False) never fails.
+    work_nan_ts = tmp_path / "nan_timestamps"
+    (work_nan_ts / ".auto").mkdir(parents=True)
+    (work_nan_ts / ".auto" / "log.jsonl").write_text(
+        "\n".join(
+            [
+                '{"status": "keep", "metric": 10, "commit": "aaa1111", "timestamp": NaN}',
+                '{"status": "keep", "metric": 8, "commit": "bbb2222", "timestamp": Infinity}',
+                '{"status": "keep", "metric": 7, "commit": "ccc3333", "timestamp": {"nested": 1}}',
+                '{"status": "keep", "metric": 6, "commit": "ddd4444", "timestamp": true}',
+                json.dumps({"status": "keep", "metric": 5, "commit": "eee5555", "timestamp": "x" * 100}),
+                json.dumps({"status": "keep", "metric": 4, "commit": "fff6666", "timestamp": 1700000000}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sanitized_log = autoresearch_store.parse_experiment_log(work_nan_ts)
+    assert [exp["timestamp"] for exp in sanitized_log["experiments"]] == [
+        None,
+        None,
+        None,
+        None,
+        "x" * 64,
+        1700000000,
+    ]
+    ts_state_path = autoresearch_store.write_state(
+        tmp_path / "nan-check-state",
+        "a" * 32,
+        {"status": "researching", "experiments": sanitized_log["experiments"]},
+    )
+    assert ts_state_path.is_file()
+    with pytest.raises(ValueError):
+        autoresearch_store.write_state(
+            tmp_path / "nan-check-state",
+            "b" * 32,
+            {"status": "researching", "metric": {"best": float("nan")}},
+        )
+
 
 def test_state_snapshot_roundtrip_symlink_rejection_and_pruning(tmp_path):
     state_dir = tmp_path / "autoresearch-state"
@@ -325,8 +404,11 @@ def test_state_snapshot_roundtrip_symlink_rejection_and_pruning(tmp_path):
     assert len(listed) == 2
     assert listed[0]["job_id"] == id_recent
 
+    corrupt_path = state_dir / f"{'e' * 32}.json"
+    corrupt_path.write_text("{not-json", encoding="utf-8")
+
     old_ts = time.time() - 40 * 86400
-    for stale in (path_old, path_active, path_queued):
+    for stale in (path_old, path_active, path_queued, corrupt_path):
         os.utime(stale, (old_ts, old_ts))
 
     pruned = autoresearch_store.prune_states(state_dir, retention_days=30)
@@ -335,6 +417,8 @@ def test_state_snapshot_roundtrip_symlink_rejection_and_pruning(tmp_path):
     assert path_active.exists()
     assert path_queued.exists()
     assert path_recent.exists()
+    assert corrupt_path.exists()
+    corrupt_path.unlink()
 
     target = tmp_path / "secret.json"
     target.write_text('{"leak": true}', encoding="utf-8")
