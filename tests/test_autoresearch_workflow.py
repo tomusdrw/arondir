@@ -1530,3 +1530,30 @@ def test_autoresearch_retry_spec_and_sanitized_diagnostics_never_leak_to_pr(tmp_
     assert snap_pfail["status"] == "failed"
     assert snap_pfail["diagnostic_tail"] == "stderr [redacted-path] Bearer [redacted]"
 
+
+def test_preparation_blocked_during_resume_on_restart_saves_failed_state(tmp_path):
+    from arondir.discovery import PreparationBlocked
+
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir, checks={"*": ["true"]}, autoresearch={"resume_on_restart": True})
+    _, job, job_id = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Resume then prep fail"})
+    target = _LocalTarget(data_dir / "targets" / job.key, "example/project", "worker")
+    target._local_remote = remote
+    base_sha = target.fetch_branch("main")
+    work = target.prepare(base_sha, fresh=True)
+    baseline = target.init_disposable_git()
+    _write_log(work, [{"status": "keep", "metric": 100.0, "commit": baseline, "description": "baseline"}])
+    job.local.update(pi_started=True, base="main", start=base_sha, baseline_commit=baseline)
+    job.save_local()
+
+    wf = _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(lambda *a, **k: None), [])
+    wf._autoresearch_environment = lambda *a, **k: (_ for _ in ()).throw(PreparationBlocked("Missing runtime"))
+
+    with pytest.raises(PreparationBlocked, match="Missing runtime"):
+        wf.run(job)
+    snap = autoresearch_store.read_state(data_dir / "autoresearch-state", job_id)
+    assert snap["status"] == "failed"
+    assert snap["stop_reason"] == "preparation_blocked"
+    assert snap["finished_at"] is not None
+

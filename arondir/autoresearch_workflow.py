@@ -608,9 +608,15 @@ class AutoresearchWorkflowMixin:
                     self.harness.project_checks(target.control, runtime, (), None)
                 return runtime, base_commands
         except PreparationBlocked as error:
+            terminal_resume = bool(
+                job.local.get("pi_started")
+                and not job.meta.get("implementation_pr")
+                and not job.local.get("head")
+            )
             save_snapshot(
-                "blocked",
+                "failed" if terminal_resume else "blocked",
                 stop_reason="preparation_blocked",
+                finished_at=self._utc_now() if terminal_resume else None,
                 log=log,
                 branch_val=None,
                 diagnostic_tail=str(error),

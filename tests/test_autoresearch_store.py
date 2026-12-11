@@ -592,3 +592,45 @@ def test_parse_experiment_log_extracts_sanitized_per_experiment_diagnostic(tmp_p
     assert exps[3]["diagnostic"] == "output tail text"
     assert exps[4]["diagnostic"] == "raw output text"
     assert exps[5]["diagnostic"] == "regression reason"
+
+
+def test_read_prompt_and_log_reject_fifos_non_dir_and_redact_prefixed_secrets(tmp_path, monkeypatch):
+    # 1. Prefixed env-var secrets are redacted cleanly.
+    cleaned = autoresearch_store.sanitize_diagnostic_text(
+        "GITHUB_TOKEN=raw_gh_val OPENAI_API_KEY=raw_oai_val DB_PASSWORD=raw_pw APP_SECRET=raw_sec"
+    )
+    assert "raw_gh_val" not in cleaned
+    assert "raw_oai_val" not in cleaned
+    assert "raw_pw" not in cleaned
+    assert "raw_sec" not in cleaned
+    assert cleaned.count("[redacted]") == 4
+
+    # 2. FIFOs in .auto/prompt.md and .auto/log.jsonl fail fast (non-blocking) with ValueError.
+    work_fifo = tmp_path / "fifo_work"
+    (work_fifo / ".auto").mkdir(parents=True)
+    os.mkfifo(work_fifo / ".auto" / "prompt.md")
+    os.mkfifo(work_fifo / ".auto" / "log.jsonl")
+    with pytest.raises(ValueError, match="regular file"):
+        autoresearch_store.read_prompt_summary(work_fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        autoresearch_store.parse_experiment_log(work_fifo)
+
+    # 3. Regular file at .auto raises ValueError (never raw NotADirectoryError).
+    work_nondir = tmp_path / "nondir_work"
+    work_nondir.mkdir()
+    (work_nondir / ".auto").write_text("not a dir", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected directory"):
+        autoresearch_store.parse_experiment_log(work_nondir)
+
+    # 4. Oversized .auto/log.jsonl is bounded while preserving header and tail entries.
+    work_big = tmp_path / "big_work"
+    (work_big / ".auto").mkdir(parents=True)
+    header = json.dumps({"type": "config", "metric_name": "latency", "unit": "ms", "direction": "lower"})
+    filler = "\n".join(json.dumps({"status": "discard", "metric": 900.0, "description": "x" * 200}) for _ in range(30))
+    winner = json.dumps({"status": "keep", "metric": 120.0, "commit": "abc1234", "description": "tail winner"})
+    (work_big / ".auto" / "log.jsonl").write_text(f"{header}\n{filler}\n{winner}\n", encoding="utf-8")
+    monkeypatch.setattr(autoresearch_store, "_MAX_LOG_BYTES", 1024)
+    parsed = autoresearch_store.parse_experiment_log(work_big)
+    assert parsed["metric"]["name"] == "latency"
+    assert parsed["best_commit"] == "abc1234"
+    assert len(parsed["experiments"]) < 30

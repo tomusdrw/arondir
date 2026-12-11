@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 import uuid
@@ -23,6 +24,7 @@ _ACTIVE_STATUSES = frozenset({"queued", "researching", "verifying"})
 _MAX_GOAL_BYTES = 32 * 1024
 _MAX_CMD_BYTES = 4096
 _MAX_PROMPT_BYTES = 64 * 1024
+_MAX_LOG_BYTES = 8 * 1024 * 1024
 _FORBIDDEN_REF_CHARS = frozenset(" ~^:?*[\\")
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -37,7 +39,7 @@ _TOKEN_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_)[A-Za-
 _SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 _SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|token|secret)\s*[:=]\s*)"
+    r"(?i)(?<![A-Za-z0-9])((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|token|secret)\s*[:=]\s*)"
     r"(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*')"
 )
 _LOCAL_PATH_RE = re.compile(r"(?i)(?:/home/|/Users/|/tmp/arondir-|/run/user/)[^\s:\"'<>|;,()\[\]{}]*")
@@ -73,6 +75,30 @@ def sanitize_diagnostic_text(text: str | None, *, max_chars: int = 2000, keep_ta
     return cleaned
 
 
+def _open_regular_nofollow(target: Path | str, *, dir_fd: int | None = None, label: str = "") -> int:
+    """Open a regular file non-blocking without following symlinks; reject FIFOs/sockets/dirs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    display = label or str(target)
+    try:
+        fd = os.open(target, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing symbolic link: {display}") from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError(f"expected file, got directory: {display}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ValueError(f"expected directory in path: {display}") from exc
+        raise
+    try:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"expected regular file: {display}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def read_prompt_summary(work_dir: Path, *, max_chars: int = 1500) -> str:
     """Read work_dir/.auto/prompt.md safely without following symlinks and sanitize it."""
     root = Path(work_dir)
@@ -93,17 +119,10 @@ def read_prompt_summary(work_dir: Path, *, max_chars: int = 1500) -> str:
             raise ValueError(f"expected directory: {auto_dir}") from exc
         raise
     try:
-        _check_not_symlink(auto_dir / "prompt.md")
         try:
-            file_fd = os.open("prompt.md", os.O_RDONLY | nofollow, dir_fd=dir_fd)
+            file_fd = _open_regular_nofollow("prompt.md", dir_fd=dir_fd, label=str(auto_dir / "prompt.md"))
         except FileNotFoundError:
             return ""
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"refusing symbolic link: {auto_dir / 'prompt.md'}") from exc
-            if exc.errno == errno.EISDIR:
-                raise ValueError(f"expected file, got directory: {auto_dir / 'prompt.md'}") from exc
-            raise
     finally:
         os.close(dir_fd)
     with os.fdopen(file_fd, "rb") as stream:
@@ -193,19 +212,50 @@ def _read_json_file(path: Path, *, missing_ok: bool = False) -> dict | None:
     return data
 
 
-def _read_text_nofollow(path: Path) -> str:
-    _check_not_symlink(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _read_bounded_fd(fd: int, max_bytes: int | None = None) -> str:
+    limit = _MAX_LOG_BYTES if max_bytes is None else max_bytes
+    with os.fdopen(fd, "rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size <= limit:
+            return stream.read(limit).decode("utf-8", errors="replace")
+        # Preserve an initial config header line (if any) plus the bounded tail.
+        header_line = stream.readline(4096)
+        stream.seek(max(0, size - limit))
+        stream.readline()  # discard partial line at seek boundary
+        tail = stream.read(limit)
+        if header_line and header_line.endswith(b"\n"):
+            return (header_line + tail).decode("utf-8", errors="replace")
+        return tail.decode("utf-8", errors="replace")
+
+
+def _open_experiment_log_fd(root: Path) -> int | None:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    auto_dir = root / ".auto"
+    _check_not_symlink(auto_dir)
     try:
-        fd = os.open(path, flags)
+        dir_fd = os.open(auto_dir, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+    except FileNotFoundError:
+        dir_fd = None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ValueError(f"refusing symbolic link: {path}") from exc
-        if exc.errno == errno.EISDIR:
-            raise ValueError(f"expected file, got directory: {path}") from exc
+            raise ValueError(f"refusing symbolic link: {auto_dir}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ValueError(f"expected directory: {auto_dir}") from exc
         raise
-    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
-        return stream.read()
+    if dir_fd is not None:
+        try:
+            return _open_regular_nofollow("log.jsonl", dir_fd=dir_fd, label=str(auto_dir / "log.jsonl"))
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(dir_fd)
+
+    legacy_log = root / "autoresearch.jsonl"
+    _check_not_symlink(legacy_log)
+    try:
+        return _open_regular_nofollow(legacy_log, label=str(legacy_log))
+    except FileNotFoundError:
+        return None
 
 
 def _valid_branch(branch: str) -> bool:
@@ -549,15 +599,7 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
     """Parse .auto/log.jsonl (falling back to autoresearch.jsonl) tolerantly."""
     root = Path(work_dir)
     _check_not_symlink(root)
-    auto_dir = root / ".auto"
-    _check_not_symlink(auto_dir)
-    auto_log = auto_dir / "log.jsonl"
-    legacy_log = root / "autoresearch.jsonl"
-
-    _check_not_symlink(auto_log)
-    _check_not_symlink(legacy_log)
-
-    log_path = auto_log if auto_log.is_file() else (legacy_log if legacy_log.is_file() else None)
+    log_fd = _open_experiment_log_fd(root)
 
     metric_name: str | None = None
     metric_unit: str | None = None
@@ -567,8 +609,8 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
     discarded_count = 0
     crashed_count = 0
 
-    if log_path is not None:
-        raw_text = _read_text_nofollow(log_path)
+    if log_fd is not None:
+        raw_text = _read_bounded_fd(log_fd)
         for line in raw_text.splitlines():
             stripped = line.strip()
             if not stripped:
