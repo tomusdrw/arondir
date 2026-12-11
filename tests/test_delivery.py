@@ -249,3 +249,29 @@ def test_nori_deploy_and_entrypoint_wire_web_mcp_and_serve():
     assert "/healthz" in dash_section
     assert "arondir.dashboard" not in dash_section
 
+
+def test_ci_workflow_exercises_credential_free_web_and_mcp_container():
+    from pathlib import Path
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/test.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["image"]["steps"]
+    step = next(
+        s for s in steps
+        if isinstance(s, dict) and s.get("name") == "Exercise the credential-free web + MCP server inside the container"
+    )
+    script = step["run"]
+
+    assert "--read-only" in script
+    assert "--cap-drop ALL" in script
+    assert "--security-opt no-new-privileges" in script
+    assert "-m arondir.web" in script
+    assert "/healthz" in script
+    assert "/.well-known/oauth-authorization-server" in script
+    assert "/.well-known/oauth-protected-resource" in script
+    assert "/mcp" in script
+    assert "401" in script
+    assert "/login" in script
+
+

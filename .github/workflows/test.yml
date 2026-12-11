@@ -48,6 +48,95 @@ jobs:
             --env ARONDIR_REQUIRE_SANDBOX_TESTS=1 --env ARONDIR_REQUIRE_OPENCODE_TESTS=1 \
             --mount type=bind,source="$PWD/tests",target=/tests,readonly \
             --entrypoint python arondir:ci -m unittest discover -s /tests -p test_harness.py
+      - name: Exercise the credential-free web + MCP server inside the container
+        env:
+          ARONDIR_ADMIN_PASSWORD: ci-smoke-pass
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f arondir-ci-web >/dev/null 2>&1 || true
+            docker volume rm -f arondir-ci-web-state >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker volume create arondir-ci-web-state >/dev/null
+          docker run --rm --network none --cap-drop ALL \
+            --mount type=volume,source=arondir-ci-web-state,target=/state \
+            --entrypoint python arondir:ci -c '
+          import json
+          from pathlib import Path
+          for name in ("logs", "inbox", "public-state", "mcp-auth"):
+              p = Path("/state") / name
+              p.mkdir(mode=0o700, exist_ok=True)
+              p.chmod(0o700)
+          (Path("/state") / "public-state" / "capabilities.json").write_text(
+              json.dumps({
+                  "schema_version": 1,
+                  "enabled": True,
+                  "allowed_repos": ["example/repo"],
+                  "supported_job_types": ["implement"],
+              }),
+              encoding="utf-8",
+          )
+          '
+          docker run -d --name arondir-ci-web \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e ARONDIR_MCP_ENABLED=true \
+            -e ARONDIR_MCP_PUBLIC_URL=https://arondir.example.ts.net \
+            -e ARONDIR_ADMIN_PASSWORD \
+            --mount type=volume,source=arondir-ci-web-state,target=/var/lib/arondir-web/logs,volume-subpath=logs,readonly \
+            --mount type=volume,source=arondir-ci-web-state,target=/var/lib/arondir-web/public-state,volume-subpath=public-state,readonly \
+            --mount type=volume,source=arondir-ci-web-state,target=/var/lib/arondir-web/inbox,volume-subpath=inbox \
+            --mount type=volume,source=arondir-ci-web-state,target=/var/lib/arondir-web/mcp-auth,volume-subpath=mcp-auth \
+            --entrypoint python arondir:ci -m arondir.web \
+            --logs /var/lib/arondir-web/logs \
+            --public-state /var/lib/arondir-web/public-state \
+            --inbox /var/lib/arondir-web/inbox \
+            --mcp-auth /var/lib/arondir-web/mcp-auth \
+            --bind 127.0.0.1 --port 8765
+          docker exec arondir-ci-web python -c '
+          import http.client, json, time
+
+          def req(method, path, body=None, headers=None):
+              conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=3)
+              try:
+                  conn.request(method, path, body=body, headers=headers or {})
+                  res = conn.getresponse()
+                  data = res.read().decode("utf-8", errors="replace")
+                  return res.status, dict(res.getheaders()), data
+              finally:
+                  conn.close()
+
+          deadline = time.monotonic() + 15.0
+          while True:
+              try:
+                  status, _, body = req("GET", "/healthz")
+                  assert status == 200, (status, body)
+                  assert json.loads(body) == {"ok": True}, body
+                  break
+              except (OSError, AssertionError, ValueError):
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(0.5)
+
+          status, _, body = req("GET", "/.well-known/oauth-authorization-server")
+          assert status == 200, (status, body)
+          auth_meta = json.loads(body)
+          assert "authorization_endpoint" in auth_meta and "token_endpoint" in auth_meta, auth_meta
+
+          status, _, body = req("GET", "/.well-known/oauth-protected-resource")
+          assert status == 200, (status, body)
+          res_meta = json.loads(body)
+          assert "resource" in res_meta, res_meta
+
+          status, headers, body = req("POST", "/mcp", body=b"{}", headers={"Content-Type": "application/json"})
+          assert status == 401, (status, body)
+          assert any(k.lower() == "www-authenticate" and v for k, v in headers.items()), headers
+
+          status, headers, body = req("GET", "/")
+          assert status in (302, 303), (status, body)
+          location = next((v for k, v in headers.items() if k.lower() == "location"), "")
+          assert "/login" in location, location
+          ' || { docker logs arondir-ci-web >&2 || true; exit 1; }
       - if: github.event_name == 'push'
         run: docker save arondir:ci | gzip -1 > "${RUNNER_TEMP}/arondir.tar.gz"
       - if: github.event_name == 'push'
