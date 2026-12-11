@@ -498,10 +498,13 @@ time.sleep(10)
     assert (checkout_t / ".auto" / "timeout-abort").exists()
     assert elapsed < 3.0
 
-    # 3. Non-zero exit returns stop_reason="error".
+    # 3. Non-zero exit returns stop_reason="error" and populates sanitized diagnostic_tail.
     target_e, checkout_e, _ = _setup_repo_and_target(tmp_path / "error_case")
     target_e.init_disposable_git()
-    pi_err = _make_fake_pi(tmp_path / "pi_err", "import sys; sys.stderr.write('boom\\n'); sys.exit(3)\n")
+    pi_err = _make_fake_pi(
+        tmp_path / "pi_err",
+        "import sys; sys.stderr.write('\\x1b[31mboom at /home/alice/secret with ghp_1234567890abcdef\\x1b[0m\\n'); sys.exit(3)\n",
+    )
     cfg_e = {**base_config, "autoresearch": {"pi_bin": str(pi_err), "extension_path": str(ext_path)}}
     harness_e = Harness(cfg_e, lambda *a, **k: None)
     pi_h_e = PiHarness(cfg_e, harness_e, lambda *a, **k: None, poll_interval=0.05)
@@ -510,6 +513,10 @@ time.sleep(10)
     assert res_err.stop_reason == "error"
     assert res_err.exit_status == 3
     assert "3" in res_err.error_detail or "boom" in res_err.error_detail
+    assert res_err.diagnostic_tail == "boom at [redacted-path] with [redacted]"
+    assert "\x1b" not in res_err.diagnostic_tail
+    assert "ghp_" not in res_err.diagnostic_tail
+    assert "/home/" not in res_err.diagnostic_tail
 
     # 4. Reaching max_iterations reports stop_reason="max_iterations" even when pi-autoresearch aborts at limit.
     target_m, checkout_m, _ = _setup_repo_and_target(tmp_path / "max_iter_case")
@@ -577,6 +584,7 @@ print(json.dumps({"id": "prompt-1", "type": "response", "command": "prompt", "su
     res_u = pi_h_u.run(checkout_u, "UI test", max_iterations=5, max_minutes=1)
     assert res_u.stop_reason == "error"
     assert "prompt" in res_u.error_detail.lower()
+    assert "prompt" in res_u.diagnostic_tail.lower()
 
 
 def test_pi_harness_missing_binary_raises_harness_error(tmp_path):

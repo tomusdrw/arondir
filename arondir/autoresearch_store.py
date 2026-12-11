@@ -22,7 +22,93 @@ _STATE_FILE_RE = re.compile(r"([0-9a-f]{32})\.json\Z")
 _ACTIVE_STATUSES = frozenset({"queued", "researching", "verifying"})
 _MAX_GOAL_BYTES = 32 * 1024
 _MAX_CMD_BYTES = 4096
+_MAX_PROMPT_BYTES = 64 * 1024
 _FORBIDDEN_REF_CHARS = frozenset(" ~^:?*[\\")
+
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
+)
+_PRIVATE_KEY_HEADER_RE = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY")
+_CREDENTIAL_URL_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/:@]+(?::[^\s/@]*)?@")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;\"']+")
+_TOKEN_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}")
+_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
+_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|token|secret)\s*[:=]\s*)"
+    r"(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*')"
+)
+_LOCAL_PATH_RE = re.compile(r"(?i)(?:/home/|/Users/|/tmp/arondir-|/run/user/)[^\s:\"'<>|;,()\[\]{}]*")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def sanitize_diagnostic_text(text: str | None, *, max_chars: int = 2000, keep_tail: bool = True) -> str:
+    """Strip ANSI/control chars, redact secrets and local paths, and bound length."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    if not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _ANSI_OSC_RE.sub("", cleaned)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _PRIVATE_KEY_BLOCK_RE.sub("[redacted-key]", cleaned)
+    cleaned = _PRIVATE_KEY_HEADER_RE.sub("[redacted]", cleaned)
+    cleaned = _CREDENTIAL_URL_RE.sub(r"\1[redacted]@", cleaned)
+    cleaned = _BEARER_RE.sub("Bearer [redacted]", cleaned)
+    cleaned = _TOKEN_PREFIX_RE.sub("[redacted]", cleaned)
+    cleaned = _SK_TOKEN_RE.sub("[redacted]", cleaned)
+    cleaned = _AWS_KEY_RE.sub("[redacted]", cleaned)
+    cleaned = _SECRET_ASSIGN_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _LOCAL_PATH_RE.sub("[redacted-path]", cleaned)
+    cleaned = _CTRL_CHARS_RE.sub("", cleaned)
+    cleaned = cleaned.strip()
+    if max_chars <= 0:
+        return ""
+    if len(cleaned) > max_chars:
+        return cleaned[-max_chars:] if keep_tail else cleaned[:max_chars]
+    return cleaned
+
+
+def read_prompt_summary(work_dir: Path, *, max_chars: int = 1500) -> str:
+    """Read work_dir/.auto/prompt.md safely without following symlinks and sanitize it."""
+    root = Path(work_dir)
+    _check_not_symlink(root)
+    if not root.exists() or not root.is_dir():
+        return ""
+    auto_dir = root / ".auto"
+    _check_not_symlink(auto_dir)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(auto_dir, os.O_RDONLY | os.O_DIRECTORY | nofollow)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing symbolic link: {auto_dir}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ValueError(f"expected directory: {auto_dir}") from exc
+        raise
+    try:
+        _check_not_symlink(auto_dir / "prompt.md")
+        try:
+            file_fd = os.open("prompt.md", os.O_RDONLY | nofollow, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return ""
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"refusing symbolic link: {auto_dir / 'prompt.md'}") from exc
+            if exc.errno == errno.EISDIR:
+                raise ValueError(f"expected file, got directory: {auto_dir / 'prompt.md'}") from exc
+            raise
+    finally:
+        os.close(dir_fd)
+    with os.fdopen(file_fd, "rb") as stream:
+        raw = stream.read(_MAX_PROMPT_BYTES)
+    return sanitize_diagnostic_text(raw.decode("utf-8", errors="replace"), max_chars=max_chars, keep_tail=False)
 
 
 def _now() -> str:
@@ -529,6 +615,15 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
             if duration_ms is None:
                 duration_ms = _finite_number(record.get("duration"))
 
+            diagnostic = ""
+            for diag_key in ("error", "stderr", "output_tail", "output", "reason"):
+                raw_diag = record.get(diag_key)
+                if isinstance(raw_diag, str) and raw_diag.strip():
+                    cleaned_diag = sanitize_diagnostic_text(raw_diag, max_chars=500, keep_tail=True)
+                    if cleaned_diag:
+                        diagnostic = cleaned_diag
+                        break
+
             experiments.append(
                 {
                     "index": len(experiments) + 1,
@@ -538,6 +633,7 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
                     "description": description,
                     "duration_ms": duration_ms,
                     "timestamp": _sanitize_timestamp(record.get("timestamp")),
+                    "diagnostic": diagnostic,
                 }
             )
 

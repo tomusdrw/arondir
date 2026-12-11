@@ -19,12 +19,13 @@ Enable **Publish HTTP port** on the worker service, select container port **8765
 
 ### Autoresearch UI and JSON API
 
-The **Activity** tab (`/` and `/runs/<run_id>`) shows recent runs and trace timelines. The **Autoresearch** tab provides zero-JS HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`) with strict CSP (`default-src 'none'`), inline SVG metric charts, CSRF tokens, and same-origin enforcement. For automation behind Nori's authentication proxy, the dashboard also exposes a secret-free JSON API:
+The **Activity** tab (`/` and `/runs/<run_id>`) shows recent runs and trace timelines. The **Autoresearch** tab provides zero-JS HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. For automation behind Nori's authentication proxy, the dashboard also exposes a secret-free JSON API:
 
 - `GET /api/autoresearch/jobs` — list queued/active/completed jobs and operator metadata from `meta/allowed-repos.json`.
 - `POST /api/autoresearch/jobs` — enqueue `inbox/job-<job_id>.json` (`Content-Type: application/json`, 64 KiB body limit, same-origin check when `Origin` is sent, validated against `allowed_repos` and configured limits; returns `201`).
-- `GET /api/autoresearch/jobs/<job_id>` — full job snapshot and experiment history.
+- `GET /api/autoresearch/jobs/<job_id>` — full job snapshot, sanitized diagnostics, and experiment history (without exposing private `retry_spec` or commands).
 - `POST /api/autoresearch/jobs/<job_id>/cancel` — write `inbox/cancel-<job_id>.json` (`Content-Type: application/json`; returns `202`).
+- `POST /api/autoresearch/jobs/<job_id>/retry` — re-enqueue an inbox-submitted terminal job from its stored `retry_spec` (`Content-Type: application/json`; returns `201`).
 
 The engine must support volume subpath mounts. On rootless Podman the deployment uses keep-id and the native remote client at `/config/podman-remote` (override with `ARONDIR_PODMAN_REMOTE`). It probes both `/` and `/autoresearch` before replacing the worker.
 

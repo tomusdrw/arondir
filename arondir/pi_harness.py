@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .autoresearch_store import parse_experiment_log
+from .autoresearch_store import parse_experiment_log, sanitize_diagnostic_text
 from .harness import Harness
 from .sandbox import (
     _LAUNCH,
@@ -45,6 +45,7 @@ class PiRunResult:
     best_commit: str | None
     log: dict
     error_detail: str = ""
+    diagnostic_tail: str = ""
 
 
 def _uses_node_shebang(path: Path) -> bool:
@@ -751,6 +752,7 @@ class PiHarness:
             resolved_checkout, default_direction=default_direction
         )
 
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
         if state["stop_reason"] == "cancelled":
             return PiRunResult(
                 stop_reason="cancelled",
@@ -765,11 +767,11 @@ class PiHarness:
                 best_commit=final_log["best_commit"],
                 log=final_log,
                 error_detail="Autoresearch run exceeded its max_minutes budget",
+                diagnostic_tail=sanitize_diagnostic_text(stderr_text, max_chars=2000) if stderr_text else "",
             )
 
         max_reached = max_iterations > 0 and len(final_log["experiments"]) >= max_iterations
         unexpected_abort = state["unexpected_abort"] and not max_reached
-        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
         has_provider_failure = (
             state["last_assistant_stop_reason"] == "error"
             or state["retry_failed"]
@@ -802,12 +804,16 @@ class PiHarness:
                 parts.append(broker.diagnostics[-1])
             elif stderr_text and not broker.diagnostics:
                 parts.append(stderr_text[-1000:])
+            error_detail = "\n".join(parts)
+            clean_stderr = sanitize_diagnostic_text(stderr_text, max_chars=2000) if stderr_text else ""
+            clean_detail = sanitize_diagnostic_text(state.get("error_detail") or error_detail, max_chars=2000)
             return PiRunResult(
                 stop_reason="error",
                 exit_status=status,
                 best_commit=final_log["best_commit"],
                 log=final_log,
-                error_detail="\n".join(parts),
+                error_detail=error_detail,
+                diagnostic_tail=clean_stderr or clean_detail,
             )
 
         stop_reason = "max_iterations" if max_reached else "completed"

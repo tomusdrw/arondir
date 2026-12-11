@@ -88,7 +88,12 @@ def load(path: Path) -> dict:
     autoresearch = config.setdefault("autoresearch", {})
     if not isinstance(autoresearch, dict):
         raise ValueError("autoresearch must be a configuration table")
-    for key, default in (("enabled", True), ("default_open_pr", True), ("notify_on_complete", True)):
+    for key, default in (
+        ("enabled", True),
+        ("default_open_pr", True),
+        ("notify_on_complete", True),
+        ("resume_on_restart", False),
+    ):
         if type(autoresearch.setdefault(key, default)) is not bool:
             raise ValueError(f"autoresearch.{key} must be a boolean")
     for key in ("pi_bin", "extension_path"):

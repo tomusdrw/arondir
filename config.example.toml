@@ -51,3 +51,5 @@ default_max_minutes = 60
 max_minutes_limit = 480
 default_open_pr = true
 notify_on_complete = true
+# Resume interrupted runs from last kept/baseline commit instead of finalizing on restart.
+resume_on_restart = false

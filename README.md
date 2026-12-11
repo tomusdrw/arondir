@@ -89,7 +89,7 @@ arondir autoresearch cancel JOB_ID
 
 Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/inbox/` for the worker to claim; with `--now`, it runs immediately under `worker.lock`. You can also queue or run Markdown specs like [the example autoresearch spec](examples/autoresearch.md) with `work_type: autoresearch` and the same optional frontmatter fields (`base_branch`, `public_title`, `max_iterations`, `max_minutes`, `open_pr`, `measure_cmd`, `checks_cmd`, `metric_name`, `metric_unit`, `metric_direction`).
 
-When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting `pi`, and opens a PR only if an improvement is kept and passes verification. Interrupted runs finalize already-kept commits on the next `arondir run`, and post-launch harness or verification failures end in terminal `failed` rather than auto-retrying.
+When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting `pi`, and opens a PR only if an improvement is kept and passes verification. By default (`resume_on_restart = false`), interrupted runs finalize already-kept commits on the next `arondir run`, and post-launch harness or verification failures end in terminal `failed` rather than auto-retrying; setting `resume_on_restart = true` resumes mid-run from the last kept or baseline commit within remaining iteration and time budgets. Inbox-submitted terminal jobs can also be retried from the dashboard or JSON API.
 
 Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml):
 
@@ -99,6 +99,7 @@ Configure defaults and hard ceilings under `[autoresearch]` in [config.example.t
 - `default_max_minutes` / `max_minutes_limit`: default and ceiling for wall-clock budget in minutes (`60` / `480`).
 - `default_open_pr`: whether improvements open a PR by default (`true`).
 - `notify_on_complete`: send a completion email report when `[email]` is enabled (`true`).
+- `resume_on_restart`: resume interrupted runs from the last kept or baseline commit within remaining budgets instead of finalizing immediately on restart (`false`).
 
 ## Automatic project preparation
 
@@ -134,7 +135,7 @@ python -m arondir.dashboard \
   --inbox /path/to/data_dir/inbox
 ```
 
-Then open `http://127.0.0.1:8765/` (or `/autoresearch`). Omit `--inbox` to run the dashboard read-only.
+Then open `http://127.0.0.1:8765/` (or `/autoresearch`). Autoresearch job detail pages also display sanitized diagnostic tails, `.auto/prompt.md` research playbooks, per-experiment diagnostics, and a **Retry job** action for inbox-submitted terminal jobs. Omit `--inbox` to run the dashboard read-only.
 
 Every invocation that acquires the worker lock writes a private JSON Lines trace under `data_dir/logs/`. The run ID printed to stderr correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace:
 

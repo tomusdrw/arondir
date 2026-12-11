@@ -1,7 +1,9 @@
 """Autoresearch-specific workflow methods mixed into arondir.workflow.Workflow."""
 
 import hashlib
+import math
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,7 +14,9 @@ from .autoresearch_store import (
     format_metric_number,
     is_cancelled,
     parse_experiment_log,
+    read_prompt_summary,
     read_state,
+    sanitize_diagnostic_text,
     write_state,
 )
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
@@ -39,6 +43,50 @@ class AutoresearchWorkflowMixin:
     @staticmethod
     def _utc_now():
         return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    @staticmethod
+    def _parse_iso_ts(raw) -> datetime | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt
+
+    def _accumulated_pi_elapsed(self, job) -> float:
+        base = job.local.get("pi_elapsed_seconds")
+        elapsed = (
+            float(base)
+            if not isinstance(base, bool) and isinstance(base, (int, float)) and math.isfinite(base) and base >= 0
+            else 0.0
+        )
+        seg_start = self._parse_iso_ts(job.local.get("pi_segment_started_at"))
+        if seg_start is not None:
+            now_dt = self._parse_iso_ts(self._utc_now()) or datetime.now(UTC)
+            elapsed += max(0.0, (now_dt - seg_start).total_seconds())
+        return round(elapsed, 3)
+
+    def _record_pi_segment_elapsed(self, job, seg_started_iso: str, seg_started_mono: float) -> float:
+        base = job.local.get("pi_elapsed_seconds")
+        prev = (
+            float(base)
+            if not isinstance(base, bool) and isinstance(base, (int, float)) and math.isfinite(base) and base >= 0
+            else 0.0
+        )
+        mono_delta = max(0.0, time.monotonic() - seg_started_mono)
+        t0 = self._parse_iso_ts(seg_started_iso)
+        t1 = self._parse_iso_ts(self._utc_now())
+        iso_delta = max(0.0, (t1 - t0).total_seconds()) if t0 is not None and t1 is not None else 0.0
+        total = round(prev + max(mono_delta, iso_delta), 3)
+        job.local["pi_elapsed_seconds"] = total
+        job.local.pop("pi_segment_started_at", None)
+        return total
 
     def _autoresearch_job_id(self, job):
         job_id = job.meta.get("job_id")
@@ -134,6 +182,37 @@ class AutoresearchWorkflowMixin:
     _format_metric_number = staticmethod(format_metric_number)
     _format_delta_pct = staticmethod(format_delta_pct)
 
+    @staticmethod
+    def _safe_read_prompt_summary(work_dir) -> str:
+        if work_dir is None:
+            return ""
+        try:
+            return read_prompt_summary(Path(work_dir))
+        except (ValueError, OSError):
+            return ""
+
+    def _build_retry_spec(self, job, repo: str, max_iterations: int, max_minutes: int) -> dict | None:
+        record = getattr(job, "record", None)
+        if not isinstance(record, dict) or not record.get("inbox"):
+            return None
+        ar = self.config.get("autoresearch") or {}
+        raw_open_pr = job.meta.get("open_pr")
+        open_pr = bool(ar.get("default_open_pr", True)) if raw_open_pr is None else bool(raw_open_pr)
+        return {
+            "repo": repo,
+            "goal": job.body,
+            "base_branch": job.meta.get("base_branch"),
+            "public_title": job.meta.get("public_title"),
+            "max_iterations": max_iterations,
+            "max_minutes": max_minutes,
+            "open_pr": open_pr,
+            "measure_cmd": job.meta.get("measure_cmd"),
+            "checks_cmd": job.meta.get("checks_cmd"),
+            "metric_name": job.meta.get("metric_name"),
+            "metric_unit": job.meta.get("metric_unit"),
+            "metric_direction": job.meta.get("metric_direction"),
+        }
+
     def _autoresearch_snapshot(
         self,
         job,
@@ -153,6 +232,8 @@ class AutoresearchWorkflowMixin:
         pr_url=None,
         verification_summary=None,
         merged_at=None,
+        work_dir=None,
+        diagnostic_tail=None,
     ):
         raw_log = log or {}
         raw_experiments = raw_log.get("experiments") or []
@@ -165,9 +246,11 @@ class AutoresearchWorkflowMixin:
                 "description": str(exp.get("description") or "")[:500],
                 "duration_ms": exp.get("duration_ms"),
                 "timestamp": exp.get("timestamp"),
+                "diagnostic": sanitize_diagnostic_text(exp.get("diagnostic") or "", max_chars=500, keep_tail=True),
             }
             for exp in raw_experiments[-500:]
         ]
+        raw_diag = diagnostic_tail if diagnostic_tail is not None else job.local.get("diagnostic_tail")
         snapshot = {
             "job_id": job_id,
             "repo": repo,
@@ -190,7 +273,12 @@ class AutoresearchWorkflowMixin:
             "pr_url": pr_url,
             "verification_summary": verification_summary,
             "run_id": self._run_id(job),
+            "prompt_summary": self._safe_read_prompt_summary(work_dir),
+            "diagnostic_tail": sanitize_diagnostic_text(raw_diag or "", max_chars=2000, keep_tail=True),
         }
+        retry_spec = self._build_retry_spec(job, repo, max_iterations, max_minutes)
+        if retry_spec is not None:
+            snapshot["retry_spec"] = retry_spec
         if merged_at is not None:
             snapshot["merged_at"] = merged_at
         return snapshot
@@ -284,6 +372,7 @@ class AutoresearchWorkflowMixin:
                 stop_reason="missing_checks",
                 started_at=job.local.get("started_at") or now,
                 finished_at=now,
+                diagnostic_tail=msg,
             )
             write_state(state_dir, job_id, snapshot)
             job.update(status="failed", implementation_status="failed", blocker=msg)
@@ -295,7 +384,7 @@ class AutoresearchWorkflowMixin:
             yield runtime, commands
 
     @staticmethod
-    def _autoresearch_prompt(job, max_iterations, max_minutes):
+    def _autoresearch_prompt(job, max_iterations, max_minutes, *, resumed_from=None):
         parts = [job.body.strip()]
         hints = []
         if job.meta.get("measure_cmd"):
@@ -312,6 +401,13 @@ class AutoresearchWorkflowMixin:
         elif job.meta.get("metric_direction"):
             hints.append(f"Metric direction: {job.meta['metric_direction']} is better")
         hints.append(f"Budgets: max_iterations={max_iterations}, max_minutes={max_minutes}.")
+        if resumed_from is not None:
+            remaining = max(0, max_iterations - resumed_from)
+            hints.append(
+                f"Resuming interrupted session: {resumed_from} experiment(s) already recorded in .auto/log.jsonl; "
+                f"continue from the current workspace and .auto/prompt.md with up to {remaining} remaining "
+                f"iteration(s) and {max_minutes} minute(s) remaining."
+            )
         hints.append("Work inside /workspace using the local Git repository and record experiments in .auto/log.jsonl.")
         return "\n\n".join([*parts, "\n".join(hints)])
 
@@ -376,10 +472,91 @@ class AutoresearchWorkflowMixin:
                 lines.append(f"\n_{len(kept_list) - 50} additional kept experiments omitted._")
         return "\n".join(lines)
 
-    def _fail_autoresearch(self, job, save_snapshot, *, stop_reason, blocker, log=None):
-        save_snapshot("failed", stop_reason=stop_reason, finished_at=self._utc_now(), log=log, branch_val=None)
+    def _fail_autoresearch(self, job, save_snapshot, *, stop_reason, blocker, log=None, diagnostic_tail=None):
+        if diagnostic_tail is not None:
+            job.local["diagnostic_tail"] = sanitize_diagnostic_text(diagnostic_tail, max_chars=2000, keep_tail=True)
+            job.save_local()
+        save_snapshot(
+            "failed",
+            stop_reason=stop_reason,
+            finished_at=self._utc_now(),
+            log=log,
+            branch_val=None,
+            diagnostic_tail=diagnostic_tail,
+        )
         job.update(status="failed", implementation_status="failed", blocker=blocker)
         self._event(job, "failed", stop_reason=stop_reason)
+
+    def _execute_pi_segment(
+        self,
+        job,
+        target,
+        checkout,
+        prompt,
+        inbox_dir,
+        job_id,
+        max_iterations,
+        segment_minutes,
+        runtime,
+        save_snapshot,
+        *,
+        direction=None,
+    ):
+        seg_started_iso = self._utc_now()
+        job.local["pi_segment_started_at"] = seg_started_iso
+        job.local.pop("diagnostic_tail", None)
+        job.save_local()
+        seg_started_mono = time.monotonic()
+        try:
+            result = self._pi().run(
+                checkout,
+                prompt,
+                max_iterations=max_iterations,
+                max_minutes=segment_minutes,
+                runtime=runtime,
+                on_progress=lambda parsed: save_snapshot("researching", log=parsed),
+                is_cancelled=lambda: is_cancelled(inbox_dir, job_id),
+                default_direction=direction,
+            )
+        except Exception as exc:
+            self._record_pi_segment_elapsed(job, seg_started_iso, seg_started_mono)
+            job.save_local()
+            log = self._safe_parse_work_log(target.work, default_direction=direction)
+            self._fail_autoresearch(
+                job,
+                save_snapshot,
+                stop_reason="error",
+                blocker="Autoresearch harness failed",
+                log=log,
+                diagnostic_tail=str(exc),
+            )
+            raise
+
+        self._record_pi_segment_elapsed(job, seg_started_iso, seg_started_mono)
+        log = result.log or self._empty_autoresearch_log(default_direction=direction)
+        stop_reason = result.stop_reason
+        job.local["pi_stop_reason"] = stop_reason
+        diag_text = sanitize_diagnostic_text(
+            result.diagnostic_tail or (result.error_detail if stop_reason == "error" else ""),
+            max_chars=2000,
+        )
+        if diag_text:
+            job.local["diagnostic_tail"] = diag_text
+        else:
+            job.local.pop("diagnostic_tail", None)
+        job.save_local()
+        if stop_reason == "cancelled":
+            save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled", kept_count=log.get("kept_count", 0))
+            return None
+        if stop_reason == "error":
+            blocker = (result.error_detail or "Autoresearch failed").splitlines()[0][:500]
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="error", blocker=blocker, log=log, diagnostic_tail=diag_text,
+            )
+            return None
+        return log, result.best_commit, stop_reason
 
     def _recover_autoresearch_publication(self, job, target, repo, branch, base, state_dir, job_id):
         wf = _wf()
@@ -419,6 +596,30 @@ class AutoresearchWorkflowMixin:
             return True
         return False
 
+    def _prepare_baseline_runtime(self, job, target, repo, start, save_snapshot, *, log=None):
+        try:
+            with self._autoresearch_environment(job, repo, target.control, baseline=True) as (runtime, base_commands):
+                if (
+                    runtime
+                    and self.harness is not None
+                    and hasattr(self.harness, "project_checks")
+                    and job.local.get("preparation_base") != start
+                ):
+                    self.harness.project_checks(target.control, runtime, (), None)
+                return runtime, base_commands
+        except PreparationBlocked as error:
+            save_snapshot(
+                "blocked",
+                stop_reason="preparation_blocked",
+                log=log,
+                branch_val=None,
+                diagnostic_tail=str(error),
+            )
+            if not job.local.get("preparation_base"):
+                job.local["refresh_preparation_base"] = True
+                job.save_local()
+            raise
+
     def _resume_interrupted_autoresearch(self, job, target, inbox_dir, job_id, save_snapshot):
         direction = job.meta.get("metric_direction")
         if is_cancelled(inbox_dir, job_id) or job.local.get("pi_stop_reason") == "cancelled":
@@ -429,7 +630,11 @@ class AutoresearchWorkflowMixin:
             return None
         if job.local.get("pi_stop_reason") == "error":
             log = self._safe_parse_work_log(target.work, default_direction=direction)
-            self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker="Autoresearch failed", log=log)
+            diag = job.local.get("diagnostic_tail") or "Autoresearch failed"
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="error", blocker="Autoresearch failed",
+                log=log, diagnostic_tail=diag,
+            )
             return None
         if job.local.get("start"):
             target.reset(job.local["start"])
@@ -439,18 +644,86 @@ class AutoresearchWorkflowMixin:
                 if target.work.is_dir()
                 else self._empty_autoresearch_log(default_direction=direction)
             )
-        except ValueError:
+        except ValueError as error:
             self._fail_autoresearch(
-                job, save_snapshot, stop_reason="interrupted", blocker="Autoresearch experiment log is invalid",
+                job,
+                save_snapshot,
+                stop_reason="interrupted",
+                blocker="Autoresearch experiment log is invalid",
+                diagnostic_tail=str(error),
             )
             return None
         best_commit = log.get("best_commit")
+        ar_cfg = self.config.get("autoresearch") or {}
+        if (
+            ar_cfg.get("resume_on_restart") is True
+            and job.local.get("pi_stop_reason") is None
+            and not is_cancelled(inbox_dir, job_id)
+        ):
+            repo = self._repo(job)
+            max_iterations, max_minutes, _ = self._autoresearch_limits(job)
+            elapsed_s = self._accumulated_pi_elapsed(job)
+            remaining_minutes = max_minutes - int(elapsed_s // 60)
+            remaining_iterations = max_iterations - len(log["experiments"])
+            reset_to = best_commit or job.local.get("baseline_commit")
+            if (
+                remaining_iterations > 0
+                and remaining_minutes > 0
+                and reset_to
+                and target.work.is_dir()
+                and (target.work / ".git").is_dir()
+            ):
+                try:
+                    target.reset_work_commit(reset_to)
+                except TargetGitError as error:
+                    self._fail_autoresearch(
+                        job,
+                        save_snapshot,
+                        stop_reason="error",
+                        blocker="Failed to reset autoresearch workspace for resume",
+                        log=log,
+                        diagnostic_tail=str(error),
+                    )
+                    raise
+                job.local["pi_elapsed_seconds"] = round(elapsed_s, 3)
+                job.local.pop("pi_segment_started_at", None)
+                job.local.pop("diagnostic_tail", None)
+                job.save_local()
+                runtime, _ = self._prepare_baseline_runtime(
+                    job, target, repo, job.local.get("start"), save_snapshot, log=log,
+                )
+                job.update(status="in_progress", implementation_status="researching", blocker=None)
+                save_snapshot("researching", log=log)
+                self._event(job, "researching", job_id=job_id, resumed=True)
+                prompt = self._autoresearch_prompt(
+                    job, max_iterations, remaining_minutes, resumed_from=len(log["experiments"]),
+                )
+                return self._execute_pi_segment(
+                    job,
+                    target,
+                    target.work,
+                    prompt,
+                    inbox_dir,
+                    job_id,
+                    max_iterations,
+                    remaining_minutes,
+                    runtime,
+                    save_snapshot,
+                    direction=direction,
+                )
+            job.local["pi_elapsed_seconds"] = round(elapsed_s, 3)
+            job.local.pop("pi_segment_started_at", None)
+            job.save_local()
         if not best_commit:
             if job.local.get("pi_stop_reason") in {"completed", "max_iterations", "timeout"}:
                 return log, None, job.local["pi_stop_reason"]
             self._fail_autoresearch(
-                job, save_snapshot, stop_reason="interrupted",
-                blocker="Autoresearch was interrupted before keeping any improvements", log=log,
+                job,
+                save_snapshot,
+                stop_reason="interrupted",
+                blocker="Autoresearch was interrupted before keeping any improvements",
+                log=log,
+                diagnostic_tail=job.local.get("diagnostic_tail") or "Autoresearch was interrupted before keeping any improvements",
             )
             return None
         return log, best_commit, job.local.get("pi_stop_reason") or "interrupted_finalized"
@@ -467,21 +740,7 @@ class AutoresearchWorkflowMixin:
         if start != previous_start:
             job.local["start"] = start
             job.save_local()
-        try:
-            with self._autoresearch_environment(job, repo, target.control, baseline=True) as (runtime, base_commands):
-                if (
-                    runtime
-                    and self.harness is not None
-                    and hasattr(self.harness, "project_checks")
-                    and job.local.get("preparation_base") != start
-                ):
-                    self.harness.project_checks(target.control, runtime, (), None)
-        except PreparationBlocked:
-            save_snapshot("blocked", stop_reason="preparation_blocked", branch_val=None)
-            if not job.local.get("preparation_base"):
-                job.local["refresh_preparation_base"] = True
-                job.save_local()
-            raise
+        runtime, base_commands = self._prepare_baseline_runtime(job, target, repo, start, save_snapshot)
         if job.local.pop("refresh_preparation_base", False):
             job.save_local()
         checks_cfg = self.config.get("checks", {})
@@ -496,7 +755,11 @@ class AutoresearchWorkflowMixin:
                 self._private_content(job, checked_title)
             except wf.WorkflowError:
                 self._fail_autoresearch(
-                    job, save_snapshot, stop_reason="error", blocker="Public title contains private or local data",
+                    job,
+                    save_snapshot,
+                    stop_reason="error",
+                    blocker="Public title contains private or local data",
+                    diagnostic_tail="Public title contains private or local data",
                 )
                 raise
         if is_cancelled(inbox_dir, job_id):
@@ -505,7 +768,8 @@ class AutoresearchWorkflowMixin:
             self._event(job, "cancelled", stop_reason="cancelled", kept_count=0)
             return None
         checkout = target.prepare(start, fresh=True)
-        target.init_disposable_git()
+        baseline_sha = target.init_disposable_git()
+        job.local["baseline_commit"] = baseline_sha
         job.local["pi_started"] = True
         job.save_local()
         job.update(status="in_progress", implementation_status="researching", blocker=None)
@@ -514,36 +778,19 @@ class AutoresearchWorkflowMixin:
 
         direction = job.meta.get("metric_direction")
         prompt = self._autoresearch_prompt(job, max_iterations, max_minutes)
-        try:
-            result = self._pi().run(
-                checkout,
-                prompt,
-                max_iterations=max_iterations,
-                max_minutes=max_minutes,
-                runtime=runtime,
-                on_progress=lambda parsed: save_snapshot("researching", log=parsed),
-                is_cancelled=lambda: is_cancelled(inbox_dir, job_id),
-                default_direction=direction,
-            )
-        except Exception:
-            log = self._safe_parse_work_log(target.work, default_direction=direction)
-            self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker="Autoresearch harness failed", log=log)
-            raise
-
-        log = result.log or self._empty_autoresearch_log(default_direction=direction)
-        stop_reason = result.stop_reason
-        job.local["pi_stop_reason"] = stop_reason
-        job.save_local()
-        if stop_reason == "cancelled":
-            save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
-            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
-            self._event(job, "cancelled", stop_reason="cancelled", kept_count=log.get("kept_count", 0))
-            return None
-        if stop_reason == "error":
-            blocker = (result.error_detail or "Autoresearch failed").splitlines()[0][:500]
-            self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker=blocker, log=log)
-            return None
-        return log, result.best_commit, stop_reason
+        return self._execute_pi_segment(
+            job,
+            target,
+            checkout,
+            prompt,
+            inbox_dir,
+            job_id,
+            max_iterations,
+            max_minutes,
+            runtime,
+            save_snapshot,
+            direction=direction,
+        )
 
     def _verify_and_publish_autoresearch(
         self, job, target, repo, branch, base, job_id, log, diff, stop_reason, save_snapshot,
@@ -553,7 +800,12 @@ class AutoresearchWorkflowMixin:
             self._private_content(job, diff.decode("utf-8", errors="replace"))
         except wf.WorkflowError:
             self._fail_autoresearch(
-                job, save_snapshot, stop_reason="error", blocker="Diff contains private or local data", log=log,
+                job,
+                save_snapshot,
+                stop_reason="error",
+                blocker="Diff contains private or local data",
+                log=log,
+                diagnostic_tail="Diff contains private or local data",
             )
             raise
 
@@ -574,8 +826,14 @@ class AutoresearchWorkflowMixin:
                 if isinstance(error, (wf.VerificationFailure, ProjectMetadataError))
                 else "Autoresearch verification failed"
             )
+            diag = error.evidence if isinstance(error, wf.VerificationFailure) else str(error)
             self._fail_autoresearch(
-                job, save_snapshot, stop_reason="verification_failed", blocker=blocker, log=log,
+                job,
+                save_snapshot,
+                stop_reason="verification_failed",
+                blocker=blocker,
+                log=log,
+                diagnostic_tail=diag,
             )
             return
 
@@ -588,7 +846,12 @@ class AutoresearchWorkflowMixin:
             self._private_content(job, summary)
         except wf.WorkflowError:
             self._fail_autoresearch(
-                job, save_snapshot, stop_reason="error", blocker="PR content failed privacy validation", log=log,
+                job,
+                save_snapshot,
+                stop_reason="error",
+                blocker="PR content failed privacy validation",
+                log=log,
+                diagnostic_tail="PR content failed privacy validation",
             )
             raise
 
@@ -629,6 +892,7 @@ class AutoresearchWorkflowMixin:
         base = initial_base
         branch = job.local.get("branch") or (f"arondir/autoresearch-{job_id[:12]}" if open_pr else None)
         started_at = job.local.setdefault("started_at", self._utc_now())
+        target_work: Path | None = None
 
         def save_snapshot(
             status,
@@ -640,6 +904,7 @@ class AutoresearchWorkflowMixin:
             head=None,
             pr_url=None,
             verification_summary=None,
+            diagnostic_tail=None,
         ):
             current_base = job.local.get("base") or base
             resolved_branch = (
@@ -663,6 +928,8 @@ class AutoresearchWorkflowMixin:
                 head=head,
                 pr_url=pr_url,
                 verification_summary=verification_summary,
+                work_dir=target_work,
+                diagnostic_tail=diagnostic_tail,
             )
             write_state(state_dir, job_id, snapshot)
 
@@ -688,6 +955,7 @@ class AutoresearchWorkflowMixin:
             wrote_initial = True
 
         target = self._target(job, repo)
+        target_work = target.work
         target.init()
         if open_pr:
             job.local.setdefault("branch", branch)
@@ -722,10 +990,14 @@ class AutoresearchWorkflowMixin:
         try:
             target.reset_work_commit(best_commit)
             diff = target.stage_autoresearch()
-        except TargetGitError:
+        except TargetGitError as error:
             self._fail_autoresearch(
-                job, save_snapshot, stop_reason="error",
-                blocker="Failed to stage winning autoresearch commit", log=log,
+                job,
+                save_snapshot,
+                stop_reason="error",
+                blocker="Failed to stage winning autoresearch commit",
+                log=log,
+                diagnostic_tail=str(error),
             )
             raise
 

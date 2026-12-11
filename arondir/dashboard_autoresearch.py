@@ -20,15 +20,19 @@ from .autoresearch_store import (
     read_meta,
     read_state,
     request_cancel,
+    sanitize_diagnostic_text,
 )
 
 _AUTORESEARCH_JOB_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})")
 _AUTORESEARCH_CANCEL_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})/cancel")
+_AUTORESEARCH_RETRY_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})/retry")
 _API_JOB_ROUTE = re.compile(rf"/api/autoresearch/jobs/({JOB_ID_RE.pattern})")
 _API_CANCEL_ROUTE = re.compile(rf"/api/autoresearch/jobs/({JOB_ID_RE.pattern})/cancel")
+_API_RETRY_ROUTE = re.compile(rf"/api/autoresearch/jobs/({JOB_ID_RE.pattern})/retry")
 
 MAX_BODY_BYTES = 65536
 _ACTIVE_STATUSES = frozenset({"queued", "researching", "verifying"})
+_TERMINAL_RETRY_STATUSES = frozenset({"completed", "failed", "cancelled", "blocked", "merged"})
 _CLOSED_META_DEFAULT = {
     "allowed_repos": [],
     "enabled": False,
@@ -453,6 +457,7 @@ class AutoresearchDashboardMixin:
 
     def _sanitize_state_snapshot(self, snap: dict, *, include_experiments: bool) -> dict:
         job_id = str(snap.get("job_id") or "")
+        status = str(snap.get("status") or "unknown")
         raw_metric = snap.get("metric") if isinstance(snap.get("metric"), dict) else {}
         metric_name = raw_metric.get("name")
         metric_unit = raw_metric.get("unit")
@@ -464,12 +469,27 @@ class AutoresearchDashboardMixin:
             "best": _finite_or_none(raw_metric.get("best")),
             "delta_pct": _finite_or_none(raw_metric.get("delta_pct")),
         }
+        raw_prompt_summary = snap.get("prompt_summary")
+        prompt_summary = (
+            sanitize_diagnostic_text(raw_prompt_summary, max_chars=1500, keep_tail=False)
+            if isinstance(raw_prompt_summary, str)
+            else ""
+        )
+        raw_diag_tail = snap.get("diagnostic_tail")
+        diagnostic_tail = (
+            sanitize_diagnostic_text(raw_diag_tail, max_chars=2000, keep_tail=True)
+            if isinstance(raw_diag_tail, str)
+            else ""
+        )
+        retryable = bool(
+            isinstance(snap.get("retry_spec"), dict) and status.lower() in _TERMINAL_RETRY_STATUSES
+        )
         data = {
             "job_id": job_id,
             "repo": snap.get("repo"),
             "base_branch": snap.get("base_branch"),
             "goal_summary": snap.get("goal_summary"),
-            "status": snap.get("status") or "unknown",
+            "status": status,
             "stop_reason": snap.get("stop_reason"),
             "started_at": snap.get("started_at"),
             "finished_at": snap.get("finished_at"),
@@ -488,6 +508,9 @@ class AutoresearchDashboardMixin:
             "verification_summary": snap.get("verification_summary"),
             "run_id": snap.get("run_id"),
             "cancel_requested": self._safe_is_cancelled(job_id) if JOB_ID_RE.fullmatch(job_id) else False,
+            "retryable": retryable,
+            "prompt_summary": prompt_summary,
+            "diagnostic_tail": diagnostic_tail,
         }
         if include_experiments:
             exps = []
@@ -499,6 +522,12 @@ class AutoresearchDashboardMixin:
                     ts = None
                 elif isinstance(ts, float) and not math.isfinite(ts):
                     ts = None
+                raw_exp_diag = exp.get("diagnostic")
+                exp_diag = (
+                    sanitize_diagnostic_text(raw_exp_diag, max_chars=500, keep_tail=True)
+                    if isinstance(raw_exp_diag, str)
+                    else ""
+                )
                 exps.append(
                     {
                         "index": exp.get("index"),
@@ -508,6 +537,7 @@ class AutoresearchDashboardMixin:
                         "description": exp.get("description"),
                         "duration_ms": _finite_or_none(exp.get("duration_ms")),
                         "timestamp": ts,
+                        "diagnostic": exp_diag,
                     }
                 )
             data["experiments"] = exps
@@ -531,6 +561,9 @@ class AutoresearchDashboardMixin:
             "metric_unit": item.get("metric_unit"),
             "metric_direction": item.get("metric_direction"),
             "cancel_requested": self._safe_is_cancelled(job_id) if JOB_ID_RE.fullmatch(job_id) else False,
+            "retryable": False,
+            "prompt_summary": "",
+            "diagnostic_tail": "",
         }
 
     def _load_job(self, job_id: str) -> dict:
@@ -730,6 +763,14 @@ class AutoresearchDashboardMixin:
                 f'<div class="actions"><button class="btn-danger" type="submit">Cancel job</button></div></form>'
             )
 
+        retry_form = ""
+        if self.write_enabled and job.get("retryable"):
+            retry_form = (
+                f'<form method="post" action="/autoresearch/{escape(jid)}/retry">'
+                f'<input type="hidden" name="_csrf" value="{escape(csrf_token)}">'
+                f'<div class="actions"><button type="submit">Retry job</button></div></form>'
+            )
+
         cancel_badge = ' <span class="pill muted">cancellation requested</span>' if job.get("cancel_requested") else ""
         header_line = (
             f'<p class="id">{escape(jid)} · <span class="pill {_pill_class(status)}">{escape(status)}</span>'
@@ -765,7 +806,23 @@ class AutoresearchDashboardMixin:
             meta_items.append(f'<div><dt>Run trace</dt><dd><a href="/runs/{run_id}">{escape(run_id[:8])}</a></dd></div>')
         if job.get("goal_summary"):
             meta_items.append(f'<div><dt>Goal</dt><dd>{escape(job["goal_summary"])}</dd></div>')
-        details_panel = f'<div class="panel meta-dl"><dl>{"".join(meta_items)}</dl>{cancel_form}</div>'
+        details_panel = f'<div class="panel meta-dl"><dl>{"".join(meta_items)}</dl>{cancel_form}{retry_form}</div>'
+
+        diag_blocks = []
+        diag_tail = str(job.get("diagnostic_tail") or "")
+        if diag_tail:
+            open_attr = " open" if status in {"failed", "blocked"} else ""
+            diag_blocks.append(
+                f'<details class="diag-box"{open_attr}><summary>Diagnostic tail</summary>'
+                f'<pre class="diag">{escape(diag_tail)}</pre></details>'
+            )
+        prompt_summary = str(job.get("prompt_summary") or "")
+        if prompt_summary:
+            diag_blocks.append(
+                f'<details class="diag-box"><summary>Research playbook (.auto/prompt.md)</summary>'
+                f'<pre class="diag">{escape(prompt_summary)}</pre></details>'
+            )
+        diag_section = f"<h2>Diagnostics</h2>{''.join(diag_blocks)}" if diag_blocks else ""
 
         experiments = job.get("experiments") or []
         sparkline = f'<div class="panel sparkline">{_build_sparkline_svg(experiments, metric)}</div>'
@@ -794,6 +851,12 @@ class AutoresearchDashboardMixin:
             dur_cell = _format_duration_ms(exp.get("duration_ms"))
             commit_cell = str(exp.get("commit") or "-")
             desc_cell = str(exp.get("description") or "")
+            exp_diag = str(exp.get("diagnostic") or "")
+            diag_html = (
+                f'<details class="exp-diag"><summary>Output</summary><pre>{escape(exp_diag)}</pre></details>'
+                if exp_diag
+                else ""
+            )
             exp_rows.append(
                 f"<tr>"
                 f"<td>{escape(idx)}</td>"
@@ -802,7 +865,7 @@ class AutoresearchDashboardMixin:
                 f"<td>{escape(delta_cell)}</td>"
                 f"<td>{escape(dur_cell)}</td>"
                 f'<td class="mono">{escape(commit_cell)}</td>'
-                f"<td>{escape(desc_cell)}</td>"
+                f"<td>{escape(desc_cell)}{diag_html}</td>"
                 f"</tr>"
             )
         if exp_rows:
@@ -818,6 +881,7 @@ class AutoresearchDashboardMixin:
             '<a class="back" href="/autoresearch">← All autoresearch jobs</a>'
             f"<h1>Autoresearch job</h1>{header_line}{cards}"
             f"<h2>Summary</h2>{details_panel}"
+            f"{diag_section}"
             f"<h2>Metric trend</h2>{sparkline}"
             f"<h2>Experiments</h2>{table_html}"
         )
@@ -891,6 +955,37 @@ class AutoresearchDashboardMixin:
 
         raise _HttpError(404, "Not found")
 
+    def _retry_job(self, job_id: str) -> dict:
+        if not JOB_ID_RE.fullmatch(job_id):
+            raise _HttpError(404, "Not found")
+        self._check_job_symlinks(job_id)
+        snap = None
+        if self.state_dir is not None:
+            try:
+                snap = read_state(self.state_dir, job_id)
+            except (ValueError, json.JSONDecodeError) as exc:
+                raise _HttpError(404, "Not found") from exc
+        if snap is None:
+            if self.inbox_dir is not None:
+                try:
+                    queued_items = list_inbox_jobs(self.inbox_dir)
+                except ValueError as exc:
+                    raise _HttpError(404, "Not found") from exc
+                if any(item.get("job_id") == job_id for item in queued_items):
+                    raise _HttpError(409, "Cannot retry a queued or active job")
+            raise _HttpError(404, "Autoresearch job not found")
+        status = str(snap.get("status") or "").lower()
+        if status in _ACTIVE_STATUSES or status == "pr_open":
+            raise _HttpError(409, "Cannot retry an active job")
+        retry_spec = snap.get("retry_spec")
+        if status not in _TERMINAL_RETRY_STATUSES or not isinstance(retry_spec, dict):
+            raise _HttpError(400, "Job is not retryable")
+        meta = self._load_meta(strict=True)
+        try:
+            return enqueue_job(self.inbox_dir, retry_spec, meta)
+        except ValueError as exc:
+            raise _HttpError(400, str(exc)) from exc
+
     def _handle_autoresearch_post(self, route: str, headers, rfile) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if not self.autoresearch_enabled or not self.write_enabled:
             raise _HttpError(404, "Not found")
@@ -928,6 +1023,12 @@ class AutoresearchDashboardMixin:
                 raise _HttpError(404, str(exc)) from exc
             return 303, "text/html; charset=utf-8", b"", [("Location", f"/autoresearch/{job_id}")]
 
+        if m := _AUTORESEARCH_RETRY_ROUTE.fullmatch(route):
+            job_id = m[1]
+            self._parse_html_form_post(headers, rfile)
+            record = self._retry_job(job_id)
+            return 303, "text/html; charset=utf-8", b"", [("Location", f"/autoresearch/{record['job_id']}")]
+
         if route == "/api/autoresearch/jobs":
             payload = self._parse_json_post(headers, rfile)
             meta = self._load_meta(strict=True)
@@ -948,5 +1049,15 @@ class AutoresearchDashboardMixin:
                 raise _HttpError(404, str(exc)) from exc
             body = json.dumps({"job_id": job_id, "cancel_requested": True}, allow_nan=False).encode("utf-8")
             return 202, "application/json; charset=utf-8", body, []
+
+        if m := _API_RETRY_ROUTE.fullmatch(route):
+            job_id = m[1]
+            self._parse_json_post(headers, rfile, allow_empty=True)
+            record = self._retry_job(job_id)
+            body = json.dumps(
+                {"job_id": record["job_id"], "status": "queued", "retried_from": job_id},
+                allow_nan=False,
+            ).encode("utf-8")
+            return 201, "application/json; charset=utf-8", body, []
 
         raise _HttpError(404, "Not found")

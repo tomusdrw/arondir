@@ -53,6 +53,11 @@ button:hover{background:#295c49}.btn-danger{background:#863c20}.btn-danger:hover
 th,td{padding:10px 12px;text-align:left;border-top:1px solid #dde2d8;vertical-align:top}
 thead th{border-top:0;color:#53685e;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.03em}
 .sparkline{padding:14px 18px}.meta-dl{padding:14px 20px}
+.diag-box{background:#fffefa;border:1px solid #ccd4c9;border-radius:12px;padding:12px 16px;margin-top:12px}
+.diag-box summary{cursor:pointer;font-weight:600;font-size:13px;color:#172e27}
+.diag{margin:10px 0 0;padding:10px 12px;background:#f4f4ed;border:1px solid #dde2d8;border-radius:8px;font:12px/1.45 monospace;white-space:pre-wrap;overflow-x:auto;max-height:360px}
+.exp-diag{margin-top:6px}.exp-diag summary{cursor:pointer;font-size:12px;font-weight:600;color:#53685e}
+.exp-diag pre{margin:6px 0 0;padding:8px 10px;background:#f4f4ed;border:1px solid #dde2d8;border-radius:6px;font:12px/1.4 monospace;white-space:pre-wrap;overflow-x:auto;max-height:240px}
 @media(max-width:640px){.form-grid{grid-template-columns:1fr}.stats{grid-template-columns:1fr}}
 @media(max-width:500px){.stat{padding:10px}.stat strong{font-size:28px}.row{padding:12px;gap:6px}.wrap{min-height:64px}}
 """
@@ -247,7 +252,7 @@ def make_handler(app: DashboardApp):
                 body = json.dumps({"error": message}).encode("utf-8")
                 self._send_payload(status, "application/json; charset=utf-8", body, [])
                 return
-            if status in {400, 403, 404, 411, 413, 415} and route.startswith("/autoresearch"):
+            if status in {400, 403, 404, 409, 411, 413, 415} and route.startswith("/autoresearch"):
                 page = app._render_error_page(status, message)
                 self._send_payload(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
                 return

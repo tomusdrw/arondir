@@ -1,5 +1,6 @@
 """End-to-end tests for autoresearch workflow, verification, PR publishing, and monitoring."""
 
+from datetime import UTC, datetime, timedelta
 import inspect
 import json
 import subprocess
@@ -1195,4 +1196,337 @@ def test_end_to_end_dashboard_submit_to_worker_pr_and_dashboard_read(tmp_path):
     assert "200ms → 120ms (-40.0%)" in page
     assert "https://github.com/example/project/pull/1" in page
     assert "<svg" in page
+
+
+def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(tmp_path):
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(
+        data_dir,
+        checks={"*": ["grep -q 'resumed_winner' app.py"]},
+        autoresearch={"resume_on_restart": True},
+    )
+
+    # 1. Resume from last kept commit with dirty edits cleaned and .auto/ preserved.
+    _, job_kept, id_kept = _enqueue_and_claim(
+        config,
+        {
+            "repo": "example/project",
+            "goal": "Resume from kept commit",
+            "max_iterations": 5,
+            "max_minutes": 30,
+        },
+    )
+    target_k = _LocalTarget(data_dir / "targets" / job_kept.key, "example/project", "worker")
+    target_k._local_remote = remote
+    base_sha = target_k.fetch_branch("main")
+    work_k = target_k.prepare(base_sha, fresh=True)
+    baseline_sha = target_k.init_disposable_git()
+    kept_sha = _work_commit(work_k, "app.py", "def run():\n    return 'kept_v1'\n", "kept 1")
+    _write_log(work_k, [{"status": "keep", "metric": 400.0, "commit": kept_sha, "description": "Seg 1 keep"}])
+    (work_k / ".auto" / "prompt.md").write_text("Playbook step 1\n", encoding="utf-8")
+    (work_k / "dirty.tmp").write_text("leftover edit\n", encoding="utf-8")
+    (work_k / "app.py").write_text("def run():\n    return 'dirty_partial'\n", encoding="utf-8")
+    ten_mins_ago = (datetime.now(UTC) - timedelta(minutes=10)).isoformat(timespec="seconds").replace("+00:00", "Z")
+    job_kept.local.update(
+        pi_started=True,
+        baseline_commit=baseline_sha,
+        pi_elapsed_seconds=600.0,
+        pi_segment_started_at=ten_mins_ago,
+        base="main",
+        start=base_sha,
+    )
+    job_kept.save_local()
+
+    def pi_resume_kept(checkout, prompt, *, max_iterations, max_minutes, runtime, **_):
+        assert max_iterations == 5
+        assert 9 <= max_minutes <= 10
+        assert "1 experiment(s) already recorded in .auto/log.jsonl" in prompt
+        assert not (checkout / "dirty.tmp").exists()
+        assert _git(checkout, "rev-parse", "HEAD") == kept_sha
+        assert (checkout / ".auto" / "prompt.md").read_text(encoding="utf-8") == "Playbook step 1\n"
+        sha2 = _work_commit(checkout, "app.py", "def run():\n    return 'resumed_winner'\n", "kept 2")
+        rows = [
+            {"status": "keep", "metric": 400.0, "commit": kept_sha, "description": "Seg 1 keep"},
+            {"status": "keep", "metric": 250.0, "commit": sha2, "description": "Seg 2 keep"},
+        ]
+        _write_log(checkout, rows)
+        return PiRunResult(
+            stop_reason="completed",
+            exit_status=0,
+            best_commit=sha2,
+            log=autoresearch_store.parse_experiment_log(checkout),
+        )
+
+    github_k = _FakeGitHub(remote)
+    pi_k = _FakePiHarness(pi_resume_kept)
+    wf_k = _make_workflow(config, remote, github_k, _FakeHarness(), pi_k, [])
+    wf_k.run(job_kept)
+
+    assert len(pi_k.calls) == 1
+    assert github_k.create_calls == 1
+    assert "pi_segment_started_at" not in job_kept.local
+    assert job_kept.local["pi_elapsed_seconds"] >= 1200.0
+    state_k = autoresearch_store.read_state(data_dir / "autoresearch-state", id_kept)
+    assert state_k["status"] == "pr_open"
+    assert state_k["kept_count"] == 2
+    assert "Playbook step 1" in state_k["prompt_summary"]
+
+    # 2. Resume from baseline_commit when zero kept commits exist (and fresh run records baseline_commit).
+    _, job_base, id_base = _enqueue_and_claim(
+        config,
+        {
+            "repo": "example/project",
+            "goal": "Resume from baseline commit",
+            "max_iterations": 4,
+            "max_minutes": 20,
+        },
+    )
+    target_b = _LocalTarget(data_dir / "targets" / job_base.key, "example/project", "worker")
+    target_b._local_remote = remote
+    base_sha2 = target_b.fetch_branch("main")
+    work_b = target_b.prepare(base_sha2, fresh=True)
+    baseline_sha2 = target_b.init_disposable_git()
+    _work_commit(work_b, "app.py", "def run():\n    return 'bad_discarded'\n", "discarded")
+    _write_log(work_b, [{"status": "discard", "metric": 999.0, "description": "Regressed"}])
+    (work_b / "scratch.tmp").write_text("untracked\n", encoding="utf-8")
+    job_base.local.update(
+        pi_started=True,
+        baseline_commit=baseline_sha2,
+        pi_elapsed_seconds=120.0,
+        base="main",
+        start=base_sha2,
+    )
+    job_base.save_local()
+
+    def pi_resume_base(checkout, prompt, *, max_iterations, max_minutes, **_):
+        assert max_iterations == 4
+        assert max_minutes == 18
+        assert _git(checkout, "rev-parse", "HEAD") == baseline_sha2
+        assert not (checkout / "scratch.tmp").exists()
+        assert (checkout / "app.py").read_text(encoding="utf-8") == "def run():\n    return 'baseline'\n"
+        sha2 = _work_commit(checkout, "app.py", "def run():\n    return 'resumed_winner'\n", "kept from base")
+        rows = [
+            {"status": "discard", "metric": 999.0, "description": "Regressed"},
+            {"status": "keep", "metric": 300.0, "commit": sha2, "description": "Recovered from baseline"},
+        ]
+        _write_log(checkout, rows)
+        return PiRunResult(
+            stop_reason="completed",
+            exit_status=0,
+            best_commit=sha2,
+            log=autoresearch_store.parse_experiment_log(checkout),
+        )
+
+    github_b = _FakeGitHub(remote)
+    pi_b = _FakePiHarness(pi_resume_base)
+    wf_b = _make_workflow(config, remote, github_b, _FakeHarness(), pi_b, [])
+    wf_b.run(job_base)
+    assert len(pi_b.calls) == 1
+    assert github_b.create_calls == 1
+    assert autoresearch_store.read_state(data_dir / "autoresearch-state", id_base)["status"] == "pr_open"
+
+    # 3. Budget exhausted (iterations or minutes) falls back cleanly to finalize-on-restart.
+    _, job_iter_done, id_iter_done = _enqueue_and_claim(
+        config,
+        {"repo": "example/project", "goal": "Iterations exhausted", "max_iterations": 1, "max_minutes": 30},
+    )
+    t_id = _LocalTarget(data_dir / "targets" / job_iter_done.key, "example/project", "worker")
+    t_id._local_remote = remote
+    b_id = t_id.fetch_branch("main")
+    w_id = t_id.prepare(b_id, fresh=True)
+    base_id = t_id.init_disposable_git()
+    kept_id = _work_commit(w_id, "app.py", "def run():\n    return 'resumed_winner'\n", "kept")
+    _write_log(w_id, [{"status": "keep", "metric": 100.0, "commit": kept_id, "description": "Only iter"}])
+    job_iter_done.local.update(pi_started=True, baseline_commit=base_id, base="main", start=b_id)
+    job_iter_done.save_local()
+
+    pi_never = _FakePiHarness(lambda *a, **kw: pytest.fail("PiHarness must not run when budget is exhausted"))
+    gh_iter = _FakeGitHub(remote)
+    _make_workflow(config, remote, gh_iter, _FakeHarness(), pi_never, []).run(job_iter_done)
+    assert gh_iter.create_calls == 1
+    assert autoresearch_store.read_state(data_dir / "autoresearch-state", id_iter_done)["stop_reason"] == "interrupted_finalized"
+
+    _, job_time_done, id_time_done = _enqueue_and_claim(
+        config,
+        {"repo": "example/project", "goal": "Time exhausted", "max_iterations": 10, "max_minutes": 10},
+    )
+    t_td = _LocalTarget(data_dir / "targets" / job_time_done.key, "example/project", "worker")
+    t_td._local_remote = remote
+    b_td = t_td.fetch_branch("main")
+    w_td = t_td.prepare(b_td, fresh=True)
+    base_td = t_td.init_disposable_git()
+    _write_log(w_td, [{"status": "discard", "metric": 999.0, "description": "No keep"}])
+    old_ts = (datetime.now(UTC) - timedelta(minutes=15)).isoformat(timespec="seconds").replace("+00:00", "Z")
+    job_time_done.local.update(
+        pi_started=True,
+        baseline_commit=base_td,
+        pi_elapsed_seconds=60.0,
+        pi_segment_started_at=old_ts,
+        base="main",
+        start=b_td,
+    )
+    job_time_done.save_local()
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), pi_never, []).run(job_time_done)
+    assert job_time_done.meta["status"] == "failed"
+    state_td = autoresearch_store.read_state(data_dir / "autoresearch-state", id_time_done)
+    assert state_td["status"] == "failed"
+    assert state_td["stop_reason"] == "interrupted"
+
+
+def test_autoresearch_retry_spec_and_sanitized_diagnostics_never_leak_to_pr(tmp_path):
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir, checks={"*": ["grep -q 'fast_v2' app.py"]})
+
+    # 1. Inbox job persists baseline_commit, pi_elapsed_seconds, retry_spec, prompt_summary, and isolates PR body.
+    _, inbox_job, inbox_id = _enqueue_and_claim(
+        config,
+        {
+            "repo": "example/project",
+            "goal": "Speed up parser loop",
+            "base_branch": "main",
+            "public_title": "Speed up parser loop",
+            "max_iterations": 12,
+            "max_minutes": 25,
+            "open_pr": True,
+            "measure_cmd": "./bench.sh --secret-arg",
+            "checks_cmd": "pytest -q",
+            "metric_name": "latency",
+            "metric_unit": "ms",
+            "metric_direction": "lower",
+        },
+    )
+
+    def pi_with_playbook(checkout, prompt, *, on_progress=None, **_):
+        sha = _work_commit(checkout, "app.py", "def run():\n    return 'fast_v2'\n", "fast_v2")
+        (checkout / ".auto").mkdir(exist_ok=True)
+        (checkout / ".auto" / "prompt.md").write_text(
+            "\x1b[33mPLAYBOOK_MARKER\x1b[0m /home/alice/secret-dir ghp_1234567890abcdef\n",
+            encoding="utf-8",
+        )
+        _write_log(
+            checkout,
+            [
+                {
+                    "status": "keep",
+                    "metric": 50.0,
+                    "commit": sha,
+                    "description": "Fast path",
+                    "output_tail": "\x1b[32mbench ok at /home/alice/bench with sk-1234567890\x1b[0m",
+                }
+            ],
+        )
+        parsed = autoresearch_store.parse_experiment_log(checkout)
+        if on_progress:
+            on_progress(parsed)
+        return PiRunResult(stop_reason="completed", exit_status=0, best_commit=sha, log=parsed)
+
+    gh_inbox = _FakeGitHub(remote)
+    _make_workflow(config, remote, gh_inbox, _FakeHarness(), _FakePiHarness(pi_with_playbook), []).run(inbox_job)
+
+    assert inbox_job.local.get("baseline_commit")
+    assert isinstance(inbox_job.local.get("pi_elapsed_seconds"), float)
+    assert "pi_segment_started_at" not in inbox_job.local
+
+    snap_inbox = autoresearch_store.read_state(data_dir / "autoresearch-state", inbox_id)
+    assert snap_inbox["retry_spec"] == {
+        "repo": "example/project",
+        "goal": "Speed up parser loop",
+        "base_branch": "main",
+        "public_title": "Speed up parser loop",
+        "max_iterations": 12,
+        "max_minutes": 25,
+        "open_pr": True,
+        "measure_cmd": "./bench.sh --secret-arg",
+        "checks_cmd": "pytest -q",
+        "metric_name": "latency",
+        "metric_unit": "ms",
+        "metric_direction": "lower",
+    }
+    assert "PLAYBOOK_MARKER [redacted-path] [redacted]" == snap_inbox["prompt_summary"]
+    assert snap_inbox["experiments"][0]["diagnostic"] == "bench ok at [redacted-path] with [redacted]"
+    assert snap_inbox["diagnostic_tail"] == ""
+
+    pr_body = gh_inbox.create_payloads[0]["body"]
+    assert "PLAYBOOK_MARKER" not in pr_body
+    assert "bench ok" not in pr_body
+    assert "--secret-arg" not in pr_body
+
+    # 2. Git-queued specs_url job NEVER stores retry_spec.
+    specs_seed = tmp_path / "specs_seed"
+    (specs_seed / "proj" / "requirements").mkdir(parents=True)
+    _git(specs_seed, "init", "-b", "main")
+    (specs_seed / "proj" / "requirements" / "001.md").write_text(
+        "---\n"
+        "status: ready_for_implementation\n"
+        "work_type: autoresearch\n"
+        "target_repo: example/project\n"
+        "open_pr: false\n"
+        "---\n"
+        "Confidential Git-queued goal.\n",
+        encoding="utf-8",
+    )
+    _git(specs_seed, "add", "--all")
+    _git(specs_seed, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Spec")
+    specs_remote = tmp_path / "specs_remote.git"
+    _git(tmp_path, "clone", "--bare", str(specs_seed), str(specs_remote))
+
+    git_cfg = {**config, "specs_url": str(specs_remote), "specs_branch": "main"}
+    git_store = Store(git_cfg, lambda *a, **kw: None)
+    git_wf = _make_workflow(git_cfg, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(pi_with_playbook), [])
+    git_job = git_store.next_job(eligible=git_wf.eligible)
+    assert git_job is not None
+    assert not git_job.record.get("inbox")
+    git_wf.run(git_job)
+    git_job_id = git_wf._autoresearch_job_id(git_job)
+    snap_git = autoresearch_store.read_state(data_dir / "autoresearch-state", git_job_id)
+    assert "retry_spec" not in snap_git
+
+    # 3. VerificationFailure and PiRunResult.diagnostic_tail populate sanitized diagnostic_tail in state.
+    _, job_vfail, id_vfail = _enqueue_and_claim(
+        config,
+        {"repo": "example/project", "goal": "Fail verification"},
+    )
+
+    class _DetailedFailHarness(_FakeHarness):
+        def check(self, checkout: Path, command: str) -> str:
+            raise HarnessError(
+                "Sandbox verification exited with status 1\n"
+                "\x1b[31mAssertionError at /home/alice/repo/test.py token=secret123\x1b[0m"
+            )
+
+    _make_workflow(
+        config, remote, _FakeGitHub(remote), _DetailedFailHarness(), _FakePiHarness(pi_with_playbook), []
+    ).run(job_vfail)
+    snap_vfail = autoresearch_store.read_state(data_dir / "autoresearch-state", id_vfail)
+    assert snap_vfail["status"] == "failed"
+    assert snap_vfail["stop_reason"] == "verification_failed"
+    assert "[redacted-path]" in snap_vfail["diagnostic_tail"]
+    assert "token=[redacted]" in snap_vfail["diagnostic_tail"]
+    assert "/home/" not in snap_vfail["diagnostic_tail"]
+    assert "secret123" not in snap_vfail["diagnostic_tail"]
+    assert "\x1b" not in snap_vfail["diagnostic_tail"]
+
+    _, job_pfail, id_pfail = _enqueue_and_claim(
+        config,
+        {"repo": "example/project", "goal": "Fail pi"},
+    )
+
+    def pi_fail_diag(checkout, prompt, **_):
+        _write_log(checkout, [{"status": "crash", "description": "Boom"}])
+        return PiRunResult(
+            stop_reason="error",
+            exit_status=1,
+            best_commit=None,
+            log=autoresearch_store.parse_experiment_log(checkout),
+            error_detail="Pi crashed",
+            diagnostic_tail="stderr /tmp/arondir-pi-123/work Bearer my_secret_tok",
+        )
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(pi_fail_diag), []).run(job_pfail)
+    snap_pfail = autoresearch_store.read_state(data_dir / "autoresearch-state", id_pfail)
+    assert snap_pfail["status"] == "failed"
+    assert snap_pfail["diagnostic_tail"] == "stderr [redacted-path] Bearer [redacted]"
 

@@ -34,6 +34,7 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
         "max_minutes_limit": 480,
         "default_open_pr": True,
         "notify_on_complete": True,
+        "resume_on_restart": False,
     }
 
     custom = config.load(
@@ -48,7 +49,8 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
             'default_max_minutes = 30\n'
             'max_minutes_limit = 120\n'
             'default_open_pr = false\n'
-            'notify_on_complete = false\n',
+            'notify_on_complete = false\n'
+            'resume_on_restart = true\n',
         )
     )
     assert custom["autoresearch"] == {
@@ -61,12 +63,15 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
         "max_minutes_limit": 120,
         "default_open_pr": False,
         "notify_on_complete": False,
+        "resume_on_restart": True,
     }
 
     bad_sections = [
         "[autoresearch]\ndefault_max_iterations = 101\nmax_iterations_limit = 100\n",
         "[autoresearch]\ndefault_max_minutes = 481\nmax_minutes_limit = 480\n",
         '[autoresearch]\nenabled = "yes"\n',
+        '[autoresearch]\nresume_on_restart = "yes"\n',
+        "[autoresearch]\nresume_on_restart = 1\n",
         "[autoresearch]\nmax_minutes_limit = 0\n",
         "[autoresearch]\nmax_iterations_limit = true\n",
         "[autoresearch]\npi_bin = 123\n",
@@ -471,3 +476,119 @@ def test_prune_cancel_markers_and_shared_metric_formatters(tmp_path):
     assert autoresearch_store.format_delta_pct(-28.0) == "-28.0%"
     assert autoresearch_store.format_delta_pct(-28.25) == "-28.25%"
     assert autoresearch_store.format_delta_pct(float("inf")) == ""
+
+
+def test_sanitize_diagnostic_text_and_read_prompt_summary(tmp_path):
+    raw = (
+        "\x1b[31mFAIL\x1b[0m \x1b]0;Title\x07\x00\x08 "
+        "tokens: ghp_1234567890abcdef github_pat_11ABCDEF0123456789 "
+        "sk-proj-1234567890abcdef AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE\n"
+        "auth: Bearer super-secret-jwt url: https://bot:pass123@github.com/org/repo.git\n"
+        "assign: api_key=abc123 password=hunter2 token=\"tok_99\" secret=xyz\n"
+        "paths: /home/alice/repo/app.py:12 /Users/bob/proj /tmp/arondir-verify-123/work /run/user/1000/sock\n"
+        "line\twith\ttab\n"
+    )
+    sanitized = autoresearch_store.sanitize_diagnostic_text(raw, max_chars=2000)
+    assert "\x1b" not in sanitized
+    assert "\x00" not in sanitized
+    assert "\x08" not in sanitized
+    assert "line\twith\ttab" in sanitized
+    for secret in (
+        "ghp_1234567890abcdef",
+        "github_pat_11ABCDEF0123456789",
+        "sk-proj-1234567890abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIAIOSFODNN7EXAMPLE",
+        "super-secret-jwt",
+        "bot:pass123",
+        "abc123",
+        "hunter2",
+        "tok_99",
+        "xyz",
+        "/home/",
+        "/Users/",
+        "/tmp/arondir-",
+        "/run/user/",
+        "alice",
+        "bob",
+    ):
+        assert secret not in sanitized
+    assert "[redacted]" in sanitized
+    assert "[redacted-path]:12" in sanitized
+
+    # Truncation keeps tail by default or head when keep_tail=False.
+    long_text = "HEAD_" + ("a" * 100) + "_TAIL"
+    assert autoresearch_store.sanitize_diagnostic_text(long_text, max_chars=20, keep_tail=True) == ("a" * 15) + "_TAIL"
+    assert autoresearch_store.sanitize_diagnostic_text(long_text, max_chars=20, keep_tail=False) == "HEAD_" + ("a" * 15)
+    assert autoresearch_store.sanitize_diagnostic_text(None) == ""
+
+    # read_prompt_summary: missing, valid (bounded 64 KiB + sanitized), and symlink rejection.
+    work_missing = tmp_path / "missing_work"
+    work_missing.mkdir()
+    assert autoresearch_store.read_prompt_summary(work_missing) == ""
+
+    work_valid = tmp_path / "valid_work"
+    (work_valid / ".auto").mkdir(parents=True)
+    secret_file = tmp_path / "secret.md"
+    secret_file.write_text("SECRET_SHOULD_NOT_BE_READ", encoding="utf-8")
+    (work_valid / ".auto" / "prompt.md").write_text(
+        "\x1b[32mPlaybook header\x1b[0m\nPath: /home/alice/work\nToken: ghp_1234567890abcdef\n" + ("z" * 70000),
+        encoding="utf-8",
+    )
+    summary = autoresearch_store.read_prompt_summary(work_valid, max_chars=1500)
+    assert summary.startswith("Playbook header\nPath: [redacted-path]\nToken: [redacted]")
+    assert len(summary) == 1500
+    assert "ghp_" not in summary
+    assert "/home/" not in summary
+
+    # Symlinked prompt.md rejected.
+    work_sym_file = tmp_path / "sym_file_work"
+    (work_sym_file / ".auto").mkdir(parents=True)
+    (work_sym_file / ".auto" / "prompt.md").symlink_to(secret_file)
+    with pytest.raises(ValueError, match="symbolic link"):
+        autoresearch_store.read_prompt_summary(work_sym_file)
+
+    # Symlinked .auto directory rejected.
+    work_sym_dir = tmp_path / "sym_dir_work"
+    work_sym_dir.mkdir()
+    secret_dir = tmp_path / "secret_dir"
+    secret_dir.mkdir()
+    (secret_dir / "prompt.md").write_text("secret", encoding="utf-8")
+    (work_sym_dir / ".auto").symlink_to(secret_dir)
+    with pytest.raises(ValueError, match="symbolic link"):
+        autoresearch_store.read_prompt_summary(work_sym_dir)
+
+
+def test_parse_experiment_log_extracts_sanitized_per_experiment_diagnostic(tmp_path):
+    work = tmp_path / "diag_log"
+    (work / ".auto").mkdir(parents=True)
+    (work / ".auto" / "log.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"status": "keep", "metric": 100, "commit": "1111111", "description": "clean"}),
+                json.dumps(
+                    {
+                        "status": "crash",
+                        "description": "oom",
+                        "error": "\x1b[31mCrash at /home/alice/app.py with sk-1234567890\x1b[0m",
+                        "stderr": "ignored because error comes first",
+                    }
+                ),
+                json.dumps({"status": "discard", "metric": 200, "stderr": "stderr tail " + ("x" * 600)}),
+                json.dumps({"status": "discard", "metric": 210, "output_tail": "output tail text"}),
+                json.dumps({"status": "discard", "metric": 220, "output": "raw output text"}),
+                json.dumps({"status": "discard", "metric": 230, "reason": "regression reason"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parsed = autoresearch_store.parse_experiment_log(work)
+    exps = parsed["experiments"]
+    assert exps[0]["diagnostic"] == ""
+    assert exps[1]["diagnostic"] == "Crash at [redacted-path] with [redacted]"
+    assert len(exps[2]["diagnostic"]) == 500
+    assert exps[2]["diagnostic"] == "x" * 500
+    assert exps[3]["diagnostic"] == "output tail text"
+    assert exps[4]["diagnostic"] == "raw output text"
+    assert exps[5]["diagnostic"] == "regression reason"
