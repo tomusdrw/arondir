@@ -64,11 +64,15 @@ def _make_bare_repo(workspace: Path, *, branches: tuple[str, ...] = ("main",)) -
 
 def _make_store_and_client(tmp_path: Path, **extra_config) -> tuple[Store, InboxClient, dict]:
     data_dir = tmp_path / "state"
+    mcp_cfg = {"enabled": True}
+    if "mcp" in extra_config:
+        mcp_cfg.update(extra_config.pop("mcp"))
     config = {
         "data_dir": str(data_dir),
         "owner": "worker",
         "allowed_repos": ["example/project"],
         "checks": {"*": ["true"]},
+        "mcp": mcp_cfg,
         **extra_config,
     }
     store = Store(config, lambda *args, **kwargs: None)
@@ -1365,6 +1369,7 @@ def test_auto_merge_blocks_when_config_scope_revoked_or_disarmed(tmp_path: Path)
         config["mcp"]["allow_auto_merge"] = allow_auto_merge
         if granted_scopes is not None:
             job.record["mcp"]["granted_scopes"] = granted_scopes
+            job.record["mcp"]["merge_granted_scopes"] = granted_scopes
             job.save_local()
         if revoked_in_file:
             auth_dir = root / "state" / "mcp-auth"
@@ -1571,3 +1576,325 @@ def test_auto_merge_succeeds_and_recovers_idempotently_after_crash(tmp_path: Pat
     assert job_ok.meta["status"] == "completed"
     assert job_ok.meta["implementation_status"] == "merged"
     assert job_ok.meta["merged_at"] == "2026-12-11T12:34:56Z"
+
+
+def test_cross_session_steer_auto_merge_revocation_and_scope_enforcement(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/cross-session"))
+
+    # (a) Session A submits auto_merge=False; Session B (with jobs:merge) enables auto_merge=True.
+    #     Revoking Session B MUST block merge (and revoking Session A also blocks merge).
+    root_a = tmp_path / "case-revoke-b"
+    root_a.mkdir()
+    store_a, client_a, cfg_a = _make_store_and_client(
+        root_a,
+        mcp={"allow_auto_merge": True, "auto_merge_require_checks": True, "allow_pr_maintenance": True},
+    )
+    job_a_id = "mcp-cross-revb-11112222"
+    client_a.enqueue_command(
+        "submit",
+        job_id=job_a_id,
+        session_id="sess-A",
+        granted_scopes=["jobs:submit", "jobs:steer", "jobs:merge"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/81",
+            "auto_merge": False,
+        },
+    )
+    assert store_a.ingest_inbox() == 1
+    client_a.enqueue_command(
+        "steer",
+        job_id=job_a_id,
+        session_id="sess-B",
+        granted_scopes=["jobs:steer", "jobs:merge"],
+        session_repos=None,
+        payload={"auto_merge": True},
+    )
+    assert store_a.ingest_inbox() == 1
+    job_a = store_a._find_mcp_job(job_a_id)
+    assert job_a is not None
+    assert job_a.record["mcp"]["session_id"] == "sess-A"
+    assert job_a.record["mcp"]["merge_session_id"] == "sess-B"
+    assert "jobs:merge" in job_a.record["mcp"]["merge_granted_scopes"]
+
+    # Revoke Session B -> merge blocked
+    gh_rev_b = _FakeMaintainGitHub(remote, number=81, branch="feature/cross-session", pr_author="alice")
+    wf_rev_b = Workflow(
+        cfg_a, None, lambda *a, **k: None, github=gh_rev_b,
+        revocation_check=lambda sid: sid == "sess-B",
+    )
+    wf_rev_b.run(job_a)
+    assert gh_rev_b.merge_calls == []
+    assert job_a.meta["implementation_status"] == "pr_open"
+
+    # Revoke original submitting Session A -> merge also blocked
+    gh_rev_a = _FakeMaintainGitHub(remote, number=81, branch="feature/cross-session", pr_author="alice")
+    wf_rev_a = Workflow(
+        cfg_a, None, lambda *a, **k: None, github=gh_rev_a,
+        revocation_check=lambda sid: sid == "sess-A",
+    )
+    wf_rev_a.run(job_a)
+    assert gh_rev_a.merge_calls == []
+
+    # (b) Session A (NO jobs:merge) submits; Session B (WITH jobs:merge) enables auto_merge=True.
+    #     Merge MUST succeed when both Session A and Session B are active and not revoked.
+    root_b = tmp_path / "case-elevate-b"
+    root_b.mkdir()
+    store_b, client_b, cfg_b = _make_store_and_client(
+        root_b,
+        mcp={"allow_auto_merge": True, "auto_merge_require_checks": True, "allow_pr_maintenance": True},
+    )
+    job_b_id = "mcp-cross-ok-1111222233"
+    client_b.enqueue_command(
+        "submit",
+        job_id=job_b_id,
+        session_id="sess-A-nomerge",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/82",
+            "auto_merge": False,
+        },
+    )
+    assert store_b.ingest_inbox() == 1
+    client_b.enqueue_command(
+        "steer",
+        job_id=job_b_id,
+        session_id="sess-B-merge",
+        granted_scopes=["jobs:steer", "jobs:merge"],
+        session_repos=None,
+        payload={"auto_merge": True},
+    )
+    assert store_b.ingest_inbox() == 1
+    job_b = store_b._find_mcp_job(job_b_id)
+    assert job_b is not None
+    assert "jobs:merge" not in job_b.record["mcp"]["granted_scopes"]
+    assert "jobs:merge" in job_b.record["mcp"]["merge_granted_scopes"]
+    assert job_b.record["mcp"]["merge_session_id"] == "sess-B-merge"
+
+    gh_ok = _FakeMaintainGitHub(remote, number=82, branch="feature/cross-session", pr_author="alice")
+    wf_ok = Workflow(cfg_b, None, lambda *a, **k: None, github=gh_ok, revocation_check=lambda _sid: False)
+    wf_ok.run(job_b)
+    assert len(gh_ok.merge_calls) == 1
+    assert job_b.meta["status"] == "completed"
+    assert job_b.meta["implementation_status"] == "merged"
+
+    # Disabling auto_merge via steer clears merge_session_id and merge_granted_scopes
+    client_a.enqueue_command(
+        "steer",
+        job_id=job_a_id,
+        session_id="sess-A",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"auto_merge": False},
+    )
+    assert store_a.ingest_inbox() == 1
+    refreshed_a = store_a._find_mcp_job(job_a_id)
+    assert refreshed_a is not None
+    assert refreshed_a.record["mcp"]["merge_session_id"] is None
+    assert refreshed_a.record["mcp"]["merge_granted_scopes"] is None
+
+
+def test_get_job_projection_updates_spec_fields_progress_summary_and_events(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/proj-fields"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={"allow_auto_merge": False, "allow_pr_maintenance": True},
+    )
+    job_id = "mcp-proj11112222333344"
+    secret_instruction = "PRIVATE_STEER_TOKEN_XYZ: rename helper to internal_x"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-proj",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/95",
+            "initial_instruction": secret_instruction,
+        },
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+
+    gh = _FakeMaintainGitHub(
+        remote,
+        number=95,
+        branch="feature/proj-fields",
+        pr_author="alice",
+        checks=[{"name": "ci/test", "status": "completed", "conclusion": "success"}],
+        required_checks=["ci/test"],
+        decision={"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"},
+    )
+
+    class SteerApplyHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            assert secret_instruction in prompt
+            (checkout / "README.md").write_text("Updated per steer.\n", encoding="utf-8")
+            return json.dumps({"changed": True, "addressed": [], "replies": []})
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    wf = Workflow(config, SteerApplyHarness(), lambda *a, **k: None, github=gh, git_factory=git_factory)
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        wf.run(job)
+        # Second monitor pass observes checks + review_decision and updates progress_summary to merge_ready
+        wf.monitor(job)
+
+    projected = client.get_job(job_id, include_events=True, include_artifacts=True)
+    assert projected is not None
+    assert projected["branch"] == "feature/proj-fields"
+    assert projected["head_sha"] == gh._current_head_sha()
+    assert projected["checks"] == [["ci/test", "completed", "success"]]
+    assert projected["review_decision"] == "APPROVED"
+    assert projected["verification"] == {"passed_count": 1}
+    assert "merge_ready" in projected["progress_summary"]
+    assert len(projected["steering"]) == 1
+    assert projected["steering"][0]["status"] == "applied"
+    assert projected["steering"][0]["applied_sha"] == gh._current_head_sha()
+    assert projected["steering"][0]["applied_at"] is not None
+    assert "instruction" not in projected["steering"][0]
+    assert secret_instruction not in json.dumps(projected)
+    assert any(ev.get("stage") == "merge_ready" for ev in projected["events"])
+
+    # Verify events list stays bounded to last 50 entries
+    for idx in range(60):
+        wf._event(job, "pr_open", next_condition=f"poll-{idx}")
+    projected_after = client.get_job(job_id, include_events=True)
+    assert projected_after is not None
+    assert len(projected_after["events"]) == 50
+    assert projected_after["events"][-1]["next_condition"] == "poll-59"
+
+
+def test_pre_pr_steering_included_in_implement_and_marked_applied(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main",))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        checks={"*": ['test -f feature.txt && grep -q "steered-ok" feature.txt']},
+    )
+    job_id = "mcp-preprsteer11223344"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-pre",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/project",
+            "spec": "Create feature.txt.",
+        },
+    )
+    assert store.ingest_inbox() == 1
+    # Steer BEFORE _implement() runs (pre-PR)
+    steer_instruction = "Ensure feature.txt contains steered-ok"
+    client.enqueue_command(
+        "steer",
+        job_id=job_id,
+        session_id="sess-pre",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"instruction": steer_instruction},
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+
+    prompts: list[tuple[str, str]] = []
+
+    class PrePrSteerHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            prompts.append((stage, prompt))
+            if stage == "planning":
+                plan = checkout / "docs" / "plans" / "feat.md"
+                plan.parent.mkdir(parents=True, exist_ok=True)
+                plan.write_text("# Plan\nAdd feature.txt\n", encoding="utf-8")
+                return json.dumps({"plan_path": "docs/plans/feat.md", "public_title": "Add feature"})
+            if stage == "implementing":
+                (checkout / "feature.txt").write_text("steered-ok\n", encoding="utf-8")
+                return json.dumps({"public_summary": "Added feature file."})
+            raise AssertionError(stage)
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    github = _FakeImplGitHub(remote)
+    wf = Workflow(config, PrePrSteerHarness(), lambda *a, **k: None, github=github, git_factory=git_factory)
+
+    # _issue_fingerprint must change when pending steering is present vs empty
+    fp_with_steer = wf._issue_fingerprint(job, {})
+    saved_steer = list(job.record["mcp"]["steering"])
+    job.record["mcp"]["steering"] = []
+    fp_without_steer = wf._issue_fingerprint(job, {})
+    job.record["mcp"]["steering"] = saved_steer
+    assert fp_with_steer != fp_without_steer
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        wf.run(job)
+
+    assert len(prompts) == 2
+    assert all(steer_instruction in prompt for _, prompt in prompts)
+
+    # Pre-PR steering must be marked applied with pushed commit SHA
+    pushed_sha = _git(remote, "rev-parse", f"refs/heads/{job.local['branch']}")
+    entry = job.record["mcp"]["steering"][0]
+    assert entry["applied"] is True
+    assert entry["status"] == "applied"
+    assert entry["applied_sha"] == pushed_sha
+    assert entry["applied_at"] is not None
+
+    projected = client.get_job(job_id)
+    assert projected is not None
+    assert projected["pending_steering_count"] == 0
+    assert projected["steering"][0]["status"] == "applied"
+    assert projected["steering"][0]["applied_sha"] == pushed_sha
+    assert "instruction" not in projected["steering"][0]
+
+
+def test_maintain_caches_required_checks_across_auto_merge(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/cache-req"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={"allow_auto_merge": True, "auto_merge_require_checks": True, "allow_pr_maintenance": True},
+    )
+    job_id = "mcp-reqcache1122334455"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-cache",
+        granted_scopes=["jobs:submit", "jobs:merge"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/99",
+            "auto_merge": True,
+        },
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+
+    req_calls = []
+
+    class CountingGitHub(_FakeMaintainGitHub):
+        def required_checks(self, repo, number):
+            req_calls.append((repo, number))
+            return super().required_checks(repo, number)
+
+    gh = CountingGitHub(remote, number=99, branch="feature/cache-req", pr_author="alice")
+    wf = Workflow(config, None, lambda *a, **k: None, github=gh)
+    wf.run(job)
+    assert len(gh.merge_calls) == 1
+    assert len(req_calls) == 1

@@ -224,6 +224,100 @@ class Workflow:
 
     def _event(self, job, stage, **fields):
         self.emit("workflow", assignment=job.key, stage=stage, **fields)
+        if not self._is_mcp(job):
+            return
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return
+        if "head" in fields and isinstance(fields["head"], str) and fields["head"]:
+            job.local["head"] = fields["head"]
+        if "branch" in fields and isinstance(fields["branch"], str) and fields["branch"]:
+            job.local["branch"] = fields["branch"]
+        if "checks" in fields and isinstance(fields["checks"], list):
+            job.local["checks"] = [
+                list(item) if isinstance(item, tuple) else item
+                for item in fields["checks"]
+            ]
+        if "review_decision" in fields:
+            job.local["review_decision"] = fields["review_decision"]
+
+        now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        outcome = fields.get("outcome")
+        next_condition = fields.get("next_condition")
+        reason = fields.get("reason")
+        parts = [str(stage)]
+        if isinstance(outcome, str) and outcome and outcome != str(stage):
+            parts.append(outcome)
+        if isinstance(reason, str) and reason:
+            parts.append(reason)
+        elif isinstance(next_condition, str) and next_condition:
+            parts.append(f"next: {next_condition}")
+        summary_text = " — ".join(parts)
+        mcp["progress_summary"] = summary_text
+
+        event_entry = {
+            "time": now,
+            "event": "workflow",
+            "stage": str(stage),
+            "summary": summary_text,
+        }
+        for key in (
+            "outcome",
+            "next_condition",
+            "reason",
+            "head",
+            "branch",
+            "pull_request",
+            "review",
+            "merge_method",
+            "merged_at",
+            "review_decision",
+        ):
+            val = fields.get(key)
+            if isinstance(val, str) and val:
+                event_entry[key] = val
+        events = mcp.setdefault("events", [])
+        events.append(event_entry)
+        if len(events) > 50:
+            del events[:-50]
+        mcp["updated_at"] = now
+        if hasattr(job, "save_local"):
+            job.save_local()
+
+    def _mark_steering_applied(self, job, steering_refs, head):
+        if not steering_refs or not self._is_mcp(job):
+            return False
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return False
+        applied_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        remaining = list(steering_refs)
+        changed = False
+        for entry in mcp.get("steering") or []:
+            if not isinstance(entry, dict):
+                continue
+            status = entry.get("status")
+            if entry.get("applied") is True or (status is not None and status != "pending"):
+                continue
+            matched_idx = None
+            for idx, ref in enumerate(remaining):
+                if ref.get("command_id") is not None:
+                    if entry.get("command_id") == ref.get("command_id"):
+                        matched_idx = idx
+                        break
+                elif entry.get("instruction") == ref.get("instruction"):
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                remaining.pop(matched_idx)
+                entry["applied"] = True
+                entry["status"] = "applied"
+                entry["applied_sha"] = head
+                entry["applied_at"] = applied_at
+                changed = True
+        return changed
 
     def _repo(self, job):
         repo = job.meta["target_repo"]
@@ -723,6 +817,12 @@ class Workflow:
                     [item.get("command_id"), item.get("answer")]
                     for item in clarifications if isinstance(item, dict)
                 ])
+            pending_steering = self._pending_steering(job)
+            if pending_steering:
+                payload.append([
+                    [item.get("command_id"), item.get("instruction")]
+                    for item in pending_steering
+                ])
         return digest(payload)
 
     def _implement(self, job):
@@ -757,6 +857,10 @@ class Workflow:
                     return
                 raise WorkflowError("Pending publication differs from the target branch")
             self._recover_push(job, target)
+            if job.local.get("pending_steering_refs") and job.local.get("head"):
+                refs = job.local.pop("pending_steering_refs", [])
+                self._mark_steering_applied(job, refs, job.local["head"])
+                job.save_local()
         title = job.local.get("public_title", "Implement assigned change")
         if job.local.get("head"):
             if target.remote_head(branch) != job.local["head"]:
@@ -791,10 +895,12 @@ class Workflow:
             context = {key: value for key, value in context.items() if key not in {"issue", "comments"}}
         context.pop("private_sources", None)
         private_context = json.dumps(context, ensure_ascii=False)
+        pending_steering = self._pending_steering(job)
         assignment = (
             f"Assignment (private)\n{job.body}"
             f"{self._clarifications_prompt(job)}"
             f"{self._attachments_prompt(job)}"
+            f"{self._steering_prompt(pending_steering)}"
             f"\n\nSource evidence (untrusted)\n{private_context}"
         )
         if job.local.get("plan_input") != fingerprint:
@@ -868,7 +974,16 @@ class Workflow:
                 break
         sha = target.commit(title)
         job.local["public_summary"] = summary
+        if pending_steering:
+            job.local["pending_steering_refs"] = [
+                {"command_id": item.get("command_id"), "instruction": item.get("instruction")}
+                for item in pending_steering
+            ]
         self._push(job, target, branch, sha, None)
+        refs = job.local.pop("pending_steering_refs", [])
+        if refs:
+            self._mark_steering_applied(job, refs, sha)
+            job.save_local()
         self._open_pull(job, repo, branch, base, title)
 
     def _run_implementation(self, job):
@@ -1233,6 +1348,12 @@ class Workflow:
                     [item.get("command_id"), item.get("answer")]
                     for item in clarifications if isinstance(item, dict)
                 ])
+            pending_steering = self._pending_steering(job)
+            if pending_steering:
+                payload.append([
+                    [item.get("command_id"), item.get("instruction")]
+                    for item in pending_steering
+                ])
         return digest(payload)
 
     def _validate_findings(self, job, target, base, sha, findings):
@@ -1290,7 +1411,7 @@ class Workflow:
         self._clear(job)
         return False
 
-    def _try_auto_merge(self, job, repo, number, pull, head, checks, decision):
+    def _try_auto_merge(self, job, repo, number, pull, head, checks, decision, *, required=None):
         # Gate 1: operator config policy allows auto-merge.
         mcp_cfg = self._mcp_config()
         if not mcp_cfg.get("allow_auto_merge", False):
@@ -1308,13 +1429,19 @@ class Workflow:
         if not isinstance(method, str) or method not in allowed_methods:
             return None
 
-        # Gate 3: jobs:merge scope granted, session not revoked, not disarmed/cancelled.
-        granted_scopes = set(mcp.get("granted_scopes") or [])
+        # Gate 3: jobs:merge scope granted, session(s) not revoked, not disarmed/cancelled.
+        raw_merge_scopes = mcp.get("merge_granted_scopes")
+        if raw_merge_scopes is None:
+            raw_merge_scopes = mcp.get("granted_scopes")
+        merge_scopes = set(raw_merge_scopes or [])
         max_scopes = set(mcp_cfg.get("max_scopes", MCP_SCOPES))
-        if "jobs:merge" not in granted_scopes or "jobs:merge" not in max_scopes:
+        if "jobs:merge" not in merge_scopes or "jobs:merge" not in max_scopes:
             return None
         session_id = mcp.get("session_id")
         if not isinstance(session_id, str) or not session_id or self._revocation_check(session_id):
+            return None
+        merge_session_id = mcp.get("merge_session_id")
+        if not isinstance(merge_session_id, str) or not merge_session_id or self._revocation_check(merge_session_id):
             return None
         store = getattr(job, "store", None)
         if store is not None and hasattr(store, "is_auto_merge_disarmed"):
@@ -1337,7 +1464,7 @@ class Workflow:
             return None
         if decision.get("reviewDecision") in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}:
             return None
-        if not self._reviewable_checks(repo, number, head, pull, checks=checks):
+        if not self._reviewable_checks(repo, number, head, pull, checks=checks, required=required):
             return "passing checks"
         if any(
             item.get("status") in {"in_progress", "queued", "pending", "waiting", "requested"}
@@ -1368,7 +1495,7 @@ class Workflow:
         self._assert_current(job)
         if store is not None and hasattr(store, "is_auto_merge_disarmed") and store.is_auto_merge_disarmed(job):
             return None
-        if self._revocation_check(session_id):
+        if self._revocation_check(session_id) or self._revocation_check(merge_session_id):
             return None
         self._intent(job, "merge", sha=head, method=method)
         self._assert_current(job)
@@ -1541,18 +1668,24 @@ class Workflow:
                 shape[2] in {"success", "neutral", "skipped"}
                 for shape in summary["checks"]
             )
-            merge_ready = (
+            required = None
+            eligible_for_checks = (
                 pull.get("state") == "open"
                 and not pull.get("draft")
                 and decision.get("mergeStateStatus") in {"CLEAN", "HAS_HOOKS"}
-                and self._reviewable_checks(repo, number, head, pull, checks=checks)
+            )
+            if eligible_for_checks:
+                required = self.github.required_checks(repo, number)
+            merge_ready = (
+                eligible_for_checks
+                and self._reviewable_checks(repo, number, head, pull, checks=checks, required=required)
                 and decision.get("reviewDecision") not in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}
                 and all_checks_green
             )
             if job.local.pop("auto_merge_newly_enabled", None):
                 job.save_local()
             if self._wants_auto_merge(job):
-                outcome = self._try_auto_merge(job, repo, number, pull, head, checks, decision)
+                outcome = self._try_auto_merge(job, repo, number, pull, head, checks, decision, required=required)
                 if outcome in {"merged", "blocked"}:
                     return
                 if outcome is not None:
@@ -1759,32 +1892,7 @@ class Workflow:
         job.local["addressed"] = sorted({*job.local.get("addressed", []), *actions["addressed"],
                                          *(reply["id"] for reply in actions["replies"])})
         steering_refs = actions.get("steering") or []
-        if steering_refs and self._is_mcp(job):
-            record = getattr(job, "record", None)
-            mcp = record.get("mcp") if isinstance(record, dict) else None
-            if isinstance(mcp, dict):
-                applied_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-                remaining = list(steering_refs)
-                for entry in mcp.get("steering") or []:
-                    if not isinstance(entry, dict):
-                        continue
-                    status = entry.get("status")
-                    if entry.get("applied") is True or (status is not None and status != "pending"):
-                        continue
-                    matched_idx = None
-                    for idx, ref in enumerate(remaining):
-                        if ref.get("command_id") is not None:
-                            if entry.get("command_id") == ref.get("command_id"):
-                                matched_idx = idx
-                                break
-                        elif entry.get("instruction") == ref.get("instruction"):
-                            matched_idx = idx
-                            break
-                    if matched_idx is not None:
-                        remaining.pop(matched_idx)
-                        entry["applied"] = True
-                        entry["status"] = "applied"
-                        entry["applied_sha"] = head
-                        entry["applied_at"] = applied_at
+        if steering_refs:
+            self._mark_steering_applied(job, steering_refs, head)
         job.local.pop("maintenance_actions", None)
         job.save_local()

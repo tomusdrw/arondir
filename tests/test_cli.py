@@ -557,3 +557,62 @@ def test_cli_serve_periodic_mcp_monitor_and_batch_drain_and_backoff(tmp_path, mo
             fcntl.flock(held, fcntl.LOCK_UN)
     assert backoff_waits == [0.75]
 
+
+def test_process_job_emits_mcp_job_id_readable_via_get_job_logs(tmp_path):
+    from arondir.coordination import Store
+    from arondir.inbox import InboxClient, InboxWorker
+    from arondir.telemetry import Alerts, Trace
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    config = {
+        "data_dir": str(state),
+        "owner": "worker",
+        "specs_url": "",
+        "specs_branch": "main",
+        "allowed_repos": ["example/*"],
+        "mcp": {"enabled": True},
+    }
+    InboxWorker(state).ensure_dirs()
+    client = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    trace = Trace(state, "run", 30)
+    alerts = Alerts(state, {"enabled": False}, trace)
+    store = Store(config, lambda event, **fields: trace.emit(event, **fields))
+
+    job_id = "mcp-logs11223344556677"
+    other_id = "mcp-other1223344556677"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-logs",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Build feature"},
+    )
+    client.enqueue_command(
+        "submit",
+        job_id=other_id,
+        session_id="sess-logs",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Other feature"},
+    )
+    assert store.ingest_inbox() == 2
+    job = store._find_mcp_job(job_id)
+    assert job is not None
+
+    def fake_action(active_job):
+        trace.emit("workflow", assignment=active_job.key, stage="implementing", next_condition="PR open")
+
+    assert cli.process_job(job, fake_action, trace, alerts) is True
+
+    entries = client.get_job_logs(job_id)
+    events = [entry["event"] for entry in entries]
+    assert "job.started" in events
+    assert "workflow" in events
+    assert "job.finished" in events
+    assert all(entry.get("job_id") == job_id for entry in entries)
+    # Other job's logs do not contain this job's run events
+    other_events = [entry["event"] for entry in client.get_job_logs(other_id)]
+    assert "job.started" not in other_events
+

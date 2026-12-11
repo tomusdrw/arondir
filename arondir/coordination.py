@@ -20,7 +20,7 @@ from time import time
 import yaml
 
 from arondir.config import MCP_SCOPES, MERGE_METHODS
-from arondir.inbox import SCHEMA_VERSION, InboxError, InboxWorker, _is_valid_id, is_session_revoked
+from arondir.inbox import SCHEMA_VERSION, InboxError, InboxWorker, _is_valid_id, _repo_allowed, is_session_revoked
 
 READY = "ready_for_implementation"
 ACTIVE = "in_progress"
@@ -484,6 +484,8 @@ class Store:
 
     @staticmethod
     def _is_followup(job):
+        if getattr(job, "is_mcp", False) and not bool(job.meta.get("publish_review")):
+            return False
         return job.meta["work_type"] == REVIEW and str(job.meta.get("review_outcome", "")).lower().replace(
             "-", "_",
         ) in {"changes_requested", "request_changes"}
@@ -610,6 +612,20 @@ class Store:
             return
         now = _now()
         mcp["updated_at"] = now
+        steering_history = [
+            {
+                "command_id": item.get("command_id"),
+                "status": item.get("status") or ("applied" if item.get("applied") else "pending"),
+                "created_at": item.get("created_at"),
+                "applied_sha": item.get("applied_sha"),
+                "applied_at": item.get("applied_at"),
+            }
+            for item in (mcp.get("steering") or [])
+            if isinstance(item, dict)
+        ]
+        verification_list = job.local.get("verification")
+        passed_count = len(verification_list) if isinstance(verification_list, list) else 0
+        checks_list = job.local.get("checks")
         projection = {
             "schema_version": SCHEMA_VERSION,
             "job_id": job_id,
@@ -619,6 +635,12 @@ class Store:
             "target_repo": job.meta.get("target_repo"),
             "title": job.meta.get("title"),
             "pr_url": job.meta.get("implementation_pr") or job.meta.get("source_pr_url"),
+            "branch": job.local.get("branch"),
+            "head_sha": job.local.get("head") or job.meta.get("reviewed_head_sha") or job.meta.get("review_head_sha"),
+            "checks": list(checks_list) if isinstance(checks_list, list) else [],
+            "review_decision": job.local.get("review_decision"),
+            "steering": steering_history,
+            "verification": {"passed_count": passed_count},
             "source_issue_url": job.meta.get("source_issue_url"),
             "auto_merge": bool(mcp.get("auto_merge", False)),
             "merge_method": mcp.get("merge_method"),
@@ -642,13 +664,21 @@ class Store:
         }
         self.inbox.write_job_projection(projection)
 
-    def ingest_inbox(self, *, check_git: bool = True) -> int:
+    def ingest_inbox(self) -> int:
         """Drain inbox/pending/, validate commands, update MCP jobs, and write projections."""
         if not self.inbox.pending_files():
             return 0
-        return self.inbox.drain_pending(lambda cmd: self._handle_inbox_command(cmd, check_git=check_git))
+        return self.inbox.drain_pending(self._handle_inbox_command)
 
-    def _handle_inbox_command(self, cmd: dict, *, check_git: bool = True) -> tuple[bool, str | None]:
+    def _handle_inbox_command(self, cmd: dict) -> tuple[bool, str | None]:
+        if not self._mcp_config().get("enabled", False):
+            job_id = cmd.get("job_id")
+            if cmd.get("command_type") == "submit" and _is_valid_id(job_id):
+                staged = self.inbox.attachments_dir / job_id
+                if staged.exists() and not staged.is_symlink():
+                    shutil.rmtree(staged, ignore_errors=True)
+            return False, "MCP is disabled by configuration"
+
         session_id = cmd.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             return False, "missing or invalid session_id"
@@ -679,7 +709,7 @@ class Store:
         command_type = cmd.get("command_type")
         if command_type == "submit":
             try:
-                accepted, reason = self._apply_inbox_submit(cmd, effective_scopes, check_git=check_git)
+                accepted, reason = self._apply_inbox_submit(cmd, effective_scopes)
             except (ValueError, InboxError) as exc:
                 accepted, reason = False, str(exc)
             if not accepted:
@@ -699,8 +729,6 @@ class Store:
         self,
         cmd: dict,
         effective_scopes: set[str],
-        *,
-        check_git: bool = True,
     ) -> tuple[bool, str | None]:
         if "jobs:submit" not in effective_scopes:
             return False, "missing required scope: jobs:submit"
@@ -727,7 +755,8 @@ class Store:
                     return True, None
                 return False, f"duplicate job_id: {job_id}"
             if idempotency_key and existing.record.get("mcp", {}).get("idempotency_key") == idempotency_key:
-                return True, None
+                if session_repos is None or _repo_allowed(existing.meta.get("target_repo"), session_repos):
+                    return True, None
 
         raw_auto_merge = payload.get("auto_merge", False)
         if type(raw_auto_merge) is not bool:
@@ -845,6 +874,10 @@ class Store:
                 self.emit("coordination_unavailable", reason=str(error))
 
         att_dest = self.attachments_dir / key
+        if att_dest.is_symlink():
+            att_dest.unlink()
+        elif att_dest.exists():
+            shutil.rmtree(att_dest)
         try:
             claimed_manifest = self.inbox.claim_attachments(job_id, att_dest)
         except InboxError as exc:
@@ -887,6 +920,8 @@ class Store:
                 "session_repos": list(session_repos) if session_repos is not None else None,
                 "idempotency_key": idempotency_key,
                 "auto_merge": auto_merge,
+                "merge_session_id": cmd["session_id"] if auto_merge else None,
+                "merge_granted_scopes": sorted(effective_scopes) if auto_merge else None,
                 "merge_method": merge_method,
                 "publish_review": publish_review if job_type == REVIEW else False,
                 "steering": steering,
@@ -935,11 +970,14 @@ class Store:
             "answer": answer.strip(),
             "created_at": cmd.get("created_at") or now,
         })
-        mcp.setdefault("events", []).append({
+        events = mcp.setdefault("events", [])
+        events.append({
             "time": now,
             "event": "clarified",
             "summary": "Clarification received via MCP",
         })
+        if len(events) > 50:
+            del events[:-50]
         mcp["updated_at"] = now
         job.local.pop("waiting", None)
         job.local.pop("technical_failure", None)
@@ -1014,20 +1052,28 @@ class Store:
             prev = bool(mcp.get("auto_merge", False))
             mcp["auto_merge"] = auto_merge
             job.local["auto_merge"] = auto_merge
-            if auto_merge and not prev:
-                job.local["auto_merge_newly_enabled"] = True
-            elif not auto_merge:
+            if auto_merge:
+                mcp["merge_session_id"] = cmd["session_id"]
+                mcp["merge_granted_scopes"] = sorted(effective_scopes)
+                if not prev:
+                    job.local["auto_merge_newly_enabled"] = True
+            else:
+                mcp["merge_session_id"] = None
+                mcp["merge_granted_scopes"] = None
                 job.local.pop("auto_merge_newly_enabled", None)
         if has_merge_method:
             mcp["merge_method"] = merge_method
             job.local["merge_method"] = merge_method
 
         mcp["updated_at"] = now
-        mcp.setdefault("events", []).append({
+        events = mcp.setdefault("events", [])
+        events.append({
             "time": now,
             "event": "steered",
             "summary": "Steering update applied via MCP",
         })
+        if len(events) > 50:
+            del events[:-50]
         job.save_local()
         self.emit("mcp_job_steered", assignment=job.key, job_id=job.mcp_id)
         return True, None
@@ -1048,14 +1094,19 @@ class Store:
         reason = cmd["payload"].get("reason")
         mcp = job.record["mcp"]
         mcp["auto_merge"] = False
+        mcp["merge_session_id"] = None
+        mcp["merge_granted_scopes"] = None
         job.local["auto_merge"] = False
         job.local.pop("auto_merge_newly_enabled", None)
         mcp["updated_at"] = now
-        mcp.setdefault("events", []).append({
+        events = mcp.setdefault("events", [])
+        events.append({
             "time": now,
             "event": "cancelled",
             "summary": reason.strip() if isinstance(reason, str) and reason.strip() else "Cancelled via MCP",
         })
+        if len(events) > 50:
+            del events[:-50]
         fields: dict = {"status": "cancelled", "implementation_status": "cancelled"}
         if isinstance(reason, str) and reason.strip():
             fields["blocker"] = reason.strip()
@@ -1093,7 +1144,7 @@ class Store:
     def next_job(self, manual: Path | None = None, eligible=lambda job: True, *, inbox_only: bool = False):
         if manual is not None:
             return self._manual(Path(manual), eligible)
-        self.ingest_inbox(check_git=not inbox_only)
+        self.ingest_inbox()
         mcp_jobs = sorted(self._mcp_jobs(), key=self._sort)
         for job in mcp_jobs:
             if self._mcp_actionable(job) and not job.technical_failure and eligible(job):
@@ -1374,7 +1425,7 @@ class Store:
         return not job.technical_failure or job.local.get("pending") or time() >= job.technical_failure["retry_at"]
 
     def monitor_jobs(self, *, mcp_only: bool = False):
-        self.ingest_inbox(check_git=not mcp_only)
+        self.ingest_inbox()
         urgent_mcp: list[Job] = []
         regular_mcp: list[Job] = []
         for job in sorted(self._mcp_jobs(), key=self._sort):

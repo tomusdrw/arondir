@@ -83,7 +83,11 @@ class QueueEvents:
 
 def process_job(job, action, trace, alerts):
     repo = job.meta.get("target_repo", "")
-    with trace.scope(job=job.key, repo=repo):
+    scope_fields = {"job": job.key, "repo": repo}
+    mcp_id = getattr(job, "mcp_id", None)
+    if mcp_id:
+        scope_fields["job_id"] = mcp_id
+    with trace.scope(**scope_fields):
         trace.last_stage = {}
         trace.emit("job.started", work_type=job.meta.get("work_type", "implementation"),
                    stage=job.meta.get("implementation_status"))

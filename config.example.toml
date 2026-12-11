@@ -40,7 +40,7 @@ resend_api_key_env = "RESEND_API_KEY"
 # username = "arondir@example.org"
 # password_env = "ARONDIR_SMTP_PASSWORD"
 
-# Optional MCP server policy settings (serve over HTTP/stdio via `arondir mcp serve`).
+# Optional MCP server policy settings (run stdio MCP via `arondir mcp` and worker via `arondir serve`).
 # [mcp]
 # enabled = false
 # allow_auto_merge = false

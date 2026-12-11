@@ -327,7 +327,7 @@ def test_submit_handoff_review_generic_and_lifecycle_roundtrip(tmp_path: Path):
     assert generic_queued["target_repo"] == "example/app"
 
     # Worker ingests implementation, handoff, review (autoresearch is rejected by Store without custom handler)
-    assert store.ingest_inbox(check_git=False) == 3
+    assert store.ingest_inbox() == 3
 
     # Write a log line for impl["job_id"] and verify get_job_logs
     run_id = "0123456789abcdef0123456789abcdef"
@@ -348,7 +348,7 @@ def test_submit_handoff_review_generic_and_lifecycle_roundtrip(tmp_path: Path):
 
     clar = _call_tool(mcp, "answer_clarification", {"job_id": impl["job_id"], "answer": "Use port 8080."})
     assert clar["status"] == "queued"
-    assert store.ingest_inbox(check_git=False) == 1
+    assert store.ingest_inbox() == 1
     assert _call_tool(mcp, "get_job", {"job_id": impl["job_id"]})["status"] == "in_progress"
 
     # Steer handoff PR and cancel generic/impl
@@ -363,7 +363,7 @@ def test_submit_handoff_review_generic_and_lifecycle_roundtrip(tmp_path: Path):
         },
     )
     assert steer["status"] == "queued"
-    assert store.ingest_inbox(check_git=False) == 1
+    assert store.ingest_inbox() == 1
     handoff_proj = _call_tool(mcp, "get_job", {"job_id": handoff["job_id"]})
     assert handoff_proj["auto_merge"] is True
     assert handoff_proj["merge_method"] == "squash"
@@ -371,7 +371,7 @@ def test_submit_handoff_review_generic_and_lifecycle_roundtrip(tmp_path: Path):
 
     cancel = _call_tool(mcp, "cancel_job", {"job_id": impl["job_id"], "reason": "No longer needed"})
     assert cancel["status"] == "queued"
-    assert store.ingest_inbox(check_git=False) == 1
+    assert store.ingest_inbox() == 1
     cancelled_proj = _call_tool(mcp, "get_job", {"job_id": impl["job_id"]})
     assert cancelled_proj["status"] == "cancelled"
 
@@ -549,4 +549,76 @@ def test_submit_job_validates_both_pr_url_keys_and_sets_target_repo(tmp_path: Pa
     job = _call_tool(mcp, "get_job", {"job_id": res["job_id"]})
     assert job["target_repo"] == "example/allowed"
     assert job["pr_url"] == "https://github.com/example/allowed/pull/5"
+
+
+def test_mcp_disabled_in_capabilities_rejects_mutating_tools_only(tmp_path: Path):
+    _, config, worker, inbox, _ = _make_env(tmp_path, allowed_repos=["example/*"])
+    config["mcp"]["enabled"] = False
+    worker.write_capabilities(config, ["implementation", "pr_review", "pr_maintenance"], worker_busy=False)
+
+    mcp = create_mcp_server(
+        inbox=inbox,
+        fixed_session={
+            "session_id": "sess-dis",
+            "scopes": list(MCP_SCOPES),
+            "repos": None,
+        },
+    )
+
+    caps = _call_tool(mcp, "arondir_capabilities")
+    assert caps["enabled"] is False
+    listed = _call_tool(mcp, "list_jobs")
+    assert listed == {"jobs": [], "count": 0}
+
+    with pytest.raises(ToolError, match="MCP is disabled by configuration"):
+        _call_tool(
+            mcp,
+            "submit_implementation",
+            {"target_repo": "example/allowed", "spec": "# Spec\nBlocked."},
+        )
+    with pytest.raises(ToolError, match="MCP is disabled by configuration"):
+        _call_tool(
+            mcp,
+            "steer_job",
+            {"job_id": "mcp-1234567890abcdef", "instruction": "Do not allow"},
+        )
+
+
+def test_run_stdio_cold_start_writes_capabilities_when_missing(tmp_path: Path, monkeypatch):
+    data_dir = tmp_path / "cold-state"
+    config = {
+        "data_dir": str(data_dir),
+        "owner": "controller",
+        "specs_url": "",
+        "specs_branch": "main",
+        "allowed_repos": ["example/*"],
+        "mcp": {
+            "enabled": True,
+            "allow_auto_merge": False,
+            "auto_merge_require_checks": True,
+            "allow_pr_maintenance": True,
+            "merge_check_settle_seconds": 60,
+            "monitor_interval_seconds": 60,
+            "allowed_merge_methods": list(MERGE_METHODS),
+            "default_merge_method": "squash",
+            "max_scopes": list(MCP_SCOPES),
+        },
+    }
+    captured: dict = {}
+
+    def fake_run(self, transport: str = "stdio", mount_path: str | None = None):
+        captured["transport"] = transport
+        captured["server"] = self
+
+    monkeypatch.setattr("mcp.server.fastmcp.FastMCP.run", fake_run)
+
+    caps_file = data_dir / "public-state" / "capabilities.json"
+    assert not caps_file.exists()
+    run_stdio(config, scopes=["jobs:read", "jobs:submit"], repos=["example/app"])
+    assert caps_file.is_file()
+    caps = _call_tool(captured["server"], "arondir_capabilities")
+    assert caps["worker_ready"] is True
+    assert caps["enabled"] is True
+    assert caps["allowed_repos"] == ["example/app"]
+    assert set(caps["supported_job_types"]) == {"implementation", "pr_maintenance", "pr_review"}
 

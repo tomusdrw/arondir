@@ -446,3 +446,119 @@ def test_rejected_submit_cleans_up_staged_attachments(tmp_path: Path):
     assert (tmp_path / "state" / "inbox" / "attachments" / job_id).is_dir()
     store.ingest_inbox()
     assert not (tmp_path / "state" / "inbox" / "attachments" / job_id).exists()
+
+
+def test_private_mcp_review_request_changes_is_terminal_and_allows_resubmit(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path)
+    pr_url = "https://github.com/example/app/pull/88"
+    first_id = "mcp-revpriv112233445566"
+    client.enqueue_command(
+        "submit",
+        job_id=first_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "review",
+            "pr_url": pr_url,
+            "scope": "Check security.",
+            "publish_review": False,
+        },
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+    job.update(
+        status="completed",
+        implementation_status="reviewed",
+        review_outcome="changes_requested",
+        reviewed_head_sha="a" * 40,
+        blocker=None,
+    )
+
+    assert Store._is_followup(job) is False
+    assert Store._is_terminal(job) is True
+    assert Store._monitorable(job) is False
+    assert list(store.monitor_jobs()) == []
+    assert list(store.monitor_jobs(mcp_only=True)) == []
+
+    # Subsequent submit_review on the same PR must succeed (no identity conflict)
+    second_id = "mcp-revpriv223344556677"
+    client.enqueue_command(
+        "submit",
+        job_id=second_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "review",
+            "pr_url": pr_url,
+            "scope": "Re-check after fixes.",
+            "publish_review": False,
+        },
+    )
+    assert store.ingest_inbox() == 1
+    next_job = store.next_job(inbox_only=True)
+    assert next_job is not None
+    assert next_job.mcp_id == second_id
+
+
+def test_ingest_inbox_rejects_commands_when_mcp_disabled(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path, mcp={"enabled": False})
+    job_id = "mcp-disabled1122334455"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/app",
+            "spec": "Should be rejected.",
+        },
+        attachments=[{"path": "note.txt", "content": "hello"}],
+    )
+    assert store.ingest_inbox() == 0
+    assert not (tmp_path / "state" / "inbox" / "attachments" / job_id).exists()
+    rejected = client.get_job(job_id)
+    assert rejected is not None
+    assert rejected["status"] == "rejected"
+    assert rejected["reason"] == "MCP is disabled by configuration"
+
+
+def test_resubmit_same_identity_clears_stale_attachments(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path)
+    pr_url = "https://github.com/example/app/pull/91"
+    first_id = "mcp-attold112233445566"
+    client.enqueue_command(
+        "submit",
+        job_id=first_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "review", "pr_url": pr_url, "scope": "Round 1"},
+        attachments=[{"path": "stale.txt", "content": "old-secret-note"}],
+    )
+    job1 = store.next_job(inbox_only=True)
+    assert job1 is not None
+    att_dir = store.attachments_dir / job1.key
+    assert (att_dir / "stale.txt").is_file()
+
+    # Mark job 1 terminal so the same identity key can be reused
+    job1.update(status="completed", implementation_status="reviewed", review_outcome="approved")
+
+    second_id = "mcp-attnew112233445566"
+    client.enqueue_command(
+        "submit",
+        job_id=second_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "review", "pr_url": pr_url, "scope": "Round 2"},
+        attachments=[{"path": "fresh.txt", "content": "new-note"}],
+    )
+    job2 = store.next_job(inbox_only=True)
+    assert job2 is not None
+    assert job2.key == job1.key
+    assert not (att_dir / "stale.txt").exists()
+    assert (att_dir / "fresh.txt").read_text(encoding="utf-8") == "new-note"

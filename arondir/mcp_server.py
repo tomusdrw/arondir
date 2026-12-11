@@ -14,7 +14,8 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
 
 from arondir.config import MCP_SCOPES, MERGE_METHODS
-from arondir.inbox import InboxClient, InboxError, _is_valid_id, _repo_allowed
+from arondir.coordination import WORK_TYPES
+from arondir.inbox import InboxClient, InboxError, InboxWorker, _is_valid_id, _repo_allowed
 from arondir.mcp_auth import ArondirOAuthProvider
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\Z", re.ASCII)
@@ -169,12 +170,18 @@ def create_mcp_server(
             raise PermissionError("invalid or revoked session")
         return ctx
 
-    def _load_context(required_scope: str) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    def _load_context(
+        required_scope: str,
+        *,
+        mutating: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
         session = _resolve_session()
         try:
             caps = inbox.capabilities()
         except OSError as exc:
             raise RuntimeError("capabilities unavailable") from exc
+        if mutating and caps.get("enabled") is False:
+            raise PermissionError("MCP is disabled by configuration")
         effective_scopes = _intersect_scopes(
             session["scopes"],
             max_scopes=list(caps.get("max_scopes", MCP_SCOPES)),
@@ -295,6 +302,7 @@ def create_mcp_server(
         allow_auto_merge = bool(caps.get("allow_auto_merge", False))
         return {
             "session_id": session["session_id"],
+            "enabled": bool(caps.get("enabled", True)),
             "scopes": effective_scopes,
             "allowed_repos": effective_repos,
             "supported_job_types": list(caps.get("supported_job_types", [])),
@@ -322,7 +330,7 @@ def create_mcp_server(
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Submit a Markdown spec implementation job to Arondir."""
-        session, caps, effective_scopes = _load_context("jobs:submit")
+        session, caps, effective_scopes = _load_context("jobs:submit", mutating=True)
         _check_job_type_supported("implementation", caps)
         clean_auto_merge, clean_merge_method = _validate_merge_options(
             auto_merge,
@@ -376,7 +384,7 @@ def create_mcp_server(
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Hand off an existing open GitHub pull request for Arondir maintenance."""
-        session, caps, effective_scopes = _load_context("jobs:submit")
+        session, caps, effective_scopes = _load_context("jobs:submit", mutating=True)
         _check_job_type_supported("pr_maintenance", caps)
         clean_auto_merge, clean_merge_method = _validate_merge_options(
             auto_merge,
@@ -421,7 +429,7 @@ def create_mcp_server(
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Submit a pull request review job (private by default, or published to GitHub)."""
-        session, caps, effective_scopes = _load_context("jobs:submit")
+        session, caps, effective_scopes = _load_context("jobs:submit", mutating=True)
         _check_job_type_supported("pr_review", caps)
         if type(publish_review) is not bool:
             raise ValueError("publish_review must be a boolean")
@@ -454,7 +462,7 @@ def create_mcp_server(
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Submit a generic extensible job envelope (for example autoresearch) to Arondir."""
-        session, caps, effective_scopes = _load_context("jobs:submit")
+        session, caps, effective_scopes = _load_context("jobs:submit", mutating=True)
         normalized_type = _check_job_type_supported(job_type, caps)
         if payload is None:
             clean_payload: dict[str, Any] = {}
@@ -575,7 +583,7 @@ def create_mcp_server(
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Supply a Markdown clarification answer for a blocked MCP job."""
-        session, _, effective_scopes = _load_context("jobs:steer")
+        session, _, effective_scopes = _load_context("jobs:steer", mutating=True)
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("answer must be a non-empty string")
         entry = _require_visible_job(job_id, session)
@@ -599,7 +607,7 @@ def create_mcp_server(
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Send a follow-up instruction and/or update auto_merge settings for an active MCP job."""
-        session, caps, effective_scopes = _load_context("jobs:steer")
+        session, caps, effective_scopes = _load_context("jobs:steer", mutating=True)
         if instruction is None and auto_merge is None and merge_method is None:
             raise ValueError("steer_job requires instruction, auto_merge, or merge_method")
 
@@ -640,7 +648,7 @@ def create_mcp_server(
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Cancel a queued or active MCP job (non-destructive on GitHub)."""
-        session, _, effective_scopes = _load_context("jobs:steer")
+        session, _, effective_scopes = _load_context("jobs:steer", mutating=True)
         if reason is not None and not isinstance(reason, str):
             raise ValueError("reason must be a string")
         _require_visible_job(job_id, session)
@@ -680,6 +688,12 @@ def run_stdio(
         if not isinstance(repos, list) or not all(isinstance(r, str) and r.strip() for r in repos):
             raise ValueError("repos must be a list of non-empty repository patterns or None")
         clean_repos = list(dict.fromkeys(r.strip() for r in repos))
+
+    caps_path = data_dir / "public-state" / "capabilities.json"
+    if not caps_path.exists() and not caps_path.is_symlink():
+        worker = InboxWorker(data_dir)
+        worker.ensure_dirs()
+        worker.write_capabilities(config, sorted(WORK_TYPES), worker_busy=False)
 
     inbox = InboxClient(
         data_dir / "inbox",

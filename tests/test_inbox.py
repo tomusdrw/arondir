@@ -350,3 +350,121 @@ def test_capabilities_worker_busy_list_get_and_claim_attachments(tmp_path: Path)
     assert (dest / "ui" / "App.tsx").read_text(encoding="utf-8") == "export const App = () => null;"
     assert (dest / "README.md").read_text(encoding="utf-8") == "# Notes"
     assert not (tmp_path / "inbox" / "attachments" / job_id).exists()
+
+
+def test_is_session_revoked_fails_closed_on_non_list_revoked_sessions(tmp_path: Path):
+    auth_dir = tmp_path / "mcp-auth"
+    auth_dir.mkdir(mode=0o700, parents=True)
+    for bad_value in ("sess-other", 123, {"sess-other": True}, None):
+        (auth_dir / "revoked.json").write_text(
+            json.dumps({"revoked_sessions": bad_value}),
+            encoding="utf-8",
+        )
+        assert is_session_revoked(auth_dir, "sess-active") is True
+
+
+def test_idempotency_key_scoped_to_command_type_and_session_repos(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+
+    # 1. Submit projected in jobs_dir must NOT swallow steer/cancel using the same idempotency_key
+    job_a = "mcp-idem1111222233334444"
+    worker.write_job_projection({
+        "job_id": job_a,
+        "command_id": "cmd-submit-a",
+        "job_type": "implementation",
+        "status": "in_progress",
+        "stage": "pr_open",
+        "target_repo": "org/repo-a",
+        "idempotency_key": "shared-key-1",
+    })
+
+    # Re-submitting in org/repo-a deduplicates cleanly
+    dup_submit = client.enqueue_command(
+        "submit",
+        job_id="mcp-unused11223344556677",
+        session_id="sess-a",
+        granted_scopes=["jobs:submit"],
+        session_repos=["org/repo-a"],
+        payload={"job_type": "implementation", "target_repo": "org/repo-a", "spec": "x"},
+        idempotency_key="shared-key-1",
+    )
+    assert dup_submit["deduplicated"] is True
+    assert dup_submit["job_id"] == job_a
+
+    # Control commands (steer / cancel) with the same idempotency_key must NOT be swallowed by jobs_dir
+    steer_res = client.enqueue_command(
+        "steer",
+        job_id=job_a,
+        session_id="sess-a",
+        granted_scopes=["jobs:steer"],
+        session_repos=["org/repo-a"],
+        payload={"instruction": "Update README"},
+        idempotency_key="shared-key-1",
+    )
+    assert steer_res["deduplicated"] is False
+    cancel_res = client.enqueue_command(
+        "cancel",
+        job_id=job_a,
+        session_id="sess-a",
+        granted_scopes=["jobs:steer"],
+        session_repos=["org/repo-a"],
+        payload={"reason": "Stop"},
+        idempotency_key="shared-key-1",
+    )
+    assert cancel_res["deduplicated"] is False
+
+    # 2. Repo-restricted session B (org/repo-b) must not see or collide with org/repo-a in jobs_dir
+    job_b = "mcp-idem5555666677778888"
+    sub_b = client.enqueue_command(
+        "submit",
+        job_id=job_b,
+        session_id="sess-b",
+        granted_scopes=["jobs:submit"],
+        session_repos=["org/repo-b"],
+        payload={"job_type": "implementation", "target_repo": "org/repo-b", "spec": "y"},
+        idempotency_key="shared-key-1",
+    )
+    assert sub_b["deduplicated"] is False
+    assert sub_b["job_id"] == job_b
+
+    # 3. Repo-restricted session C (org/repo-c) must not collide with org/repo-b in pending_dir
+    job_c = "mcp-idem9999000011112222"
+    sub_c = client.enqueue_command(
+        "submit",
+        job_id=job_c,
+        session_id="sess-c",
+        granted_scopes=["jobs:submit"],
+        session_repos=["org/repo-c"],
+        payload={"job_type": "implementation", "target_repo": "org/repo-c", "spec": "z"},
+        idempotency_key="shared-key-1",
+    )
+    assert sub_c["deduplicated"] is False
+    assert sub_c["job_id"] == job_c
+
+
+def test_claim_attachments_pre_read_size_and_utf8_errors(tmp_path: Path):
+    worker, _ = _setup_dirs(tmp_path)
+
+    # Oversized staged file rejected via lstat before reading
+    big_job = "mcp-bigfile112233445566"
+    big_dir = worker.attachments_dir / big_job
+    big_dir.mkdir(mode=0o700, parents=True)
+    (big_dir / "huge.txt").write_bytes(b"a" * (MAX_ATTACHMENT_BYTES + 1))
+    with pytest.raises(InboxError, match="exceeds"):
+        worker.claim_attachments(big_job, tmp_path / "dest-big")
+
+    # Invalid UTF-8 staged file wrapped as InboxError (not raw UnicodeDecodeError)
+    bin_job = "mcp-binfile112233445566"
+    bin_dir = worker.attachments_dir / bin_job
+    bin_dir.mkdir(mode=0o700, parents=True)
+    (bin_dir / "invalid.bin").write_bytes(b"\xff\xfe\x00\x80")
+    with pytest.raises(InboxError, match="UTF-8"):
+        worker.claim_attachments(bin_job, tmp_path / "dest-bin")
+
+
+def test_write_capabilities_advertises_enabled_flag(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+    worker.write_capabilities({"allowed_repos": ["example/*"], "mcp": {"enabled": False}}, ["implementation"])
+    assert client.capabilities()["enabled"] is False
+    worker.write_capabilities({"allowed_repos": ["example/*"], "mcp": {"enabled": True}}, ["implementation"])
+    assert client.capabilities()["enabled"] is True

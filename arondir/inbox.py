@@ -222,7 +222,9 @@ def is_session_revoked(mcp_auth_dir: Path, session_id: str) -> bool:
     if not isinstance(data, dict):
         return True
     revoked = data.get("revoked_sessions", [])
-    return isinstance(revoked, list) and session_id in revoked
+    if not isinstance(revoked, list):
+        return True
+    return session_id in revoked
 
 
 def _job_summary(entry: dict) -> dict:
@@ -329,22 +331,54 @@ class InboxClient:
             caps["worker_busy"] = bool(caps.get("worker_busy", False))
         return caps
 
-    def _find_by_idempotency_key(self, idempotency_key: str, command_type: str) -> dict | None:
-        for path in _sorted_json_files(self.jobs_dir):
-            if not _is_valid_id(path.stem):
-                continue
-            data = _read_json(path)
-            if isinstance(data, dict):
-                mcp_meta = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
-                if data.get("idempotency_key") == idempotency_key or mcp_meta.get("idempotency_key") == idempotency_key:
-                    job_id = data.get("job_id")
-                    if _is_valid_id(job_id):
-                        return {
-                            "command_id": data.get("command_id"),
-                            "job_id": job_id,
-                            "status": data.get("status", "queued"),
-                            "deduplicated": True,
-                        }
+    def _pending_command_repo(self, cmd: dict) -> str | None:
+        payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
+        repo = payload.get("target_repo") or _repo_from_pr_url(
+            payload.get("pr_url") or payload.get("source_pr_url")
+        )
+        if isinstance(repo, str) and repo:
+            return repo
+        job_id = cmd.get("job_id")
+        if not _is_valid_id(job_id):
+            return None
+        job_data = _read_json(self.jobs_dir / f"{job_id}.json")
+        if isinstance(job_data, dict) and isinstance(job_data.get("target_repo"), str):
+            return job_data["target_repo"]
+        for other_path in _sorted_json_files(self.pending_dir):
+            other = _read_json(other_path)
+            if isinstance(other, dict) and other.get("command_type") == "submit" and other.get("job_id") == job_id:
+                other_payload = other.get("payload") if isinstance(other.get("payload"), dict) else {}
+                other_repo = other_payload.get("target_repo") or _repo_from_pr_url(
+                    other_payload.get("pr_url") or other_payload.get("source_pr_url")
+                )
+                if isinstance(other_repo, str) and other_repo:
+                    return other_repo
+        return None
+
+    def _find_by_idempotency_key(
+        self,
+        idempotency_key: str,
+        command_type: str,
+        session_repos: list[str] | None = None,
+    ) -> dict | None:
+        if command_type == "submit":
+            for path in _sorted_json_files(self.jobs_dir):
+                if not _is_valid_id(path.stem):
+                    continue
+                data = _read_json(path)
+                if isinstance(data, dict):
+                    if session_repos is not None and not _repo_allowed(data.get("target_repo"), session_repos):
+                        continue
+                    mcp_meta = data.get("mcp") if isinstance(data.get("mcp"), dict) else {}
+                    if data.get("idempotency_key") == idempotency_key or mcp_meta.get("idempotency_key") == idempotency_key:
+                        job_id = data.get("job_id")
+                        if _is_valid_id(job_id):
+                            return {
+                                "command_id": data.get("command_id"),
+                                "job_id": job_id,
+                                "status": data.get("status", "queued"),
+                                "deduplicated": True,
+                            }
         for path in _sorted_json_files(self.pending_dir):
             cmd = _read_json(path)
             if (
@@ -353,6 +387,8 @@ class InboxClient:
                 and cmd.get("command_type") == command_type
                 and _is_valid_id(cmd.get("job_id"))
             ):
+                if session_repos is not None and not _repo_allowed(self._pending_command_repo(cmd), session_repos):
+                    continue
                 return {
                     "command_id": cmd.get("command_id"),
                     "job_id": cmd.get("job_id"),
@@ -393,7 +429,11 @@ class InboxClient:
         clean_attachments = validate_attachments(attachments)
 
         if idempotency_key is not None:
-            existing = self._find_by_idempotency_key(idempotency_key, command_type)
+            existing = self._find_by_idempotency_key(
+                idempotency_key,
+                command_type,
+                session_repos=session_repos,
+            )
             if existing is not None:
                 return existing
 
@@ -623,7 +663,9 @@ class InboxClient:
                             record = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if isinstance(record, dict) and record.get("job") == job_id:
+                        if isinstance(record, dict) and (
+                            record.get("job") == job_id or record.get("job_id") == job_id
+                        ):
                             matches.append(record)
             except OSError:
                 continue
@@ -676,6 +718,7 @@ class InboxWorker:
         mcp_cfg = config.get("mcp") if isinstance(config.get("mcp"), dict) else {}
         caps = {
             "schema_version": SCHEMA_VERSION,
+            "enabled": bool(mcp_cfg.get("enabled", False)),
             "allowed_repos": list(config.get("allowed_repos", [])),
             "supported_job_types": list(supported_job_types),
             "allow_auto_merge": bool(mcp_cfg.get("allow_auto_merge", False)),
@@ -880,7 +923,16 @@ class InboxWorker:
                     raise InboxError("attachment symlink escape detected")
                 rel_posix = file_path.relative_to(src_dir).as_posix()
                 norm_path = _normalize_attachment_path(rel_posix)
-                text = file_path.read_text(encoding="utf-8")
+                try:
+                    stat_size = file_path.lstat().st_size
+                except OSError as exc:
+                    raise InboxError(f"cannot stat attachment {norm_path!r}") from exc
+                if stat_size > MAX_ATTACHMENT_BYTES:
+                    raise InboxError(f"attachment {norm_path!r} exceeds {MAX_ATTACHMENT_BYTES} bytes")
+                try:
+                    text = file_path.read_text(encoding="utf-8")
+                except UnicodeDecodeError as exc:
+                    raise InboxError(f"attachment {norm_path!r} is not valid UTF-8") from exc
                 size = len(text.encode("utf-8"))
                 if size > MAX_ATTACHMENT_BYTES:
                     raise InboxError(f"attachment {norm_path!r} exceeds {MAX_ATTACHMENT_BYTES} bytes")
