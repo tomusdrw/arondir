@@ -119,18 +119,27 @@ if [[ -n "${NORI_PUBLISH_NETWORK:-}" ]]; then
   # On a fresh volume the worker may not have emitted its first trace yet.
   "${engine[@]}" run --rm "${flags[@]}" --network none --cap-drop ALL \
     --mount "type=volume,source=${SERVICE}-state,target=/state" --entrypoint python "$TARGET_IMAGE" \
-    -c 'from pathlib import Path; Path("/state/logs").mkdir(mode=0o700, exist_ok=True)'
+    -c 'from pathlib import Path
+for name in ("logs", "autoresearch-state", "meta", "inbox"):
+    d = Path("/state") / name
+    d.mkdir(mode=0o700, exist_ok=True)
+    d.chmod(0o700)'
   new_dashboard=$("${engine[@]}" run -d "${flags[@]}" --name "${dashboard_name}-candidate" \
     --label "nori.service=$SERVICE" --label nori.role=app --restart unless-stopped \
     --network "$NORI_PUBLISH_NETWORK" --cap-drop ALL --read-only --security-opt no-new-privileges \
     --mount "type=volume,source=${SERVICE}-state,target=/logs,volume-subpath=logs,readonly" \
-    --entrypoint python "$TARGET_IMAGE" -m arondir.dashboard --logs /logs --bind 0.0.0.0 --port "$port")
+    --mount "type=volume,source=${SERVICE}-state,target=/autoresearch-state,volume-subpath=autoresearch-state,readonly" \
+    --mount "type=volume,source=${SERVICE}-state,target=/meta,volume-subpath=meta,readonly" \
+    --mount "type=volume,source=${SERVICE}-state,target=/inbox,volume-subpath=inbox" \
+    --entrypoint python "$TARGET_IMAGE" -m arondir.dashboard --logs /logs --state /autoresearch-state --meta /meta --inbox /inbox --bind 0.0.0.0 --port "$port")
   docker exec "$new_dashboard" python -c '
 import sys, time, urllib.request
 for attempt in range(10):
     try:
         with urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1], timeout=3) as response:
             assert b"Arondir" in response.read()
+        with urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1] + "/autoresearch", timeout=3) as response:
+            assert b"Autoresearch" in response.read()
         break
     except OSError:
         if attempt == 9: raise

@@ -39,3 +39,15 @@ resend_api_key_env = "RESEND_API_KEY"
 # security = "starttls"
 # username = "arondir@example.org"
 # password_env = "ARONDIR_SMTP_PASSWORD"
+
+[autoresearch]
+enabled = true
+# Optional overrides for source installs; the container image provides /opt/pi.
+# pi_bin = "/opt/pi/bin/pi"
+# extension_path = "/opt/pi/pi-autoresearch"
+default_max_iterations = 25
+max_iterations_limit = 100
+default_max_minutes = 60
+max_minutes_limit = 480
+default_open_pr = true
+notify_on_complete = true

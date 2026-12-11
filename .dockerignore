@@ -10,3 +10,5 @@
 !deploy/container-entrypoint
 !deploy/licenses/
 !deploy/licenses/opencode-LICENSE
+!deploy/licenses/pi-LICENSE
+!deploy/licenses/pi-autoresearch-LICENSE

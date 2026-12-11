@@ -128,11 +128,11 @@ class PiHarness:
             opt_pi.exists()
             and not opt_pi.is_symlink()
             and opt_pi.is_dir()
-            and (pi_path.is_relative_to(opt_pi) or pi_resolved.is_relative_to(opt_pi))
+            and pi_path.is_relative_to(opt_pi)
+            and (pi_resolved.is_relative_to(opt_pi) or pi_resolved.is_relative_to(Path("/usr")))
         ):
             _check_tree(opt_pi, "pi runtime")
-            rel = pi_path if pi_path.is_relative_to(opt_pi) else pi_resolved
-            return ["--ro-bind", str(opt_pi), "/opt/pi"], str(rel), "/opt/pi/bin", opt_pi.resolve()
+            return ["--ro-bind", str(opt_pi), "/opt/pi"], str(pi_path), "/opt/pi/bin", opt_pi.resolve()
 
         usr = Path("/usr")
         if pi_path.is_relative_to(usr) and pi_resolved.is_relative_to(usr):
@@ -307,7 +307,7 @@ class PiHarness:
             return
 
         raw_type = record.get("type")
-        if raw_type == "message_update":
+        if raw_type in {"message_update", "tool_execution_update", "bash_execution_update"}:
             return
 
         kind = _label(raw_type)
@@ -448,6 +448,9 @@ class PiHarness:
             "HOME",
             "/home/sandbox",
             "--setenv",
+            "PI_CODING_AGENT_DIR",
+            "/home/sandbox/.pi/agent",
+            "--setenv",
             "LANG",
             "C.UTF-8",
             "--setenv",
@@ -501,6 +504,7 @@ class PiHarness:
             "--mode",
             "rpc",
             "--no-session",
+            "--no-approve",
             "--provider",
             "arondir",
             "--model",
@@ -530,6 +534,7 @@ class PiHarness:
             state["prompt_failed"] = True
             state["error_detail"] = "Pi RPC output line exceeded 16 MiB limit"
             self._close_stdin(process)
+            state["killed"] = True
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             return False
@@ -578,6 +583,7 @@ class PiHarness:
                             self._close_stdin(process)
 
                     if state["stopping"] and now >= state["grace_deadline"]:
+                        state["killed"] = True
                         with contextlib.suppress(ProcessLookupError):
                             os.killpg(process.pid, signal.SIGKILL)
                         break
@@ -602,7 +608,7 @@ class PiHarness:
                         break
                     last_sig, _ = self._poll_progress(resolved_checkout, last_sig, on_progress)
 
-            if stdout_buf and len(stdout_buf) <= _MAX_LINE_BYTES:
+            if stdout_buf and len(stdout_buf) <= _MAX_LINE_BYTES and not state.get("killed"):
                 raw_tail = bytes(stdout_buf).rstrip(b"\r")
                 if raw_tail:
                     self._handle_rpc_line(raw_tail, process, state)
@@ -612,6 +618,7 @@ class PiHarness:
             try:
                 status = process.wait(timeout=wait_timeout)
             except subprocess.TimeoutExpired:
+                state["killed"] = True
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
                 status = process.wait()
@@ -692,6 +699,7 @@ class PiHarness:
                     "extension_errored": False,
                     "last_assistant_stop_reason": None,
                     "retry_failed": False,
+                    "killed": False,
                     "error_detail": "",
                 }
                 finished_status: object = "error"
@@ -740,6 +748,8 @@ class PiHarness:
                 error_detail="Autoresearch run exceeded its max_minutes budget",
             )
 
+        max_reached = max_iterations > 0 and len(final_log["experiments"]) >= max_iterations
+        unexpected_abort = state["unexpected_abort"] and not max_reached
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
         has_provider_failure = (
             state["last_assistant_stop_reason"] == "error"
@@ -748,7 +758,7 @@ class PiHarness:
         )
         if (
             state["prompt_failed"]
-            or state["unexpected_abort"]
+            or unexpected_abort
             or state["extension_errored"]
             or bool(state["error_detail"])
             or has_provider_failure
@@ -757,7 +767,7 @@ class PiHarness:
             parts = []
             if state["error_detail"]:
                 parts.append(state["error_detail"])
-            elif state["unexpected_abort"]:
+            elif unexpected_abort:
                 parts.append("Pi aborted unexpectedly")
             elif state["retry_failed"]:
                 parts.append("Pi model retry failed")
@@ -781,11 +791,7 @@ class PiHarness:
                 error_detail="\n".join(parts),
             )
 
-        stop_reason = (
-            "max_iterations"
-            if max_iterations > 0 and len(final_log["experiments"]) >= max_iterations
-            else "completed"
-        )
+        stop_reason = "max_iterations" if max_reached else "completed"
         return PiRunResult(
             stop_reason=stop_reason,
             exit_status=status,

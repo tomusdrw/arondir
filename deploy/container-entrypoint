@@ -12,6 +12,7 @@ python - <<'PY'
 import os
 import tempfile
 from pathlib import Path
+from arondir.autoresearch_store import write_meta
 from arondir.config import load
 from arondir.harness import Harness
 config = load(Path(os.environ["ARONDIR_CONFIG"]))
@@ -20,12 +21,35 @@ if state != Path("/var/lib/arondir"):
     raise SystemExit("Set data_dir to /var/lib/arondir for persistent container state")
 if state.stat().st_mode & 0o077:
     raise SystemExit("Persistent data directory requires mode 0700")
+write_meta(state, config)
 with tempfile.TemporaryDirectory(dir=state) as work:
     Harness(config, lambda *args, **kwargs: None).check(Path(work), "true")
 PY
 [ "$1" != preflight ] || exit 0
+has_inbox_jobs() {
+    for f in /var/lib/arondir/inbox/job-*.json; do
+        [ -f "$f" ] && [ ! -L "$f" ] && return 0
+    done
+    return 1
+}
+next_poll=0
 while :; do
-    arondir run || echo "Assignment run failed; inspect the run log." >&2
-    arondir monitor || echo "PR monitoring failed; inspect the run log." >&2
-    sleep "$interval"
+    now=$(date +%s)
+    if [ "$now" -ge "$next_poll" ]; then
+        arondir run || echo "Assignment run failed; inspect the run log." >&2
+        arondir monitor || echo "PR monitoring failed; inspect the run log." >&2
+        next_poll=$(($(date +%s) + interval))
+    elif has_inbox_jobs; then
+        arondir run || echo "Assignment run failed; inspect the run log." >&2
+    fi
+    now=$(date +%s)
+    if [ "$now" -ge "$next_poll" ]; then
+        continue
+    fi
+    remaining=$((next_poll - now))
+    step=5
+    if [ "$remaining" -lt "$step" ]; then
+        step=$remaining
+    fi
+    sleep "$step"
 done
