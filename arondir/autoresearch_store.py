@@ -163,7 +163,7 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _atomic_write_json(directory: Path, filename: str, payload: dict) -> Path:
+def _atomic_write_json(directory: Path, filename: str, payload: dict, *, exclusive: bool = False) -> Path:
     _ensure_dir(directory)
     target = directory / filename
     _check_not_symlink(target)
@@ -183,7 +183,10 @@ def _atomic_write_json(directory: Path, filename: str, payload: dict) -> Path:
             os.fsync(tmp.fileno())
             tmp.close()
             _check_not_symlink(target)
-            os.replace(tmp_path, target)
+            if exclusive:
+                os.link(tmp_path, target)
+            else:
+                os.replace(tmp_path, target)
             _fsync_dir(directory)
         finally:
             tmp_path.unlink(missing_ok=True)

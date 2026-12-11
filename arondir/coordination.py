@@ -286,8 +286,8 @@ class Job:
     def is_manual(self):
         return self.path is None
 
-    def save_local(self):
-        self.store._save(self.key, self.record)
+    def save_local(self, *, exclusive=False):
+        return self.store._save(self.key, self.record, exclusive=exclusive)
 
     def update(self, **fields):
         self.store._update(self, fields)
@@ -373,8 +373,14 @@ class Store:
             raise ValueError("invalid recovery record")
         return record
 
-    def _save(self, key, record):
-        _atomic_write_json(self.records, f"{key}.json", record)
+    def _save(self, key, record, *, exclusive=False):
+        try:
+            _atomic_write_json(self.records, f"{key}.json", record, exclusive=exclusive)
+        except FileExistsError:
+            if exclusive:
+                return False
+            raise
+        return True
 
     def _validate_autoresearch_meta(self, meta, work_type):
         """Validate optional autoresearch fields and apply operator config defaults/ceilings."""
@@ -706,7 +712,8 @@ class Store:
         if not eligible(candidate):
             return None
         job = self._prepare_inbox_job(normalized, claiming=True)
-        job.save_local()
+        if not job.save_local(exclusive=True):
+            return None
         consume_inbox_job(self.inbox, job_id)
         self.emit("assignment_claimed", path=None, assignment=job.key, stage=job.meta["implementation_status"])
         return job

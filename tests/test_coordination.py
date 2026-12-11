@@ -926,7 +926,7 @@ def test_inbox_claim_persists_before_unlinking_and_recovers_leftover_file(tmp_pa
     first_file = inbox_dir / f"job-{first_id}.json"
     orig_save_local = coordination.Job.save_local
 
-    def fail_save(self):
+    def fail_save(self, *, exclusive=False):
         raise OSError("simulated disk full")
 
     monkeypatch.setattr(coordination.Job, "save_local", fail_save)
@@ -968,3 +968,40 @@ def test_inbox_claim_persists_before_unlinking_and_recovers_leftover_file(tmp_pa
     assert store.next_job() is None
     assert any(name == "identity_conflict" for name, _ in events)
     assert (inbox_dir / f"job-{second_id}.json").exists()
+
+
+def test_inbox_claim_exclusive_prevents_competing_claimer_overwrite(tmp_path):
+    from arondir import autoresearch_store, coordination
+
+    queue = Queue(tmp_path)
+    shared_dir = str(tmp_path / "shared")
+    winner_store = queue.store("winner", data_dir=shared_dir, specs_url="")
+    loser_store = queue.store("loser", data_dir=shared_dir, specs_url="")
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    inbox_dir = tmp_path / "shared" / "inbox"
+    enqueued = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Race claim"}, meta)
+    job_id = enqueued["job_id"]
+    key = coordination._sha(f"inbox:{job_id}")
+
+    # Simulate winner claiming the inbox job after loser already passed _record(key) and read inbox/job-<id>.json.
+    winner_result = {}
+
+    def compete(candidate):
+        winner_result["job"] = winner_store.claim_inbox_job(job_id)
+        return True
+
+    loser_job = loser_store.next_job(eligible=compete)
+    assert winner_result["job"] is not None
+    assert winner_result["job"].meta["claimed_by"] == "winner"
+    assert loser_job is None
+    persisted = winner_store._record(key)
+    assert persisted["inbox"]["meta"]["claimed_by"] == "winner"
+    assert not (inbox_dir / f"job-{job_id}.json").exists()
