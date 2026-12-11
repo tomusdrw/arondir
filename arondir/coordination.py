@@ -310,7 +310,12 @@ class Job:
         ):
             return
         self.assert_current()
-        if self.meta.get("work_type") == AUTORESEARCH and self.local.get("pi_started"):
+        if (
+            self.meta.get("work_type") == AUTORESEARCH
+            and self.local.get("pi_started")
+            and not self.meta.get("implementation_pr")
+            and not self.local.get("head")
+        ):
             if self.local.pop("technical_failure", None) is not None:
                 self.save_local()
             self.update(status="failed", implementation_status="failed", blocker=blocker)

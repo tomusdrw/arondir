@@ -837,3 +837,64 @@ def test_autoresearch_pr_open_is_monitorable(tmp_path):
     assert monitored[inbox_job.key].meta["implementation_pr"] == "https://github.com/example/project/pull/42"
     assert monitored[queued_job.key].meta["implementation_pr"] == "https://github.com/example/project/pull/43"
     assert store.next_job() is None
+
+
+def test_autoresearch_record_failure_keeps_pushed_head_and_pr_open_retryable(tmp_path, monkeypatch):
+    from arondir import autoresearch_store
+
+    queue = Queue(tmp_path)
+    store = queue.store(specs_url="")
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    inbox_dir = tmp_path / "controller" / "inbox"
+
+    # Case 1: pushed head before PR creation remains retryable despite pi_started=True.
+    first = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Pushed head"}, meta)
+    pushed_job = store.claim_inbox_job(first["job_id"])
+    assert pushed_job is not None
+    pushed_job.local["pi_started"] = True
+    pushed_job.local["head"] = "a" * 40
+    pushed_job.save_local()
+
+    monkeypatch.setattr("arondir.coordination.time", lambda: 1_000)
+    pushed_job.record_failure(blocker="Transient GitHub error creating PR.")
+    assert pushed_job.technical_failure is not None
+    assert pushed_job.meta["status"] == "in_progress"
+    assert pushed_job.meta["implementation_status"] == "blocked"
+    assert store._is_terminal(pushed_job) is False
+    assert store.next_job() is None
+
+    monkeypatch.setattr("arondir.coordination.time", lambda: 10_000)
+    retried = store.next_job()
+    assert retried is not None and retried.key == pushed_job.key
+    retried.finish_work()
+    assert retried.meta["implementation_status"] == "researching"
+    assert not retried.meta.get("blocker")
+
+    # Case 2: pr_open job during monitor remains monitorable via technical_failure despite pi_started=True.
+    retried.update(
+        implementation_pr="https://github.com/example/project/pull/44",
+        implementation_status="pr_open",
+    )
+    monkeypatch.setattr("arondir.coordination.time", lambda: 20_000)
+    retried.record_failure(blocker="Transient GitHub API error during monitor.")
+    assert retried.technical_failure is not None
+    assert retried.technical_failure["stage"] == "pr_open"
+    assert retried.meta["status"] == "in_progress"
+    assert retried.meta["implementation_status"] == "blocked"
+    assert store._is_terminal(retried) is False
+    assert list(store.monitor_jobs()) == []
+
+    monkeypatch.setattr("arondir.coordination.time", lambda: 30_000)
+    monitored = list(store.monitor_jobs())
+    assert [job.key for job in monitored] == [retried.key]
+    monitored[0].finish_work()
+    assert monitored[0].meta["implementation_status"] == "pr_open"
+    assert not monitored[0].meta.get("blocker")
