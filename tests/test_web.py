@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -443,9 +444,9 @@ def test_consent_post_rejects_missing_or_invalid_csrf(tmp_path):
             follow_redirects=False,
         )
         assert missing_csrf.status_code in (400, 403)
-        codes_file = mcp_auth_dir / "codes.json"
-        if codes_file.exists():
-            assert json.loads(codes_file.read_text(encoding="utf-8")).get("codes", {}) == {}
+        auth_db = mcp_auth_dir / "auth.db"
+        with sqlite3.connect(auth_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM auth_codes").fetchone()[0] == 0
 
         # Invalid CSRF token is rejected.
         bad_csrf = client.post(
@@ -459,8 +460,8 @@ def test_consent_post_rejects_missing_or_invalid_csrf(tmp_path):
             follow_redirects=False,
         )
         assert bad_csrf.status_code in (400, 403)
-        if codes_file.exists():
-            assert json.loads(codes_file.read_text(encoding="utf-8")).get("codes", {}) == {}
+        with sqlite3.connect(auth_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM auth_codes").fetchone()[0] == 0
 
         # Deny with valid CSRF redirects back with access_denied and issues no code.
         valid_csrf = _extract_input_value(consent_page.text, "csrf_token")
