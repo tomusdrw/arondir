@@ -4,14 +4,19 @@ import json
 import platform
 import re
 import shutil
+import tempfile
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
+from .autoresearch_store import JOB_ID_RE, is_cancelled, parse_experiment_log, read_state, write_state
+from .coordination import AUTORESEARCH
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .harness import HarnessError
+from .pi_harness import PiHarness
 from .prepare_worker import prepare_runtime
-from .targetgit import TargetGit
+from .targetgit import TargetGit, TargetGitError
 
 
 def _verification_cause(message, evidence):
@@ -61,7 +66,7 @@ def structured(output):
 
 
 class Workflow:
-    def __init__(self, config, harness, emit, *, github=None, git_factory=None):
+    def __init__(self, config, harness, emit, *, github=None, git_factory=None, pi_harness=None):
         self.config = config
         self.harness = harness
         self.emit = emit
@@ -70,7 +75,13 @@ class Workflow:
             raise WorkflowError("Invalid GitHub owner login")
         self.github = github or GitHub(config.get("git_timeout", 90), emit=emit)
         self.git_factory = git_factory
+        self.pi_harness = pi_harness
         self._scan_login_verified = False
+
+    def _pi(self):
+        if self.pi_harness is None:
+            self.pi_harness = PiHarness(self.config, self.harness, self.emit)
+        return self.pi_harness
 
     def _event(self, job, stage, **fields):
         self.emit("workflow", assignment=job.key, stage=stage, **fields)
@@ -94,6 +105,9 @@ class Workflow:
 
     def _review(self, job):
         return job.meta.get("work_type") in {"review", "pr_review"}
+
+    def _autoresearch_check(self, job):
+        return job.meta.get("work_type") == AUTORESEARCH
 
     def _login(self):
         if self.github.login().casefold() != self.owner.casefold():
@@ -196,6 +210,15 @@ class Workflow:
                 return True
             problem = self._review_permission(job, repo, number, pull)
             return problem in {None, "self-review is blocked"}
+        if self._autoresearch_check(job):
+            ar = self.config.get("autoresearch") or {}
+            if ar.get("enabled") is False and not (
+                job.local.get("pending") or job.meta.get("implementation_pr") or job.local.get("pi_started")
+            ):
+                return False
+            if job.local.get("pending") or job.meta.get("implementation_pr") or getattr(job, "technical_failure", None):
+                return True
+            return job.meta.get("implementation_status") != "blocked" and job.meta.get("status") != "needs_clarification"
         source = job.meta.get("source_issue_url")
         if source:
             repo, number, _ = public_source(source, "issues")
@@ -338,6 +361,7 @@ class Workflow:
             summary = job.local.get("public_summary", "")
             self._private_content(job, summary or title)
             body = self._public(job, f"{summary or title}{reference}\n\n## Verification\n{checks}".strip())
+            self._private_content(job, body)
             self._login()
             issue = self._live_issue(job)
             if issue and not self._assigned(issue):
@@ -362,6 +386,27 @@ class Workflow:
         self._event(job, "pr_open", branch=branch, pull_request=url, next_condition="CI or review")
 
     @contextmanager
+    def _recipe_runtime(self, job, repo, checkout, recipe):
+        self._event(job, "preparing", node=recipe.node, pnpm=recipe.pnpm, lock_digest=recipe.lock_digest)
+        root = Path(self.config["data_dir"])
+        key = digest([platform.machine(), recipe.node, recipe.pnpm, recipe.lock_digest])
+        relative = Path("provided-runtimes") / repo.lower() / key
+        try:
+            if (root / relative).is_dir():
+                runtime = root / relative
+                self.emit("preparation_operator_runtime", lock_digest=recipe.lock_digest)
+            else:
+                runtime = prepare_runtime(recipe, checkout, root / "project-cache", repo.lower(), self.emit)
+            yield runtime
+        except ProjectMetadataError:
+            raise
+        except PreparationBlocked as error:
+            raise PreparationBlocked(
+                f"{str(error).rstrip('.')}. Fix the cause or supply bin/node, bin/pnpm and an offline store/ "
+                f"under data_dir/{relative}. Arondir will retry."
+            ) from error
+
+    @contextmanager
     def _environment(self, job, repo, checkout, *, baseline=False):
         recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
         checks = self.config.get("checks", {})
@@ -375,24 +420,8 @@ class Workflow:
         if not recipe:
             yield None, commands
             return
-        self._event(job, "preparing", node=recipe.node, pnpm=recipe.pnpm, lock_digest=recipe.lock_digest)
-        root = Path(self.config["data_dir"])
-        key = digest([platform.machine(), recipe.node, recipe.pnpm, recipe.lock_digest])
-        relative = Path("provided-runtimes") / repo.lower() / key
-        try:
-            if (root / relative).is_dir():
-                runtime = root / relative
-                self.emit("preparation_operator_runtime", lock_digest=recipe.lock_digest)
-            else:
-                runtime = prepare_runtime(recipe, checkout, root / "project-cache", repo.lower(), self.emit)
+        with self._recipe_runtime(job, repo, checkout, recipe) as runtime:
             yield runtime, commands
-        except ProjectMetadataError:
-            raise
-        except PreparationBlocked as error:
-            raise PreparationBlocked(
-                f"{str(error).rstrip('.')}. Fix the cause or supply bin/node, bin/pnpm and an offline store/ "
-                f"under data_dir/{relative}. Arondir will retry."
-            ) from error
 
     def _prepare_base(self, job, repo, target, sha):
         # target.control is the clean Git snapshot, including on an implementation retry.
@@ -407,7 +436,7 @@ class Workflow:
         job.save_local()
         return runtime
 
-    def _check(self, job, repo, checkout):
+    def _run_checks(self, job, checkout, runtime, commands):
         results = []
 
         def run_check(number, command, execute):
@@ -426,14 +455,18 @@ class Workflow:
             results.append({"command": command, "output": str(output)[-4000:]})
             self._event(job, "verification", check_number=number, exit_status=0)
 
-        with self._environment(job, repo, checkout) as (runtime, commands):
-            if runtime:
-                self.harness.project_checks(checkout, runtime, commands, run_check)
-            else:
-                for number, command in enumerate(commands, 1):
-                    run_check(number, command, lambda: self.harness.check(checkout, command))
+        if runtime:
+            self.harness.project_checks(checkout, runtime, commands, run_check)
+        else:
+            for number, command in enumerate(commands, 1):
+                run_check(number, command, lambda command=command: self.harness.check(checkout, command))
         job.local["verification"] = results
         job.save_local()
+        return results
+
+    def _check(self, job, repo, checkout):
+        with self._environment(job, repo, checkout) as (runtime, commands):
+            self._run_checks(job, checkout, runtime, commands)
 
     def _ask(self, job, stage, checkout, prompt, *, runtime=None):
         self._event(job, stage)
@@ -667,9 +700,747 @@ class Workflow:
         self._push(job, target, branch, sha, None)
         self._open_pull(job, repo, branch, base, title)
 
+    @staticmethod
+    def _utc_now():
+        return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    def _autoresearch_job_id(self, job):
+        job_id = job.meta.get("job_id")
+        if isinstance(job_id, str) and JOB_ID_RE.fullmatch(job_id):
+            return job_id
+        candidate = str(getattr(job, "key", ""))[:32]
+        if JOB_ID_RE.fullmatch(candidate):
+            return candidate
+        return hashlib.sha256(str(getattr(job, "key", "")).encode("utf-8")).hexdigest()[:32]
+
+    def _run_id(self, job):
+        for candidate in (
+            job.local.get("run_id"),
+            getattr(self.emit, "run_id", None),
+            getattr(getattr(self.emit, "trace", None), "run_id", None),
+            getattr(getattr(self.emit, "__self__", None), "run_id", None),
+        ):
+            if isinstance(candidate, str) and candidate:
+                return candidate
+        return ""
+
+    def _autoresearch_state_dirs(self):
+        root = Path(self.config["data_dir"])
+        return root / "autoresearch-state", root / "inbox"
+
+    def _autoresearch_limits(self, job):
+        ar = self.config.get("autoresearch") or {}
+        iter_limit = int(ar.get("max_iterations_limit", 100))
+        iter_default = min(int(ar.get("default_max_iterations", 25)), iter_limit)
+        min_limit = int(ar.get("max_minutes_limit", 480))
+        min_default = min(int(ar.get("default_max_minutes", 60)), min_limit)
+        open_pr_default = bool(ar.get("default_open_pr", True))
+
+        raw_iters = job.meta.get("max_iterations")
+        if raw_iters is None:
+            max_iterations = iter_default
+        elif isinstance(raw_iters, bool) or not isinstance(raw_iters, int):
+            raise WorkflowError("max_iterations must be a positive integer")
+        else:
+            max_iterations = max(1, min(raw_iters, iter_limit))
+
+        raw_mins = job.meta.get("max_minutes")
+        if raw_mins is None:
+            max_minutes = min_default
+        elif isinstance(raw_mins, bool) or not isinstance(raw_mins, int):
+            raise WorkflowError("max_minutes must be a positive integer")
+        else:
+            max_minutes = max(1, min(raw_mins, min_limit))
+
+        raw_open_pr = job.meta.get("open_pr")
+        open_pr = open_pr_default if raw_open_pr is None else bool(raw_open_pr)
+        return max_iterations, max_minutes, open_pr
+
+    @staticmethod
+    def _empty_autoresearch_log():
+        return {
+            "experiments": [],
+            "metric": {
+                "name": None,
+                "unit": None,
+                "direction": "lower",
+                "baseline": None,
+                "best": None,
+                "delta_pct": None,
+            },
+            "kept_count": 0,
+            "discarded_count": 0,
+            "crashed_count": 0,
+            "best_commit": None,
+        }
+
+    def _safe_parse_work_log(self, work_dir):
+        if not Path(work_dir).is_dir():
+            return self._empty_autoresearch_log()
+        try:
+            return parse_experiment_log(work_dir)
+        except ValueError:
+            return self._empty_autoresearch_log()
+
+    def _enriched_metric(self, job, log):
+        raw_metric = dict((log or {}).get("metric") or {})
+        return {
+            "name": raw_metric.get("name") or job.meta.get("metric_name"),
+            "unit": raw_metric.get("unit") or job.meta.get("metric_unit"),
+            "direction": raw_metric.get("direction") or job.meta.get("metric_direction") or "lower",
+            "baseline": raw_metric.get("baseline"),
+            "best": raw_metric.get("best"),
+            "delta_pct": raw_metric.get("delta_pct"),
+        }
+
+    @staticmethod
+    def _format_metric_number(value):
+        if value is None:
+            return "-"
+        if isinstance(value, float) and value.is_integer():
+            return str(int(value))
+        if isinstance(value, float):
+            return f"{value:.6g}"
+        return str(value)
+
+    @staticmethod
+    def _format_delta_pct(delta_pct):
+        if delta_pct is None:
+            return ""
+        if round(delta_pct, 1) == round(delta_pct, 2):
+            return f"{delta_pct:+.1f}%"
+        return f"{delta_pct:+.2f}%"
+
+    def _autoresearch_snapshot(
+        self,
+        job,
+        job_id,
+        repo,
+        base_branch,
+        *,
+        max_iterations,
+        max_minutes,
+        status,
+        stop_reason=None,
+        started_at=None,
+        finished_at=None,
+        log=None,
+        branch=None,
+        head=None,
+        pr_url=None,
+        verification_summary=None,
+        merged_at=None,
+    ):
+        raw_log = log or {}
+        raw_experiments = raw_log.get("experiments") or []
+        experiments = [
+            {
+                "index": exp.get("index"),
+                "status": exp.get("status"),
+                "metric": exp.get("metric"),
+                "commit": exp.get("commit"),
+                "description": str(exp.get("description") or "")[:500],
+                "duration_ms": exp.get("duration_ms"),
+                "timestamp": exp.get("timestamp"),
+            }
+            for exp in raw_experiments[-500:]
+        ]
+        snapshot = {
+            "job_id": job_id,
+            "repo": repo,
+            "base_branch": base_branch,
+            "goal_summary": " ".join((job.body or "").split())[:240],
+            "status": status,
+            "stop_reason": stop_reason,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "iterations_completed": len(raw_experiments),
+            "max_iterations": max_iterations,
+            "max_minutes": max_minutes,
+            "metric": self._enriched_metric(job, raw_log),
+            "kept_count": int(raw_log.get("kept_count") or 0),
+            "discarded_count": int(raw_log.get("discarded_count") or 0),
+            "crashed_count": int(raw_log.get("crashed_count") or 0),
+            "experiments": experiments,
+            "branch": branch,
+            "head": head,
+            "pr_url": pr_url,
+            "verification_summary": verification_summary,
+            "run_id": self._run_id(job),
+        }
+        if merged_at is not None:
+            snapshot["merged_at"] = merged_at
+        return snapshot
+
+    def _sync_autoresearch_pr_state(
+        self,
+        state_dir,
+        job,
+        job_id,
+        repo,
+        *,
+        status,
+        pr_url=None,
+        head=None,
+        branch=None,
+        stop_reason_default=None,
+        finished_at=None,
+        merged_at=None,
+    ):
+        existing = read_state(state_dir, job_id)
+        if existing is None:
+            max_iterations, max_minutes, open_pr = self._autoresearch_limits(job)
+            base = job.local.get("base") or job.meta.get("base_branch") or ""
+            snapshot = self._autoresearch_snapshot(
+                job,
+                job_id,
+                repo,
+                base,
+                max_iterations=max_iterations,
+                max_minutes=max_minutes,
+                status=status,
+                stop_reason=job.local.get("stop_reason") or stop_reason_default,
+                started_at=job.local.get("started_at"),
+                finished_at=finished_at,
+                branch=branch or (job.local.get("branch") if open_pr else None),
+                head=head or job.local.get("head"),
+                pr_url=pr_url,
+                verification_summary=job.local.get("verification_summary"),
+                merged_at=merged_at,
+            )
+        else:
+            snapshot = dict(existing)
+            snapshot["status"] = status
+            snapshot["updated_at"] = self._utc_now()
+            if pr_url is not None:
+                snapshot["pr_url"] = pr_url
+            if head is not None:
+                snapshot["head"] = head
+            if branch is not None:
+                snapshot["branch"] = branch
+            if stop_reason_default is not None and not snapshot.get("stop_reason"):
+                snapshot["stop_reason"] = stop_reason_default
+            if finished_at is not None and not snapshot.get("finished_at"):
+                snapshot["finished_at"] = finished_at
+            if merged_at is not None:
+                snapshot["merged_at"] = merged_at
+            run_id = self._run_id(job)
+            if run_id:
+                snapshot["run_id"] = run_id
+        write_state(state_dir, job_id, snapshot)
+
+    @contextmanager
+    def _autoresearch_environment(self, job, repo, checkout, *, baseline=False):
+        max_iterations, max_minutes, open_pr = self._autoresearch_limits(job)
+        recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
+        checks = self.config.get("checks", {})
+        commands = checks.get(repo, checks.get("*"))
+        if commands is not None:
+            commands = list(commands)
+        else:
+            required = () if baseline else job.local.get("baseline_checks", ())
+            detected = recipe.checks if recipe else ()
+            commands = list(dict.fromkeys((*required, *detected)))
+            if not commands and job.meta.get("checks_cmd"):
+                commands = [job.meta["checks_cmd"]]
+        if open_pr and not commands:
+            job_id = self._autoresearch_job_id(job)
+            state_dir, _ = self._autoresearch_state_dirs()
+            base = job.local.get("base") or job.meta.get("base_branch") or ""
+            now = self._utc_now()
+            msg = "Autoresearch with open_pr=true requires configured [checks], auto-discovered checks, or checks_cmd."
+            snapshot = self._autoresearch_snapshot(
+                job,
+                job_id,
+                repo,
+                base,
+                max_iterations=max_iterations,
+                max_minutes=max_minutes,
+                status="failed",
+                stop_reason="missing_checks",
+                started_at=job.local.get("started_at") or now,
+                finished_at=now,
+            )
+            write_state(state_dir, job_id, snapshot)
+            job.update(status="failed", implementation_status="failed", blocker=msg)
+            raise WorkflowError(msg)
+        if not recipe:
+            yield None, commands
+            return
+        with self._recipe_runtime(job, repo, checkout, recipe) as runtime:
+            yield runtime, commands
+
+    def _resolve_autoresearch_checks(self, job, repo, checkout, *, baseline=False):
+        with self._autoresearch_environment(job, repo, checkout, baseline=baseline) as pair:
+            return pair
+
+    @staticmethod
+    def _autoresearch_prompt(job, max_iterations, max_minutes):
+        parts = [job.body.strip()]
+        hints = []
+        if job.meta.get("measure_cmd"):
+            hints.append(f"Measurement command: {job.meta['measure_cmd']}")
+        if job.meta.get("checks_cmd"):
+            hints.append(f"Correctness guardrail command (for .auto/checks.sh): {job.meta['checks_cmd']}")
+        if job.meta.get("metric_name"):
+            metric_hint = f"Primary metric: {job.meta['metric_name']}"
+            if job.meta.get("metric_unit"):
+                metric_hint += f" ({job.meta['metric_unit']})"
+            if job.meta.get("metric_direction"):
+                metric_hint += f", direction: {job.meta['metric_direction']} is better"
+            hints.append(metric_hint)
+        elif job.meta.get("metric_direction"):
+            hints.append(f"Metric direction: {job.meta['metric_direction']} is better")
+        hints.append(f"Budgets: max_iterations={max_iterations}, max_minutes={max_minutes}.")
+        hints.append("Work inside /workspace using the local Git repository and record experiments in .auto/log.jsonl.")
+        return "\n\n".join([*parts, "\n".join(hints)])
+
+    def _autoresearch_pr_title(self, job, log):
+        explicit = job.meta.get("public_title")
+        if explicit:
+            return " ".join(str(explicit).splitlines()).strip()
+        metric = self._enriched_metric(job, log)
+        name = metric.get("name")
+        baseline = metric.get("baseline")
+        best = metric.get("best")
+        unit = metric.get("unit") or ""
+        kept = int((log or {}).get("kept_count") or 0)
+        if name and baseline is not None and best is not None:
+            b_str = f"{self._format_metric_number(baseline)}{unit}"
+            best_str = f"{self._format_metric_number(best)}{unit}"
+            delta = self._format_delta_pct(metric.get("delta_pct"))
+            delta_part = f", {delta}" if delta else ""
+            title = f"Autoresearch: optimize {name} ({b_str} → {best_str}{delta_part})"
+            return " ".join(title.split())[:250]
+        return f"Autoresearch optimization ({kept} kept experiment{'s' if kept != 1 else ''})"
+
+    def _autoresearch_pr_summary(self, job, log):
+        metric = self._enriched_metric(job, log)
+        experiments = (log or {}).get("experiments") or []
+        kept_list = [exp for exp in experiments if exp.get("status") == "keep"]
+        kept = int((log or {}).get("kept_count") or len(kept_list))
+        discarded = int((log or {}).get("discarded_count") or 0)
+        crashed = int((log or {}).get("crashed_count") or 0)
+        unit = metric.get("unit") or ""
+
+        lines = ["## Autoresearch Summary"]
+        if metric.get("name"):
+            direction = metric.get("direction") or "lower"
+            lines.append(f"- **Metric:** {metric['name']} ({direction} is better)")
+        baseline = metric.get("baseline")
+        best = metric.get("best")
+        if baseline is not None and best is not None:
+            b_str = f"{self._format_metric_number(baseline)}{unit}"
+            best_str = f"{self._format_metric_number(best)}{unit}"
+            delta = self._format_delta_pct(metric.get("delta_pct"))
+            delta_part = f" ({delta})" if delta else ""
+            lines.append(f"- **Baseline → Best:** {b_str} → {best_str}{delta_part}")
+        lines.append(f"- **Experiments:** {len(experiments)} run ({kept} kept, {discarded} discarded, {crashed} crashed)")
+
+        if kept_list:
+            lines.extend([
+                "",
+                "## Kept Experiments",
+                "| # | Metric | Duration | Description |",
+                "| --- | --- | --- | --- |",
+            ])
+            for exp in kept_list[:50]:
+                idx = exp.get("index", "-")
+                val = exp.get("metric")
+                m_str = f"{self._format_metric_number(val)}{unit}" if val is not None else "-"
+                dur = exp.get("duration_ms")
+                dur_str = f"{int(round(dur))}ms" if dur is not None else "-"
+                desc = " ".join(str(exp.get("description") or "-").replace("|", "\\|").split()) or "-"
+                lines.append(f"| {idx} | {m_str} | {dur_str} | {desc} |")
+            if len(kept_list) > 50:
+                lines.append(f"\n_{len(kept_list) - 50} additional kept experiments omitted._")
+        return "\n".join(lines)
+
+    def _fail_autoresearch(self, job, save_snapshot, *, stop_reason, blocker, log=None):
+        save_snapshot("failed", stop_reason=stop_reason, finished_at=self._utc_now(), log=log, branch_val=None)
+        job.update(status="failed", implementation_status="failed", blocker=blocker)
+        self._event(job, "failed", stop_reason=stop_reason)
+
+    def _recover_autoresearch_publication(self, job, target, repo, branch, base, state_dir, job_id):
+        pending = job.local.get("pending", {})
+        if pending.get("kind") == "push":
+            if (
+                pending.get("branch") != branch
+                or not SHA.fullmatch(pending.get("head") or "")
+                or target.remote_head(branch) not in {pending.get("head"), pending.get("previous")}
+            ):
+                if self._recover_branch_pull(job, target, repo, branch, base):
+                    self._sync_autoresearch_pr_state(
+                        state_dir, job, job_id, repo, status="pr_open",
+                        pr_url=job.meta.get("implementation_pr"), head=job.local.get("head"),
+                        branch=job.local.get("branch"), finished_at=self._utc_now(),
+                    )
+                    return True
+                raise WorkflowError("Pending publication differs from the target branch")
+            self._recover_push(job, target)
+        title = job.local.get("public_title", "Autoresearch optimization")
+        if job.local.get("head"):
+            if target.remote_head(branch) != job.local["head"]:
+                if self._recover_branch_pull(job, target, repo, branch, base):
+                    self._sync_autoresearch_pr_state(
+                        state_dir, job, job_id, repo, status="pr_open",
+                        pr_url=job.meta.get("implementation_pr"), head=job.local.get("head"),
+                        branch=job.local.get("branch"), finished_at=self._utc_now(),
+                    )
+                    return True
+                raise WorkflowError("Remote branch changed before pull request publication")
+            self._open_pull(job, repo, branch, base, title)
+            self._sync_autoresearch_pr_state(
+                state_dir, job, job_id, repo, status="pr_open",
+                pr_url=job.meta.get("implementation_pr"), head=job.local.get("head"),
+                branch=branch, finished_at=self._utc_now(),
+            )
+            return True
+        return False
+
+    def _resume_interrupted_autoresearch(self, job, target, inbox_dir, job_id, save_snapshot):
+        if is_cancelled(inbox_dir, job_id) or job.local.get("pi_stop_reason") == "cancelled":
+            log = self._safe_parse_work_log(target.work)
+            save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled", kept_count=log["kept_count"])
+            return None
+        if job.local.get("pi_stop_reason") == "error":
+            log = self._safe_parse_work_log(target.work)
+            self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker="Autoresearch failed", log=log)
+            return None
+        if job.local.get("start"):
+            target.reset(job.local["start"])
+        try:
+            log = parse_experiment_log(target.work) if target.work.is_dir() else self._empty_autoresearch_log()
+        except ValueError:
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="interrupted", blocker="Autoresearch experiment log is invalid",
+            )
+            return None
+        best_commit = log.get("best_commit")
+        if not best_commit:
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="interrupted",
+                blocker="Autoresearch was interrupted before keeping any improvements", log=log,
+            )
+            return None
+        return log, best_commit, job.local.get("pi_stop_reason") or "interrupted_finalized"
+
+    def _run_autoresearch_loop(
+        self, job, target, repo, base, inbox_dir, job_id, max_iterations, max_minutes, open_pr, save_snapshot,
+    ):
+        previous_start = job.local.get("start")
+        start = previous_start
+        if not start or job.local.get("refresh_preparation_base"):
+            start = target.fetch_branch(base)
+        target.reset(start)
+        if start != previous_start:
+            job.local["start"] = start
+            job.save_local()
+        try:
+            with self._autoresearch_environment(job, repo, target.control, baseline=True) as (runtime, base_commands):
+                if (
+                    runtime
+                    and self.harness is not None
+                    and hasattr(self.harness, "project_checks")
+                    and job.local.get("preparation_base") != start
+                ):
+                    self.harness.project_checks(target.control, runtime, (), None)
+        except PreparationBlocked:
+            save_snapshot("blocked", stop_reason="preparation_blocked", branch_val=None)
+            if not job.local.get("preparation_base"):
+                job.local["refresh_preparation_base"] = True
+                job.save_local()
+            raise
+        if job.local.pop("refresh_preparation_base", False):
+            job.save_local()
+        checks_cfg = self.config.get("checks", {})
+        if runtime and checks_cfg.get(repo, checks_cfg.get("*")) is None:
+            job.local["baseline_checks"] = [cmd for cmd in base_commands if cmd.startswith("pnpm ")]
+        else:
+            job.local["baseline_checks"] = []
+        job.local["preparation_base"] = start
+        if open_pr and job.meta.get("public_title"):
+            try:
+                checked_title = self._public(job, job.meta["public_title"])
+                self._private_content(job, checked_title)
+            except WorkflowError:
+                self._fail_autoresearch(
+                    job, save_snapshot, stop_reason="error", blocker="Public title contains private or local data",
+                )
+                raise
+        checkout = target.prepare(start, fresh=True)
+        target.init_disposable_git()
+        job.local["pi_started"] = True
+        job.save_local()
+        job.update(status="in_progress", implementation_status="researching", blocker=None)
+        save_snapshot("researching")
+        self._event(job, "researching", job_id=job_id)
+
+        prompt = self._autoresearch_prompt(job, max_iterations, max_minutes)
+        try:
+            result = self._pi().run(
+                checkout,
+                prompt,
+                max_iterations=max_iterations,
+                max_minutes=max_minutes,
+                runtime=runtime,
+                on_progress=lambda parsed: save_snapshot("researching", log=parsed),
+                is_cancelled=lambda: is_cancelled(inbox_dir, job_id),
+            )
+        except Exception:
+            log = self._safe_parse_work_log(target.work)
+            self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker="Autoresearch harness failed", log=log)
+            raise
+
+        log = result.log or self._empty_autoresearch_log()
+        stop_reason = result.stop_reason
+        job.local["pi_stop_reason"] = stop_reason
+        job.save_local()
+        if stop_reason == "cancelled":
+            save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled", kept_count=log.get("kept_count", 0))
+            return None
+        if stop_reason == "error":
+            blocker = (result.error_detail or "Autoresearch failed").splitlines()[0][:500]
+            self._fail_autoresearch(job, save_snapshot, stop_reason="error", blocker=blocker, log=log)
+            return None
+        return log, result.best_commit, stop_reason
+
+    def _verify_and_publish_autoresearch(
+        self, job, target, repo, branch, base, job_id, log, diff, stop_reason, save_snapshot,
+    ):
+        try:
+            self._private_content(job, diff.decode("utf-8", errors="replace"))
+        except WorkflowError:
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="error", blocker="Diff contains private or local data", log=log,
+            )
+            raise
+
+        job.update(status="in_progress", implementation_status="verifying", blocker=None)
+        save_snapshot("verifying", stop_reason=stop_reason, log=log)
+        self._event(job, "verifying", job_id=job_id)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
+                verify_checkout = Path(directory) / "workspace"
+                verify_checkout.mkdir(mode=0o700)
+                target.transfer(target.control, verify_checkout)
+                with self._autoresearch_environment(job, repo, verify_checkout) as (verify_runtime, verify_commands):
+                    results = self._run_checks(job, verify_checkout, verify_runtime, verify_commands)
+        except (HarnessError, PreparationBlocked) as error:
+            blocker = (
+                str(error)
+                if isinstance(error, (VerificationFailure, ProjectMetadataError))
+                else "Autoresearch verification failed"
+            )
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="verification_failed", blocker=blocker, log=log,
+            )
+            return
+
+        count = len(results)
+        verification_summary = f"{count} configured check{'s' if count != 1 else ''} passed."
+        try:
+            title = self._public(job, self._autoresearch_pr_title(job, log))
+            self._private_content(job, title)
+            summary = self._public(job, self._autoresearch_pr_summary(job, log))
+            self._private_content(job, summary)
+        except WorkflowError:
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="error", blocker="PR content failed privacy validation", log=log,
+            )
+            raise
+
+        finished_at = self._utc_now()
+        job.local["public_title"] = title
+        job.local["public_summary"] = summary
+        job.local["stop_reason"] = stop_reason
+        job.local["verification_summary"] = verification_summary
+        job.save_local()
+        save_snapshot(
+            "verifying",
+            stop_reason=stop_reason,
+            finished_at=finished_at,
+            log=log,
+            verification_summary=verification_summary,
+        )
+
+        sha = target.commit(title)
+        self._push(job, target, branch, sha, None)
+        self._open_pull(job, repo, branch, base, title)
+        save_snapshot(
+            "pr_open",
+            stop_reason=stop_reason,
+            finished_at=finished_at,
+            log=log,
+            head=job.local.get("head"),
+            pr_url=job.meta.get("implementation_pr"),
+            verification_summary=verification_summary,
+        )
+
+    def _autoresearch(self, job):
+        repo = self._repo(job)
+        job_id = self._autoresearch_job_id(job)
+        state_dir, inbox_dir = self._autoresearch_state_dirs()
+        max_iterations, max_minutes, open_pr = self._autoresearch_limits(job)
+        target = self._target(job, repo)
+        target.init()
+        branch = job.local.setdefault("branch", f"arondir/autoresearch-{job_id[:12]}")
+        if not job.local.get("base"):
+            job.local["base"] = job.meta.get("base_branch") or self.github.repository(repo)["default_branch"]
+        base = job.local["base"]
+        started_at = job.local.setdefault("started_at", self._utc_now())
+        job.save_local()
+
+        def save_snapshot(
+            status,
+            *,
+            stop_reason=None,
+            finished_at=None,
+            log=None,
+            branch_val=...,
+            head=None,
+            pr_url=None,
+            verification_summary=None,
+        ):
+            resolved_branch = (
+                branch
+                if (branch_val is ... and open_pr)
+                else (None if branch_val is ... else branch_val)
+            )
+            snapshot = self._autoresearch_snapshot(
+                job,
+                job_id,
+                repo,
+                base,
+                max_iterations=max_iterations,
+                max_minutes=max_minutes,
+                status=status,
+                stop_reason=stop_reason,
+                started_at=started_at,
+                finished_at=finished_at,
+                log=log,
+                branch=resolved_branch,
+                head=head,
+                pr_url=pr_url,
+                verification_summary=verification_summary,
+            )
+            write_state(state_dir, job_id, snapshot)
+
+        if self._recover_autoresearch_publication(job, target, repo, branch, base, state_dir, job_id):
+            return
+        if open_pr and not job.local.get("pi_started") and target.remote_head(branch):
+            raise WorkflowError("Assignment branch exists without recorded publication intent")
+
+        if job.local.get("pi_started"):
+            outcome = self._resume_interrupted_autoresearch(job, target, inbox_dir, job_id, save_snapshot)
+        else:
+            outcome = self._run_autoresearch_loop(
+                job, target, repo, base, inbox_dir, job_id, max_iterations, max_minutes, open_pr, save_snapshot,
+            )
+        if outcome is None:
+            return
+        log, best_commit, stop_reason = outcome
+
+        if not best_commit:
+            save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
+            job.update(status="completed", implementation_status="completed", blocker=None)
+            self._event(job, "completed", stop_reason="no_improvement")
+            return
+
+        try:
+            target.reset_work_commit(best_commit)
+            diff = target.stage_autoresearch()
+        except TargetGitError:
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="error",
+                blocker="Failed to stage winning autoresearch commit", log=log,
+            )
+            raise
+
+        if not diff:
+            save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
+            job.update(status="completed", implementation_status="completed", blocker=None)
+            self._event(job, "completed", stop_reason="no_improvement")
+            return
+
+        if not open_pr:
+            final_reason = "interrupted_finalized" if stop_reason == "interrupted_finalized" else "completed_no_pr"
+            save_snapshot("completed", stop_reason=final_reason, finished_at=self._utc_now(), log=log, branch_val=None)
+            job.update(status="completed", implementation_status="completed", blocker=None)
+            self._event(job, "completed", stop_reason=final_reason, kept_count=log.get("kept_count", 0))
+            return
+
+        self._verify_and_publish_autoresearch(
+            job, target, repo, branch, base, job_id, log, diff, stop_reason, save_snapshot,
+        )
+
+    def _monitor_autoresearch_pr(self, job):
+        target_repo = self._repo(job)
+        self._login()
+        repo, number, _ = public_source(job.meta["implementation_pr"], "pull")
+        if repo.casefold() != target_repo.casefold():
+            raise WorkflowError("Implementation pull request is outside the target repository")
+        pull = self.github.pull(repo, number)
+        url = self._public(job, pull["html_url"])
+        job_id = self._autoresearch_job_id(job)
+        state_dir, _ = self._autoresearch_state_dirs()
+        if pull.get("merged_at"):
+            job.update(status="completed", implementation_status="merged", merged_at=pull["merged_at"], blocker=None)
+            self._sync_autoresearch_pr_state(
+                state_dir,
+                job,
+                job_id,
+                repo,
+                status="completed",
+                pr_url=url,
+                stop_reason_default="merged",
+                finished_at=pull["merged_at"],
+                merged_at=pull["merged_at"],
+            )
+            self._event(job, "merged", pull_request=url, merged_at=pull["merged_at"])
+            return
+        if pull["state"] != "open":
+            job.update(status="blocked", implementation_status="blocked", blocker="implementation PR closed without merge")
+            self._sync_autoresearch_pr_state(
+                state_dir,
+                job,
+                job_id,
+                repo,
+                status="blocked",
+                pr_url=url,
+                stop_reason_default="pr_closed",
+                finished_at=self._utc_now(),
+            )
+            self._event(job, "blocked", pull_request=url, reason="closed without merge")
+            return
+        head = self._pull_head(pull)
+        branch = (pull.get("head") or {}).get("ref") or job.local.get("branch")
+        job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+        self._sync_autoresearch_pr_state(
+            state_dir,
+            job,
+            job_id,
+            repo,
+            status="pr_open",
+            pr_url=url,
+            head=head,
+            branch=branch,
+        )
+        self._event(job, "pr_open", pull_request=url, branch=branch, head=head, next_condition="operator merge")
+
     def run(self, job):
         if self._review(job):
             self._review_pull(job)
+        elif self._autoresearch_check(job):
+            if job.meta.get("implementation_pr"):
+                self._monitor_autoresearch_pr(job)
+            else:
+                self._autoresearch(job)
         elif not job.meta.get("implementation_pr"):
             self._implement(job)
         else:
@@ -678,6 +1449,9 @@ class Workflow:
     def monitor(self, job):
         if self._review(job):
             self._review_pull(job)
+        elif self._autoresearch_check(job):
+            if job.meta.get("implementation_pr"):
+                self._monitor_autoresearch_pr(job)
         elif job.meta.get("implementation_pr"):
             self._maintain(job)
 
