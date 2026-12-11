@@ -255,8 +255,7 @@ def test_consent_rejects_bad_csrf_expired_request_and_disallowed_merge(tmp_path:
     consents_data["requests"][req_id_2]["expires_at"] = time.time() - 5
     consents_path.write_text(json.dumps(consents_data), encoding="utf-8")
 
-    assert provider.get_pending_consent(req_id_2) is None
-    with pytest.raises(ConsentError):
+    with pytest.raises(ConsentError, match="expired"):
         provider.approve_consent(
             req_id_2,
             csrf_token=pending_2["csrf_token"],
@@ -265,6 +264,7 @@ def test_consent_rejects_bad_csrf_expired_request_and_disallowed_merge(tmp_path:
             max_scopes=["jobs:read"],
             allow_auto_merge=False,
         )
+    assert provider.get_pending_consent(req_id_2) is None
 
     # 5) Deny consent returns access_denied redirect with state
     consent_url_3 = asyncio.run(provider.authorize(client, params))

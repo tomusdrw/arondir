@@ -232,16 +232,29 @@ class AuthStore:
         access_tokens: dict[str, dict[str, Any]],
         refresh_tokens: dict[str, dict[str, Any]],
     ) -> None:
+        now = _now_ts()
+        live_access = {
+            k: v
+            for k, v in access_tokens.items()
+            if isinstance(v, dict) and (v.get("expires_at") is None or float(v["expires_at"]) > now)
+        }
+        live_refresh = {
+            k: v
+            for k, v in refresh_tokens.items()
+            if isinstance(v, dict) and (v.get("expires_at") is None or float(v["expires_at"]) > now)
+        }
         _atomic_write_json(
             self._tokens_path,
-            {"access_tokens": access_tokens, "refresh_tokens": refresh_tokens},
+            {"access_tokens": live_access, "refresh_tokens": live_refresh},
         )
 
     def _load_revoked_set(self) -> set[str]:
-        raw = _read_json_dict(self._revoked_path).get("revoked_sessions")
-        if not isinstance(raw, list):
+        if not self._revoked_path.exists():
             return set()
-        return {s for s in raw if isinstance(s, str) and s}
+        data = json.loads(self._revoked_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("revoked_sessions"), list):
+            raise ValueError("corrupt revoked.json")
+        return {s for s in data["revoked_sessions"] if isinstance(s, str) and s}
 
     def _save_revoked_set(self, revoked: set[str]) -> None:
         _atomic_write_json(self._revoked_path, {"revoked_sessions": sorted(revoked)})
@@ -622,7 +635,7 @@ class AuthStore:
 
     # ---- Access tokens & session context ----
 
-    def load_access_token_record(self, raw_token: str) -> dict[str, Any] | None:
+    def load_access_token_record(self, raw_token: str, *, touch: bool = True) -> dict[str, Any] | None:
         if not isinstance(raw_token, str) or not raw_token:
             return None
         token_hash = _hash_secret(raw_token)
@@ -637,18 +650,24 @@ class AuthStore:
             if entry.get("expires_at") is not None and float(entry["expires_at"]) <= now:
                 return None
             session_id = entry.get("session_id")
-            sessions = self._load_sessions()
-            revoked = self._load_revoked_set()
-            session = sessions.get(session_id) if isinstance(session_id, str) else None
-            if not isinstance(session, dict) or session.get("revoked_at") is not None or session_id in revoked:
+            if not isinstance(session_id, str) or not session_id:
                 return None
-            session["last_used_at"] = _now_iso()
-            sessions[session_id] = session
-            self._save_sessions(sessions)
+            if is_session_revoked(self.mcp_auth_dir, session_id):
+                return None
+            sessions = self._load_sessions()
+            session = sessions.get(session_id)
+            if not isinstance(session, dict) or session.get("revoked_at") is not None:
+                return None
+            if touch:
+                now_iso = _now_iso()
+                if session.get("last_used_at") != now_iso:
+                    session["last_used_at"] = now_iso
+                    sessions[session_id] = session
+                    self._save_sessions(sessions)
             return dict(entry)
 
     def get_session_context(self, token: str) -> dict[str, Any] | None:
-        record = self.load_access_token_record(token)
+        record = self.load_access_token_record(token, touch=False)
         if record is None:
             return None
         repos = record.get("repos")
@@ -754,6 +773,13 @@ class AuthStore:
         session = sessions.get(session_id)
         if not isinstance(session, dict):
             return False
+
+        # Persist revocation list first so worker & MCP fail closed even on partial crash.
+        revoked = self._load_revoked_set()
+        if session_id not in revoked:
+            revoked.add(session_id)
+            self._save_revoked_set(revoked)
+
         if session.get("revoked_at") is None:
             session["revoked_at"] = _now_iso()
             sessions[session_id] = session
@@ -764,11 +790,6 @@ class AuthStore:
         new_refresh = {k: v for k, v in refresh_tokens.items() if v.get("session_id") != session_id}
         if len(new_access) != len(access_tokens) or len(new_refresh) != len(refresh_tokens):
             self._save_tokens(new_access, new_refresh)
-
-        revoked = self._load_revoked_set()
-        if session_id not in revoked:
-            revoked.add(session_id)
-            self._save_revoked_set(revoked)
         return True
 
     def revoke_session(self, session_id: str) -> bool:
