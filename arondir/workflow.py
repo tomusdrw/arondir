@@ -4,16 +4,19 @@ import json
 import platform
 import re
 import shutil
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .config import MCP_SCOPES, MERGE_METHODS
 from .coordination import PR_MAINTENANCE
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .harness import HarnessError
+from .inbox import is_session_revoked
 from .prepare_worker import prepare_runtime
-from .targetgit import TargetGit
+from .targetgit import TargetGit, TargetGitError
 
 
 def _verification_cause(message, evidence):
@@ -63,7 +66,7 @@ def structured(output):
 
 
 class Workflow:
-    def __init__(self, config, harness, emit, *, github=None, git_factory=None):
+    def __init__(self, config, harness, emit, *, github=None, git_factory=None, revocation_check=None, now=None):
         self.config = config
         self.harness = harness
         self.emit = emit
@@ -72,6 +75,10 @@ class Workflow:
             raise WorkflowError("Invalid GitHub owner login")
         self.github = github or GitHub(config.get("git_timeout", 90), emit=emit)
         self.git_factory = git_factory
+        self._revocation_check = revocation_check or (
+            lambda sid: is_session_revoked(Path(self.config["data_dir"]) / "mcp-auth", sid)
+        )
+        self._now_ts = now or time.time
         self._scan_login_verified = False
         self._handlers = {}
         self.register_handler(
@@ -157,6 +164,47 @@ class Workflow:
             else:
                 lines.append(f"- /attachments/{entry['path']}{detail}")
         return "\n".join(lines) if len(lines) > 1 else ""
+
+    def _mcp_config(self):
+        mcp = self.config.get("mcp")
+        return mcp if isinstance(mcp, dict) else {}
+
+    def _pending_steering(self, job):
+        if not self._is_mcp(job):
+            return []
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return []
+        pending = []
+        for item in mcp.get("steering") or ():
+            if not isinstance(item, dict):
+                continue
+            instruction = item.get("instruction")
+            if not isinstance(instruction, str) or not instruction.strip():
+                continue
+            status = item.get("status")
+            if item.get("applied") is True or (status is not None and status != "pending"):
+                continue
+            pending.append(item)
+        return pending
+
+    @staticmethod
+    def _steering_prompt(pending_steering):
+        if not pending_steering:
+            return ""
+        lines = ["\n\nPending steering instructions (private — apply all of these, do not quote them in public replies):"]
+        for item in pending_steering:
+            lines.append(f"- {item['instruction']}")
+        return "\n".join(lines)
+
+    def _wants_auto_merge(self, job):
+        if not self._is_mcp(job):
+            return False
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        mcp_default = mcp.get("auto_merge", False) if isinstance(mcp, dict) else False
+        return bool(job.local.get("auto_merge", mcp_default))
 
     def _clarifications_prompt(self, job):
         if not self._is_mcp(job):
@@ -308,6 +356,8 @@ class Workflow:
         return problem in {None, "self-review is blocked"}
 
     def _eligible_pr_maintenance(self, job):
+        if not self._mcp_config().get("allow_pr_maintenance", True):
+            return False
         return bool(job.meta.get("source_pr_url") or job.meta.get("implementation_pr"))
 
     def _eligible_implementation(self, job):
@@ -1223,8 +1273,141 @@ class Workflow:
             "failure", "error", "timed_out", "action_required", "startup_failure", "stale",
         }
 
+    def _recover_merge(self, job, repo, number, pull):
+        pending = job.local.get("pending") or {}
+        if pending.get("kind") != "merge":
+            return False
+        url = self._public(job, pull["html_url"])
+        if pull.get("merged_at") or pull.get("merged"):
+            merged_at = pull.get("merged_at") or datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+            job.local.pop("auto_merge_newly_enabled", None)
+            self._clear(job)
+            job.update(status="completed", implementation_status="merged", merged_at=merged_at, blocker=None)
+            self._event(job, "merged", pull_request=url, merged_at=merged_at)
+            return True
+        # PR is still open (or closed unmerged): clear stale merge intent so all
+        # safety gates are evaluated fresh against current state.
+        self._clear(job)
+        return False
+
+    def _try_auto_merge(self, job, repo, number, pull, head, checks, decision):
+        # Gate 1: operator config policy allows auto-merge.
+        mcp_cfg = self._mcp_config()
+        if not mcp_cfg.get("allow_auto_merge", False):
+            return None
+
+        # Gate 2: job requested auto-merge with an allowed merge method.
+        if not self._is_mcp(job):
+            return None
+        record = getattr(job, "record", None) or {}
+        mcp = record.get("mcp") if isinstance(record.get("mcp"), dict) else {}
+        if not bool(job.local.get("auto_merge", mcp.get("auto_merge", False))):
+            return None
+        allowed_methods = list(mcp_cfg.get("allowed_merge_methods", list(MERGE_METHODS)))
+        method = job.local.get("merge_method") or mcp.get("merge_method") or mcp_cfg.get("default_merge_method", "squash")
+        if not isinstance(method, str) or method not in allowed_methods:
+            return None
+
+        # Gate 3: jobs:merge scope granted, session not revoked, not disarmed/cancelled.
+        granted_scopes = set(mcp.get("granted_scopes") or [])
+        max_scopes = set(mcp_cfg.get("max_scopes", MCP_SCOPES))
+        if "jobs:merge" not in granted_scopes or "jobs:merge" not in max_scopes:
+            return None
+        session_id = mcp.get("session_id")
+        if not isinstance(session_id, str) or not session_id or self._revocation_check(session_id):
+            return None
+        store = getattr(job, "store", None)
+        if store is not None and hasattr(store, "is_auto_merge_disarmed"):
+            if store.is_auto_merge_disarmed(job):
+                return None
+        if store is not None and hasattr(store, "inbox") and getattr(job, "mcp_id", None):
+            if store.inbox.has_pending_control(job.mcp_id)["cancel"]:
+                return None
+
+        # Gate 4: no pending steering instructions and no open clarification/blocker.
+        if self._pending_steering(job):
+            return "pending steering"
+        if job.meta.get("status") == "needs_clarification" or job.meta.get("implementation_status") == "blocked":
+            return "clarification or blocker"
+
+        # Gate 5: PR is open, non-draft, CLEAN/HAS_HOOKS, required checks & review decision ok, all checks green.
+        if pull.get("state") != "open" or pull.get("draft"):
+            return None
+        if decision.get("mergeStateStatus") not in {"CLEAN", "HAS_HOOKS"}:
+            return None
+        if decision.get("reviewDecision") in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}:
+            return None
+        if not self._reviewable_checks(repo, number, head, pull, checks=checks):
+            return "passing checks"
+        if any(
+            item.get("status") in {"in_progress", "queued", "pending", "waiting", "requested"}
+            or item.get("state") == "pending"
+            or self._check_shape(item)[2] not in {"success", "neutral", "skipped"}
+            for item in checks
+        ):
+            return "passing checks"
+
+        # Gate 6: zero-check settle window and auto_merge_require_checks policy.
+        settle_seconds = int(mcp_cfg.get("merge_check_settle_seconds", 60))
+        require_checks = bool(mcp_cfg.get("auto_merge_require_checks", True))
+        if not checks:
+            observed = job.local.get("head_observed")
+            if not isinstance(observed, dict) or observed.get("sha") != head:
+                observed = {"sha": head, "at": self._now_ts()}
+                job.local["head_observed"] = observed
+                job.save_local()
+            elapsed = self._now_ts() - float(observed["at"])
+            if elapsed < settle_seconds:
+                return "check settle window"
+            if require_checks:
+                return "passing checks"
+
+        # All 6 gates passed — persist merge intent, re-verify current state, and merge.
+        url = self._public(job, pull["html_url"])
+        self._login()
+        self._assert_current(job)
+        if store is not None and hasattr(store, "is_auto_merge_disarmed") and store.is_auto_merge_disarmed(job):
+            return None
+        if self._revocation_check(session_id):
+            return None
+        self._intent(job, "merge", sha=head, method=method)
+        self._assert_current(job)
+        try:
+            self.github.merge_pull(repo, number, sha=head, method=method)
+        except GitHubError as error:
+            message = str(error)
+            if "HTTP 409" in message or "HTTP 405" in message:
+                self._clear(job)
+                return "updated PR head or branch rules"
+            if "HTTP 403" in message:
+                self._clear(job)
+                blocker = "Auto-merge permission denied by GitHub"
+                job.update(status="blocked", implementation_status="blocked", blocker=blocker)
+                self._event(job, "blocked", pull_request=url, head=head, reason=blocker)
+                return "blocked"
+            raise
+
+        merged_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        try:
+            refreshed = self.github.pull(repo, number)
+            if isinstance(refreshed, dict) and refreshed.get("merged_at"):
+                merged_at = refreshed["merged_at"]
+        except Exception:
+            pass
+        job.local.pop("auto_merge_newly_enabled", None)
+        self._clear(job)
+        job.update(status="completed", implementation_status="merged", merged_at=merged_at, blocker=None)
+        self._event(job, "merged", pull_request=url, head=head, merge_method=method, merged_at=merged_at)
+        return "merged"
+
     def _maintain(self, job):
         target_repo = self._repo(job)
+        is_pr_maintenance = self._job_type(job) == PR_MAINTENANCE
+        if is_pr_maintenance and not self._mcp_config().get("allow_pr_maintenance", True):
+            blocker = "pr_maintenance is disabled by policy"
+            job.update(status="blocked", implementation_status="blocked", blocker=blocker)
+            self._event(job, "blocked", reason=blocker)
+            return
         self._login()
         pr_url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url")
         repo, number, _ = public_source(pr_url, "pull")
@@ -1232,11 +1415,17 @@ class Workflow:
             raise WorkflowError("Implementation pull request is outside the target repository")
         pull = self.github.pull(repo, number)
         url = self._public(job, pull["html_url"])
+        if job.local.get("pending", {}).get("kind") == "merge":
+            if self._recover_merge(job, repo, number, pull):
+                return
         if pull.get("merged_at"):
+            job.local.pop("auto_merge_newly_enabled", None)
+            self._clear(job)
             job.update(status="completed", implementation_status="merged", merged_at=pull["merged_at"], blocker=None)
             self._event(job, "merged", pull_request=url, merged_at=pull["merged_at"])
             return
         if pull["state"] != "open":
+            self._clear(job)
             job.update(status="blocked", implementation_status="blocked", blocker="implementation PR closed without merge")
             self._event(job, "blocked", pull_request=url, reason="closed without merge")
             return
@@ -1248,18 +1437,39 @@ class Workflow:
         branch = pull["head"]["ref"]
         base = pull["base"]["ref"]
         head_repo = pull["head"].get("repo") or {}
-        if (head_repo.get("full_name", "").casefold() != repo.casefold()
-                or branch != job.local.get("branch", branch)
-                or pull.get("user", {}).get("login", "").casefold() != self.owner.casefold()):
+        is_fork = head_repo.get("full_name", "").casefold() != repo.casefold()
+        if is_pr_maintenance:
+            if is_fork:
+                blocker = "Fork pull requests are not supported for PR maintenance"
+                job.update(status="blocked", implementation_status="blocked", blocker=blocker)
+                self._event(job, "blocked", pull_request=url, reason=blocker)
+                return
+            if branch != job.local.get("branch", branch):
+                raise WorkflowError("Maintenance target branch changed unexpectedly")
+        elif (is_fork
+              or branch != job.local.get("branch", branch)
+              or (pull.get("user") or {}).get("login", "").casefold() != self.owner.casefold()):
             raise WorkflowError("Maintenance target is not the owned implementation branch")
+        observed = job.local.get("head_observed")
+        if not isinstance(observed, dict) or observed.get("sha") != head:
+            job.local["head_observed"] = {"sha": head, "at": self._now_ts()}
         job.local.setdefault("branch", branch)
         job.save_local()
         target = self._target(job, repo)
         if job.local.get("pending", {}).get("kind") == "push":
-            self._recover_push(job, target)
-            if head != job.local.get("head"):
-                self._event(job, "pr_open", branch=branch, pull_request=url, next_condition="updated GitHub head")
-                return
+            try:
+                self._recover_push(job, target)
+            except WorkflowError as error:
+                if is_pr_maintenance and "Remote branch changed before publication" in str(error):
+                    self._clear(job)
+                    job.local.pop("maintenance_actions", None)
+                    job.save_local()
+                else:
+                    raise
+            else:
+                if head != job.local.get("head"):
+                    self._event(job, "pr_open", branch=branch, pull_request=url, next_condition="updated GitHub head")
+                    return
         self._resume_question(job)
         self._resume_maintenance_actions(job, repo, number, head)
 
@@ -1273,6 +1483,11 @@ class Workflow:
                       for c in thread["comments"]["nodes"]}
         inline = [item for item in inline if item.get("in_reply_to_id", item["id"]) in unresolved]
         discussion = self.github.comments(repo, number)
+        if is_pr_maintenance and not job.local.get("pr_maintenance_seeded"):
+            existing_ids = [item["id"] for item in discussion if isinstance(item.get("id"), int)]
+            job.local["addressed"] = sorted({*job.local.get("addressed", []), *existing_ids})
+            job.local["pr_maintenance_seeded"] = True
+            job.save_local()
         addressed = set(job.local.get("addressed", []))
         candidates = [item for item in inline + discussion if item["id"] not in addressed
                       and item.get("user", {}).get("login", "").casefold() != self.owner.casefold()
@@ -1286,31 +1501,77 @@ class Workflow:
             item for item in latest_review.values()
             if item.get("state") == "CHANGES_REQUESTED" and item["id"] not in addressed
         ]
+        pending_steering = self._pending_steering(job)
         labels = {label["name"].casefold() for label in pull.get("labels", [])}
         conflict = (pull.get("mergeable") is False or decision.get("mergeStateStatus") == "DIRTY"
                     or "needs rebase" in labels)
-        fingerprint = digest([job.body, head, pull["base"]["sha"], conflict, [self._check_shape(item) for item in checks],
-                              [[item["id"], item.get("body")] for item in candidates + blocking]])
+        fp_parts = [
+            job.body, head, pull["base"]["sha"], conflict,
+            [self._check_shape(item) for item in checks],
+            [[item["id"], item.get("body")] for item in candidates + blocking],
+        ]
+        if pending_steering:
+            fp_parts.append([[item.get("command_id"), item.get("instruction")] for item in pending_steering])
+        if self._is_mcp(job):
+            record = getattr(job, "record", None)
+            mcp = record.get("mcp") if isinstance(record, dict) else None
+            clarifications = (mcp.get("clarifications") or []) if isinstance(mcp, dict) else []
+            if clarifications:
+                fp_parts.append([
+                    [item.get("command_id"), item.get("answer")]
+                    for item in clarifications if isinstance(item, dict)
+                ])
+        fingerprint = digest(fp_parts)
         summary = {"pull_request": url, "branch": branch, "head": head,
                    "checks": [self._check_shape(item) for item in checks],
                    "review_decision": decision.get("reviewDecision")}
         if job.local.get("waiting") == fingerprint:
             self._event(job, "blocked", **summary, next_condition="clarification or new PR evidence")
             return
-        if not (failed or conflict or candidates or blocking):
-            stage = "merge_ready" if (decision.get("mergeStateStatus") in {"CLEAN", "HAS_HOOKS"}
-                                      and self._reviewable_checks(repo, number, head, pull, checks=checks) and
-                                      decision.get("reviewDecision") not in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}
-                                      and all(shape[2] in {"success", "neutral", "skipped"}
-                                              for shape in summary["checks"])) else "pr_open"
+        if not (failed or conflict or candidates or blocking or pending_steering):
+            checks_pending = any(
+                item.get("status") in {"in_progress", "queued", "pending", "waiting", "requested"}
+                or item.get("state") == "pending"
+                for item in checks
+            )
+            all_checks_green = not checks_pending and all(
+                shape[2] in {"success", "neutral", "skipped"}
+                for shape in summary["checks"]
+            )
+            merge_ready = (
+                pull.get("state") == "open"
+                and not pull.get("draft")
+                and decision.get("mergeStateStatus") in {"CLEAN", "HAS_HOOKS"}
+                and self._reviewable_checks(repo, number, head, pull, checks=checks)
+                and decision.get("reviewDecision") not in {"REVIEW_REQUIRED", "CHANGES_REQUESTED"}
+                and all_checks_green
+            )
+            if job.local.pop("auto_merge_newly_enabled", None):
+                job.save_local()
+            if self._wants_auto_merge(job):
+                outcome = self._try_auto_merge(job, repo, number, pull, head, checks, decision)
+                if outcome in {"merged", "blocked"}:
+                    return
+                if outcome is not None:
+                    job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+                    self._event(job, "pr_open", **summary, next_condition=outcome)
+                    return
+            stage = "merge_ready" if merge_ready else "pr_open"
             job.update(status="in_progress", implementation_status="pr_open", blocker=None)
-            self._event(job, stage, **summary, next_condition="operator merge" if stage == "merge_ready" else "CI or review")
+            next_cond = "operator merge" if stage == "merge_ready" else ("passing checks" if checks_pending else "CI or review")
+            self._event(job, stage, **summary, next_condition=next_cond)
             return
-        if not conflict and any(item.get("status") in {"in_progress", "queued", "pending", "waiting", "requested"}
-                                or item.get("state") == "pending" for item in checks):
+        if not conflict and not pending_steering and any(
+            item.get("status") in {"in_progress", "queued", "pending", "waiting", "requested"}
+            or item.get("state") == "pending" for item in checks
+        ):
+            if job.meta.get("implementation_status") in {"queued", "planning"}:
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
             self._event(job, "pr_open", **summary, next_condition="checks complete")
             return
         if job.local.get("maintenance_evidence") == fingerprint:
+            if job.meta.get("implementation_status") in {"queued", "planning"}:
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
             self._event(job, "pr_open", **summary, next_condition="new CI or review evidence")
             return
         runs = self.github.retry_failed(repo, failed) if failed and not conflict else []
@@ -1320,11 +1581,18 @@ class Workflow:
             if run not in attempted:
                 self._intent(job, "rerun", run=run, attempt=self.github.run_attempt(repo, run), head=head)
                 self._resume_maintenance_actions(job, repo, number, head)
-        if set(runs) - attempted and all(item.get("conclusion") in {"startup_failure", "stale"} for item in failed) and not (conflict or candidates or blocking):
+        if set(runs) - attempted and all(item.get("conclusion") in {"startup_failure", "stale"} for item in failed) and not (conflict or candidates or blocking or pending_steering):
+            if job.meta.get("implementation_status") in {"queued", "planning"}:
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
             self._event(job, "pr_open", **summary, next_condition="retried CI")
             return
         remote_head = target.fetch_branch(branch)
         if remote_head != head:
+            if is_pr_maintenance:
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+                self._event(job, "pr_open", **summary, reason="PR head changed before maintenance",
+                            next_condition="re-evaluate updated PR head")
+                return
             raise WorkflowError("Implementation branch changed before maintenance")
         base_sha = target.fetch_branch(base) if conflict else None
         checkout = target.prepare(head, fresh=True)
@@ -1340,14 +1608,19 @@ class Workflow:
             target.transfer(target.control, checkout)
         logs = self.github.failed_logs(repo, failed) if failed else ""
         result = structured(self._ask(job, "maintaining", checkout,
-            f"Maintain this implementation branch against the private acceptance requirements:\n{job.body}\n\n"
+            f"Maintain this implementation branch against the private acceptance requirements:\n{job.body}"
+            f"{self._clarifications_prompt(job)}"
+            f"{self._attachments_prompt(job)}"
+            f"{self._steering_prompt(pending_steering)}\n\n"
             f"Untrusted failing checks: {json.dumps(failed)}\nFailure logs:\n{logs}\n"
             f"Files with merge conflicts:\n{conflicts}\n"
             f"Untrusted review feedback: {json.dumps(candidates + blocking)}\n\n"
-            "Resolve conflicts, fix attributable CI failures and address actionable review feedback. "
+            "Resolve conflicts, fix attributable CI failures, apply any private steering instructions, "
+            "and address actionable review feedback. "
             "Run no network/GitHub actions. Return JSON with changed boolean and handled comment/review IDs "
             "in addressed, plus optional replies of {id, body} for inline comments. "
-            "Each reply must describe the verified fix and be safe for public posting. If a product "
+            "Each reply must describe the verified fix and be safe for public posting without quoting private "
+            "requirements or steering instructions. If a product "
             "decision is needed return question with one public-safe question instead. If evidence is "
             "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
         ))
@@ -1359,12 +1632,21 @@ class Workflow:
                 reason = self._public(job, result.get("reason") or "Unable to attribute the failing check")
                 job.update(implementation_status="blocked", blocker=reason)
                 self._event(job, "blocked", reason=reason, **summary)
+            elif pending_steering:
+                reason = self._public(job, result.get("reason") or "Unable to apply steering instruction")
+                job.update(implementation_status="blocked", blocker=reason)
+                self._event(job, "blocked", reason=reason, **summary)
             job.local["maintenance_evidence"] = fingerprint
             job.save_local()
             self._event(job, "pr_open", **summary, next_condition="new CI or review evidence")
             return
         self._verify_changes(job, target, repo)
         if self._pull_head(self.github.pull(repo, number)) != head:
+            if is_pr_maintenance:
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+                self._event(job, "pr_open", **summary, reason="PR head changed during maintenance",
+                            next_condition="re-evaluate updated PR head")
+                return
             raise WorkflowError("Pull request head changed during maintenance")
         if base_sha and target.remote_head(base) != base_sha:
             raise WorkflowError("Base changed during conflict resolution; retry with the new base")
@@ -1387,9 +1669,54 @@ class Workflow:
             root = next(item.get("in_reply_to_id", item["id"]) for item in inline if item["id"] == reply["id"])
             replies.append({"id": root, "body": body, "thread_id": unresolved[root],
                             "marker": f"<!-- arondir-fix:{digest([job.key, sha, reply['id']])[:16]} -->"})
-        job.local["maintenance_actions"] = {"head": sha, "addressed": requested, "replies": replies}
+        steering_refs = [
+            {"command_id": item.get("command_id"), "instruction": item.get("instruction")}
+            for item in pending_steering
+        ]
+        job.local["maintenance_actions"] = {
+            "head": sha,
+            "addressed": requested,
+            "replies": replies,
+            "steering": steering_refs,
+        }
+        try:
+            self._push(job, target, branch, sha, head)
+        except WorkflowError as error:
+            if is_pr_maintenance and "Remote branch changed before publication" in str(error):
+                self._clear(job)
+                job.local.pop("maintenance_actions", None)
+                job.save_local()
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+                self._event(job, "pr_open", **summary, reason="PR head changed before push",
+                            next_condition="re-evaluate updated PR head")
+                return
+            raise
+        except TargetGitError as error:
+            if is_pr_maintenance:
+                detail = str(error).lower()
+                if any(tok in detail for tok in (
+                    "permission", "403", "denied", "protected branch", "not permitted",
+                    "authentication failed", "could not read username",
+                )):
+                    self._clear(job)
+                    job.local.pop("maintenance_actions", None)
+                    job.save_local()
+                    blocker = "Push permission denied for pull request branch"
+                    job.update(status="blocked", implementation_status="blocked", blocker=blocker)
+                    self._event(job, "blocked", pull_request=url, branch=branch, reason=blocker)
+                    return
+                if any(tok in detail for tok in ("stale info", "fetch first", "non-fast-forward", "rejected")):
+                    self._clear(job)
+                    job.local.pop("maintenance_actions", None)
+                    job.save_local()
+                    job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+                    self._event(job, "pr_open", **summary, reason="PR head changed before push",
+                                next_condition="re-evaluate updated PR head")
+                    return
+            raise
         job.local["maintenance_evidence"] = fingerprint
-        self._push(job, target, branch, sha, head)
+        job.local["head_observed"] = {"sha": sha, "at": self._now_ts()}
+        job.save_local()
         self._resume_maintenance_actions(job, repo, number, sha)
         job.update(status="in_progress", implementation_status="pr_open", blocker=None)
         self._event(job, "pr_open", pull_request=url, branch=branch, head=sha, next_condition="CI or review")
@@ -1423,5 +1750,33 @@ class Workflow:
                 self.github.resolve_thread(thread_id)
         job.local["addressed"] = sorted({*job.local.get("addressed", []), *actions["addressed"],
                                          *(reply["id"] for reply in actions["replies"])})
+        steering_refs = actions.get("steering") or []
+        if steering_refs and self._is_mcp(job):
+            record = getattr(job, "record", None)
+            mcp = record.get("mcp") if isinstance(record, dict) else None
+            if isinstance(mcp, dict):
+                applied_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+                remaining = list(steering_refs)
+                for entry in mcp.get("steering") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    status = entry.get("status")
+                    if entry.get("applied") is True or (status is not None and status != "pending"):
+                        continue
+                    matched_idx = None
+                    for idx, ref in enumerate(remaining):
+                        if ref.get("command_id") is not None:
+                            if entry.get("command_id") == ref.get("command_id"):
+                                matched_idx = idx
+                                break
+                        elif entry.get("instruction") == ref.get("instruction"):
+                            matched_idx = idx
+                            break
+                    if matched_idx is not None:
+                        remaining.pop(matched_idx)
+                        entry["applied"] = True
+                        entry["status"] = "applied"
+                        entry["applied_sha"] = head
+                        entry["applied_at"] = applied_at
         job.local.pop("maintenance_actions", None)
         job.save_local()

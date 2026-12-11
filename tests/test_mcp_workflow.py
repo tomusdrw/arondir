@@ -12,8 +12,9 @@ from unittest.mock import patch
 import pytest
 
 from arondir.coordination import Store
+from arondir.github import GitHubError
 from arondir.inbox import InboxClient
-from arondir.targetgit import TargetGit
+from arondir.targetgit import TargetGit, TargetGitError
 from arondir.workflow import Workflow, WorkflowError
 
 
@@ -49,8 +50,8 @@ def _make_bare_repo(workspace: Path, *, branches: tuple[str, ...] = ("main",)) -
     for branch in branches:
         if branch == "main":
             continue
-        _git(seed, "checkout", "-b", branch)
-        (seed / f"{branch}.txt").write_text(f"Base branch {branch}\n", encoding="utf-8")
+        _git(seed, "checkout", "-B", branch, "main")
+        (seed / f"{branch.replace('/', '_')}.txt").write_text(f"Base branch {branch}\n", encoding="utf-8")
         _git(seed, "add", "--all")
         _git(seed, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", f"Init {branch}")
         _git(seed, "push", str(remote), branch)
@@ -613,3 +614,941 @@ def test_mcp_review_fingerprint_changes_after_clarification_answer(tmp_path: Pat
     workflow.run(resumed)
     assert resumed.meta["status"] == "completed"
     assert resumed.local["review_result"]["verdict"] == "APPROVE"
+
+
+class _FakeMaintainGitHub:
+    def __init__(
+        self,
+        remote: Path,
+        *,
+        repo: str = "example/project",
+        number: int = 12,
+        branch: str = "feature/demo",
+        base: str = "main",
+        pr_author: str = "alice",
+        head_repo: str | None = None,
+        draft: bool = False,
+        checks: list[dict] | None = None,
+        required_checks: list[str] | None = None,
+        decision: dict | None = None,
+        discussion: list[dict] | None = None,
+        inline_comments: list[dict] | None = None,
+        review_threads: list[dict] | None = None,
+        reviews: list[dict] | None = None,
+    ):
+        self.remote = remote
+        self.repo = repo
+        self.number = number
+        self.branch = branch
+        self.base = base
+        self.pr_author = pr_author
+        self.head_repo = head_repo or repo
+        self.draft = draft
+        self.state = "open"
+        self.merged_at: str | None = None
+        self.checks_list = (
+            list(checks)
+            if checks is not None
+            else [{"name": "test", "status": "completed", "conclusion": "success"}]
+        )
+        self.required_checks_list = (
+            list(required_checks) if required_checks is not None else ["test"]
+        )
+        self.decision_payload = (
+            dict(decision)
+            if decision is not None
+            else {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
+        )
+        self.discussion_list = list(discussion or [])
+        self.inline_list = list(inline_comments or [])
+        self.threads_list = list(review_threads or [])
+        self.reviews_list = list(reviews or [])
+        self.replies: list[tuple[str, int, int, str]] = []
+        self.resolved_threads: list[str] = []
+        self.merge_calls: list[dict] = []
+        self.on_merge = None
+        self.head_sha_override: str | None = None
+
+    def login(self):
+        return "worker"
+
+    def _current_head_sha(self) -> str:
+        if self.head_sha_override is not None:
+            return self.head_sha_override
+        return _git(self.remote, "rev-parse", f"refs/heads/{self.branch}")
+
+    def pull(self, repo, number):
+        return {
+            "html_url": f"https://github.com/{repo}/pull/{number}",
+            "state": self.state,
+            "draft": self.draft,
+            "merged": bool(self.merged_at),
+            "merged_at": self.merged_at,
+            "mergeable": True,
+            "user": {"login": self.pr_author},
+            "labels": [],
+            "head": {
+                "ref": self.branch,
+                "sha": self._current_head_sha(),
+                "repo": {"full_name": self.head_repo},
+            },
+            "base": {
+                "ref": self.base,
+                "sha": _git(self.remote, "rev-parse", f"refs/heads/{self.base}"),
+                "repo": {"full_name": repo},
+            },
+        }
+
+    def checks(self, repo, head):
+        return list(self.checks_list)
+
+    def required_checks(self, repo, number):
+        return list(self.required_checks_list)
+
+    def decision(self, repo, number):
+        return dict(self.decision_payload)
+
+    def reviews(self, repo, number):
+        return list(self.reviews_list)
+
+    def review_comments(self, repo, number):
+        return list(self.inline_list)
+
+    def review_threads(self, repo, number):
+        return list(self.threads_list)
+
+    def comments(self, repo, number):
+        return list(self.discussion_list)
+
+    def retry_failed(self, repo, failed):
+        return []
+
+    def failed_logs(self, repo, failed):
+        return ""
+
+    def reply(self, repo, number, comment_id, body):
+        self.replies.append((repo, number, comment_id, body))
+        self.inline_list.append({
+            "id": 9000 + len(self.replies),
+            "in_reply_to_id": comment_id,
+            "user": {"login": "worker"},
+            "body": body,
+            "author_association": "COLLABORATOR",
+        })
+        return {"id": 9000 + len(self.replies), "body": body}
+
+    def resolve_thread(self, thread_id):
+        self.resolved_threads.append(thread_id)
+        for thread in self.threads_list:
+            if thread["id"] == thread_id:
+                thread["isResolved"] = True
+
+    def merge_pull(self, repo, number, *, sha, method="squash"):
+        self.merge_calls.append({"repo": repo, "number": number, "sha": sha, "method": method})
+        if self.on_merge is not None:
+            return self.on_merge(repo, number, sha, method)
+        self.state = "closed"
+        self.merged_at = "2026-12-11T12:00:00Z"
+        return {"sha": sha, "merged": True, "message": "Pull Request successfully merged"}
+
+
+def _push_commit_to_branch(workspace: Path, remote: Path, branch: str, filename: str, content: str, message: str) -> str:
+    clone_dir = workspace / f"push-{branch.replace('/', '_')}-{len(list(workspace.glob('push-*')))}"
+    _git(workspace, "clone", "--branch", branch, str(remote), str(clone_dir))
+    (clone_dir / filename).write_text(content, encoding="utf-8")
+    _git(clone_dir, "add", "--all")
+    _git(clone_dir, "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid", "commit", "-m", message)
+    _git(clone_dir, "push", "origin", branch)
+    return _git(remote, "rev-parse", f"refs/heads/{branch}")
+
+
+def test_pr_maintenance_user_authored_pr_ignores_preexisting_discussion_but_fixes_inline_thread(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/alice-pr"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={"allow_pr_maintenance": True, "allow_auto_merge": False},
+    )
+    job_id = "mcp-maint-alice-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/12",
+            "context": "Keep API backwards-compatible.",
+        },
+    )
+
+    github = _FakeMaintainGitHub(
+        remote,
+        branch="feature/alice-pr",
+        pr_author="alice",
+        discussion=[
+            {
+                "id": 101,
+                "user": {"login": "alice"},
+                "author_association": "OWNER",
+                "body": "Old pre-handoff chatter from PR author.",
+            }
+        ],
+        inline_comments=[
+            {
+                "id": 201,
+                "user": {"login": "bob"},
+                "author_association": "COLLABORATOR",
+                "body": "Please fix the typo in README.md.",
+            }
+        ],
+        review_threads=[
+            {
+                "id": "T_201",
+                "isResolved": False,
+                "comments": {"nodes": [{"databaseId": 201}]},
+            }
+        ],
+    )
+
+    prompts: list[str] = []
+
+    class MaintHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            prompts.append(prompt)
+            if "Please fix the typo in README.md." in prompt:
+                (checkout / "README.md").write_text("Project fixture fixed.\n", encoding="utf-8")
+                return json.dumps({
+                    "changed": True,
+                    "addressed": [201],
+                    "replies": [{"id": 201, "body": "Fixed the typo in README.md."}],
+                })
+            if "Post-handoff follow-up request." in prompt:
+                (checkout / "README.md").write_text("Project fixture updated again.\n", encoding="utf-8")
+                return json.dumps({"changed": True, "addressed": [102], "replies": []})
+            raise AssertionError(f"Unexpected prompt: {prompt}")
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    workflow = Workflow(config, MaintHarness(), lambda *a, **k: None, github=github, git_factory=git_factory)
+    job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert job is not None
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.run(job)
+
+    assert len(prompts) == 1
+    assert "Old pre-handoff chatter from PR author." not in prompts[0]
+    assert "Please fix the typo in README.md." in prompts[0]
+    assert 101 in job.local["addressed"]
+    assert 201 in job.local["addressed"]
+    assert job.local.get("pr_maintenance_seeded") is True
+    assert len(github.replies) == 1
+    assert github.replies[0][2] == 201
+    assert "Fixed the typo in README.md." in github.replies[0][3]
+    assert github.resolved_threads == ["T_201"]
+    assert job.meta["implementation_status"] == "pr_open"
+
+    # A NEW top-level comment posted AFTER handoff MUST be addressed (seeding happens only once).
+    github.discussion_list.append({
+        "id": 102,
+        "user": {"login": "alice"},
+        "author_association": "OWNER",
+        "body": "Post-handoff follow-up request.",
+    })
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.monitor(job)
+    assert len(prompts) == 2
+    assert "Post-handoff follow-up request." in prompts[1]
+    assert 102 in job.local["addressed"]
+
+    # Fork PRs are rejected with a clear blocker.
+    fork_job_id = "mcp-maint-fork-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=fork_job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/99",
+        },
+    )
+    fork_github = _FakeMaintainGitHub(
+        remote,
+        number=99,
+        branch="feature/alice-pr",
+        pr_author="alice",
+        head_repo="alice/project",
+    )
+    fork_workflow = Workflow(config, MaintHarness(), lambda *a, **k: None, github=fork_github, git_factory=git_factory)
+    fork_job = store.next_job(inbox_only=True, eligible=fork_workflow.eligible)
+    assert fork_job is not None
+    fork_workflow.run(fork_job)
+    assert fork_job.meta["status"] == "blocked"
+    assert fork_job.meta["implementation_status"] == "blocked"
+    assert "fork" in fork_job.meta["blocker"].lower()
+
+    # Push permission denied blocks cleanly.
+    perm_job_id = "mcp-maint-perm-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=perm_job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/100",
+            "initial_instruction": "Fix formatting in README.md.",
+        },
+    )
+    perm_github = _FakeMaintainGitHub(remote, number=100, branch="feature/alice-pr", pr_author="alice")
+
+    class DeniedPushGit(TargetGit):
+        def push(self, branch, sha, expected):
+            raise TargetGitError("Git push exited with status 1: remote: Permission to example/project.git denied (403)")
+
+    def denied_git_factory(path, repo, owner, timeout):
+        instance = DeniedPushGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    class SimpleHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            (checkout / "README.md").write_text("Formatted.\n", encoding="utf-8")
+            return json.dumps({"changed": True, "addressed": [], "replies": []})
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    perm_workflow = Workflow(config, SimpleHarness(), lambda *a, **k: None, github=perm_github, git_factory=denied_git_factory)
+    perm_job = store.next_job(inbox_only=True, eligible=perm_workflow.eligible)
+    assert perm_job is not None
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        perm_workflow.run(perm_job)
+    assert perm_job.meta["status"] == "blocked"
+    assert perm_job.meta["implementation_status"] == "blocked"
+    assert "permission" in perm_job.meta["blocker"].lower()
+    assert "pending" not in perm_job.local
+
+    # Disabling config["mcp"]["allow_pr_maintenance"] blocks cleanly without touching GitHub.
+    disabled_job_id = "mcp-maint-off-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=disabled_job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/101",
+        },
+    )
+    disabled_job = store.next_job(inbox_only=True)
+    assert disabled_job is not None
+    disabled_cfg = {**config, "mcp": {**config["mcp"], "allow_pr_maintenance": False}}
+    disabled_wf = Workflow(disabled_cfg, None, lambda *a, **k: None, github=fork_github)
+    assert disabled_wf.eligible(disabled_job) is False
+    disabled_wf.run(disabled_job)
+    assert disabled_job.meta["status"] == "blocked"
+    assert disabled_job.meta["implementation_status"] == "blocked"
+    assert "disabled" in disabled_job.meta["blocker"].lower()
+
+
+def test_handoff_pr_passive_context_vs_active_initial_instruction(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/passive", "feature/active"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={
+            "allow_pr_maintenance": True,
+            "allow_auto_merge": True,
+            "auto_merge_require_checks": True,
+            "merge_check_settle_seconds": 60,
+        },
+    )
+
+    # 1. Passive context only on a green CLEAN PR -> OpenCode must NOT run.
+    passive_id = "mcp-passive-pr-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=passive_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/20",
+            "context": "Only passive design invariants for reference.",
+            "auto_merge": False,
+        },
+    )
+    passive_gh = _FakeMaintainGitHub(remote, number=20, branch="feature/passive", pr_author="alice")
+    ask_calls: list[str] = []
+
+    class PassiveRejectHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            ask_calls.append(prompt)
+            raise AssertionError("OpenCode must not run for passive context on a green PR")
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    events: list[tuple[str, dict]] = []
+    workflow = Workflow(
+        config,
+        PassiveRejectHarness(),
+        lambda name, **kw: events.append((name, kw)),
+        github=passive_gh,
+        git_factory=git_factory,
+    )
+    passive_job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert passive_job is not None
+    workflow.run(passive_job)
+    assert ask_calls == []
+    assert passive_gh.merge_calls == []
+    assert passive_job.meta["implementation_status"] == "pr_open"
+    assert any(kw.get("stage") == "merge_ready" for _, kw in events)
+
+    # 2. Active initial_instruction + auto_merge=True -> OpenCode MUST run first,
+    #    push the fix, mark steering applied with new SHA, and ONLY THEN auto-merge.
+    active_id = "mcp-active-pr-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=active_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer", "jobs:merge"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/21",
+            "context": "Preserve public exports.",
+            "initial_instruction": "Add docs/notes.txt documenting the rollout.",
+            "auto_merge": True,
+            "merge_method": "squash",
+        },
+    )
+    active_gh = _FakeMaintainGitHub(remote, number=21, branch="feature/active", pr_author="alice")
+    active_prompts: list[str] = []
+
+    class ActiveHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            active_prompts.append(prompt)
+            notes = checkout / "docs" / "notes.txt"
+            notes.parent.mkdir(parents=True, exist_ok=True)
+            notes.write_text("Rollout documented.\n", encoding="utf-8")
+            return json.dumps({"changed": True, "addressed": [], "replies": []})
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    active_workflow = Workflow(
+        config,
+        ActiveHarness(),
+        lambda *a, **k: None,
+        github=active_gh,
+        git_factory=git_factory,
+    )
+    active_job = store.next_job(inbox_only=True, eligible=active_workflow.eligible)
+    assert active_job is not None
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        active_workflow.run(active_job)
+
+    assert len(active_prompts) == 1
+    assert "Add docs/notes.txt documenting the rollout." in active_prompts[0]
+    assert active_gh.merge_calls == []  # Must NOT merge before the pushed fix is evaluated!
+    new_sha = _git(remote, "rev-parse", "refs/heads/feature/active")
+    steering = active_job.record["mcp"]["steering"]
+    assert len(steering) == 1
+    assert steering[0]["status"] == "applied"
+    assert steering[0]["applied"] is True
+    assert steering[0]["applied_sha"] == new_sha
+    assert isinstance(steering[0]["applied_at"], str) and steering[0]["applied_at"]
+
+    # Second pass: new SHA is green and steering is applied -> now eligible for auto_merge!
+    active_workflow.monitor(active_job)
+    assert len(active_gh.merge_calls) == 1
+    assert active_gh.merge_calls[0]["sha"] == new_sha
+    assert active_gh.merge_calls[0]["method"] == "squash"
+    assert active_job.meta["status"] == "completed"
+    assert active_job.meta["implementation_status"] == "merged"
+
+
+def test_post_pr_steer_job_triggers_maintenance_on_green_pr(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "arondir/steer-branch"))
+    store, client, config = _make_store_and_client(tmp_path)
+    job_id = "mcp-steer-open-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/project",
+            "spec": "Build feature X.",
+        },
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+    # Simulate the PR already being open and green.
+    job.local["branch"] = "arondir/steer-branch"
+    job.local["head"] = _git(remote, "rev-parse", "refs/heads/arondir/steer-branch")
+    job.update(
+        status="in_progress",
+        implementation_status="pr_open",
+        implementation_pr="https://github.com/example/project/pull/30",
+    )
+
+    private_instruction = (
+        "Private operator steering directive explaining internal rollout threshold requirements for enterprise partners today."
+    )
+    client.enqueue_command(
+        "steer",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"instruction": private_instruction},
+    )
+
+    github = _FakeMaintainGitHub(
+        remote,
+        number=30,
+        branch="arondir/steer-branch",
+        pr_author="worker",
+    )
+    seen_prompts: list[str] = []
+
+    class SteerHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            seen_prompts.append(prompt)
+            (checkout / "steered.txt").write_text("Applied.\n", encoding="utf-8")
+            return json.dumps({"changed": True, "addressed": [], "replies": []})
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    workflow = Workflow(config, SteerHarness(), lambda *a, **k: None, github=github, git_factory=git_factory)
+    monitored = list(store.monitor_jobs(mcp_only=True))
+    assert len(monitored) == 1
+    job = monitored[0]
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.monitor(job)
+
+    assert len(seen_prompts) == 1
+    assert private_instruction in seen_prompts[0]
+    new_sha = _git(remote, "rev-parse", "refs/heads/arondir/steer-branch")
+    assert _git(remote, "show", f"{new_sha}:steered.txt") == "Applied."
+    steering = job.record["mcp"]["steering"]
+    assert len(steering) == 1
+    assert steering[0]["status"] == "applied"
+    assert steering[0]["applied"] is True
+    assert steering[0]["applied_sha"] == new_sha
+    assert steering[0]["applied_at"]
+
+    proj = json.loads((tmp_path / "state" / "public-state" / "jobs" / f"{job_id}.json").read_text(encoding="utf-8"))
+    assert proj["pending_steering_count"] == 0
+
+    # Private steering text must still be rejected from public replies.
+    with pytest.raises(WorkflowError, match="private assignment prose"):
+        workflow._private_content(job, f"Fixed per: {private_instruction}")
+
+
+def test_pr_maintenance_aborts_cleanly_on_concurrent_human_push(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/human-race"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={"allow_pr_maintenance": True},
+    )
+    job_id = "mcp-race-push-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/40",
+            "initial_instruction": "Add helper.txt.",
+        },
+    )
+    github = _FakeMaintainGitHub(remote, number=40, branch="feature/human-race", pr_author="alice")
+    human_sha_holder: list[str] = []
+
+    class RacingHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            (checkout / "helper.txt").write_text("worker edit\n", encoding="utf-8")
+            # Simulate human pushing a new commit while OpenCode is working!
+            human_sha = _push_commit_to_branch(
+                tmp_path,
+                remote,
+                "feature/human-race",
+                "human.txt",
+                "human commit\n",
+                "Human concurrent commit",
+            )
+            human_sha_holder.append(human_sha)
+            return json.dumps({"changed": True, "addressed": [], "replies": []})
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    workflow = Workflow(config, RacingHarness(), lambda *a, **k: None, github=github, git_factory=git_factory)
+    job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert job is not None
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.run(job)
+
+    assert len(human_sha_holder) == 1
+    human_sha = human_sha_holder[0]
+    # Remote branch MUST still point at the human's commit (worker did not push over it).
+    assert _git(remote, "rev-parse", "refs/heads/feature/human-race") == human_sha
+    assert job.meta["status"] == "in_progress"
+    assert job.meta["implementation_status"] == "pr_open"
+    assert job.meta.get("blocker") is None
+    assert "pending" not in job.local
+    # Steering remains pending so the next cycle re-evaluates on top of the human commit.
+    assert job.record["mcp"]["steering"][0]["applied"] is False
+
+
+def test_auto_merge_settle_window_and_require_checks(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/no-ci"))
+    clock = [1000.0]
+    events: list[tuple[str, dict]] = []
+
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={
+            "allow_pr_maintenance": True,
+            "allow_auto_merge": True,
+            "auto_merge_require_checks": True,
+            "merge_check_settle_seconds": 60,
+        },
+    )
+    job_id = "mcp-settle-1111222233334444"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:merge"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/50",
+            "auto_merge": True,
+        },
+    )
+    github = _FakeMaintainGitHub(
+        remote,
+        number=50,
+        branch="feature/no-ci",
+        pr_author="alice",
+        checks=[],
+        required_checks=[],
+        decision={"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"},
+    )
+    workflow = Workflow(
+        config,
+        None,
+        lambda name, **kw: events.append((name, kw)),
+        github=github,
+        now=lambda: clock[0],
+    )
+    job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert job is not None
+
+    # t=1000: first sighting -> must wait for settle window
+    workflow.run(job)
+    assert github.merge_calls == []
+    assert events[-1][1]["next_condition"] == "check settle window"
+
+    # t=1059: still inside settle window
+    clock[0] = 1059.0
+    workflow.monitor(job)
+    assert github.merge_calls == []
+    assert events[-1][1]["next_condition"] == "check settle window"
+
+    # t=1061: settle window elapsed, but auto_merge_require_checks=True -> STILL must not merge
+    clock[0] = 1061.0
+    workflow.monitor(job)
+    assert github.merge_calls == []
+    assert events[-1][1]["next_condition"] == "passing checks"
+
+    # Now flip auto_merge_require_checks=False and test a fresh head observation!
+    config["mcp"]["auto_merge_require_checks"] = False
+    job.local.pop("head_observed", None)
+    clock[0] = 2000.0
+    workflow.monitor(job)
+    assert github.merge_calls == []
+    assert events[-1][1]["next_condition"] == "check settle window"
+
+    clock[0] = 2059.0
+    workflow.monitor(job)
+    assert github.merge_calls == []
+    assert events[-1][1]["next_condition"] == "check settle window"
+
+    # After settle window elapses with auto_merge_require_checks=False -> merges!
+    clock[0] = 2060.0
+    workflow.monitor(job)
+    assert len(github.merge_calls) == 1
+    assert job.meta["status"] == "completed"
+    assert job.meta["implementation_status"] == "merged"
+
+
+def test_auto_merge_blocks_when_config_scope_revoked_or_disarmed(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/guarded"))
+
+    def make_setup(
+        subdir: str,
+        *,
+        allow_auto_merge: bool = True,
+        granted_scopes: list[str] | None = None,
+        draft: bool = False,
+        revoked_in_file: bool = False,
+        revocation_check=None,
+        pending_disarm: bool = False,
+    ):
+        root = tmp_path / subdir
+        root.mkdir()
+        store, client, config = _make_store_and_client(
+            root,
+            mcp={
+                "allow_pr_maintenance": True,
+                "allow_auto_merge": True,  # enabled during submit so job can be created
+                "auto_merge_require_checks": True,
+                "merge_check_settle_seconds": 0,
+            },
+        )
+        job_id = f"mcp-guard-{subdir}-11112222"
+        client.enqueue_command(
+            "submit",
+            job_id=job_id,
+            session_id="sess-guard",
+            granted_scopes=["jobs:submit", "jobs:steer", "jobs:merge"],
+            session_repos=None,
+            payload={
+                "job_type": "handoff_pr",
+                "pr_url": "https://github.com/example/project/pull/60",
+                "auto_merge": True,
+            },
+        )
+        job = store.next_job(inbox_only=True)
+        assert job is not None
+        config["mcp"]["allow_auto_merge"] = allow_auto_merge
+        if granted_scopes is not None:
+            job.record["mcp"]["granted_scopes"] = granted_scopes
+            job.save_local()
+        if revoked_in_file:
+            auth_dir = root / "state" / "mcp-auth"
+            auth_dir.mkdir(parents=True, exist_ok=True)
+            (auth_dir / "revoked.json").write_text(
+                json.dumps({"revoked_sessions": ["sess-guard"]}),
+                encoding="utf-8",
+            )
+        if pending_disarm:
+            client.enqueue_command(
+                "steer",
+                job_id=job_id,
+                session_id="sess-guard",
+                granted_scopes=["jobs:steer"],
+                session_repos=None,
+                payload={"auto_merge": False},
+            )
+        github = _FakeMaintainGitHub(remote, number=60, branch="feature/guarded", pr_author="alice", draft=draft)
+        workflow = Workflow(
+            config,
+            None,
+            lambda *a, **k: None,
+            github=github,
+            revocation_check=revocation_check,
+        )
+        return workflow, job, github
+
+    # (a) config mcp.allow_auto_merge = False
+    wf, job, gh = make_setup("cfg-off", allow_auto_merge=False)
+    wf.run(job)
+    assert gh.merge_calls == []
+    assert job.meta["implementation_status"] == "pr_open"
+
+    # (b) jobs:merge missing from granted_scopes
+    wf, job, gh = make_setup("no-scope", granted_scopes=["jobs:submit", "jobs:steer"])
+    wf.run(job)
+    assert gh.merge_calls == []
+
+    # (c1) session revoked via mcp-auth/revoked.json
+    wf, job, gh = make_setup("revoked-file", revoked_in_file=True)
+    wf.run(job)
+    assert gh.merge_calls == []
+
+    # (c2) session revoked via injected revocation_check
+    wf, job, gh = make_setup("revoked-cb", revocation_check=lambda sid: sid == "sess-guard")
+    wf.run(job)
+    assert gh.merge_calls == []
+
+    # (d) pending steer(auto_merge=False) in inbox/pending/
+    wf, job, gh = make_setup("disarmed", pending_disarm=True)
+    wf.run(job)
+    assert gh.merge_calls == []
+
+    # (e) PR is draft
+    wf, job, gh = make_setup("draft", draft=True)
+    wf.run(job)
+    assert gh.merge_calls == []
+
+    # (f) merge_method not in allowed_merge_methods
+    wf, job, gh = make_setup("bad-method")
+    wf.config["mcp"]["allowed_merge_methods"] = ["rebase"]
+    wf.run(job)
+    assert gh.merge_calls == []
+
+    # (g) pending cancel in inbox/pending/
+    wf, job, gh = make_setup("pending-cancel")
+    cancel_client = InboxClient(
+        tmp_path / "pending-cancel" / "state" / "inbox",
+        tmp_path / "pending-cancel" / "state" / "public-state",
+        tmp_path / "pending-cancel" / "state" / "logs",
+    )
+    cancel_client.enqueue_command(
+        "cancel",
+        job_id=job.mcp_id,
+        session_id="sess-guard",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"reason": "Stop before merge"},
+    )
+    wf.run(job)
+    assert gh.merge_calls == []
+
+    # (h) checks still in_progress -> never merges, emits passing checks
+    events_pending: list[tuple[str, dict]] = []
+    wf, job, gh = make_setup("pending-check")
+    gh.checks_list = [{"name": "test", "status": "in_progress", "conclusion": None}]
+    wf.emit = lambda name, **kw: events_pending.append((name, kw))
+    wf.run(job)
+    assert gh.merge_calls == []
+    assert events_pending[-1][1]["next_condition"] == "passing checks"
+
+
+def test_auto_merge_succeeds_and_recovers_idempotently_after_crash(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/merge-recover"))
+
+    def make_job(subdir: str, number: int):
+        root = tmp_path / subdir
+        root.mkdir()
+        store, client, config = _make_store_and_client(
+            root,
+            mcp={
+                "allow_pr_maintenance": True,
+                "allow_auto_merge": True,
+                "auto_merge_require_checks": True,
+                "merge_check_settle_seconds": 0,
+            },
+        )
+        job_id = f"mcp-merge-{subdir}-11112222"
+        client.enqueue_command(
+            "submit",
+            job_id=job_id,
+            session_id="sess-merge",
+            granted_scopes=["jobs:submit", "jobs:merge"],
+            session_repos=None,
+            payload={
+                "job_type": "handoff_pr",
+                "pr_url": f"https://github.com/example/project/pull/{number}",
+                "auto_merge": True,
+                "merge_method": "squash",
+            },
+        )
+        job = store.next_job(inbox_only=True)
+        assert job is not None
+        return store, config, job
+
+    # 1. HTTP 409 clears merge intent and stays pr_open.
+    _, cfg_409, job_409 = make_job("http409", 70)
+    gh_409 = _FakeMaintainGitHub(remote, number=70, branch="feature/merge-recover", pr_author="alice")
+    intent_seen_409: list[dict] = []
+
+    def fail_409(repo, number, sha, method):
+        intent_seen_409.append(dict(job_409.local.get("pending") or {}))
+        raise GitHubError("GitHub PUT failed (HTTP 409)")
+
+    gh_409.on_merge = fail_409
+    wf_409 = Workflow(cfg_409, None, lambda *a, **k: None, github=gh_409)
+    wf_409.run(job_409)
+    assert intent_seen_409 and intent_seen_409[0]["kind"] == "merge"
+    assert "pending" not in job_409.local
+    assert job_409.meta["status"] == "in_progress"
+    assert job_409.meta["implementation_status"] == "pr_open"
+
+    # 2. HTTP 403 clears merge intent and blocks cleanly.
+    _, cfg_403, job_403 = make_job("http403", 71)
+    gh_403 = _FakeMaintainGitHub(remote, number=71, branch="feature/merge-recover", pr_author="alice")
+
+    def fail_403(repo, number, sha, method):
+        raise GitHubError("GitHub PUT failed (HTTP 403)")
+
+    gh_403.on_merge = fail_403
+    wf_403 = Workflow(cfg_403, None, lambda *a, **k: None, github=gh_403)
+    wf_403.run(job_403)
+    assert "pending" not in job_403.local
+    assert job_403.meta["status"] == "blocked"
+    assert job_403.meta["implementation_status"] == "blocked"
+    assert "permission" in job_403.meta["blocker"].lower()
+
+    # 3. Intent persisted before merge_pull + idempotent crash recovery after GitHub merged.
+    _, cfg_ok, job_ok = make_job("crash", 72)
+    gh_ok = _FakeMaintainGitHub(remote, number=72, branch="feature/merge-recover", pr_author="alice")
+    intent_before_merge: list[dict] = []
+
+    def crash_after_github_merge(repo, number, sha, method):
+        intent_before_merge.append(dict(job_ok.local.get("pending") or {}))
+        gh_ok.state = "closed"
+        gh_ok.merged_at = "2026-12-11T12:34:56Z"
+        raise ConnectionError("response lost after merge")
+
+    gh_ok.on_merge = crash_after_github_merge
+    wf_ok = Workflow(cfg_ok, None, lambda *a, **k: None, github=gh_ok)
+    with pytest.raises(ConnectionError, match="response lost after merge"):
+        wf_ok.run(job_ok)
+
+    assert len(intent_before_merge) == 1
+    assert intent_before_merge[0]["kind"] == "merge"
+    assert intent_before_merge[0]["method"] == "squash"
+    assert job_ok.local["pending"]["kind"] == "merge"
+    assert len(gh_ok.merge_calls) == 1
+
+    # Restart: transitions directly to completed/merged without calling merge_pull a second time!
+    wf_restart = Workflow(cfg_ok, None, lambda *a, **k: None, github=gh_ok)
+    wf_restart.monitor(job_ok)
+    assert len(gh_ok.merge_calls) == 1
+    assert "pending" not in job_ok.local
+    assert job_ok.meta["status"] == "completed"
+    assert job_ok.meta["implementation_status"] == "merged"
+    assert job_ok.meta["merged_at"] == "2026-12-11T12:34:56Z"
