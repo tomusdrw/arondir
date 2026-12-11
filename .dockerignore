@@ -12,3 +12,6 @@
 !deploy/licenses/opencode-LICENSE
 !deploy/licenses/pi-LICENSE
 !deploy/licenses/pi-autoresearch-LICENSE
+!deploy/pi/
+!deploy/pi/package.json
+!deploy/pi/package-lock.json

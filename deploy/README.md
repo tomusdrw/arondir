@@ -11,7 +11,7 @@ The controller runs as UID 10001, drops all Linux capabilities, and has no Docke
 
 Arondir runs one assignment and one monitoring pass sequentially on startup and then polls remote queues and PRs every `ARONDIR_POLL_SECONDS` (default 600). Between polls, the container entrypoint checks `/var/lib/arondir/inbox/job-*.json` every 5 seconds and wakes `arondir run` promptly when a UI/CLI/API autoresearch job is queued. Each run retains its normal process lock. Stop other schedulers for the same worker identity at cutover. The named volume `<service>-state` persists checkouts, action intents, manual specs, logs, autoresearch state snapshots, metadata, inbox files, and alert deduplication across image updates. Back it up as private data. Verification tools and offline dependencies can be staged under its `toolchains/` directory.
 
-For a local build use `docker build -t arondir:local .`. The Dockerfile selects checksum-verified OpenCode, Node.js, and `pi-autoresearch` releases for amd64 or arm64. The published image and CI smoke test currently target amd64.
+For a local build use `docker build -t arondir:local .`. The Dockerfile selects checksum-verified OpenCode, Node.js, and `pi-autoresearch` releases for amd64 or arm64 alongside a lockfile-pinned `pi` install. The published image and CI smoke test currently target amd64.
 
 ## Activity dashboard
 

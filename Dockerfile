@@ -27,14 +27,17 @@ RUN set -eu; \
     curl --fail --location --retry 3 --output /tmp/pi-autoresearch.tgz \
       "https://registry.npmjs.org/pi-autoresearch/-/pi-autoresearch-2.4.0.tgz"; \
     echo "887aaf5c9d80b8c3cbfc34634b214a694ba9ae1671bdcb6faa9060c2a8fc8dea  /tmp/pi-autoresearch.tgz" | sha256sum --check; \
-    PATH="/opt/pi/bin:$PATH" /opt/pi/bin/npm install --global --prefix /opt/pi \
-      --no-audit --no-fund --ignore-scripts @earendil-works/pi-coding-agent@1.9.1; \
     mkdir -p /opt/pi/pi-autoresearch; \
     tar -xzf /tmp/pi-autoresearch.tgz --strip-components=1 -C /opt/pi/pi-autoresearch; \
+    rm -f /tmp/node.tgz /tmp/pi-autoresearch.tgz
+COPY deploy/pi/package.json deploy/pi/package-lock.json /opt/pi/
+RUN set -eu; \
+    cd /opt/pi; \
+    PATH="/opt/pi/bin:$PATH" /opt/pi/bin/npm ci --ignore-scripts --omit=dev --no-audit --no-fund; \
+    ln -sf ../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js /opt/pi/bin/pi; \
     rm -rf /opt/pi/lib/node_modules/npm /opt/pi/lib/node_modules/corepack \
-      /opt/pi/bin/npm /opt/pi/bin/npx /opt/pi/bin/corepack \
-      /tmp/node.tgz /tmp/pi-autoresearch.tgz /root/.npm; \
-    chmod 0755 /opt/pi/bin/node /opt/pi/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js; \
+      /opt/pi/bin/npm /opt/pi/bin/npx /opt/pi/bin/corepack /root/.npm; \
+    chmod 0755 /opt/pi/bin/node /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js; \
     chmod -R a+rX /opt/pi; \
     PATH="/opt/pi/bin:$PATH" test "$(/opt/pi/bin/pi --version)" = "1.9.1"
 COPY README.md LICENSE pyproject.toml ./
