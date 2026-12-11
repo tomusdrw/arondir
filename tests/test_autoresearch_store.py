@@ -1,0 +1,346 @@
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+
+from arondir import autoresearch_store, config
+
+
+def _write_config(tmp_path: Path, extra: str = "") -> Path:
+    path = tmp_path / "worker.toml"
+    path.write_text(
+        f'data_dir = "{tmp_path / "state"}"\n'
+        'owner = "example-bot"\n'
+        'allowed_repos = ["example/*", "other/special"]\n'
+        'model = "test-model"\n'
+        'endpoint = "http://127.0.0.1:8000/v1"\n'
+        + extra,
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_config_autoresearch_defaults_and_validation(tmp_path):
+    cfg = config.load(_write_config(tmp_path))
+    assert cfg["autoresearch"] == {
+        "enabled": True,
+        "pi_bin": None,
+        "extension_path": None,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+        "notify_on_complete": True,
+    }
+
+    custom = config.load(
+        _write_config(
+            tmp_path,
+            '[autoresearch]\n'
+            'enabled = false\n'
+            'pi_bin = "/opt/pi/bin/pi"\n'
+            'extension_path = "/opt/pi/pi-autoresearch"\n'
+            'default_max_iterations = 10\n'
+            'max_iterations_limit = 50\n'
+            'default_max_minutes = 30\n'
+            'max_minutes_limit = 120\n'
+            'default_open_pr = false\n'
+            'notify_on_complete = false\n',
+        )
+    )
+    assert custom["autoresearch"] == {
+        "enabled": False,
+        "pi_bin": "/opt/pi/bin/pi",
+        "extension_path": "/opt/pi/pi-autoresearch",
+        "default_max_iterations": 10,
+        "max_iterations_limit": 50,
+        "default_max_minutes": 30,
+        "max_minutes_limit": 120,
+        "default_open_pr": False,
+        "notify_on_complete": False,
+    }
+
+    bad_sections = [
+        "[autoresearch]\ndefault_max_iterations = 101\nmax_iterations_limit = 100\n",
+        "[autoresearch]\ndefault_max_minutes = 481\nmax_minutes_limit = 480\n",
+        '[autoresearch]\nenabled = "yes"\n',
+        "[autoresearch]\nmax_minutes_limit = 0\n",
+        "[autoresearch]\nmax_iterations_limit = true\n",
+        "[autoresearch]\npi_bin = 123\n",
+        '[autoresearch]\nextension_path = "   "\n',
+    ]
+    for section in bad_sections:
+        with pytest.raises(ValueError):
+            config.load(_write_config(tmp_path, section))
+
+
+def test_meta_and_inbox_submission_validation(tmp_path):
+    cfg = config.load(
+        _write_config(
+            tmp_path,
+            "[autoresearch]\ndefault_max_iterations = 15\nmax_iterations_limit = 40\n"
+            "default_max_minutes = 20\nmax_minutes_limit = 90\ndefault_open_pr = false\n",
+        )
+    )
+    data_dir = tmp_path / "state"
+    meta_path = autoresearch_store.write_meta(data_dir, cfg)
+    assert meta_path == data_dir / "meta" / "allowed-repos.json"
+    assert (meta_path.parent.stat().st_mode & 0o777) == 0o700
+    assert (meta_path.stat().st_mode & 0o777) == 0o600
+
+    meta = autoresearch_store.read_meta(data_dir / "meta")
+    assert meta["allowed_repos"] == ["example/*", "other/special"]
+    assert meta["max_iterations_limit"] == 40
+    assert meta["max_minutes_limit"] == 90
+
+    inbox_dir = data_dir / "inbox"
+    queued = autoresearch_store.enqueue_job(
+        inbox_dir,
+        {
+            "repo": "example/widget",
+            "goal": "Reduce test suite runtime without changing assertions.",
+            "base_branch": "feature/speed-up",
+            "public_title": "Speed up test suite",
+            "measure_cmd": "pytest -q",
+            "checks_cmd": "pytest -q",
+            "metric_name": "duration_ms",
+            "metric_unit": "ms",
+            "metric_direction": "lower",
+        },
+        meta,
+    )
+    job_id = queued["job_id"]
+    assert autoresearch_store.JOB_ID_RE.fullmatch(job_id)
+    assert queued["max_iterations"] == 15
+    assert queued["max_minutes"] == 20
+    assert queued["open_pr"] is False
+
+    job_file = inbox_dir / f"job-{job_id}.json"
+    assert (inbox_dir.stat().st_mode & 0o777) == 0o700
+    assert (job_file.stat().st_mode & 0o777) == 0o600
+
+    listed = autoresearch_store.list_inbox_jobs(inbox_dir)
+    assert [item["job_id"] for item in listed] == [job_id]
+
+    invalid_payloads = [
+        {"repo": "forbidden/repo", "goal": "Optimize"},
+        {"repo": "example/*", "goal": "Optimize"},
+        {"repo": "example/widget", "goal": "Optimize", "max_iterations": 41},
+        {"repo": "example/widget", "goal": "Optimize", "max_minutes": 91},
+        {"repo": "example/widget", "goal": "Optimize", "base_branch": "../bad"},
+        {"repo": "example/widget", "goal": "Optimize", "base_branch": "-flag"},
+        {"repo": "example/widget", "goal": "Optimize", "base_branch": "foo.lock"},
+        {"repo": "example/widget", "goal": "   "},
+        {"repo": "example/widget", "goal": "x" * (32 * 1024 + 1)},
+        {"repo": "example/widget", "goal": "Optimize", "metric_direction": "sideways"},
+        {"repo": "example/widget", "goal": "Optimize", "open_pr": "yes"},
+    ]
+    for bad in invalid_payloads:
+        with pytest.raises(ValueError):
+            autoresearch_store.enqueue_job(inbox_dir, bad, meta)
+
+    assert not autoresearch_store.is_cancelled(inbox_dir, job_id)
+    cancel_file = autoresearch_store.request_cancel(inbox_dir, job_id)
+    assert (cancel_file.stat().st_mode & 0o777) == 0o600
+    assert autoresearch_store.is_cancelled(inbox_dir, job_id)
+
+    consumed = autoresearch_store.consume_inbox_job(inbox_dir, job_id)
+    assert consumed is not None and consumed["job_id"] == job_id
+    assert not job_file.exists()
+    assert autoresearch_store.consume_inbox_job(inbox_dir, job_id) is None
+
+    for bad_id in ("not-hex", "../etc/passwd", "a" * 31, "A" * 32):
+        with pytest.raises(ValueError):
+            autoresearch_store.request_cancel(inbox_dir, bad_id)
+        with pytest.raises(ValueError):
+            autoresearch_store.is_cancelled(inbox_dir, bad_id)
+        with pytest.raises(ValueError):
+            autoresearch_store.consume_inbox_job(inbox_dir, bad_id)
+
+    decoy = tmp_path / "decoy.json"
+    decoy.write_text("{}", encoding="utf-8")
+    symlink_id = "0" * 32
+    (inbox_dir / f"job-{symlink_id}.json").symlink_to(decoy)
+    (inbox_dir / f"cancel-{symlink_id}.json").symlink_to(decoy)
+    with pytest.raises(ValueError):
+        autoresearch_store.consume_inbox_job(inbox_dir, symlink_id)
+    with pytest.raises(ValueError):
+        autoresearch_store.is_cancelled(inbox_dir, symlink_id)
+    with pytest.raises(ValueError):
+        autoresearch_store.request_cancel(inbox_dir, symlink_id)
+
+
+def test_parse_experiment_log_handles_auto_legacy_partial_and_directions(tmp_path):
+    work_auto = tmp_path / "auto_lower"
+    (work_auto / ".auto").mkdir(parents=True)
+    (work_auto / ".auto" / "log.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "config",
+                        "metricName": "test_ms",
+                        "metricUnit": "ms",
+                        "bestDirection": "lower",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "status": "keep",
+                        "metric": 1000,
+                        "commit": "1111111",
+                        "description": "baseline",
+                        "duration_ms": 1200,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "verdict": "discard",
+                        "metric": 500,
+                        "commit": "2222222",
+                        "summary": "faster but broke checks",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "status": "crash",
+                        "commit": "3333333",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "status": "keep",
+                        "metrics": {"test_ms": 720},
+                        "sha": "4444444",
+                        "description": "cache parsed fixtures",
+                        "duration": 950,
+                    }
+                ),
+            ]
+        )
+        + '\n{"status": "keep", "metric": 600',
+        encoding="utf-8",
+    )
+
+    parsed = autoresearch_store.parse_experiment_log(work_auto)
+    assert parsed["kept_count"] == 2
+    assert parsed["discarded_count"] == 1
+    assert parsed["crashed_count"] == 1
+    assert parsed["best_commit"] == "4444444"
+    assert len(parsed["experiments"]) == 4
+    assert parsed["metric"] == {
+        "name": "test_ms",
+        "unit": "ms",
+        "direction": "lower",
+        "baseline": 1000.0,
+        "best": 720.0,
+        "delta_pct": -28.0,
+    }
+
+    work_legacy = tmp_path / "legacy_higher"
+    work_legacy.mkdir(parents=True)
+    (work_legacy / "autoresearch.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "status": "keep",
+                        "metric": 100.0,
+                        "commit": "aaaa111",
+                        "higher_is_better": True,
+                        "metric_name": "throughput",
+                        "metric_unit": "ops/s",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "status": "discard",
+                        "metric": 250.0,
+                        "commit": "bbbb222",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "status": "keep",
+                        "metric": 150.0,
+                        "commit": "cccc333",
+                    }
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    legacy = autoresearch_store.parse_experiment_log(work_legacy)
+    assert legacy["kept_count"] == 2
+    assert legacy["discarded_count"] == 1
+    assert legacy["crashed_count"] == 0
+    assert legacy["best_commit"] == "cccc333"
+    assert legacy["metric"] == {
+        "name": "throughput",
+        "unit": "ops/s",
+        "direction": "higher",
+        "baseline": 100.0,
+        "best": 150.0,
+        "delta_pct": 50.0,
+    }
+
+
+def test_state_snapshot_roundtrip_symlink_rejection_and_pruning(tmp_path):
+    state_dir = tmp_path / "autoresearch-state"
+    id_old = "a" * 32
+    id_active = "b" * 32
+    id_recent = "c" * 32
+
+    path_old = autoresearch_store.write_state(
+        state_dir,
+        id_old,
+        {"repo": "example/one", "status": "completed", "updated_at": "2026-01-01T00:00:00Z"},
+    )
+    path_active = autoresearch_store.write_state(
+        state_dir,
+        id_active,
+        {"repo": "example/two", "status": "researching", "updated_at": "2026-01-01T00:00:00Z"},
+    )
+    path_queued = autoresearch_store.write_state(
+        state_dir,
+        "d" * 32,
+        {"repo": "example/three", "status": "queued", "updated_at": "2026-01-01T00:00:00Z"},
+    )
+    path_recent = autoresearch_store.write_state(
+        state_dir,
+        id_recent,
+        {"repo": "example/four", "status": "failed", "updated_at": "2026-12-10T00:00:00Z"},
+    )
+
+    assert (state_dir.stat().st_mode & 0o777) == 0o700
+    assert (path_old.stat().st_mode & 0o777) == 0o600
+    assert autoresearch_store.read_state(state_dir, id_old)["repo"] == "example/one"
+    assert autoresearch_store.read_state(state_dir, "e" * 32) is None
+
+    listed = autoresearch_store.list_states(state_dir, limit=2)
+    assert len(listed) == 2
+    assert listed[0]["job_id"] == id_recent
+
+    old_ts = time.time() - 40 * 86400
+    for stale in (path_old, path_active, path_queued):
+        os.utime(stale, (old_ts, old_ts))
+
+    pruned = autoresearch_store.prune_states(state_dir, retention_days=30)
+    assert pruned == 1
+    assert not path_old.exists()
+    assert path_active.exists()
+    assert path_queued.exists()
+    assert path_recent.exists()
+
+    target = tmp_path / "secret.json"
+    target.write_text('{"leak": true}', encoding="utf-8")
+    symlink_id = "f" * 32
+    (state_dir / f"{symlink_id}.json").symlink_to(target)
+    with pytest.raises(ValueError):
+        autoresearch_store.read_state(state_dir, symlink_id)
+    with pytest.raises(ValueError):
+        autoresearch_store.write_state(state_dir, symlink_id, {"status": "queued"})

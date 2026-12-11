@@ -1,0 +1,652 @@
+"""Shared volume store contract and experiment log parser for autoresearch."""
+
+from __future__ import annotations
+
+import errno
+import json
+import math
+import os
+import re
+import tempfile
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .config import REPO_NAME
+
+JOB_ID_RE = re.compile(r"[0-9a-f]{32}")
+_INBOX_JOB_RE = re.compile(r"job-([0-9a-f]{32})\.json\Z")
+_STATE_FILE_RE = re.compile(r"([0-9a-f]{32})\.json\Z")
+_ACTIVE_STATUSES = frozenset({"queued", "researching", "verifying"})
+_MAX_GOAL_BYTES = 32 * 1024
+_MAX_CMD_BYTES = 4096
+_FORBIDDEN_REF_CHARS = frozenset(" ~^:?*[\\")
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _require_job_id(job_id: str) -> str:
+    if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+        raise ValueError("invalid job_id: expected 32 lowercase hex characters")
+    return job_id
+
+
+def _check_not_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing symbolic link: {path}")
+
+
+def _ensure_dir(directory: Path) -> Path:
+    _check_not_symlink(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_not_symlink(directory)
+    if not directory.is_dir():
+        raise ValueError(f"expected directory: {directory}")
+    os.chmod(directory, 0o700)
+    return directory
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_json(directory: Path, filename: str, payload: dict) -> Path:
+    _ensure_dir(directory)
+    target = directory / filename
+    _check_not_symlink(target)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=directory,
+        prefix=f".{filename}.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            json.dump(payload, tmp, sort_keys=True, default=str)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            _check_not_symlink(target)
+            os.replace(tmp_path, target)
+            _fsync_dir(directory)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    return target
+
+
+def _read_json_file(path: Path, *, missing_ok: bool = False) -> dict | None:
+    _check_not_symlink(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing symbolic link: {path}") from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError(f"expected file, got directory: {path}") from exc
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object in {path}")
+    return data
+
+
+def _read_text_nofollow(path: Path) -> str:
+    _check_not_symlink(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing symbolic link: {path}") from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError(f"expected file, got directory: {path}") from exc
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as stream:
+        return stream.read()
+
+
+def _valid_branch(branch: str) -> bool:
+    if not isinstance(branch, str) or not branch or len(branch.encode("utf-8")) > 255:
+        return False
+    if branch.startswith("-") or branch.startswith("/") or branch.endswith("/") or "//" in branch:
+        return False
+    if branch.endswith(".") or ".." in branch or "@{" in branch:
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 or c in _FORBIDDEN_REF_CHARS for c in branch):
+        return False
+    for part in branch.split("/"):
+        if not part or part in {".", ".."} or part.startswith(".") or part.endswith(".") or part.endswith(".lock"):
+            return False
+    return True
+
+
+def _validate_optional_text(value: object, field: str, *, max_bytes: int, allow_newlines: bool) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL bytes")
+    if not allow_newlines and any(ord(c) < 32 for c in value):
+        raise ValueError(f"{field} must not contain control characters")
+    if len(value.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{field} exceeds {max_bytes} bytes")
+    stripped = value.strip()
+    return stripped or None
+
+
+def write_meta(data_dir: Path, config: dict) -> Path:
+    """Atomically write meta/allowed-repos.json from operator configuration."""
+    root = Path(data_dir)
+    _check_not_symlink(root)
+    ar = config.get("autoresearch") or {}
+    payload = {
+        "allowed_repos": list(config["allowed_repos"]),
+        "enabled": bool(ar.get("enabled", True)),
+        "default_max_iterations": int(ar.get("default_max_iterations", 25)),
+        "max_iterations_limit": int(ar.get("max_iterations_limit", 100)),
+        "default_max_minutes": int(ar.get("default_max_minutes", 60)),
+        "max_minutes_limit": int(ar.get("max_minutes_limit", 480)),
+        "default_open_pr": bool(ar.get("default_open_pr", True)),
+        "updated_at": _now(),
+    }
+    return _atomic_write_json(root / "meta", "allowed-repos.json", payload)
+
+
+def read_meta(meta_dir: Path) -> dict:
+    """Read meta/allowed-repos.json, returning closed defaults if absent."""
+    directory = Path(meta_dir)
+    _check_not_symlink(directory)
+    data = _read_json_file(directory / "allowed-repos.json", missing_ok=True)
+    if data is None:
+        return {
+            "allowed_repos": [],
+            "enabled": False,
+            "default_max_iterations": 25,
+            "max_iterations_limit": 100,
+            "default_max_minutes": 60,
+            "max_minutes_limit": 480,
+            "default_open_pr": True,
+        }
+    return data
+
+
+def validate_submission(payload: dict, meta: dict) -> dict:
+    """Validate and normalize an autoresearch job submission against metadata."""
+    if not isinstance(payload, dict):
+        raise ValueError("submission payload must be a JSON object")
+    if not isinstance(meta, dict):
+        raise ValueError("meta must be a mapping")
+    if meta.get("enabled") is False:
+        raise ValueError("autoresearch is disabled")
+
+    raw_repo = payload.get("repo") if "repo" in payload else payload.get("target_repo")
+    if (
+        not isinstance(raw_repo, str)
+        or "*" in raw_repo
+        or not REPO_NAME.fullmatch(raw_repo)
+        or raw_repo.split("/")[1] in {".", ".."}
+    ):
+        raise ValueError("repo must be a valid owner/repository")
+    repo_lower = raw_repo.lower()
+    allowed = {item.lower() for item in meta.get("allowed_repos", []) if isinstance(item, str)}
+    owner = repo_lower.split("/")[0]
+    if repo_lower not in allowed and f"{owner}/*" not in allowed:
+        raise ValueError(f"repository {raw_repo} is outside allowed_repos")
+
+    goal = payload.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise ValueError("goal must be a non-empty string")
+    if "\x00" in goal:
+        raise ValueError("goal must not contain NUL bytes")
+    if len(goal.encode("utf-8")) > _MAX_GOAL_BYTES:
+        raise ValueError("goal exceeds 32 KiB limit")
+
+    base_branch = payload.get("base_branch")
+    if base_branch is None or base_branch == "":
+        norm_branch = None
+    elif _valid_branch(base_branch):
+        norm_branch = base_branch
+    else:
+        raise ValueError("invalid base_branch ref name")
+
+    ar_meta = meta.get("autoresearch") if isinstance(meta.get("autoresearch"), dict) else meta
+    iter_limit = int(ar_meta.get("max_iterations_limit", 100))
+    iter_default = min(int(ar_meta.get("default_max_iterations", 25)), iter_limit)
+    min_limit = int(ar_meta.get("max_minutes_limit", 480))
+    min_default = min(int(ar_meta.get("default_max_minutes", 60)), min_limit)
+    open_pr_default = bool(ar_meta.get("default_open_pr", True))
+
+    raw_iters = payload.get("max_iterations")
+    if raw_iters is None:
+        max_iterations = iter_default
+    elif type(raw_iters) is not int or raw_iters < 1 or raw_iters > iter_limit:
+        raise ValueError(f"max_iterations must be an integer between 1 and {iter_limit}")
+    else:
+        max_iterations = raw_iters
+
+    raw_mins = payload.get("max_minutes")
+    if raw_mins is None:
+        max_minutes = min_default
+    elif type(raw_mins) is not int or raw_mins < 1 or raw_mins > min_limit:
+        raise ValueError(f"max_minutes must be an integer between 1 and {min_limit}")
+    else:
+        max_minutes = raw_mins
+
+    raw_open_pr = payload.get("open_pr")
+    if raw_open_pr is None:
+        open_pr = open_pr_default
+    elif type(raw_open_pr) is not bool:
+        raise ValueError("open_pr must be a boolean")
+    else:
+        open_pr = raw_open_pr
+
+    metric_direction = payload.get("metric_direction")
+    if metric_direction is None or metric_direction == "":
+        norm_direction = None
+    elif metric_direction in {"lower", "higher"}:
+        norm_direction = metric_direction
+    else:
+        raise ValueError("metric_direction must be 'lower' or 'higher'")
+
+    return {
+        "repo": raw_repo,
+        "base_branch": norm_branch,
+        "goal": goal.strip(),
+        "public_title": _validate_optional_text(
+            payload.get("public_title"), "public_title", max_bytes=256, allow_newlines=False
+        ),
+        "max_iterations": max_iterations,
+        "max_minutes": max_minutes,
+        "open_pr": open_pr,
+        "measure_cmd": _validate_optional_text(
+            payload.get("measure_cmd"), "measure_cmd", max_bytes=_MAX_CMD_BYTES, allow_newlines=True
+        ),
+        "checks_cmd": _validate_optional_text(
+            payload.get("checks_cmd"), "checks_cmd", max_bytes=_MAX_CMD_BYTES, allow_newlines=True
+        ),
+        "metric_name": _validate_optional_text(
+            payload.get("metric_name"), "metric_name", max_bytes=128, allow_newlines=False
+        ),
+        "metric_unit": _validate_optional_text(
+            payload.get("metric_unit"), "metric_unit", max_bytes=64, allow_newlines=False
+        ),
+        "metric_direction": norm_direction,
+    }
+
+
+def enqueue_job(inbox_dir: Path, payload: dict, meta: dict) -> dict:
+    """Validate payload and atomically enqueue inbox/job-<job_id>.json."""
+    validated = validate_submission(payload, meta)
+    job_id = uuid.uuid4().hex
+    record = {
+        "job_id": job_id,
+        "created_at": _now(),
+        **validated,
+    }
+    _atomic_write_json(Path(inbox_dir), f"job-{job_id}.json", record)
+    return record
+
+
+def request_cancel(inbox_dir: Path, job_id: str) -> Path:
+    """Atomically write inbox/cancel-<job_id>.json."""
+    _require_job_id(job_id)
+    return _atomic_write_json(
+        Path(inbox_dir),
+        f"cancel-{job_id}.json",
+        {"job_id": job_id, "requested_at": _now()},
+    )
+
+
+def is_cancelled(inbox_dir: Path, job_id: str) -> bool:
+    """Return True if an operator cancel marker exists for job_id."""
+    _require_job_id(job_id)
+    directory = Path(inbox_dir)
+    _check_not_symlink(directory)
+    path = directory / f"cancel-{job_id}.json"
+    _check_not_symlink(path)
+    return path.is_file()
+
+
+def list_inbox_jobs(inbox_dir: Path) -> list[dict]:
+    """List pending inbox jobs sorted oldest-first."""
+    directory = Path(inbox_dir)
+    _check_not_symlink(directory)
+    if not directory.exists():
+        return []
+    if not directory.is_dir():
+        raise ValueError(f"expected directory: {directory}")
+    items = []
+    for entry in directory.iterdir():
+        match = _INBOX_JOB_RE.fullmatch(entry.name)
+        if not match or entry.is_symlink():
+            continue
+        try:
+            mtime_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+            data = _read_json_file(entry)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError):
+            continue
+        data.setdefault("job_id", match[1])
+        items.append(((str(data.get("created_at") or ""), mtime_ns, match[1]), data))
+    items.sort(key=lambda pair: pair[0])
+    return [data for _, data in items]
+
+
+def consume_inbox_job(inbox_dir: Path, job_id: str) -> dict | None:
+    """Read and remove inbox/job-<job_id>.json, returning None if absent."""
+    _require_job_id(job_id)
+    directory = Path(inbox_dir)
+    _check_not_symlink(directory)
+    path = directory / f"job-{job_id}.json"
+    data = _read_json_file(path, missing_ok=True)
+    if data is None:
+        return None
+    path.unlink(missing_ok=True)
+    _fsync_dir(directory)
+    return data
+
+
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def _normalize_status(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "discard"
+    val = raw.strip().lower()
+    if val in {"keep", "kept", "pass", "passed", "improved"}:
+        return "keep"
+    if val in {"crash", "crashed", "error", "failed", "fail", "timeout"}:
+        return "crash"
+    if val in {"discard", "discarded", "revert", "reverted", "regress", "regressed", "no_improvement"}:
+        return "discard"
+    return val or "discard"
+
+
+def _normalize_direction(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if val in {"lower", "min", "minimize", "smaller"}:
+        return "lower"
+    if val in {"higher", "max", "maximize", "larger"}:
+        return "higher"
+    return None
+
+
+def _extract_metric_value(
+    record: dict, known_name: str | None
+) -> tuple[float | None, str | None, str | None, str | None]:
+    name = record.get("metric_name") or record.get("metricName")
+    unit = record.get("metric_unit") or record.get("metricUnit")
+    direction = _normalize_direction(
+        record.get("direction") or record.get("metric_direction") or record.get("bestDirection")
+    )
+    if direction is None and isinstance(record.get("higher_is_better"), bool):
+        direction = "higher" if record["higher_is_better"] else "lower"
+
+    raw_metric = record.get("metric")
+    num = _finite_number(raw_metric)
+    if num is None and isinstance(raw_metric, dict):
+        name = name or raw_metric.get("name")
+        unit = unit or raw_metric.get("unit")
+        direction = direction or _normalize_direction(raw_metric.get("direction"))
+        for key in ("value", "val", "score"):
+            num = _finite_number(raw_metric.get(key))
+            if num is not None:
+                break
+
+    if num is None and isinstance(record.get("metrics"), dict) and record["metrics"]:
+        metrics = record["metrics"]
+        preferred_keys = [k for k in (known_name, name, "value", "primary") if k]
+        for key in preferred_keys:
+            if key in metrics:
+                num = _finite_number(metrics[key])
+                if num is not None:
+                    name = name or str(key)
+                    break
+        if num is None:
+            for key, val in metrics.items():
+                num = _finite_number(val)
+                if num is not None:
+                    name = name or str(key)
+                    break
+
+    if num is None:
+        for key in ("value", "score"):
+            num = _finite_number(record.get(key))
+            if num is not None:
+                break
+
+    norm_name = str(name).strip() if isinstance(name, str) and name.strip() else None
+    norm_unit = str(unit).strip() if isinstance(unit, str) and unit.strip() else None
+    return num, norm_name, norm_unit, direction
+
+
+def parse_experiment_log(work_dir: Path) -> dict:
+    """Parse .auto/log.jsonl (falling back to autoresearch.jsonl) tolerantly."""
+    root = Path(work_dir)
+    _check_not_symlink(root)
+    auto_dir = root / ".auto"
+    _check_not_symlink(auto_dir)
+    auto_log = auto_dir / "log.jsonl"
+    legacy_log = root / "autoresearch.jsonl"
+
+    _check_not_symlink(auto_log)
+    _check_not_symlink(legacy_log)
+
+    log_path = auto_log if auto_log.is_file() else (legacy_log if legacy_log.is_file() else None)
+
+    metric_name: str | None = None
+    metric_unit: str | None = None
+    direction: str | None = None
+    experiments: list[dict] = []
+    kept_count = 0
+    discarded_count = 0
+    crashed_count = 0
+
+    if log_path is not None:
+        raw_text = _read_text_nofollow(log_path)
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+
+            val, rec_name, rec_unit, rec_dir = _extract_metric_value(record, metric_name)
+            if metric_name is None and rec_name is not None:
+                metric_name = rec_name
+            if metric_unit is None and rec_unit is not None:
+                metric_unit = rec_unit
+            if direction is None and rec_dir is not None:
+                direction = rec_dir
+
+            rec_type = str(record.get("type") or "").strip().lower()
+            has_outcome = any(
+                k in record for k in ("status", "verdict", "metric", "metrics", "value", "score")
+            )
+            if rec_type in {"config", "session", "header", "init"} and "status" not in record and "verdict" not in record:
+                continue
+            if not has_outcome:
+                continue
+
+            status = _normalize_status(record.get("status") if "status" in record else record.get("verdict"))
+            if status == "keep":
+                kept_count += 1
+            elif status == "crash":
+                crashed_count += 1
+            else:
+                discarded_count += 1
+
+            raw_commit = record.get("commit") if "commit" in record else record.get("sha")
+            commit = raw_commit.strip() if isinstance(raw_commit, str) and raw_commit.strip() else None
+
+            raw_desc = record.get("description") if "description" in record else record.get("summary")
+            description = raw_desc.strip() if isinstance(raw_desc, str) else ""
+
+            duration_ms = _finite_number(record.get("duration_ms"))
+            if duration_ms is None:
+                duration_ms = _finite_number(record.get("duration"))
+
+            experiments.append(
+                {
+                    "index": len(experiments) + 1,
+                    "status": status,
+                    "metric": val,
+                    "commit": commit,
+                    "description": description,
+                    "duration_ms": duration_ms,
+                    "timestamp": record.get("timestamp"),
+                }
+            )
+
+    effective_direction = direction or "lower"
+    kept_with_metric = [exp for exp in experiments if exp["status"] == "keep" and exp["metric"] is not None]
+
+    baseline: float | None = None
+    best: float | None = None
+    best_commit: str | None = None
+    delta_pct: float | None = None
+
+    if kept_with_metric:
+        baseline = kept_with_metric[0]["metric"]
+        chooser = min if effective_direction == "lower" else max
+        best_exp = chooser(kept_with_metric, key=lambda exp: exp["metric"])
+        best = best_exp["metric"]
+        best_commit = best_exp["commit"]
+        if best_commit is None:
+            for exp in reversed(kept_with_metric):
+                if exp["metric"] == best and exp["commit"]:
+                    best_commit = exp["commit"]
+                    break
+        if baseline == 0.0:
+            delta_pct = 0.0 if best == 0.0 else None
+        else:
+            delta_pct = round(((best - baseline) / abs(baseline)) * 100.0, 2)
+    else:
+        for exp in experiments:
+            if exp["metric"] is not None:
+                baseline = exp["metric"]
+                break
+        for exp in reversed(experiments):
+            if exp["status"] == "keep" and exp["commit"]:
+                best_commit = exp["commit"]
+                break
+
+    return {
+        "experiments": experiments,
+        "metric": {
+            "name": metric_name,
+            "unit": metric_unit,
+            "direction": effective_direction,
+            "baseline": baseline,
+            "best": best,
+            "delta_pct": delta_pct,
+        },
+        "kept_count": kept_count,
+        "discarded_count": discarded_count,
+        "crashed_count": crashed_count,
+        "best_commit": best_commit,
+    }
+
+
+def write_state(state_dir: Path, job_id: str, snapshot: dict) -> Path:
+    """Atomically write autoresearch-state/<job_id>.json."""
+    _require_job_id(job_id)
+    if not isinstance(snapshot, dict):
+        raise ValueError("state snapshot must be a mapping")
+    payload = dict(snapshot)
+    payload["job_id"] = job_id
+    payload.setdefault("updated_at", _now())
+    return _atomic_write_json(Path(state_dir), f"{job_id}.json", payload)
+
+
+def read_state(state_dir: Path, job_id: str) -> dict | None:
+    """Read autoresearch-state/<job_id>.json, rejecting symlinks."""
+    _require_job_id(job_id)
+    directory = Path(state_dir)
+    _check_not_symlink(directory)
+    return _read_json_file(directory / f"{job_id}.json", missing_ok=True)
+
+
+def list_states(state_dir: Path, limit: int = 50) -> list[dict]:
+    """List state snapshots ordered newest-first up to limit."""
+    directory = Path(state_dir)
+    _check_not_symlink(directory)
+    if not directory.exists() or limit < 1:
+        return []
+    if not directory.is_dir():
+        raise ValueError(f"expected directory: {directory}")
+    entries = []
+    for entry in directory.iterdir():
+        match = _STATE_FILE_RE.fullmatch(entry.name)
+        if not match or entry.is_symlink():
+            continue
+        try:
+            mtime_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+            data = _read_json_file(entry)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError):
+            continue
+        data.setdefault("job_id", match[1])
+        stamp = str(data.get("updated_at") or data.get("finished_at") or data.get("started_at") or "")
+        entries.append(((stamp, mtime_ns, match[1]), data))
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    return [data for _, data in entries[:limit]]
+
+
+def prune_states(state_dir: Path, retention_days: int) -> int:
+    """Delete terminal state snapshots older than retention_days."""
+    if type(retention_days) is not int or retention_days < 0:
+        raise ValueError("retention_days must be a non-negative integer")
+    directory = Path(state_dir)
+    _check_not_symlink(directory)
+    if not directory.exists():
+        return 0
+    if not directory.is_dir():
+        raise ValueError(f"expected directory: {directory}")
+    cutoff = time.time() - retention_days * 86400
+    removed = 0
+    for entry in directory.iterdir():
+        if not _STATE_FILE_RE.fullmatch(entry.name) or entry.is_symlink():
+            continue
+        try:
+            stat = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.st_mtime >= cutoff:
+            continue
+        status = ""
+        try:
+            data = _read_json_file(entry)
+            status = str(data.get("status") or "").lower()
+        except (FileNotFoundError, ValueError, json.JSONDecodeError):
+            pass
+        if status in _ACTIVE_STATUSES:
+            continue
+        entry.unlink(missing_ok=True)
+        removed += 1
+    return removed
