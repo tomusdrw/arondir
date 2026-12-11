@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections import Counter
@@ -676,7 +677,15 @@ class Store:
 
         command_type = cmd.get("command_type")
         if command_type == "submit":
-            return self._apply_inbox_submit(cmd, effective_scopes, check_git=check_git)
+            try:
+                accepted, reason = self._apply_inbox_submit(cmd, effective_scopes, check_git=check_git)
+            except (ValueError, InboxError) as exc:
+                accepted, reason = False, str(exc)
+            if not accepted:
+                staged = self.inbox.attachments_dir / job_id
+                if staged.exists() and not staged.is_symlink():
+                    shutil.rmtree(staged, ignore_errors=True)
+            return accepted, reason
         if command_type == "clarify":
             return self._apply_inbox_clarify(cmd, effective_scopes)
         if command_type == "steer":
@@ -773,7 +782,10 @@ class Store:
             if not isinstance(body, str) or not body.strip():
                 return False, "implementation spec must be a non-empty string"
         elif job_type == REVIEW:
-            body = payload.get("context") or payload.get("spec") or f"Review pull request {meta['source_pr_url']}."
+            body = (
+                payload.get("scope") or payload.get("context") or payload.get("spec")
+                or f"Review pull request {meta['source_pr_url']}."
+            )
             if not isinstance(body, str) or not body.strip():
                 return False, "review context must be a string"
         else:  # PR_MAINTENANCE
@@ -813,12 +825,17 @@ class Store:
                 if not self._is_terminal(active) and active.meta.get("implementation_pr") == target_pr:
                     return False, f"identity conflict with active job targeting {target_pr}"
 
-        if identity and check_git and self.url:
+        if identity and self.url:
             try:
                 with self._git() as git:
                     for other in self._queued_for_identity(git, key):
                         if not self._is_terminal(other):
                             return False, f"identity conflict with active queue record {other.path}"
+                    if job_type == PR_MAINTENANCE:
+                        target_pr = meta["source_pr_url"]
+                        for other in self._queued(git):
+                            if not self._is_terminal(other) and other.meta.get("implementation_pr") == target_pr:
+                                return False, f"identity conflict with active queue record {other.path}"
             except RuntimeError as error:
                 self.emit("coordination_unavailable", reason=str(error))
 
@@ -1042,11 +1059,16 @@ class Store:
         return True, None
 
     def is_auto_merge_disarmed(self, job: Job) -> bool:
-        """Return True if auto_merge is disabled on the job or a pending disarm steer exists."""
+        """Return True if auto_merge is disabled on the job (in memory or on disk) or a pending disarm steer exists."""
         if not job.is_mcp:
             return True
         mcp = job.record.get("mcp") if isinstance(job.record.get("mcp"), dict) else {}
         if not bool(job.local.get("auto_merge", mcp.get("auto_merge", False))):
+            return True
+        disk = self._record(job.key)
+        disk_mcp = disk.get("mcp") if isinstance(disk.get("mcp"), dict) else {}
+        disk_local = disk.get("local") if isinstance(disk.get("local"), dict) else {}
+        if disk and not bool(disk_local.get("auto_merge", disk_mcp.get("auto_merge", False))):
             return True
         if job.mcp_id and self.inbox.has_pending_control(job.mcp_id)["disable_auto_merge"]:
             return True

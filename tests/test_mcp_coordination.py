@@ -392,3 +392,57 @@ def test_mcp_pr_review_defaults_publish_review_false(tmp_path: Path):
     assert job.meta["work_type"] == REVIEW
     assert job.meta["publish_review"] is False
     assert job.record["mcp"]["publish_review"] is False
+
+
+def test_is_auto_merge_disarmed_rereads_disk_after_drain(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path, mcp={"allow_auto_merge": True})
+    job_id = "mcp-disk11112222333344445"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:merge"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/app",
+            "spec": "Ship feature.",
+            "auto_merge": True,
+        },
+    )
+    stale_job = store.next_job(inbox_only=True)
+    assert stale_job is not None
+    assert store.is_auto_merge_disarmed(stale_job) is False
+
+    # Drain a steer(auto_merge=False) to disk while caller holds stale_job in memory.
+    client.enqueue_command(
+        "steer",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:steer"],
+        session_repos=["example/*"],
+        payload={"auto_merge": False},
+    )
+    store.ingest_inbox()
+    assert store.is_auto_merge_disarmed(stale_job) is True
+
+
+def test_rejected_submit_cleans_up_staged_attachments(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path)
+    job_id = "mcp-rejatt11223344556677"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "implementation",
+            "target_repo": "other/disallowed",
+            "spec": "Nope.",
+        },
+        attachments=[{"path": "proto.html", "content": "<div>hi</div>"}],
+    )
+    assert (tmp_path / "state" / "inbox" / "attachments" / job_id).is_dir()
+    store.ingest_inbox()
+    assert not (tmp_path / "state" / "inbox" / "attachments" / job_id).exists()
