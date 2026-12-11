@@ -418,3 +418,142 @@ def test_cli_serve_wakes_from_sleep_on_inbox_and_monitors_active_mcp(tmp_path, m
         ("monitor", False, True),
     ]
 
+
+def test_cli_serve_periodic_mcp_monitor_and_batch_drain_and_backoff(tmp_path, monkeypatch):
+    import threading
+    from arondir.inbox import InboxClient, InboxWorker
+
+    cfg = configuration(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n[mcp]\nmonitor_interval_seconds = 1\n")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    inbox_worker = InboxWorker(state)
+    inbox_worker.ensure_dirs()
+
+    # 1. _has_active_mcp_jobs ignores terminal projections and triggers on active ones.
+    inbox_worker.write_job_projection({
+        "job_id": "mcp-done1234567890",
+        "job_type": "implementation",
+        "status": "completed",
+        "stage": "merged",
+        "target_repo": "example/app",
+    })
+    assert cli._has_active_mcp_jobs(inbox_worker) is False
+    inbox_worker.write_job_projection({
+        "job_id": "mcp-open1234567890",
+        "job_type": "pr_maintenance",
+        "status": "in_progress",
+        "stage": "pr_open",
+        "target_repo": "example/app",
+    })
+    assert cli._has_active_mcp_jobs(inbox_worker) is True
+
+    # 2. Periodic next_mcp branch fires monitor(mcp_only=True) with NO pending inbox commands.
+    fake_now = [100.0]
+    calls = []
+    waits = []
+    stop_event = threading.Event()
+
+    class _FakeStop:
+        def is_set(self):
+            return stop_event.is_set()
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            fake_now[0] += max(timeout or 0.0, 1.0)
+            return stop_event.is_set()
+
+    def fake_supervise_periodic(args, config, trace, alerts, events):
+        entry = (args.command, bool(getattr(args, "inbox_only", False)), bool(getattr(args, "mcp_only", False)))
+        calls.append(entry)
+        if entry == ("monitor", False, True):
+            stop_event.set()
+        return True
+
+    monkeypatch.setattr(cli.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(cli, "supervise", fake_supervise_periodic)
+    rc = cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.5, stop_event=_FakeStop())
+    assert rc == 0
+    assert ("monitor", False, True) in calls
+
+    # 3. Batch-submitted MCP jobs drain consecutively without waiting for poll_seconds=600,
+    #    and undrained pending files under overdue next_full back off by inbox_interval (no 0s spin).
+    inbox_client = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    inbox_client.enqueue_command(
+        "submit",
+        job_id="mcp-batch111122223333",
+        session_id="sess-b",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "One"},
+    )
+    batch_calls = []
+    batch_waits = []
+    stop_batch = threading.Event()
+
+    class _BatchStop:
+        def is_set(self):
+            return stop_batch.is_set()
+        def wait(self, timeout=None):
+            batch_waits.append(timeout)
+            stop_batch.set()
+            return True
+
+    def fake_supervise_batch(args, config, trace, alerts, events):
+        entry = (args.command, bool(getattr(args, "inbox_only", False)), bool(getattr(args, "mcp_only", False)))
+        batch_calls.append(entry)
+        if len(batch_calls) == 1:
+            # Drain pending file and leave a second runnable MCP job projected on disk.
+            for p in (state / "inbox/pending").glob("*.json"):
+                p.unlink()
+            inbox_worker.write_job_projection({
+                "job_id": "mcp-batch222233334444",
+                "job_type": "implementation",
+                "status": "in_progress",
+                "stage": "planning",
+                "target_repo": "example/app",
+            })
+        elif len(batch_calls) == 3:
+            # Second runnable job transitions to pr_open.
+            inbox_worker.write_job_projection({
+                "job_id": "mcp-batch222233334444",
+                "job_type": "implementation",
+                "status": "in_progress",
+                "stage": "pr_open",
+                "target_repo": "example/app",
+            })
+        return True
+
+    monkeypatch.setattr(cli, "supervise", fake_supervise_batch)
+    assert cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.25, stop_event=_BatchStop()) == 0
+    assert batch_calls.count(("run", True, False)) == 2
+
+    # 4. Lock contention with pending inbox file and overdue next_full backs off by inbox_interval (>0).
+    import fcntl
+    inbox_client.enqueue_command(
+        "submit",
+        job_id="mcp-locked111122223333",
+        session_id="sess-l",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Locked"},
+    )
+    backoff_waits = []
+    stop_backoff = threading.Event()
+
+    class _BackoffStop:
+        def is_set(self):
+            return stop_backoff.is_set()
+        def wait(self, timeout=None):
+            backoff_waits.append(timeout)
+            stop_backoff.set()
+            return True
+
+    with (state / "worker.lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.75, stop_event=_BackoffStop()) == 0
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+    assert backoff_waits == [0.75]
+

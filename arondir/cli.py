@@ -194,6 +194,9 @@ def _parse_csv(raw, *, field):
     return items
 
 
+_RUNNABLE_MCP_STAGES = frozenset({"queued", "planning", "implementing", "reviewing"})
+
+
 def _has_active_mcp_jobs(inbox: InboxWorker) -> bool:
     if not inbox.jobs_dir.is_dir():
         return False
@@ -207,6 +210,32 @@ def _has_active_mcp_jobs(inbox: InboxWorker) -> bool:
         if isinstance(data, dict) and data.get("status") not in _TERMINAL_MCP_STATUSES:
             return True
     return False
+
+
+def _runnable_mcp_snapshot(inbox: InboxWorker) -> frozenset[tuple[str, str, str, str]]:
+    if not inbox.jobs_dir.is_dir():
+        return frozenset()
+    items: set[tuple[str, str, str, str]] = set()
+    for path in inbox.jobs_dir.iterdir():
+        if path.is_symlink() or not path.is_file() or path.suffix != ".json" or path.name.startswith("."):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        status = str(data.get("status") or "")
+        stage = str(data.get("stage") or "")
+        if (
+            status not in _TERMINAL_MCP_STATUSES
+            and status != "needs_clarification"
+            and status != "blocked"
+            and stage in _RUNNABLE_MCP_STAGES
+            and not data.get("blocker")
+        ):
+            items.add((str(data.get("job_id") or path.stem), status, stage, str(data.get("updated_at") or "")))
+    return frozenset(items)
 
 
 def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=False, inbox=None):
@@ -282,10 +311,26 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     try:
         while not stop.is_set():
             now = time.monotonic()
+            force_backoff = False
             if inbox.pending_files():
                 _run_pass("run", config, root, inbox_only=True, inbox=inbox)
                 if not stop.is_set():
                     _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                if inbox.pending_files():
+                    # Lock contention or pre-ingestion failure: sleep inbox_interval instead of busy-looping.
+                    force_backoff = True
+                else:
+                    # Drain any additional batch-submitted runnable MCP jobs while making progress.
+                    while not stop.is_set():
+                        before = _runnable_mcp_snapshot(inbox)
+                        if not before:
+                            break
+                        _run_pass("run", config, root, inbox_only=True, inbox=inbox)
+                        if not stop.is_set():
+                            _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                        if _runnable_mcp_snapshot(inbox) == before:
+                            force_backoff = True
+                            break
                 next_mcp = time.monotonic() + mcp_interval
             elif now >= next_full:
                 _run_pass("run", config, root, inbox=inbox)
@@ -302,35 +347,47 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
             if stop.is_set():
                 break
             now_sleep = time.monotonic()
-            wake_at = min(now_sleep + inbox_interval, next_full, next_mcp)
-            stop.wait(timeout=max(0.0, wake_at - now_sleep))
+            if force_backoff:
+                delay = inbox_interval
+            else:
+                wake_at = min(now_sleep + inbox_interval, next_full, next_mcp)
+                delay = max(0.0, wake_at - now_sleep)
+            stop.wait(timeout=delay)
     finally:
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
     return 0
 
 
+def _validate_scopes_and_repos(raw_scopes: str, raw_repos: str | None, config: dict) -> tuple[list[str], list[str] | None]:
+    requested_scopes = _parse_csv(raw_scopes, field="scopes")
+    unknown = [s for s in requested_scopes if s not in MCP_SCOPES]
+    if unknown:
+        raise ValueError(f"unsupported scope(s): {', '.join(unknown)}")
+    mcp_cfg = config.get("mcp", {})
+    max_scopes = list(mcp_cfg.get("max_scopes", MCP_SCOPES))
+    disallowed = [s for s in requested_scopes if s not in max_scopes]
+    if disallowed:
+        raise ValueError(f"scope(s) disallowed by mcp.max_scopes: {', '.join(disallowed)}")
+    allow_auto_merge = bool(mcp_cfg.get("allow_auto_merge", False))
+    if "jobs:merge" in requested_scopes and not allow_auto_merge:
+        raise ValueError("scope 'jobs:merge' requires mcp.allow_auto_merge = true")
+    repos = None
+    if raw_repos is not None:
+        repos = _parse_csv(raw_repos, field="repos")
+        for repo in repos:
+            if not REPO_NAME.fullmatch(repo) or repo.split("/")[1] in {".", ".."}:
+                raise ValueError(f"invalid repository pattern: {repo}")
+    return requested_scopes, repos
+
+
 def _run_mcp_token(args, config, root):
     store = AuthStore(root / "mcp-auth")
     if args.token_command == "create":
-        requested_scopes = _parse_csv(args.scopes, field="scopes")
-        unknown = [s for s in requested_scopes if s not in MCP_SCOPES]
-        if unknown:
-            raise ValueError(f"unsupported scope(s): {', '.join(unknown)}")
+        requested_scopes, repos = _validate_scopes_and_repos(args.scopes, args.repos, config)
         mcp_cfg = config.get("mcp", {})
         max_scopes = list(mcp_cfg.get("max_scopes", MCP_SCOPES))
-        disallowed = [s for s in requested_scopes if s not in max_scopes]
-        if disallowed:
-            raise ValueError(f"scope(s) disallowed by mcp.max_scopes: {', '.join(disallowed)}")
         allow_auto_merge = bool(mcp_cfg.get("allow_auto_merge", False))
-        if "jobs:merge" in requested_scopes and not allow_auto_merge:
-            raise ValueError("scope 'jobs:merge' requires mcp.allow_auto_merge = true")
-        repos = None
-        if args.repos is not None:
-            repos = _parse_csv(args.repos, field="repos")
-            for repo in repos:
-                if not REPO_NAME.fullmatch(repo) or repo.split("/")[1] in {".", ".."}:
-                    raise ValueError(f"invalid repository pattern: {repo}")
         created = store.create_static_token(
             args.label,
             requested_scopes,
@@ -422,8 +479,7 @@ def main(argv=None):
         if root.stat().st_mode & 0o077:
             raise ValueError("data_dir must be private (chmod 700)")
         if args.command == "mcp":
-            scopes = _parse_csv(args.scopes, field="scopes")
-            repos = _parse_csv(args.repos, field="repos") if args.repos is not None else None
+            scopes, repos = _validate_scopes_and_repos(args.scopes, args.repos, config)
             run_stdio(config, scopes=scopes, repos=repos)
             return 0
         if args.command == "mcp-token":

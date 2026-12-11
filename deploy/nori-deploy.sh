@@ -132,7 +132,7 @@ for name in ("logs", "inbox", "public-state", "mcp-auth"):
     dashboard_env+=(-e "ARONDIR_MCP_PUBLIC_URL=$ARONDIR_MCP_PUBLIC_URL")
   fi
   if [[ -n "${ARONDIR_ADMIN_PASSWORD:-}" ]]; then
-    dashboard_env+=(-e "ARONDIR_ADMIN_PASSWORD=$ARONDIR_ADMIN_PASSWORD")
+    dashboard_env+=(-e ARONDIR_ADMIN_PASSWORD)
   fi
   new_dashboard=$("${engine[@]}" run -d "${flags[@]}" --name "${dashboard_name}-candidate" \
     --label "nori.service=$SERVICE" --label nori.role=app --restart unless-stopped \
