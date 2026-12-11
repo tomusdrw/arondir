@@ -224,3 +224,197 @@ def test_prune_error_preserves_command_outcome(tmp_path, monkeypatch, capsys, co
         alerts.finish_scan.assert_called_once_with(set())
         alerts.clear.assert_called_once_with("command:monitor")
         alerts.issue.assert_not_called()
+
+
+def test_cli_mcp_token_create_list_revoke(tmp_path, capsys):
+    import fcntl
+    from arondir.inbox import is_session_revoked
+
+    cfg = configuration(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+
+    # Hold worker.lock to prove mcp-token never blocks on or acquires worker.lock.
+    with (state / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        assert cli.main([
+            "--config", str(cfg), "mcp-token", "create",
+            "--label", "ci", "--scopes", "jobs:read,jobs:submit",
+        ]) == 0
+        out = capsys.readouterr().out
+        token_line = next(line for line in out.splitlines() if "arondir_" in line)
+        session_line = next(line for line in out.splitlines() if "sess-" in line)
+        session_id = next(tok for tok in session_line.replace(":", " ").split() if tok.startswith("sess-"))
+        assert "arondir_" in token_line
+
+        # Requesting jobs:merge when allow_auto_merge=false must fail instead of silently stripping.
+        assert cli.main([
+            "--config", str(cfg), "mcp-token", "create",
+            "--label", "bad", "--scopes", "jobs:read,jobs:merge",
+        ]) != 0
+        err = capsys.readouterr().err
+        assert "allow_auto_merge" in err or "jobs:merge" in err
+
+        assert cli.main(["--config", str(cfg), "mcp-token", "list"]) == 0
+        listed = capsys.readouterr().out
+        assert session_id in listed
+        assert "ci" in listed
+        assert "active" in listed
+        assert "bad" not in listed
+
+        assert cli.main(["--config", str(cfg), "mcp-token", "revoke", session_id]) == 0
+        assert is_session_revoked(state / "mcp-auth", session_id) is True
+
+        assert cli.main(["--config", str(cfg), "mcp-token", "list"]) == 0
+        listed_after = capsys.readouterr().out
+        assert "revoked" in listed_after
+
+        # Unknown session revoke fails cleanly.
+        assert cli.main(["--config", str(cfg), "mcp-token", "revoke", "sess-nonexistent"]) != 0
+
+
+def test_cli_mcp_stdio_defaults_exclude_merge(tmp_path, monkeypatch):
+    import fcntl
+
+    cfg = configuration(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n[mcp]\nallow_auto_merge = true\n")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    captured = {}
+
+    def fake_run_stdio(config, *, scopes, repos=None):
+        captured["config"] = config
+        captured["scopes"] = scopes
+        captured["repos"] = repos
+
+    monkeypatch.setattr(cli, "run_stdio", fake_run_stdio)
+
+    with (state / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert cli.main(["--config", str(cfg), "mcp"]) == 0
+
+    assert captured["scopes"] == ["jobs:read", "jobs:submit", "jobs:steer"]
+    assert "jobs:merge" not in captured["scopes"]
+    assert captured["repos"] is None
+
+
+def test_cli_serve_writes_capabilities_and_wakes_on_inbox(tmp_path, monkeypatch):
+    import signal
+    import time
+    from arondir.inbox import InboxClient
+
+    cfg = configuration(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    inbox = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    inbox.enqueue_command(
+        "submit",
+        job_id="mcp-1234567890abcdef",
+        session_id="sess-test",
+        granted_scopes=["jobs:read", "jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "# Spec\nDo it."},
+    )
+
+    calls = []
+    busy_during_pass = []
+
+    def fake_supervise(args, config, trace, alerts, events):
+        calls.append((
+            args.command,
+            bool(getattr(args, "inbox_only", False)),
+            bool(getattr(args, "mcp_only", False)),
+        ))
+        status = json.loads((state / "public-state/worker-status.json").read_text())
+        busy_during_pass.append(status["worker_busy"])
+        if args.command == "run":
+            for pending in (state / "inbox/pending").glob("*.json"):
+                pending.unlink()
+        if args.command == "monitor":
+            os.kill(os.getpid(), signal.SIGINT)
+        return True
+
+    monkeypatch.setattr(cli, "supervise", fake_supervise)
+
+    started = time.monotonic()
+    rc = cli.main(["--config", str(cfg), "serve", "--poll-seconds", "600", "--inbox-interval", "0.01"])
+    elapsed = time.monotonic() - started
+
+    assert rc == 0
+    assert elapsed < 5.0
+    assert calls == [("run", True, False), ("monitor", False, True)]
+    assert busy_during_pass == [True, True]
+
+    caps = json.loads((state / "public-state/capabilities.json").read_text())
+    assert caps["allowed_repos"] == ["example/*"]
+    assert set(caps["supported_job_types"]) == {"implementation", "pr_maintenance", "pr_review"}
+
+    final_status = json.loads((state / "public-state/worker-status.json").read_text())
+    assert final_status["worker_busy"] is False
+
+
+def test_cli_serve_wakes_from_sleep_on_inbox_and_monitors_active_mcp(tmp_path, monkeypatch):
+    import threading
+    import time
+    from arondir.inbox import InboxClient, InboxWorker
+
+    cfg = configuration(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n[mcp]\nmonitor_interval_seconds = 1\n")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+
+    calls = []
+    stop_event = threading.Event()
+    inbox_client = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    inbox_worker = InboxWorker(state)
+
+    def fake_supervise(args, config, trace, alerts, events):
+        entry = (
+            args.command,
+            bool(getattr(args, "inbox_only", False)),
+            bool(getattr(args, "mcp_only", False)),
+        )
+        calls.append(entry)
+        if len(calls) == 2:
+            # Initial full poll completed; project an active MCP job and enqueue an inbox command
+            # while serve sleeps with poll_seconds=600.
+            inbox_worker.write_job_projection({
+                "job_id": "mcp-active12345678",
+                "job_type": "implementation",
+                "status": "pr_open",
+                "stage": "pr_open",
+                "target_repo": "example/app",
+            })
+            inbox_client.enqueue_command(
+                "steer",
+                job_id="mcp-active12345678",
+                session_id="sess-test",
+                granted_scopes=["jobs:read", "jobs:steer"],
+                session_repos=None,
+                payload={"instruction": "Update tests"},
+            )
+        elif entry == ("run", True, False):
+            for pending in (state / "inbox/pending").glob("*.json"):
+                pending.unlink()
+        elif entry == ("monitor", False, True):
+            stop_event.set()
+        return True
+
+    monkeypatch.setattr(cli, "supervise", fake_supervise)
+
+    started = time.monotonic()
+    rc = cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.01, stop_event=stop_event)
+    elapsed = time.monotonic() - started
+
+    assert rc == 0
+    assert elapsed < 5.0
+    assert calls == [
+        ("run", False, False),
+        ("monitor", False, False),
+        ("run", True, False),
+        ("monitor", False, True),
+    ]
+

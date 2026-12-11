@@ -24,8 +24,4 @@ with tempfile.TemporaryDirectory(dir=state) as work:
     Harness(config, lambda *args, **kwargs: None).check(Path(work), "true")
 PY
 [ "$1" != preflight ] || exit 0
-while :; do
-    arondir run || echo "Assignment run failed; inspect the run log." >&2
-    arondir monitor || echo "PR monitoring failed; inspect the run log." >&2
-    sleep "$interval"
-done
+exec arondir "$@"

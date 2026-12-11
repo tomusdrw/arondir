@@ -7,14 +7,22 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 from .cache import prune
-from .config import load
+from .config import MCP_SCOPES, REPO_NAME, load
+from .coordination import WORK_TYPES
 from .discovery import PreparationBlocked
+from .inbox import InboxWorker
+from .mcp_auth import AuthStore
+from .mcp_server import run_stdio
 from .telemetry import Alerts, Trace
 
 
@@ -131,18 +139,32 @@ def process_job(job, action, trace, alerts):
 def supervise(args, config, trace, alerts, events):
     store, worker = components(config, events)
     if args.command == "run":
-        job = store.next_job(args.file, eligible=worker.eligible)
+        inbox_only = bool(getattr(args, "inbox_only", False))
+        if inbox_only:
+            job = store.next_job(args.file, eligible=worker.eligible, inbox_only=True)
+        else:
+            job = store.next_job(args.file, eligible=worker.eligible)
         if job is not None:
             return process_job(job, worker.run, trace, alerts)
-        if not args.file and config["specs_url"]:
+        if not args.file and not inbox_only and config["specs_url"]:
             missing_intake(config, store, trace)
         trace.emit("queue.idle")
         print("No actionable assignment.")
         return True
-    jobs = sorted(store.monitor_jobs(), key=lambda j: j.key)
-    cursor = Path(config["data_dir"]) / "monitor-cursor"
-    last = cursor.read_text() if cursor.exists() else ""
-    ordered = [j for j in jobs if j.key > last] + [j for j in jobs if j.key <= last]
+    mcp_only = bool(getattr(args, "mcp_only", False))
+    if mcp_only:
+        jobs = list(store.monitor_jobs(mcp_only=True))
+        cursor = Path(config["data_dir"]) / "monitor-cursor-mcp"
+        last = cursor.read_text() if cursor.exists() else ""
+        urgent_fn = getattr(store, "_mcp_has_urgent_update", lambda _job: False)
+        urgent = [j for j in jobs if urgent_fn(j)]
+        regular = sorted((j for j in jobs if not urgent_fn(j)), key=lambda j: j.key)
+        ordered = urgent + [j for j in regular if j.key > last] + [j for j in regular if j.key <= last]
+    else:
+        jobs = sorted(store.monitor_jobs(), key=lambda j: j.key)
+        cursor = Path(config["data_dir"]) / "monitor-cursor"
+        last = cursor.read_text() if cursor.exists() else ""
+        ordered = [j for j in jobs if j.key > last] + [j for j in jobs if j.key <= last]
     selected = ordered[:config["monitor_limit"]]
     trace.emit("monitor.selected", eligible=len(jobs), selected=len(selected))
     success = True
@@ -155,6 +177,195 @@ def supervise(args, config, trace, alerts, events):
     if not jobs:
         print("No assignments awaiting PR follow-up.")
     return success
+
+
+_TERMINAL_MCP_STATUSES = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn", "rejected"}
+
+
+def _parse_csv(raw, *, field):
+    if not isinstance(raw, str):
+        raise ValueError(f"{field} must be a comma-separated string")
+    items = []
+    for part in re.split(r"[\s,]+", raw.strip()):
+        if part and part not in items:
+            items.append(part)
+    if not items:
+        raise ValueError(f"{field} must not be empty")
+    return items
+
+
+def _has_active_mcp_jobs(inbox: InboxWorker) -> bool:
+    if not inbox.jobs_dir.is_dir():
+        return False
+    for path in inbox.jobs_dir.iterdir():
+        if path.is_symlink() or not path.is_file() or path.suffix != ".json" or path.name.startswith("."):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("status") not in _TERMINAL_MCP_STATUSES:
+            return True
+    return False
+
+
+def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=False, inbox=None):
+    with (root / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another Arondir invocation holds the worker lock.")
+            return 0
+        if inbox is not None:
+            inbox.set_worker_busy(True)
+        try:
+            trace = Trace(root, command, config["retention_days"],
+                          [config["email"].get("password_env"), config["email"].get("resend_api_key_env")])
+            alerts = Alerts(root, config["email"], trace)
+            trace.emit("run.started")
+            print(f"Arondir run {trace.run_id}", file=sys.stderr)
+            try:
+                events = QueueEvents(trace, alerts)
+                pass_args = SimpleNamespace(
+                    command=command,
+                    file=file,
+                    inbox_only=inbox_only,
+                    mcp_only=mcp_only,
+                )
+                success = supervise(pass_args, config, trace, alerts, events)
+                if command == "monitor" and not mcp_only and not events.unavailable:
+                    alerts.finish_scan(events.observed)
+                success = success and not events.observed
+                alerts.clear("command:" + command)
+            except Exception as exc:
+                detail = trace.clean(str(exc) or type(exc).__name__)
+                trace.emit("run.failed", **error_fields(exc))
+                alerts.issue("command:" + command, "failed", detail)
+                print(f"{detail} (run {trace.run_id})", file=sys.stderr)
+                success = False
+            try:
+                prune(root / "project-cache", config["project_cache_limit_mib"] * 1024**2, trace.emit)
+            except OSError as exc:
+                print(f"Cache cleanup failed: {trace.clean(str(exc))} (run {trace.run_id})", file=sys.stderr)
+                trace.emit("preparation_cache_prune_failed", **error_fields(exc))
+            trace.emit("run.finished", success=success)
+            return 0 if success else 1
+        finally:
+            if inbox is not None:
+                inbox.set_worker_busy(False)
+
+
+def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None):
+    """Run the worker supervision loop with fast inbox wakeups, MCP monitoring, and full polling."""
+    if type(poll_seconds) is not int or poll_seconds < 1:
+        raise ValueError("poll_seconds must be a positive integer")
+    if isinstance(inbox_interval, bool) or not isinstance(inbox_interval, (int, float)) or inbox_interval <= 0:
+        raise ValueError("inbox_interval must be a positive number")
+
+    inbox = InboxWorker(root)
+    inbox.ensure_dirs()
+    inbox.write_capabilities(config, sorted(WORK_TYPES), worker_busy=False)
+
+    stop = stop_event or threading.Event()
+    previous_handlers = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum, _frame):
+            stop.set()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+
+    mcp_interval = config.get("mcp", {}).get("monitor_interval_seconds", 60)
+    now = time.monotonic()
+    next_full = now
+    next_mcp = now + mcp_interval
+    try:
+        while not stop.is_set():
+            now = time.monotonic()
+            if inbox.pending_files():
+                _run_pass("run", config, root, inbox_only=True, inbox=inbox)
+                if not stop.is_set():
+                    _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                next_mcp = time.monotonic() + mcp_interval
+            elif now >= next_full:
+                _run_pass("run", config, root, inbox=inbox)
+                if not stop.is_set():
+                    _run_pass("monitor", config, root, inbox=inbox)
+                now_after = time.monotonic()
+                next_full = now_after + poll_seconds
+                next_mcp = now_after + mcp_interval
+            elif now >= next_mcp:
+                if _has_active_mcp_jobs(inbox):
+                    _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                next_mcp = time.monotonic() + mcp_interval
+
+            if stop.is_set():
+                break
+            now_sleep = time.monotonic()
+            wake_at = min(now_sleep + inbox_interval, next_full, next_mcp)
+            stop.wait(timeout=max(0.0, wake_at - now_sleep))
+    finally:
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+    return 0
+
+
+def _run_mcp_token(args, config, root):
+    store = AuthStore(root / "mcp-auth")
+    if args.token_command == "create":
+        requested_scopes = _parse_csv(args.scopes, field="scopes")
+        unknown = [s for s in requested_scopes if s not in MCP_SCOPES]
+        if unknown:
+            raise ValueError(f"unsupported scope(s): {', '.join(unknown)}")
+        mcp_cfg = config.get("mcp", {})
+        max_scopes = list(mcp_cfg.get("max_scopes", MCP_SCOPES))
+        disallowed = [s for s in requested_scopes if s not in max_scopes]
+        if disallowed:
+            raise ValueError(f"scope(s) disallowed by mcp.max_scopes: {', '.join(disallowed)}")
+        allow_auto_merge = bool(mcp_cfg.get("allow_auto_merge", False))
+        if "jobs:merge" in requested_scopes and not allow_auto_merge:
+            raise ValueError("scope 'jobs:merge' requires mcp.allow_auto_merge = true")
+        repos = None
+        if args.repos is not None:
+            repos = _parse_csv(args.repos, field="repos")
+            for repo in repos:
+                if not REPO_NAME.fullmatch(repo) or repo.split("/")[1] in {".", ".."}:
+                    raise ValueError(f"invalid repository pattern: {repo}")
+        created = store.create_static_token(
+            args.label,
+            requested_scopes,
+            repos,
+            max_scopes=max_scopes,
+            allow_auto_merge=allow_auto_merge,
+        )
+        repos_str = ",".join(created["repos"]) if created["repos"] is not None else "*"
+        print(f"token: {created['token']}")
+        print(f"session_id: {created['session_id']}")
+        print(f"label: {created['label']}")
+        print(f"scopes: {','.join(created['scopes'])}")
+        print(f"repos: {repos_str}")
+        return 0
+    if args.token_command == "list":
+        sessions = store.list_sessions()
+        if not sessions:
+            print("No MCP sessions.")
+            return 0
+        for sess in sessions:
+            status = "active" if sess["active"] else "revoked"
+            scopes = ",".join(sess.get("scopes") or [])
+            repos = ",".join(sess["repos"]) if sess.get("repos") is not None else "*"
+            print(
+                f"{sess['session_id']} {status} {sess.get('kind', '')} "
+                f"label={sess.get('label')!r} scopes={scopes} repos={repos}"
+            )
+        return 0
+    if args.token_command == "revoke":
+        if store.revoke_session(args.session_id):
+            print(f"Revoked {args.session_id}")
+            return 0
+        print(f"Unknown session: {args.session_id}", file=sys.stderr)
+        return 1
+    raise ValueError(f"unsupported mcp-token command: {args.token_command}")
 
 
 def show_logs(directory, run_id):
@@ -182,6 +393,21 @@ def main(argv=None):
     run = cmds.add_parser("run", help="claim one assignment or resume a manual spec")
     run.add_argument("file", type=Path, nargs="?")
     cmds.add_parser("monitor", help="maintain assigned pull requests")
+    serve_cmd = cmds.add_parser("serve", help="supervise inbox, active MCP jobs, and full polling loop")
+    serve_cmd.add_argument("--poll-seconds", type=int, default=None)
+    serve_cmd.add_argument("--inbox-interval", type=float, default=2.0)
+    mcp_cmd = cmds.add_parser("mcp", help="run the Arondir MCP server over stdio")
+    mcp_cmd.add_argument("--scopes", default="jobs:read,jobs:submit,jobs:steer")
+    mcp_cmd.add_argument("--repos", default=None)
+    mcp_token_cmd = cmds.add_parser("mcp-token", help="manage static scoped MCP tokens")
+    mcp_token_sub = mcp_token_cmd.add_subparsers(dest="token_command", required=True)
+    token_create = mcp_token_sub.add_parser("create", help="create a static scoped MCP token")
+    token_create.add_argument("--label", required=True)
+    token_create.add_argument("--scopes", required=True)
+    token_create.add_argument("--repos", default=None)
+    mcp_token_sub.add_parser("list", help="list active and revoked MCP sessions")
+    token_revoke = mcp_token_sub.add_parser("revoke", help="revoke an MCP session or token")
+    token_revoke.add_argument("session_id")
     logs = cmds.add_parser("logs", help="list recent runs or print one JSONL trace")
     logs.add_argument("run_id", nargs="?")
     args = parser.parse_args(argv)
@@ -195,37 +421,23 @@ def main(argv=None):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if root.stat().st_mode & 0o077:
             raise ValueError("data_dir must be private (chmod 700)")
-        with (root / "worker.lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print("Another Arondir invocation holds the worker lock.")
-                return 0
-            trace = Trace(root, args.command, config["retention_days"],
-                          [config["email"].get("password_env"), config["email"].get("resend_api_key_env")])
-            alerts = Alerts(root, config["email"], trace)
-            trace.emit("run.started")
-            print(f"Arondir run {trace.run_id}", file=sys.stderr)
-            try:
-                events = QueueEvents(trace, alerts)
-                success = supervise(args, config, trace, alerts, events)
-                if args.command == "monitor" and not events.unavailable:
-                    alerts.finish_scan(events.observed)
-                success = success and not events.observed
-                alerts.clear("command:" + args.command)
-            except Exception as exc:
-                detail = trace.clean(str(exc) or type(exc).__name__)
-                trace.emit("run.failed", **error_fields(exc))
-                alerts.issue("command:" + args.command, "failed", detail)
-                print(f"{detail} (run {trace.run_id})", file=sys.stderr)
-                success = False
-            try:
-                prune(root / "project-cache", config["project_cache_limit_mib"] * 1024**2, trace.emit)
-            except OSError as exc:
-                print(f"Cache cleanup failed: {trace.clean(str(exc))} (run {trace.run_id})", file=sys.stderr)
-                trace.emit("preparation_cache_prune_failed", **error_fields(exc))
-            trace.emit("run.finished", success=success)
-            return 0 if success else 1
+        if args.command == "mcp":
+            scopes = _parse_csv(args.scopes, field="scopes")
+            repos = _parse_csv(args.repos, field="repos") if args.repos is not None else None
+            run_stdio(config, scopes=scopes, repos=repos)
+            return 0
+        if args.command == "mcp-token":
+            return _run_mcp_token(args, config, root)
+        if args.command == "serve":
+            raw_poll = args.poll_seconds
+            if raw_poll is None:
+                env_poll = os.environ.get("ARONDIR_POLL_SECONDS", "600")
+                try:
+                    raw_poll = int(env_poll)
+                except ValueError as exc:
+                    raise ValueError("ARONDIR_POLL_SECONDS must be a positive integer") from exc
+            return serve(config, root, poll_seconds=raw_poll, inbox_interval=args.inbox_interval)
+        return _run_pass(args.command, config, root, file=getattr(args, "file", None))
     except (ValueError, OSError, TypeError) as exc:
         print(f"Arondir could not start: {exc}", file=sys.stderr)
         return 2

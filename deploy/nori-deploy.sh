@@ -119,20 +119,42 @@ if [[ -n "${NORI_PUBLISH_NETWORK:-}" ]]; then
   # On a fresh volume the worker may not have emitted its first trace yet.
   "${engine[@]}" run --rm "${flags[@]}" --network none --cap-drop ALL \
     --mount "type=volume,source=${SERVICE}-state,target=/state" --entrypoint python "$TARGET_IMAGE" \
-    -c 'from pathlib import Path; Path("/state/logs").mkdir(mode=0o700, exist_ok=True)'
+    -c 'from pathlib import Path
+for name in ("logs", "inbox", "public-state", "mcp-auth"):
+    p = Path("/state") / name
+    p.mkdir(mode=0o700, exist_ok=True)
+    p.chmod(0o700)'
+  dashboard_env=()
+  if [[ -n "${ARONDIR_MCP_ENABLED:-}" ]]; then
+    dashboard_env+=(-e "ARONDIR_MCP_ENABLED=$ARONDIR_MCP_ENABLED")
+  fi
+  if [[ -n "${ARONDIR_MCP_PUBLIC_URL:-}" ]]; then
+    dashboard_env+=(-e "ARONDIR_MCP_PUBLIC_URL=$ARONDIR_MCP_PUBLIC_URL")
+  fi
+  if [[ -n "${ARONDIR_ADMIN_PASSWORD:-}" ]]; then
+    dashboard_env+=(-e "ARONDIR_ADMIN_PASSWORD=$ARONDIR_ADMIN_PASSWORD")
+  fi
   new_dashboard=$("${engine[@]}" run -d "${flags[@]}" --name "${dashboard_name}-candidate" \
     --label "nori.service=$SERVICE" --label nori.role=app --restart unless-stopped \
     --network "$NORI_PUBLISH_NETWORK" --cap-drop ALL --read-only --security-opt no-new-privileges \
-    --mount "type=volume,source=${SERVICE}-state,target=/logs,volume-subpath=logs,readonly" \
-    --entrypoint python "$TARGET_IMAGE" -m arondir.dashboard --logs /logs --bind 0.0.0.0 --port "$port")
+    ${dashboard_env[@]+"${dashboard_env[@]}"} \
+    --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/logs,volume-subpath=logs,readonly" \
+    --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/public-state,volume-subpath=public-state,readonly" \
+    --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/inbox,volume-subpath=inbox" \
+    --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/mcp-auth,volume-subpath=mcp-auth" \
+    --entrypoint python "$TARGET_IMAGE" -m arondir.web \
+    --logs /var/lib/arondir-web/logs --public-state /var/lib/arondir-web/public-state \
+    --inbox /var/lib/arondir-web/inbox --mcp-auth /var/lib/arondir-web/mcp-auth \
+    --bind 0.0.0.0 --port "$port")
   docker exec "$new_dashboard" python -c '
-import sys, time, urllib.request
+import json, sys, time, urllib.request
 for attempt in range(10):
     try:
-        with urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1], timeout=3) as response:
-            assert b"Arondir" in response.read()
+        with urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1] + "/healthz", timeout=3) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+            assert payload.get("ok") is True
         break
-    except OSError:
+    except (OSError, ValueError):
         if attempt == 9: raise
         time.sleep(1)
 ' "$port"
