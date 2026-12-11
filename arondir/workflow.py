@@ -363,11 +363,24 @@ class Workflow:
         if not text.strip():
             return
         self._public(job, text)
-        # Spec prose belongs in the private input. Detect copied paragraphs before publication.
-        for line in job.body.splitlines():
-            line = line.strip()
-            if len(line) >= 70 and len(line.split()) >= 10 and line.casefold() in text.casefold():
-                raise WorkflowError("Target content copies private assignment prose")
+        # Spec prose, MCP clarifications, and MCP steering belong in private inputs.
+        # Attachments are intentionally excluded so prototype code can be implemented.
+        private_texts = [job.body]
+        if self._is_mcp(job):
+            record = getattr(job, "record", None)
+            mcp = record.get("mcp") if isinstance(record, dict) else None
+            if isinstance(mcp, dict):
+                for item in mcp.get("clarifications") or ():
+                    if isinstance(item, dict) and isinstance(item.get("answer"), str):
+                        private_texts.append(item["answer"])
+                for item in mcp.get("steering") or ():
+                    if isinstance(item, dict) and isinstance(item.get("instruction"), str):
+                        private_texts.append(item["instruction"])
+        for source_text in private_texts:
+            for line in source_text.splitlines():
+                line = line.strip()
+                if len(line) >= 70 and len(line.split()) >= 10 and line.casefold() in text.casefold():
+                    raise WorkflowError("Target content copies private assignment prose")
 
     def _intent(self, job, kind, **fields):
         job.local["pending"] = {"kind": kind, **fields}
@@ -1155,12 +1168,22 @@ class Workflow:
             if not (own(item) and own_marker.search(item.get("body") or "") and item.get("state") != "DISMISSED")
             and not (source == "inline" and item["id"] in own_inline)
         ]
-        return digest([
+        payload = [
             sha, self._review_base(pull), job.body, pull.get("title"), pull.get("body"),
             [pull.get("state"), pull.get("draft")],
             sorted((self._check_shape(item) for item in evidence["checks"]), key=str),
             evidence["required_checks"], thread_state, relevant_comments,
-        ])
+        ]
+        if self._is_mcp(job):
+            record = getattr(job, "record", None)
+            mcp = record.get("mcp") if isinstance(record, dict) else None
+            clarifications = (mcp.get("clarifications") or []) if isinstance(mcp, dict) else []
+            if clarifications:
+                payload.append([
+                    [item.get("command_id"), item.get("answer")]
+                    for item in clarifications if isinstance(item, dict)
+                ])
+        return digest(payload)
 
     def _validate_findings(self, job, target, base, sha, findings):
         allowed_lines = {}
@@ -1203,7 +1226,8 @@ class Workflow:
     def _maintain(self, job):
         target_repo = self._repo(job)
         self._login()
-        repo, number, _ = public_source(job.meta["implementation_pr"], "pull")
+        pr_url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url")
+        repo, number, _ = public_source(pr_url, "pull")
         if repo.casefold() != target_repo.casefold():
             raise WorkflowError("Implementation pull request is outside the target repository")
         pull = self.github.pull(repo, number)

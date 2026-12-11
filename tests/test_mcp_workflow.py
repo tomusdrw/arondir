@@ -527,3 +527,89 @@ def test_custom_job_handler_registration(tmp_path: Path):
 
     job.meta["ready"] = False
     assert workflow.eligible(job) is False
+
+
+def test_mcp_private_content_blocks_clarification_and_steering_prose(tmp_path: Path):
+    store, client, config = _make_store_and_client(tmp_path)
+    job_id = "mcp-priv-prose-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/project",
+            "spec": "Short spec.",
+        },
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+    secret_clarification = (
+        "Internal private clarification explaining how our proprietary billing reconciliation pipeline works end to end."
+    )
+    secret_steering = (
+        "Internal private steering instruction describing confidential rollout criteria across partner tenants today."
+    )
+    job.record["mcp"]["clarifications"].append({"command_id": "c1", "answer": secret_clarification})
+    job.record["mcp"]["steering"].append({"command_id": "s1", "instruction": secret_steering, "status": "pending"})
+
+    workflow = Workflow(config, None, lambda *a, **k: None, github=object())
+    with pytest.raises(WorkflowError, match="private assignment prose"):
+        workflow._private_content(job, f"Summary: {secret_clarification}")
+    with pytest.raises(WorkflowError, match="private assignment prose"):
+        workflow._private_content(job, f"Reply: {secret_steering}")
+
+
+def test_mcp_review_fingerprint_changes_after_clarification_answer(tmp_path: Path):
+    store, client, config = _make_store_and_client(tmp_path)
+    job_id = "mcp-rev-clarify-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={
+            "job_type": "pr_review",
+            "target_repo": "example/project",
+            "pr_url": "https://github.com/example/project/pull/9",
+            "publish_review": False,
+        },
+    )
+    github = _FakeReviewGitHub(pr_author="worker", requested_reviewers=[])
+    responses = iter([
+        json.dumps({"question": "Should backwards compatibility with v1 payloads be preserved?"}),
+        json.dumps({"verdict": "APPROVE", "body": "Looks good after clarification."}),
+    ])
+
+    class ClarifyReviewHarness:
+        def ask(self, stage, checkout, prompt):
+            return next(responses)
+
+    workflow = Workflow(
+        config,
+        ClarifyReviewHarness(),
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: _FakeReviewGit(),
+    )
+    job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert job is not None
+    workflow.run(job)
+    assert job.meta["status"] == "needs_clarification"
+
+    client.enqueue_command(
+        "clarify",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"answer": "Yes, preserve v1 compatibility."},
+    )
+    resumed = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert resumed is not None
+    workflow.run(resumed)
+    assert resumed.meta["status"] == "completed"
+    assert resumed.local["review_result"]["verdict"] == "APPROVE"
