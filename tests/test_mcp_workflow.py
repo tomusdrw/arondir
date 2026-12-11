@@ -1898,3 +1898,96 @@ def test_maintain_caches_required_checks_across_auto_merge(tmp_path: Path):
     wf.run(job)
     assert len(gh.merge_calls) == 1
     assert len(req_calls) == 1
+
+
+def test_mcp_revoked_session_blocks_eligibility_and_actions_across_job_types(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/revoke-check"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={"enabled": True, "allow_auto_merge": True, "allow_pr_maintenance": True},
+    )
+
+    # 1. Implementation job referencing a public GitHub issue not assigned to worker-bot:
+    #    eligible while session is active, ineligible once session is revoked.
+    impl_id = "mcp-revimpl1122334455"
+    client.enqueue_command(
+        "submit",
+        job_id=impl_id,
+        session_id="sess-impl",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/project",
+            "source_issue_url": "https://github.com/example/project/issues/12",
+            "spec": "Implement feature.",
+        },
+    )
+    # 2. PR maintenance job
+    maint_id = "mcp-revmaint112233445"
+    client.enqueue_command(
+        "submit",
+        job_id=maint_id,
+        session_id="sess-maint",
+        granted_scopes=["jobs:submit", "jobs:merge"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/101",
+            "auto_merge": True,
+        },
+    )
+    # 3. PR review job
+    rev_id = "mcp-revreview11223344"
+    client.enqueue_command(
+        "submit",
+        job_id=rev_id,
+        session_id="sess-rev",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={
+            "job_type": "review",
+            "pr_url": "https://github.com/example/project/pull/101",
+            "scope": "Audit auth.",
+            "publish_review": False,
+        },
+    )
+    assert store.ingest_inbox() == 3
+    impl_job = store._find_mcp_job(impl_id)
+    maint_job = store._find_mcp_job(maint_id)
+    rev_job = store._find_mcp_job(rev_id)
+    assert impl_job is not None and maint_job is not None and rev_job is not None
+
+    class _IssueAndPrGitHub(_FakeMaintainGitHub):
+        def issue(self, repo, number):
+            return {
+                "state": "open",
+                "title": "Unassigned issue",
+                "body": "Public issue body",
+                "assignees": [],
+                "user": {"login": "alice"},
+                "author_association": "OWNER",
+            }
+
+        def comments(self, repo, number):
+            return []
+
+    gh = _IssueAndPrGitHub(remote, number=101, branch="feature/revoke-check", pr_author="alice")
+    revoked: set[str] = set()
+    wf = Workflow(config, None, lambda *a, **k: None, github=gh, revocation_check=lambda sid: sid in revoked)
+
+    # All three are eligible while their sessions are active.
+    assert wf.eligible(impl_job) is True
+    assert wf.eligible(maint_job) is True
+    assert wf.eligible(rev_job) is True
+
+    # Revoking each session immediately revokes eligibility and blocks execution without touching GitHub merges.
+    revoked.update({"sess-impl", "sess-maint", "sess-rev"})
+    assert wf.eligible(impl_job) is False
+    assert wf.eligible(maint_job) is False
+    assert wf.eligible(rev_job) is False
+
+    wf.run(maint_job)
+    assert gh.merge_calls == []
+    assert wf._review_permission(rev_job, "example/project", 101, gh.pull("example/project", 101)) == "MCP session is no longer authorized"
+

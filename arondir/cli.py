@@ -269,7 +269,8 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                 if command == "monitor" and not mcp_only and not events.unavailable:
                     alerts.finish_scan(events.observed)
                 success = success and not events.observed
-                alerts.clear("command:" + command)
+                if not inbox_only and not mcp_only:
+                    alerts.clear("command:" + command)
             except Exception as exc:
                 detail = trace.clean(str(exc) or type(exc).__name__)
                 trace.emit("run.failed", **error_fields(exc))
@@ -285,7 +286,10 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             return 0 if success else 1
         finally:
             if inbox is not None:
-                inbox.set_worker_busy(False)
+                try:
+                    inbox.set_worker_busy(False)
+                except OSError as exc:
+                    print(f"Failed to clear worker busy state: {exc}", file=sys.stderr)
 
 
 def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None):
@@ -316,37 +320,41 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
         while not stop.is_set():
             now = time.monotonic()
             force_backoff = False
-            if inbox.pending_files():
-                _run_pass("run", config, root, inbox_only=True, inbox=inbox)
-                if not stop.is_set():
-                    _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+            try:
                 if inbox.pending_files():
-                    # Lock contention or pre-ingestion failure: sleep inbox_interval instead of busy-looping.
-                    force_backoff = True
-                else:
-                    # Drain any additional batch-submitted runnable MCP jobs while making progress.
-                    while not stop.is_set():
-                        before = _runnable_mcp_snapshot(inbox)
-                        if not before:
-                            break
-                        _run_pass("run", config, root, inbox_only=True, inbox=inbox)
-                        if not stop.is_set():
-                            _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
-                        if _runnable_mcp_snapshot(inbox) == before:
-                            force_backoff = True
-                            break
-                next_mcp = time.monotonic() + mcp_interval
-            elif now >= next_full:
-                _run_pass("run", config, root, inbox=inbox)
-                if not stop.is_set():
-                    _run_pass("monitor", config, root, inbox=inbox)
-                now_after = time.monotonic()
-                next_full = now_after + poll_seconds
-                next_mcp = now_after + mcp_interval
-            elif now >= next_mcp:
-                if _has_active_mcp_jobs(inbox):
-                    _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
-                next_mcp = time.monotonic() + mcp_interval
+                    _run_pass("run", config, root, inbox_only=True, inbox=inbox)
+                    if not stop.is_set():
+                        _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                    if inbox.pending_files():
+                        # Lock contention or pre-ingestion failure: sleep inbox_interval instead of busy-looping.
+                        force_backoff = True
+                    else:
+                        # Drain any additional batch-submitted runnable MCP jobs while making progress.
+                        while not stop.is_set():
+                            before = _runnable_mcp_snapshot(inbox)
+                            if not before:
+                                break
+                            _run_pass("run", config, root, inbox_only=True, inbox=inbox)
+                            if not stop.is_set():
+                                _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                            if _runnable_mcp_snapshot(inbox) == before:
+                                force_backoff = True
+                                break
+                    next_mcp = time.monotonic() + mcp_interval
+                elif now >= next_full:
+                    _run_pass("run", config, root, inbox=inbox)
+                    if not stop.is_set():
+                        _run_pass("monitor", config, root, inbox=inbox)
+                    now_after = time.monotonic()
+                    next_full = now_after + poll_seconds
+                    next_mcp = now_after + mcp_interval
+                elif now >= next_mcp:
+                    if _has_active_mcp_jobs(inbox):
+                        _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                    next_mcp = time.monotonic() + mcp_interval
+            except Exception as exc:
+                print(f"Serve loop iteration failed ({type(exc).__name__}): {exc}", file=sys.stderr)
+                force_backoff = True
 
             if stop.is_set():
                 break

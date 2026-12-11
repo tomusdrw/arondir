@@ -21,6 +21,8 @@ class ReviewMixin:
     def _review_permission(self, job, repo, number, pull):
         if pull.get("state") != "open" or pull.get("merged"):
             return "pull request is closed or merged"
+        if self._is_mcp(job) and not self._mcp_authorized(job):
+            return "MCP session is no longer authorized"
         if self._is_private_mcp_review(job):
             if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
                 return "review assignment explicitly withdrawn"

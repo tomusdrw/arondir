@@ -169,6 +169,25 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         mcp = self.config.get("mcp")
         return mcp if isinstance(mcp, dict) else {}
 
+    def _mcp_authorized(self, job):
+        if not self._mcp_config().get("enabled", False):
+            return False
+        if job.meta.get("status") in {"cancelled", "canceled", "withdrawn"}:
+            return False
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return False
+        session_id = mcp.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return False
+        granted = mcp.get("granted_scopes") or []
+        if "jobs:submit" not in granted:
+            return False
+        if self._revocation_check(session_id):
+            return False
+        return True
+
     def _clarifications_prompt(self, job):
         if not self._is_mcp(job):
             return ""
@@ -366,6 +385,8 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         return bool(eligible_fn(job))
 
     def _eligible_review(self, job):
+        if self._is_mcp(job) and not self._mcp_authorized(job):
+            return False
         repo, number, _ = public_source(job.meta.get("source_pr_url"), "pull")
         try:
             pull = self.github.pull(repo, number)
@@ -379,11 +400,15 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         return problem in {None, "self-review is blocked"}
 
     def _eligible_pr_maintenance(self, job):
+        if self._is_mcp(job) and not self._mcp_authorized(job):
+            return False
         if not self._mcp_config().get("allow_pr_maintenance", True):
             return False
         return bool(job.meta.get("source_pr_url") or job.meta.get("implementation_pr"))
 
     def _eligible_implementation(self, job):
+        if self._is_mcp(job) and not self._mcp_authorized(job):
+            return False
         source = job.meta.get("source_issue_url")
         if source:
             repo, number, _ = public_source(source, "issues")
@@ -543,7 +568,10 @@ class Workflow(MaintenanceMixin, ReviewMixin):
             body = self._public(job, f"{summary or title}{reference}\n\n## Verification\n{checks}".strip())
             self._login()
             issue = self._live_issue(job)
-            if issue and not self._is_mcp(job) and not self._assigned(issue):
+            if self._is_mcp(job):
+                if not self._mcp_authorized(job):
+                    raise WorkflowError("MCP session authorization is no longer valid")
+            elif issue and not self._assigned(issue):
                 raise WorkflowError("Source issue is no longer assigned")
             if issue and self._adopt_issue_pull(job, self._target(job, repo), repo, base):
                 return
@@ -672,7 +700,10 @@ class Workflow(MaintenanceMixin, ReviewMixin):
             return
         repo, number, _ = public_source(pending["url"])
         issue = self._live_issue(job)
-        if issue and not self._is_mcp(job) and not self._assigned(issue):
+        if self._is_mcp(job):
+            if not self._mcp_authorized(job):
+                raise WorkflowError("MCP session authorization is no longer valid")
+        elif issue and not self._assigned(issue):
             raise WorkflowError("Source issue is no longer assigned")
         if self._review(job):
             problem = self._review_permission(job, repo, number, self.github.pull(repo, number))
@@ -759,7 +790,11 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         target = self._target(job, repo)
         context = self._issue_context(job)
         issue = context.get("issue")
-        if issue and not self._is_mcp(job) and not self._assigned(issue):
+        if self._is_mcp(job):
+            if not self._mcp_authorized(job):
+                self._event(job, "waiting", reason="MCP session authorization is no longer valid")
+                return
+        elif issue and not self._assigned(issue):
             self._event(job, "waiting", reason="source issue is no longer assigned")
             return
         if context.get("private_sources"):

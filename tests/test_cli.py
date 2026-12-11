@@ -616,3 +616,95 @@ def test_process_job_emits_mcp_job_id_readable_via_get_job_logs(tmp_path):
     other_events = [entry["event"] for entry in client.get_job_logs(other_id)]
     assert "job.started" not in other_events
 
+
+def test_cli_serve_survives_transient_pass_error_and_backs_off(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    cfg_path = configuration(tmp_path)
+    with cfg_path.open("a") as fh:
+        fh.write("\n[mcp]\nenabled = true\nmonitor_interval_seconds = 60\n")
+
+    from arondir.config import load as load_config
+    from arondir.inbox import InboxWorker
+
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    InboxWorker(root).ensure_dirs()
+
+    attempts = []
+
+    def flaky_run_pass(command, cfg, data_root, *, inbox_only=False, mcp_only=False, inbox=None):
+        attempts.append((command, inbox_only, mcp_only))
+        if len(attempts) == 1:
+            raise OSError("transient storage hiccup")
+        return 0
+
+    waits = []
+
+    class FakeStop:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def set(self):
+            self.stopped = True
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) >= 2:
+                self.stopped = True
+            return self.stopped
+
+    monkeypatch.setattr(cli, "_run_pass", flaky_run_pass)
+
+    rc = cli.serve(config, root, poll_seconds=300, inbox_interval=2.0, stop_event=FakeStop())
+    assert rc == 0
+    assert len(attempts) >= 2
+    assert waits[0] == pytest.approx(2.0, abs=0.01)
+    assert "transient storage hiccup" in capsys.readouterr().err
+
+
+def test_cli_narrowed_pass_does_not_clear_full_command_alert(tmp_path, monkeypatch):
+    from pathlib import Path
+    cfg_path = configuration(tmp_path)
+    with cfg_path.open("a") as fh:
+        fh.write("\n[mcp]\nenabled = true\n")
+
+    from arondir.config import load as load_config
+    from arondir.telemetry import Alerts, Trace
+
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    trace = Trace(root, "run", 7, [])
+    alerts = Alerts(root, config["email"], trace)
+    with alerts._ledger() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO alerts (source, fingerprint, accepted) VALUES (?, ?, NULL)",
+            ("command:run", "git-specs-outage"),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO alerts (source, fingerprint, accepted) VALUES (?, ?, NULL)",
+            ("command:monitor", "git-specs-outage"),
+        )
+
+    # Narrowed inbox_only pass succeeds without touching Git specs; alert must stay recorded.
+    monkeypatch.setattr(cli, "supervise", lambda *a, **k: True)
+    assert cli._run_pass("run", config, root, inbox_only=True) == 0
+    with alerts._ledger() as db:
+        row = db.execute("SELECT fingerprint FROM alerts WHERE source = ?", ("command:run",)).fetchone()
+    assert row is not None and row[0] == "git-specs-outage"
+
+    # Narrowed mcp_only monitor pass must also leave command:monitor alert intact.
+    assert cli._run_pass("monitor", config, root, mcp_only=True) == 0
+    with alerts._ledger() as db:
+        mon_row = db.execute("SELECT fingerprint FROM alerts WHERE source = ?", ("command:monitor",)).fetchone()
+    assert mon_row is not None and mon_row[0] == "git-specs-outage"
+
+    # Full-scope pass clears the command alert.
+    assert cli._run_pass("run", config, root) == 0
+    with alerts._ledger() as db:
+        cleared = db.execute("SELECT fingerprint FROM alerts WHERE source = ?", ("command:run",)).fetchone()
+    assert cleared is None
+
+

@@ -340,6 +340,7 @@ class McpStoreMixin:
                                 return False, f"identity conflict with active queue record {other.path}"
             except RuntimeError as error:
                 self.emit("coordination_unavailable", reason=str(error))
+                return False, f"coordination store unavailable: {error}"
 
         att_dest = self.attachments_dir / key
         if att_dest.is_symlink():

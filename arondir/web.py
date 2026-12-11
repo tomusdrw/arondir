@@ -301,6 +301,11 @@ def create_app(
             return existing, False
         return secrets.token_urlsafe(24), True
 
+    public_is_https = bool(public_url and urlsplit(public_url).scheme == "https")
+
+    def _cookie_secure(request: Request) -> bool:
+        return public_is_https or request.url.scheme == "https"
+
     def _set_csrf_cookie(response: Response, request: Request, cookie_val: str) -> None:
         response.set_cookie(
             CSRF_COOKIE_NAME,
@@ -308,7 +313,7 @@ def create_app(
             httponly=True,
             samesite="lax",
             path="/",
-            secure=(request.url.scheme == "https"),
+            secure=_cookie_secure(request),
         )
 
     def _csrf_sig(cookie_val: str, purpose: str) -> str:
@@ -433,7 +438,7 @@ def create_app(
             samesite="lax",
             path="/",
             max_age=ADMIN_SESSION_TTL_SECONDS,
-            secure=(request.url.scheme == "https"),
+            secure=_cookie_secure(request),
         )
         return resp
 
@@ -444,7 +449,7 @@ def create_app(
             path="/",
             httponly=True,
             samesite="lax",
-            secure=(request.url.scheme == "https"),
+            secure=_cookie_secure(request),
         )
         return resp
 

@@ -19,6 +19,9 @@ SCHEMA_VERSION = 1
 MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 131072
 MAX_TOTAL_ATTACHMENT_BYTES = 524288
+MAX_COMMAND_BYTES = 1024 * 1024
+MAX_LOG_READ_BYTES = 256 * 1024
+MAX_LOG_FILES_SCAN = 50
 
 _VALID_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")
 _COMMAND_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}\Z")
@@ -83,10 +86,12 @@ def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
     )
 
 
-def _read_json(path: Path) -> Any | None:
+def _read_json(path: Path, *, max_bytes: int = MAX_COMMAND_BYTES) -> Any | None:
     if path.is_symlink() or not path.is_file():
         return None
     try:
+        if path.lstat().st_size > max_bytes:
+            return None
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
@@ -631,9 +636,9 @@ class InboxClient:
             return []
         if self.get_job(job_id, include_events=False, include_artifacts=False) is None:
             return []
-        if tail <= 0 or not self.logs_dir.is_dir():
+        if isinstance(tail, bool) or not isinstance(tail, (int, float)) or tail <= 0 or not self.logs_dir.is_dir():
             return []
-        bounded_tail = min(int(tail), 500)
+        bounded_tail = max(1, min(int(tail), 500))
 
         if run_id is not None:
             if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
@@ -649,28 +654,42 @@ class InboxClient:
                     entries.append((path.stat().st_mtime_ns, path.name, path))
                 except FileNotFoundError:
                     continue
-            log_paths = [path for _, _, path in sorted(entries)]
+            # Scan newest files first and cap the number of files inspected per call.
+            log_paths = [
+                path for _, _, path in sorted(entries, reverse=True)[:MAX_LOG_FILES_SCAN]
+            ]
 
-        matches: list[dict] = []
+        collected: list[dict] = []
         for path in log_paths:
+            if len(collected) >= bounded_tail:
+                break
             try:
-                with path.open("r", encoding="utf-8", errors="replace") as stream:
-                    for line in stream:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            record = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(record, dict) and (
-                            record.get("job") == job_id or record.get("job_id") == job_id
-                        ):
-                            matches.append(record)
+                with path.open("rb") as stream:
+                    end = stream.seek(0, os.SEEK_END)
+                    start = max(0, end - MAX_LOG_READ_BYTES)
+                    stream.seek(start)
+                    if start > 0:
+                        stream.readline(end - start)
+                    chunk = stream.read(MAX_LOG_READ_BYTES)
             except OSError:
                 continue
+            for raw_line in reversed(chunk.splitlines()):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict) and (
+                    record.get("job") == job_id or record.get("job_id") == job_id
+                ):
+                    collected.append(record)
+                    if len(collected) >= bounded_tail:
+                        break
 
-        return matches[-bounded_tail:]
+        collected.reverse()
+        return collected
 
 
 class InboxWorker:
@@ -767,6 +786,21 @@ class InboxWorker:
 
         for path in self.pending_files():
             try:
+                if path.lstat().st_size > MAX_COMMAND_BYTES:
+                    self._quarantine(
+                        path,
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "status": "rejected",
+                            "stage": "rejected",
+                            "blocker": f"command exceeds maximum size of {MAX_COMMAND_BYTES} bytes",
+                            "reason": f"command exceeds maximum size of {MAX_COMMAND_BYTES} bytes",
+                            "command_file": path.name,
+                            "rejected_at": _now(),
+                        },
+                        path.stem,
+                    )
+                    continue
                 raw = path.read_text(encoding="utf-8")
                 cmd = json.loads(raw)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -805,6 +839,8 @@ class InboxWorker:
                 accepted, reason = handler(cmd)
             except ValueError as exc:
                 accepted, reason = False, str(exc)
+            except Exception as exc:
+                accepted, reason = False, f"handler failed: {type(exc).__name__}: {exc}"
 
             if accepted:
                 os.replace(path, self.processed_dir / path.name)

@@ -215,7 +215,7 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
         admin_password="secret",
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://arondir.example.ts.net") as client:
         # Browser routes redirect to /login.
         r_root = client.get("/", follow_redirects=False)
         assert r_root.status_code in (302, 303)
@@ -268,10 +268,11 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
         set_cookie = good_open.headers.get("set-cookie", "").lower()
         assert "httponly" in set_cookie
         assert "samesite=lax" in set_cookie
+        assert "secure" in set_cookie
 
-        # Authenticated session can access protected browser routes.
-        assert client.get("/").status_code == 200
-        assert client.get("/mcp/sessions").status_code == 200
+        # Authenticated session can access protected browser routes without redirect.
+        assert client.get("/", follow_redirects=False).status_code == 200
+        assert client.get("/mcp/sessions", follow_redirects=False).status_code == 200
 
         # Logout clears session cookie.
         out = client.post("/logout", follow_redirects=False)
@@ -298,7 +299,7 @@ def test_full_oauth_pkce_consent_and_streamable_http_mcp_call(tmp_path):
         public_url="https://arondir.example.ts.net",
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://arondir.example.ts.net") as client:
         redirect_uri = "http://127.0.0.1:43210/callback"
         reg = _register_client(client, redirect_uri=redirect_uri)
         client_id = reg["client_id"]
@@ -409,7 +410,7 @@ def test_consent_post_rejects_missing_or_invalid_csrf(tmp_path):
         public_url="https://arondir.example.ts.net",
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://arondir.example.ts.net") as client:
         redirect_uri = "http://127.0.0.1:43210/callback"
         reg = _register_client(client, redirect_uri=redirect_uri)
         _, challenge = _pkce_pair()
@@ -502,7 +503,7 @@ def test_consent_with_admin_login_redirect_and_repo_restriction(tmp_path):
     )
     assert all(m.cls is not BaseHTTPMiddleware for m in app.user_middleware)
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://arondir.example.ts.net") as client:
         redirect_uri = "http://127.0.0.1:43210/callback"
         # /register is never gated by admin_password.
         reg = _register_client(client, redirect_uri=redirect_uri)
@@ -617,7 +618,7 @@ def test_sessions_ui_creates_and_revokes_static_token(tmp_path):
         public_url="https://arondir.example.ts.net",
     )
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://arondir.example.ts.net") as client:
         page = client.get("/mcp/sessions")
         assert page.status_code == 200
         csrf_token = _extract_input_value(page.text, "csrf_token")
@@ -825,7 +826,7 @@ def test_end_to_end_http_mcp_to_worker_and_logs_back(tmp_path):
             self.merged_at = "2026-12-11T12:00:00Z"
             return {"merged": True, "sha": sha}
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://arondir.tailnet.ts.net") as client:
         # 1. Dynamic client registration + OAuth 2.1 PKCE consent granting jobs:merge.
         redirect_uri = "http://127.0.0.1:49999/cb"
         reg = client.post(
@@ -928,3 +929,61 @@ def test_end_to_end_http_mcp_to_worker_and_logs_back(tmp_path):
         event_names = [entry.get("event") for entry in logs["entries"]]
         assert "job.started" in event_names
         assert "job.finished" in event_names
+
+
+def test_cookies_mark_secure_when_public_url_is_https_even_over_http_transport(tmp_path):
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    _write_capabilities(tmp_path / "public-state")
+
+    https_app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=tmp_path / "public-state",
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=tmp_path / "mcp-auth-https",
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+        admin_password="secret",
+    )
+    # Simulate internal plain-HTTP hop behind a TLS-terminating proxy (proxy_headers=False).
+    with TestClient(https_app, base_url="http://testserver") as http_client:
+        login_resp = http_client.post(
+            "/login",
+            data={"password": "secret", "next": "/"},
+            follow_redirects=False,
+        )
+        assert login_resp.status_code == 303
+        assert "secure" in login_resp.headers.get("set-cookie", "").lower()
+
+    https_open_app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=tmp_path / "public-state",
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=tmp_path / "mcp-auth-https-open",
+        mcp_enabled=True,
+        public_url="https://arondir.example.ts.net",
+    )
+    with TestClient(https_open_app, base_url="http://testserver") as http_client:
+        sessions_resp = http_client.get("/mcp/sessions")
+        assert sessions_resp.status_code == 200
+        assert "secure" in sessions_resp.headers.get("set-cookie", "").lower()
+
+    http_app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=tmp_path / "public-state",
+        inbox_dir=tmp_path / "inbox",
+        mcp_auth_dir=tmp_path / "mcp-auth-http",
+        mcp_enabled=True,
+        public_url="http://127.0.0.1:8765",
+        admin_password="secret",
+    )
+    with TestClient(http_app, base_url="http://testserver") as http_client:
+        login_resp = http_client.post(
+            "/login",
+            data={"password": "secret", "next": "/"},
+            follow_redirects=False,
+        )
+        assert login_resp.status_code == 303
+        assert "secure" not in login_resp.headers.get("set-cookie", "").lower()

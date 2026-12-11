@@ -258,7 +258,8 @@ class MaintenanceMixin:
             self._event(job, "blocked", pull_request=url, reason="closed without merge")
             return
         if not self.eligible(job):
-            self._event(job, "waiting", pull_request=url, reason="source issue is no longer assigned")
+            reason = "MCP session is no longer authorized" if self._is_mcp(job) else "source issue is no longer assigned"
+            self._event(job, "waiting", pull_request=url, reason=reason)
             return
 
         head = self._pull_head(pull)

@@ -562,3 +562,32 @@ def test_resubmit_same_identity_clears_stale_attachments(tmp_path: Path):
     assert job2.key == job1.key
     assert not (att_dir / "stale.txt").exists()
     assert (att_dir / "fresh.txt").read_text(encoding="utf-8") == "new-note"
+
+
+def test_identity_submit_fails_closed_when_coordination_git_unavailable(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path, specs_url="https://github.com/example/private-specs.git")
+    job_id = "mcp-gitfail11223344556"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/app/pull/42",
+        },
+        attachments=[{"path": "note.txt", "content": "cleaned on reject"}],
+    )
+
+    def fail_git():
+        raise RuntimeError("coordination repo fetch timed out")
+
+    store._git = fail_git
+    assert store.ingest_inbox() == 0
+    assert not (tmp_path / "state" / "inbox" / "attachments" / job_id).exists()
+    rejected = client.get_job(job_id)
+    assert rejected is not None
+    assert rejected["status"] == "rejected"
+    assert "coordination store unavailable" in rejected["reason"]
+

@@ -7,6 +7,9 @@ from arondir.config import MCP_SCOPES, MERGE_METHODS
 from arondir.inbox import (
     MAX_ATTACHMENT_BYTES,
     MAX_ATTACHMENTS,
+    MAX_COMMAND_BYTES,
+    MAX_LOG_FILES_SCAN,
+    MAX_LOG_READ_BYTES,
     MAX_TOTAL_ATTACHMENT_BYTES,
     SCHEMA_VERSION,
     InboxClient,
@@ -468,3 +471,104 @@ def test_write_capabilities_advertises_enabled_flag(tmp_path: Path):
     assert client.capabilities()["enabled"] is False
     worker.write_capabilities({"allowed_repos": ["example/*"], "mcp": {"enabled": True}}, ["implementation"])
     assert client.capabilities()["enabled"] is True
+
+
+def test_drain_pending_quarantines_oversized_and_handler_exception_commands(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+
+    # 1. Oversized pending command file (> MAX_COMMAND_BYTES) is quarantined before reading into memory.
+    oversized = worker.pending_dir / "0001-oversized.json"
+    oversized.write_bytes(b" " * (MAX_COMMAND_BYTES + 64))
+
+    # 2. A valid command whose handler raises an unexpected RuntimeError is quarantined without blocking later commands.
+    cmd_bad = client.enqueue_command(
+        "submit",
+        job_id="mcp-poison112233445566",
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "trigger crash"},
+    )
+    cmd_good = client.enqueue_command(
+        "submit",
+        job_id="mcp-healthy11223344556",
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "should still drain"},
+    )
+
+    seen = []
+
+    def handler(envelope):
+        seen.append(envelope["job_id"])
+        if envelope["job_id"] == "mcp-poison112233445566":
+            raise RuntimeError("unexpected handler crash")
+        return True, None
+
+    processed = worker.drain_pending(handler)
+    assert processed == 1
+    assert seen == ["mcp-poison112233445566", "mcp-healthy11223344556"]
+    assert list(worker.pending_dir.glob("*.json")) == []
+    assert (worker.rejected_dir / "0001-oversized.json").is_file()
+    rejected_cmd_ids = {
+        json.loads(p.read_text(encoding="utf-8")).get("command_id")
+        for p in worker.rejected_dir.glob("*.json")
+        if p.name != "0001-oversized.json"
+    }
+    processed_cmd_ids = {
+        json.loads(p.read_text(encoding="utf-8")).get("command_id")
+        for p in worker.processed_dir.glob("*.json")
+    }
+    assert cmd_bad["command_id"] in rejected_cmd_ids
+    assert cmd_good["command_id"] in processed_cmd_ids
+
+
+def test_get_job_logs_bounded_newest_first_and_invalid_tail(tmp_path: Path):
+    import os
+
+    worker, client = _setup_dirs(tmp_path)
+    job_id = "mcp-logbound1122334455"
+    worker.write_job_projection({
+        "job_id": job_id,
+        "job_type": "implementation",
+        "status": "in_progress",
+        "target_repo": "example/app",
+    })
+
+    # Invalid / non-positive / boolean tail must return [] instead of whole history.
+    log_old = tmp_path / "logs" / f"run-{'0' * 31}1.jsonl"
+    log_new = tmp_path / "logs" / f"run-{'0' * 31}2.jsonl"
+    log_old.write_text(
+        json.dumps({"event": "workflow", "job_id": job_id, "stage": "old-1"}) + "\n"
+        + json.dumps({"event": "workflow", "job_id": job_id, "stage": "old-2"}) + "\n",
+        encoding="utf-8",
+    )
+    # Prepend > MAX_LOG_READ_BYTES of unrelated noise before the recent matching entries in log_new.
+    noise_line = json.dumps({"event": "unrelated", "pad": "x" * 1000}) + "\n"
+    noise_count = (MAX_LOG_READ_BYTES // len(noise_line)) + 10
+    recent_lines = [
+        json.dumps({"event": "workflow", "job_id": job_id, "stage": "new-1"}) + "\n",
+        json.dumps({"event": "workflow", "job_id": job_id, "stage": "new-2"}) + "\n",
+    ]
+    log_new.write_text((noise_line * noise_count) + "".join(recent_lines), encoding="utf-8")
+    os.utime(log_old, (1_700_000_000, 1_700_000_000))
+    os.utime(log_new, (1_700_000_100, 1_700_000_100))
+
+    assert client.get_job_logs(job_id, tail=0) == []
+    assert client.get_job_logs(job_id, tail=-5) == []
+    assert client.get_job_logs(job_id, tail=True) == []
+
+    # Tail=3 walks newest-first across log_new then log_old, returning chronological order.
+    tail_3 = client.get_job_logs(job_id, tail=3)
+    assert [entry["stage"] for entry in tail_3] == ["old-2", "new-1", "new-2"]
+
+    # Bounded file scan stops after MAX_LOG_FILES_SCAN newest files.
+    for idx in range(MAX_LOG_FILES_SCAN + 5):
+        pad_log = tmp_path / "logs" / f"run-{idx + 100:032x}.jsonl"
+        pad_log.write_text(json.dumps({"event": "other"}) + "\n", encoding="utf-8")
+        ts = 1_700_001_000 + idx
+        os.utime(pad_log, (ts, ts))
+    # Oldest files fall outside MAX_LOG_FILES_SCAN window, so scan remains bounded and fast.
+    assert client.get_job_logs(job_id, tail=10) == []
+
