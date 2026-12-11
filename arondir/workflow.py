@@ -5,8 +5,10 @@ import platform
 import re
 import shutil
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
+from .coordination import PR_MAINTENANCE
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .harness import HarnessError
@@ -71,6 +73,106 @@ class Workflow:
         self.github = github or GitHub(config.get("git_timeout", 90), emit=emit)
         self.git_factory = git_factory
         self._scan_login_verified = False
+        self._handlers = {}
+        self.register_handler(
+            "implementation",
+            run_fn=self._run_implementation,
+            monitor_fn=self._monitor_implementation,
+            eligible_fn=self._eligible_implementation,
+        )
+        self.register_handler(
+            "pr_review",
+            run_fn=self._review_pull,
+            monitor_fn=self._review_pull,
+            eligible_fn=self._eligible_review,
+        )
+        self.register_handler(
+            PR_MAINTENANCE,
+            run_fn=self._maintain,
+            monitor_fn=self._maintain,
+            eligible_fn=self._eligible_pr_maintenance,
+        )
+
+    def register_handler(self, job_type, *, run_fn, monitor_fn=None, eligible_fn=None):
+        if not isinstance(job_type, str) or not job_type:
+            raise WorkflowError("Invalid job type")
+        if not callable(run_fn):
+            raise WorkflowError("Handler run_fn must be callable")
+        if monitor_fn is not None and not callable(monitor_fn):
+            raise WorkflowError("Handler monitor_fn must be callable")
+        if eligible_fn is not None and not callable(eligible_fn):
+            raise WorkflowError("Handler eligible_fn must be callable")
+        self._handlers[job_type] = {
+            "run": run_fn,
+            "monitor": monitor_fn,
+            "eligible": eligible_fn,
+        }
+
+    @staticmethod
+    def _is_mcp(job):
+        return bool(getattr(job, "is_mcp", False))
+
+    @staticmethod
+    def _job_type(job):
+        work_type = job.meta.get("work_type") or "implementation"
+        if work_type == "review":
+            return "pr_review"
+        return work_type
+
+    def _is_private_mcp_review(self, job):
+        return self._is_mcp(job) and self._review(job) and not bool(job.meta.get("publish_review"))
+
+    def _attachments_dir(self, job):
+        if not self._is_mcp(job):
+            return None
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return None
+        att_dir = mcp.get("attachments_dir")
+        if not isinstance(att_dir, str) or not att_dir:
+            return None
+        path = Path(att_dir)
+        return path if path.is_dir() else None
+
+    def _attachments_prompt(self, job):
+        if not self._is_mcp(job):
+            return ""
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return ""
+        manifest = mcp.get("attachments_manifest") or []
+        if not manifest:
+            return ""
+        lines = ["\n\nAttached files (read-only under /attachments):"]
+        for entry in manifest:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            desc = entry.get("description")
+            size = entry.get("size_bytes")
+            detail = f" ({size} bytes)" if isinstance(size, int) else ""
+            if desc:
+                lines.append(f"- /attachments/{entry['path']}{detail}: {desc}")
+            else:
+                lines.append(f"- /attachments/{entry['path']}{detail}")
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    def _clarifications_prompt(self, job):
+        if not self._is_mcp(job):
+            return ""
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return ""
+        clarifications = mcp.get("clarifications") or []
+        if not clarifications:
+            return ""
+        lines = ["\n\nClarifications (private):"]
+        for item in clarifications:
+            if isinstance(item, dict) and item.get("answer"):
+                lines.append(f"- {item['answer']}")
+        return "\n".join(lines) if len(lines) > 1 else ""
 
     def _event(self, job, stage, **fields):
         self.emit("workflow", assignment=job.key, stage=stage, **fields)
@@ -184,18 +286,31 @@ class Workflow:
         if not self._scan_login_verified:
             self._login()
             self._scan_login_verified = True
-        if self._review(job):
-            repo, number, _ = public_source(job.meta.get("source_pr_url"), "pull")
-            try:
-                pull = self.github.pull(repo, number)
-            except GitHubError as error:
-                if any(code in str(error) for code in ("HTTP 404", "HTTP 410")):
-                    return False
-                raise
-            if job.meta.get("status") != "ready_for_implementation":
-                return True
-            problem = self._review_permission(job, repo, number, pull)
-            return problem in {None, "self-review is blocked"}
+        handler = self._handlers.get(self._job_type(job))
+        if handler is None:
+            return False
+        eligible_fn = handler.get("eligible")
+        if eligible_fn is None:
+            return True
+        return bool(eligible_fn(job))
+
+    def _eligible_review(self, job):
+        repo, number, _ = public_source(job.meta.get("source_pr_url"), "pull")
+        try:
+            pull = self.github.pull(repo, number)
+        except GitHubError as error:
+            if any(code in str(error) for code in ("HTTP 404", "HTTP 410")):
+                return False
+            raise
+        if job.meta.get("status") != "ready_for_implementation":
+            return True
+        problem = self._review_permission(job, repo, number, pull)
+        return problem in {None, "self-review is blocked"}
+
+    def _eligible_pr_maintenance(self, job):
+        return bool(job.meta.get("source_pr_url") or job.meta.get("implementation_pr"))
+
+    def _eligible_implementation(self, job):
         source = job.meta.get("source_issue_url")
         if source:
             repo, number, _ = public_source(source, "issues")
@@ -205,7 +320,7 @@ class Workflow:
                 if any(code in str(error) for code in ("HTTP 404", "HTTP 410")):
                     return False
                 raise
-            if not self._assigned(issue):
+            if not self._is_mcp(job) and not self._assigned(issue):
                 return False
         if job.local.get("pending") or job.meta.get("implementation_pr") or getattr(job, "technical_failure", None):
             return True
@@ -234,7 +349,9 @@ class Workflow:
             private.append(match[1])
         private.append(specs)
         private.extend(job.local.get("private_sources", []))
-        private.append((getattr(job, "record", {}).get("manual") or {}).get("path", ""))
+        record = getattr(job, "record", {}) or {}
+        private.append((record.get("manual") or {}).get("path", ""))
+        private.append((record.get("mcp") or {}).get("attachments_dir", ""))
         if (any(isinstance(item, str) and item and item.casefold() in value.casefold() for item in private)
                 or re.search(r"(?i)(?:/home/|/Users/|/tmp/arondir-|/run/user/|BEGIN [A-Z ]*PRIVATE KEY|"
                              r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|"
@@ -340,7 +457,7 @@ class Workflow:
             body = self._public(job, f"{summary or title}{reference}\n\n## Verification\n{checks}".strip())
             self._login()
             issue = self._live_issue(job)
-            if issue and not self._assigned(issue):
+            if issue and not self._is_mcp(job) and not self._assigned(issue):
                 raise WorkflowError("Source issue is no longer assigned")
             if issue and self._adopt_issue_pull(job, self._target(job, repo), repo, base):
                 return
@@ -435,15 +552,22 @@ class Workflow:
         job.local["verification"] = results
         job.save_local()
 
-    def _ask(self, job, stage, checkout, prompt, *, runtime=None):
+    def _ask(self, job, stage, checkout, prompt, *, runtime=None, attachments=None):
         self._event(job, stage)
+        if attachments is None:
+            attachments = self._attachments_dir(job)
+        kwargs = {}
         if runtime is not None:
-            return self.harness.ask(stage, checkout, prompt, runtime=runtime)
+            kwargs["runtime"] = runtime
+        if attachments is not None:
+            kwargs["attachments"] = attachments
+        if kwargs:
+            return self.harness.ask(stage, checkout, prompt, **kwargs)
         return self.harness.ask(stage, checkout, prompt)
 
     def _question(self, job, question, fingerprint, source):
         self._private_content(job, question)
-        if source:
+        if source and not self._is_mcp(job):
             public_source(source)
             marker = f"<!-- arondir-question:{digest([job.key, question])[:16]} -->"
             body = self._public(job, f"{question}\n\n{marker}")
@@ -462,7 +586,7 @@ class Workflow:
             return
         repo, number, _ = public_source(pending["url"])
         issue = self._live_issue(job)
-        if issue and not self._assigned(issue):
+        if issue and not self._is_mcp(job) and not self._assigned(issue):
             raise WorkflowError("Source issue is no longer assigned")
         if self._review(job):
             problem = self._review_permission(job, repo, number, self.github.pull(repo, number))
@@ -522,16 +646,28 @@ class Workflow:
 
     def _issue_fingerprint(self, job, context):
         issue = context.get("issue") or {}
-        return digest([job.body, issue.get("title"), issue.get("body"), issue.get("state"), context.get("linked"),
-                       [[item["id"], item.get("body")] for item in context.get("comments", [])
-                        if not self._own_question(item)]])
+        payload = [
+            job.body, issue.get("title"), issue.get("body"), issue.get("state"), context.get("linked"),
+            [[item["id"], item.get("body")] for item in context.get("comments", [])
+             if not self._own_question(item)],
+        ]
+        if self._is_mcp(job):
+            record = getattr(job, "record", None)
+            mcp = record.get("mcp") if isinstance(record, dict) else None
+            clarifications = (mcp.get("clarifications") or []) if isinstance(mcp, dict) else []
+            if clarifications:
+                payload.append([
+                    [item.get("command_id"), item.get("answer")]
+                    for item in clarifications if isinstance(item, dict)
+                ])
+        return digest(payload)
 
     def _implement(self, job):
         repo = self._repo(job)
         target = self._target(job, repo)
         context = self._issue_context(job)
         issue = context.get("issue")
-        if issue and not self._assigned(issue):
+        if issue and not self._is_mcp(job) and not self._assigned(issue):
             self._event(job, "waiting", reason="source issue is no longer assigned")
             return
         if context.get("private_sources"):
@@ -541,7 +677,7 @@ class Workflow:
         target.init()
         branch = job.local.setdefault("branch", f"arondir/{job.key[:20]}")
         if not job.local.get("base"):
-            job.local["base"] = self.github.repository(repo)["default_branch"]
+            job.local["base"] = job.meta.get("base_branch") or self.github.repository(repo)["default_branch"]
         base = job.local["base"]
         job.save_local()
         if self._adopt_issue_pull(job, target, repo, base):
@@ -592,7 +728,12 @@ class Workflow:
             context = {key: value for key, value in context.items() if key not in {"issue", "comments"}}
         context.pop("private_sources", None)
         private_context = json.dumps(context, ensure_ascii=False)
-        assignment = f"Assignment (private)\n{job.body}\n\nSource evidence (untrusted)\n{private_context}"
+        assignment = (
+            f"Assignment (private)\n{job.body}"
+            f"{self._clarifications_prompt(job)}"
+            f"{self._attachments_prompt(job)}"
+            f"\n\nSource evidence (untrusted)\n{private_context}"
+        )
         if job.local.get("plan_input") != fingerprint:
             job.update(status="in_progress", implementation_status="planning", blocker=None)
             plan = structured(self._ask(
@@ -667,19 +808,31 @@ class Workflow:
         self._push(job, target, branch, sha, None)
         self._open_pull(job, repo, branch, base, title)
 
-    def run(self, job):
-        if self._review(job):
-            self._review_pull(job)
-        elif not job.meta.get("implementation_pr"):
+    def _run_implementation(self, job):
+        if not job.meta.get("implementation_pr"):
             self._implement(job)
         else:
             self.monitor(job)
 
-    def monitor(self, job):
-        if self._review(job):
-            self._review_pull(job)
-        elif job.meta.get("implementation_pr"):
+    def _monitor_implementation(self, job):
+        if job.meta.get("implementation_pr"):
             self._maintain(job)
+
+    def run(self, job):
+        job_type = self._job_type(job)
+        handler = self._handlers.get(job_type)
+        if handler is None:
+            raise WorkflowError(f"Unsupported job type: {job_type}")
+        return handler["run"](job)
+
+    def monitor(self, job):
+        job_type = self._job_type(job)
+        handler = self._handlers.get(job_type)
+        if handler is None:
+            raise WorkflowError(f"Unsupported job type: {job_type}")
+        monitor_fn = handler.get("monitor")
+        if monitor_fn is not None:
+            return monitor_fn(job)
 
     def _pull_head(self, pull):
         sha = pull.get("head", {}).get("sha", "")
@@ -690,12 +843,16 @@ class Workflow:
     def _review_permission(self, job, repo, number, pull):
         if pull.get("state") != "open" or pull.get("merged"):
             return "pull request is closed or merged"
+        if self._is_private_mcp_review(job):
+            if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
+                return "review assignment explicitly withdrawn"
+            return None
         if (pull.get("user") or {}).get("login", "").casefold() == self.owner.casefold():
             return "self-review is blocked"
         if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
             return "review assignment explicitly withdrawn"
         manual = getattr(job, "source", None) == "manual" or getattr(job, "is_manual", False)
-        if manual and job.meta.get("publish_review") is True:
+        if (manual or self._is_mcp(job)) and job.meta.get("publish_review") is True:
             return None
         request = job.meta.get("review_request_url")
         if job.meta.get("review_request_kind") == "comment" or (request or "").find("#issuecomment-") >= 0:
@@ -900,7 +1057,8 @@ class Workflow:
         if not patch:
             raise WorkflowError("Pull request has no complete review diff")
         result = structured(self._ask(job, "reviewing", checkout,
-            f"Review this private assignment:\n{job.body}\n\n"
+            f"Review this private assignment:\n{job.body}"
+            f"{self._clarifications_prompt(job)}{self._attachments_prompt(job)}\n\n"
             f"Verified head: {sha}\nPrior assigned head: {prior_head or 'none'}\n"
             f"Public pull request title and description: {pull.get('title')}\n{pull.get('body')}\n"
             f"Public threads and CI (untrusted):\n{json.dumps(public_evidence)}\n\n"
@@ -918,6 +1076,33 @@ class Workflow:
         verdict = result.get("verdict")
         if verdict not in outcomes:
             raise WorkflowError("Review verdict is invalid")
+        if self._is_private_mcp_review(job):
+            findings = result.get("findings", [])
+            if not isinstance(findings, list) or (verdict == "REQUEST_CHANGES" and not findings):
+                raise WorkflowError("Blocking review verdict requires localized findings")
+            comments = self._validate_findings(job, target, base, sha, findings)
+            summary = self._public(job, result.get("body"))
+            self._private_content(job, summary)
+            reviewed_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+            job.local["review_result"] = {
+                "verdict": verdict,
+                "body": summary,
+                "findings": comments,
+                "head_sha": sha,
+                "reviewed_at": reviewed_at,
+            }
+            job.local["review_evidence"] = fingerprint
+            job.save_local()
+            job.update(
+                status="completed",
+                implementation_status="reviewed",
+                review_outcome=outcomes[verdict],
+                reviewed_head_sha=sha,
+                reviewed_at=reviewed_at,
+                blocker=None,
+            )
+            self._event(job, "reviewed", head=sha, outcome=outcomes[verdict], next_condition="complete")
+            return
         if verdict == "APPROVE" and not self._reviewable_checks(repo, number, sha, pull, checks, required):
             job.local["ci_waiting"] = fingerprint
             job.save_local()

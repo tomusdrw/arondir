@@ -634,6 +634,7 @@ class Store:
                 if isinstance(item, dict) and not item.get("applied")
             ),
             "clarifications_count": len(mcp.get("clarifications") or []),
+            "review_result": job.local.get("review_result"),
             "idempotency_key": mcp.get("idempotency_key"),
             "command_id": mcp.get("command_id"),
             "created_at": mcp.get("created_at") or job.meta.get("created_at"),
@@ -762,6 +763,10 @@ class Store:
             if not isinstance(payload["title"], str):
                 return False, "title must be a string"
             raw_meta["title"] = payload["title"]
+        if payload.get("base_branch") is not None:
+            if not isinstance(payload["base_branch"], str) or not payload["base_branch"].strip():
+                return False, "base_branch must be a non-empty string"
+            raw_meta["base_branch"] = payload["base_branch"].strip()
         if job_type == REVIEW:
             raw_meta["publish_review"] = publish_review
             if payload.get("review_request_url") is not None:
