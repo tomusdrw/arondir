@@ -1,0 +1,352 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from arondir.config import MCP_SCOPES, MERGE_METHODS
+from arondir.inbox import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS,
+    MAX_TOTAL_ATTACHMENT_BYTES,
+    SCHEMA_VERSION,
+    InboxClient,
+    InboxError,
+    InboxWorker,
+    is_session_revoked,
+    validate_attachments,
+)
+
+
+def _setup_dirs(tmp_path: Path) -> tuple[InboxWorker, InboxClient]:
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    client = InboxClient(
+        tmp_path / "inbox",
+        tmp_path / "public-state",
+        tmp_path / "logs",
+    )
+    return worker, client
+
+
+def test_validate_attachments_rejects_traversal_absolute_duplicate_and_oversize(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+
+    for bad_path in ("../a.txt", "a/../b.txt", "/etc/passwd", "a\\b.txt", "dir/", ".", "", "a\x00b.txt"):
+        with pytest.raises(InboxError):
+            validate_attachments([{"path": bad_path, "content": "hello"}])
+
+    with pytest.raises(InboxError):
+        validate_attachments([
+            {"path": "a/./b.txt", "content": "one"},
+            {"path": "a/b.txt", "content": "two"},
+        ])
+
+    too_many = [{"path": f"file-{i}.txt", "content": "x"} for i in range(MAX_ATTACHMENTS + 1)]
+    with pytest.raises(InboxError):
+        validate_attachments(too_many)
+
+    with pytest.raises(InboxError):
+        validate_attachments([{"path": "big.txt", "content": "a" * (MAX_ATTACHMENT_BYTES + 1)}])
+
+    # 5 files * 102,400 bytes + 1 file * 12,289 bytes = 524,289 bytes (512 KiB + 1)
+    chunk_size = 102400
+    oversize_total = [
+        {"path": f"part-{i}.txt", "content": "b" * chunk_size} for i in range(5)
+    ] + [
+        {"path": "part-5.txt", "content": "c" * (MAX_TOTAL_ATTACHMENT_BYTES - 5 * chunk_size + 1)}
+    ]
+    with pytest.raises(InboxError):
+        validate_attachments(oversize_total)
+
+    # Enqueue failure must write zero files into inbox/attachments or inbox/pending
+    with pytest.raises(InboxError):
+        client.enqueue_command(
+            "submit",
+            job_id="mcp-111111111111111111111111",
+            session_id="sess-1",
+            granted_scopes=["jobs:submit"],
+            session_repos=None,
+            payload={"job_type": "implementation", "target_repo": "example/app", "spec": "do x"},
+            attachments=[{"path": "../escape.txt", "content": "bad"}],
+        )
+
+    assert list((tmp_path / "inbox" / "attachments").rglob("*")) == []
+    assert worker.pending_files() == []
+
+
+def test_enqueue_idempotency_deduplicates_pending_and_ingested(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+
+    first = client.enqueue_command(
+        "submit",
+        job_id="mcp-aaaa1111bbbb2222cccc3333",
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "spec 1"},
+        idempotency_key="idem-key-1",
+    )
+    assert first["job_id"] == "mcp-aaaa1111bbbb2222cccc3333"
+    assert first["status"] == "queued"
+    assert first["deduplicated"] is False
+    assert len(worker.pending_files()) == 1
+
+    # Second submit while still in inbox/pending/
+    second = client.enqueue_command(
+        "submit",
+        job_id="mcp-dddd4444eeee5555ffff6666",
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "spec 1"},
+        idempotency_key="idem-key-1",
+    )
+    assert second["job_id"] == "mcp-aaaa1111bbbb2222cccc3333"
+    assert second["command_id"] == first["command_id"]
+    assert second["deduplicated"] is True
+    assert len(worker.pending_files()) == 1
+
+    # Simulate worker ingestion + projection written to public-state/jobs/
+    assert worker.drain_pending(lambda _cmd: (True, None)) == 1
+    worker.write_job_projection({
+        "schema_version": SCHEMA_VERSION,
+        "job_id": "mcp-aaaa1111bbbb2222cccc3333",
+        "job_type": "implementation",
+        "status": "in_progress",
+        "stage": "planning",
+        "target_repo": "example/app",
+        "idempotency_key": "idem-key-1",
+        "command_id": first["command_id"],
+        "created_at": "2026-12-11T10:00:00Z",
+        "updated_at": "2026-12-11T10:01:00Z",
+    })
+
+    # Third submit after projection exists
+    third = client.enqueue_command(
+        "submit",
+        job_id="mcp-999999998888888877777777",
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "spec 1"},
+        idempotency_key="idem-key-1",
+    )
+    assert third["job_id"] == "mcp-aaaa1111bbbb2222cccc3333"
+    assert third["status"] == "in_progress"
+    assert third["deduplicated"] is True
+    assert len(worker.pending_files()) == 0
+
+
+def test_drain_pending_quarantines_corrupt_json_and_continues(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+
+    bad_path = tmp_path / "inbox" / "pending" / "0001-bad.json"
+    bad_path.write_text("{not valid json", encoding="utf-8")
+
+    good_cmd = {
+        "schema_version": SCHEMA_VERSION,
+        "command_id": "cmd-good0001good0001good0001",
+        "command_type": "submit",
+        "created_at": "2026-12-11T10:00:00Z",
+        "job_id": "mcp-1234567890abcdef12345678",
+        "session_id": "sess-1",
+        "granted_scopes": ["jobs:submit"],
+        "session_repos": None,
+        "idempotency_key": None,
+        "payload": {"job_type": "implementation", "target_repo": "example/app", "spec": "build it"},
+        "attachments_manifest": [],
+    }
+    good_path = tmp_path / "inbox" / "pending" / "0002-good.json"
+    good_path.write_text(json.dumps(good_cmd), encoding="utf-8")
+
+    seen = []
+
+    def handler(cmd: dict) -> tuple[bool, str | None]:
+        seen.append(cmd["command_id"])
+        return True, None
+
+    processed = worker.drain_pending(handler)
+    assert processed == 1
+    assert seen == ["cmd-good0001good0001good0001"]
+    assert not bad_path.exists()
+    assert not good_path.exists()
+    assert (tmp_path / "inbox" / "rejected" / "0001-bad.json").exists()
+    assert (tmp_path / "inbox" / "processed" / "0002-good.json").exists()
+    assert (tmp_path / "public-state" / "submissions" / "0001-bad.json").exists()
+
+    # Handler rejection moves command to rejected and records submission rejection visible via get_job
+    client.enqueue_command(
+        "submit",
+        job_id="mcp-badrepo1234567890abcdef",
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "forbidden/repo", "spec": "nope"},
+    )
+    assert worker.drain_pending(lambda _c: (False, "repo not allowed")) == 0
+    rejected_job = client.get_job("mcp-badrepo1234567890abcdef")
+    assert rejected_job is not None
+    assert rejected_job["status"] == "rejected"
+    assert rejected_job["blocker"] == "repo not allowed"
+
+
+def test_has_pending_control_detects_cancel_and_disarm(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+    job_id = "mcp-ctrl11112222333344445555"
+
+    assert worker.has_pending_control(job_id) == {"cancel": False, "disable_auto_merge": False}
+
+    client.enqueue_command(
+        "steer",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"auto_merge": False},
+    )
+    assert worker.has_pending_control(job_id) == {"cancel": False, "disable_auto_merge": True}
+
+    client.enqueue_command(
+        "cancel",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={},
+    )
+    assert worker.has_pending_control(job_id) == {"cancel": True, "disable_auto_merge": True}
+    # Pending files must NOT be consumed by has_pending_control
+    assert len(worker.pending_files()) == 2
+
+
+def test_get_job_logs_filters_strictly_to_mcp_job(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+    mcp_job_id = "mcp-logs11112222333344445555"
+    other_mcp_id = "mcp-other1112222333344445555"
+    non_mcp_id = "example/app#42"
+    non_mcp_valid_shape_id = "manual-job-123456"
+
+    worker.write_job_projection({
+        "schema_version": SCHEMA_VERSION,
+        "job_id": mcp_job_id,
+        "job_type": "implementation",
+        "status": "in_progress",
+        "target_repo": "example/app",
+        "created_at": "2026-12-11T10:00:00Z",
+        "updated_at": "2026-12-11T10:00:00Z",
+    })
+
+    run_id = "a" * 32
+    log_path = tmp_path / "logs" / f"run-{run_id}.jsonl"
+    entries = [
+        {"time": "2026-12-11T10:00:01Z", "run_id": run_id, "job": non_mcp_id, "event": "workflow", "stage": "plan"},
+        {"time": "2026-12-11T10:00:02Z", "run_id": run_id, "job": non_mcp_valid_shape_id, "event": "workflow", "stage": "plan"},
+        {"time": "2026-12-11T10:00:03Z", "run_id": run_id, "job": mcp_job_id, "event": "workflow", "stage": "implement"},
+        {"time": "2026-12-11T10:00:04Z", "run_id": run_id, "job": other_mcp_id, "event": "workflow", "stage": "review"},
+        {"time": "2026-12-11T10:00:05Z", "run_id": run_id, "job": mcp_job_id, "event": "workflow", "stage": "verify"},
+    ]
+    log_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+    logs = client.get_job_logs(mcp_job_id)
+    assert [e["stage"] for e in logs] == ["implement", "verify"]
+    assert all(e["job"] == mcp_job_id for e in logs)
+    assert client.get_job_logs(mcp_job_id, tail=1) == [entries[-1]]
+    assert client.get_job_logs(mcp_job_id, run_id=run_id) == [entries[2], entries[4]]
+    assert client.get_job_logs(mcp_job_id, run_id="../bad") == []
+
+    # Non-MCP jobs (both Git-style ID and unprojected valid-shape ID) must return []
+    assert client.get_job_logs(non_mcp_id) == []
+    assert client.get_job_logs(non_mcp_valid_shape_id) == []
+
+
+def test_is_session_revoked(tmp_path: Path):
+    mcp_auth_dir = tmp_path / "mcp-auth"
+    mcp_auth_dir.mkdir(mode=0o700)
+
+    # Missing revoked.json -> False
+    assert is_session_revoked(mcp_auth_dir, "sess-1") is False
+
+    (mcp_auth_dir / "revoked.json").write_text(
+        json.dumps({"revoked_sessions": ["sess-revoked", "sess-old"]}),
+        encoding="utf-8",
+    )
+    assert is_session_revoked(mcp_auth_dir, "sess-1") is False
+    assert is_session_revoked(mcp_auth_dir, "sess-revoked") is True
+
+
+def test_capabilities_worker_busy_list_get_and_claim_attachments(tmp_path: Path):
+    worker, client = _setup_dirs(tmp_path)
+
+    for sub in (
+        tmp_path / "inbox" / "pending",
+        tmp_path / "inbox" / "processed",
+        tmp_path / "inbox" / "rejected",
+        tmp_path / "inbox" / "attachments",
+        tmp_path / "public-state" / "jobs",
+        tmp_path / "public-state" / "submissions",
+        tmp_path / "mcp-auth",
+        tmp_path / "logs",
+    ):
+        assert sub.is_dir()
+        assert (sub.stat().st_mode & 0o777) == 0o700
+
+    config = {
+        "allowed_repos": ["example/*", "other/repo"],
+        "mcp": {
+            "allow_auto_merge": True,
+            "auto_merge_require_checks": True,
+            "allow_pr_maintenance": True,
+            "merge_check_settle_seconds": 60,
+            "allowed_merge_methods": list(MERGE_METHODS),
+            "default_merge_method": "squash",
+            "max_scopes": list(MCP_SCOPES),
+        },
+    }
+    worker.write_capabilities(config, ["implementation", "pr_maintenance", "pr_review"], worker_busy=False)
+    caps = client.capabilities()
+    assert caps["worker_busy"] is False
+    assert caps["allow_auto_merge"] is True
+    assert caps["allowed_repos"] == ["example/*", "other/repo"]
+    assert caps["supported_job_types"] == ["implementation", "pr_maintenance", "pr_review"]
+
+    worker.set_worker_busy(True)
+    assert client.capabilities()["worker_busy"] is True
+
+    # Enqueue with attachments -> immediate visibility in list_jobs / get_job -> claim_attachments
+    job_id = "mcp-att11112222333344445555"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/frontend",
+            "title": "Build widget",
+            "spec": "Build it",
+        },
+        attachments=[
+            {"path": "ui/./App.tsx", "content": "export const App = () => null;", "description": "prototype"},
+            {"path": "README.md", "content": "# Notes"},
+        ],
+    )
+
+    jobs = client.list_jobs(allowed_repos=["example/*"])
+    assert len(jobs) == 1
+    assert jobs[0]["job_id"] == job_id
+    assert jobs[0]["status"] == "queued"
+    assert client.list_jobs(allowed_repos=["other/repo"]) == []
+    assert client.get_job("../etc/passwd") is None
+
+    fetched = client.get_job(job_id, include_events=True, include_artifacts=False)
+    assert fetched is not None
+    assert "events" in fetched
+    assert "artifacts" not in fetched
+
+    dest = tmp_path / "private-attachments" / job_id
+    claimed = worker.claim_attachments(job_id, dest)
+    assert [c["path"] for c in claimed] == ["README.md", "ui/App.tsx"]
+    assert (dest / "ui" / "App.tsx").read_text(encoding="utf-8") == "export const App = () => null;"
+    assert (dest / "README.md").read_text(encoding="utf-8") == "# Notes"
+    assert not (tmp_path / "inbox" / "attachments" / job_id).exists()
