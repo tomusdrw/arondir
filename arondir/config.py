@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
+MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
+MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 
 
 def _mailbox(value):
@@ -21,6 +23,44 @@ def _mailbox(value):
                 and bool(header.addresses[0].username and header.addresses[0].domain))
     except (HeaderParseError, ValueError, IndexError):
         return False
+
+
+def _choice_list(value: object, allowed: tuple[str, ...], field: str) -> list[str]:
+    if not isinstance(value, list) or not value or not all(
+        isinstance(item, str) and item in allowed for item in value
+    ):
+        raise ValueError(f"{field} must be a non-empty subset of {', '.join(allowed)}")
+    return list(dict.fromkeys(value))
+
+
+def _validate_mcp(mcp: object) -> dict:
+    if not isinstance(mcp, dict):
+        raise ValueError("mcp must be a configuration table")
+    for key, default in (
+        ("enabled", False),
+        ("allow_auto_merge", False),
+        ("auto_merge_require_checks", True),
+        ("allow_pr_maintenance", True),
+    ):
+        if type(mcp.setdefault(key, default)) is not bool:
+            raise ValueError(f"mcp.{key} must be a boolean")
+    for key, minimum in (("merge_check_settle_seconds", 0), ("monitor_interval_seconds", 1)):
+        if type(mcp.setdefault(key, 60)) is not int or mcp[key] < minimum:
+            raise ValueError(f"mcp.{key} must be an integer >= {minimum}")
+    mcp["allowed_merge_methods"] = _choice_list(
+        mcp.setdefault("allowed_merge_methods", list(MERGE_METHODS)),
+        MERGE_METHODS,
+        "mcp.allowed_merge_methods",
+    )
+    default_method = mcp.setdefault("default_merge_method", "squash")
+    if not isinstance(default_method, str) or default_method not in mcp["allowed_merge_methods"]:
+        raise ValueError("mcp.default_merge_method must be in mcp.allowed_merge_methods")
+    mcp["max_scopes"] = _choice_list(
+        mcp.setdefault("max_scopes", list(MCP_SCOPES)),
+        MCP_SCOPES,
+        "mcp.max_scopes",
+    )
+    return mcp
 
 
 def load(path: Path) -> dict:
@@ -112,4 +152,5 @@ def load(path: Path) -> dict:
         raise ValueError("autoresearch.default_max_iterations must not exceed autoresearch.max_iterations_limit")
     if autoresearch["default_max_minutes"] > autoresearch["max_minutes_limit"]:
         raise ValueError("autoresearch.default_max_minutes must not exceed autoresearch.max_minutes_limit")
+    config["mcp"] = _validate_mcp(config.setdefault("mcp", {}))
     return config

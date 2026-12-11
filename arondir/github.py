@@ -95,6 +95,17 @@ class GitHub:
     def create_pull(self, repo, payload):
         return self.api(f"repos/{repo}/pulls", payload)
 
+    def merge_pull(self, repo, number, *, sha, method="squash"):
+        if method not in {"squash", "merge", "rebase"}:
+            raise ValueError(f"Invalid merge method: {method}")
+        if not isinstance(sha, str) or not SHA.fullmatch(sha):
+            raise ValueError("Invalid commit SHA")
+        return self.api(
+            f"repos/{repo}/pulls/{number}/merge",
+            {"sha": sha, "merge_method": method},
+            method="PUT",
+        )
+
     def reviews(self, repo, number):
         return self.api(f"repos/{repo}/pulls/{number}/reviews?per_page=100", pages=True)
 

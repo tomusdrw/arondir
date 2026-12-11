@@ -1557,3 +1557,162 @@ def test_preparation_blocked_during_resume_on_restart_saves_failed_state(tmp_pat
     assert snap["stop_reason"] == "preparation_blocked"
     assert snap["finished_at"] is not None
 
+
+def test_mcp_autoresearch_end_to_end_live_projection_cancel_and_auto_merge(tmp_path):
+    import asyncio
+
+    from arondir.inbox import InboxClient, InboxWorker
+    from arondir.mcp_server import create_mcp_server
+
+    def call_tool(mcp_server, name, args=None):
+        _, structured = asyncio.run(mcp_server.call_tool(name, args or {}))
+        return structured
+
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir, checks={"example/project": ["true"]})
+    config["mcp"] = {
+        "enabled": True,
+        "allow_auto_merge": True,
+        "auto_merge_require_checks": True,
+        "merge_check_settle_seconds": 0,
+        "allow_pr_maintenance": True,
+        "default_merge_method": "squash",
+        "allowed_merge_methods": ["squash", "merge", "rebase"],
+        "max_scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+        "monitor_interval_seconds": 60,
+    }
+    worker_inbox = InboxWorker(data_dir)
+    worker_inbox.ensure_dirs()
+    worker_inbox.write_capabilities(config, ["autoresearch", "implementation", "pr_maintenance", "pr_review"])
+    client_inbox = InboxClient(data_dir / "inbox", data_dir / "public-state", data_dir / "logs")
+    mcp = create_mcp_server(
+        inbox=client_inbox,
+        fixed_session={
+            "session_id": "sess-ar-e2e",
+            "scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+            "repos": None,
+        },
+    )
+
+    # Part A: submit via MCP submit_autoresearch(auto_merge=True), stream live projection, open PR, auto-merge!
+    submitted = call_tool(
+        mcp,
+        "submit_autoresearch",
+        {
+            "target_repo": "example/project",
+            "goal": "Speed up widget lookup",
+            "public_title": "Speed up widget lookup",
+            "max_iterations": 5,
+            "max_minutes": 15,
+            "open_pr": True,
+            "metric_name": "lookup_ms",
+            "metric_unit": "ms",
+            "metric_direction": "lower",
+            "auto_merge": True,
+            "merge_method": "squash",
+        },
+    )
+    mcp_job_id = submitted["job_id"]
+
+    class _MergeCapableGitHub(_FakeGitHub):
+        def __init__(self, remote_repo):
+            super().__init__(remote_repo)
+            self.merge_calls = []
+
+        def checks(self, repo, sha):
+            return [{"name": "pytest", "status": "completed", "conclusion": "success"}]
+
+        def required_checks(self, repo, number):
+            return []
+
+        def decision(self, repo, number):
+            return {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED", "required": []}
+
+        def merge_pull(self, repo, number, *, sha, method="squash"):
+            self.merge_calls.append((repo, number, sha, method))
+            self.merged_at = "2026-12-11T22:00:00Z"
+            self.pr_state = "closed"
+            return {"merged": True, "sha": sha}
+
+    github = _MergeCapableGitHub(remote)
+    live_progress_seen = []
+
+    def pi_run_ok(checkout, prompt, *, on_progress=None, default_direction=None, **_):
+        (checkout / ".auto").mkdir(exist_ok=True)
+        (checkout / ".auto" / "prompt.md").write_text("Playbook for widget lookup", encoding="utf-8")
+        sha1 = _work_commit(checkout, "app.py", "def run():\n    return 'v1'\n", "baseline")
+        sha2 = _work_commit(checkout, "app.py", "def run():\n    return 'v2'\n", "faster")
+        _write_log(
+            checkout,
+            [
+                {"status": "keep", "metric": 100.0, "commit": sha1, "description": "Baseline"},
+                {"status": "keep", "metric": 60.0, "commit": sha2, "description": "Faster hash map"},
+            ],
+        )
+        parsed = PiHarness._parse_log(checkout, default_direction=default_direction)
+        if on_progress:
+            on_progress(parsed)
+            live_progress_seen.append(call_tool(mcp, "get_job", {"job_id": mcp_job_id}))
+        return PiRunResult(stop_reason="completed", exit_status=0, best_commit=sha2, log=parsed)
+
+    store = Store(config, lambda *a, **kw: None)
+    wf = _make_workflow(config, remote, github, _FakeHarness(), _FakePiHarness(pi_run_ok), [])
+    job = store.next_job(eligible=wf.eligible)
+    assert job is not None and job.is_mcp and job.mcp_id == mcp_job_id
+    wf.run(job)
+
+    assert len(live_progress_seen) == 1
+    assert live_progress_seen[0]["progress"]["metric"]["best"] == 60.0
+    assert "100ms → 60ms (-40.0%)" in live_progress_seen[0]["progress_summary"]
+
+    pr_proj = call_tool(mcp, "get_job", {"job_id": mcp_job_id})
+    assert pr_proj["stage"] == "pr_open"
+    assert pr_proj["pr_url"] == "https://github.com/example/project/pull/1"
+    assert pr_proj["progress"]["kept_count"] == 2
+    assert any(art["name"] == ".auto/prompt.md" for art in pr_proj["artifacts"])
+    ar_job_id = pr_proj["progress"]["autoresearch_job_id"]
+    assert autoresearch_store.read_state(data_dir / "autoresearch-state", ar_job_id)["status"] == "pr_open"
+
+    # Monitor pass evaluates guarded auto_merge and merges cleanly
+    wf.monitor(job)
+    assert len(github.merge_calls) == 1
+    merged_proj = call_tool(mcp, "get_job", {"job_id": mcp_job_id})
+    assert merged_proj["status"] == "completed"
+    assert merged_proj["stage"] == "merged"
+    assert autoresearch_store.read_state(data_dir / "autoresearch-state", ar_job_id)["status"] == "completed"
+
+    # Part B: mid-run MCP cancel_job aborts PiHarness cleanly via is_cancelled()
+    submitted_cancel = call_tool(
+        mcp,
+        "submit_autoresearch",
+        {
+            "target_repo": "example/project",
+            "goal": "Optimize sorting loop",
+            "open_pr": False,
+        },
+    )
+    cancel_mcp_id = submitted_cancel["job_id"]
+
+    def pi_run_cancelled(checkout, prompt, *, is_cancelled=None, default_direction=None, **_):
+        assert is_cancelled is not None and is_cancelled() is False
+        call_tool(mcp, "cancel_job", {"job_id": cancel_mcp_id, "reason": "Stop experiment"})
+        assert is_cancelled() is True
+        return PiRunResult(
+            stop_reason="cancelled",
+            exit_status=0,
+            best_commit=None,
+            log=PiHarness._parse_log(checkout, default_direction=default_direction),
+        )
+
+    wf_cancel = _make_workflow(config, remote, github, _FakeHarness(), _FakePiHarness(pi_run_cancelled), [])
+    cancel_job = store.next_job(eligible=wf_cancel.eligible)
+    assert cancel_job is not None and cancel_job.mcp_id == cancel_mcp_id
+    wf_cancel.run(cancel_job)
+
+    cancelled_proj = call_tool(mcp, "get_job", {"job_id": cancel_mcp_id})
+    assert cancelled_proj["status"] == "cancelled"
+    assert cancelled_proj["stage"] == "cancelled"
+    cancel_ar_id = cancelled_proj["progress"]["autoresearch_job_id"]
+    assert autoresearch_store.read_state(data_dir / "autoresearch-state", cancel_ar_id)["status"] == "cancelled"
+

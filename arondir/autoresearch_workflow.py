@@ -193,7 +193,7 @@ class AutoresearchWorkflowMixin:
 
     def _build_retry_spec(self, job, repo: str, max_iterations: int, max_minutes: int) -> dict | None:
         record = getattr(job, "record", None)
-        if not isinstance(record, dict) or not record.get("inbox"):
+        if not isinstance(record, dict) or (not record.get("inbox") and record.get("source") != "mcp"):
             return None
         ar = self.config.get("autoresearch") or {}
         raw_open_pr = job.meta.get("open_pr")
@@ -283,6 +283,75 @@ class AutoresearchWorkflowMixin:
             snapshot["merged_at"] = merged_at
         return snapshot
 
+    def _is_autoresearch_cancelled(self, job, inbox_dir: Path, job_id: str) -> bool:
+        if is_cancelled(inbox_dir, job_id):
+            return True
+        if job.meta.get("status") in {"cancelled", "canceled"}:
+            return True
+        if getattr(job, "is_mcp", False):
+            store = getattr(job, "store", None)
+            mcp_id = getattr(job, "mcp_id", None)
+            if store is not None and mcp_id and hasattr(store, "inbox"):
+                if store.inbox.has_pending_control(mcp_id)["cancel"]:
+                    return True
+        return False
+
+    def _sync_mcp_autoresearch_projection(self, job, snapshot: dict) -> None:
+        if not getattr(job, "is_mcp", False):
+            return
+        record = getattr(job, "record", None)
+        mcp = record.get("mcp") if isinstance(record, dict) else None
+        if not isinstance(mcp, dict):
+            return
+        metric = snapshot.get("metric") if isinstance(snapshot.get("metric"), dict) else {}
+        iters = snapshot.get("iterations_completed", 0)
+        max_iters = snapshot.get("max_iterations")
+        kept = snapshot.get("kept_count", 0)
+        status = str(snapshot.get("status") or "researching")
+        iter_part = f"{iters}/{max_iters} iters" if max_iters is not None else f"{iters} iters"
+        parts = [status, f"{iter_part} ({kept} kept)"]
+        baseline = metric.get("baseline")
+        best = metric.get("best")
+        if baseline is not None and best is not None:
+            unit = metric.get("unit") or ""
+            delta = self._format_delta_pct(metric.get("delta_pct"))
+            delta_part = f" ({delta})" if delta else ""
+            parts.append(
+                f"{self._format_metric_number(baseline)}{unit} → {self._format_metric_number(best)}{unit}{delta_part}"
+            )
+        mcp["progress_summary"] = " · ".join(parts)
+        exps = snapshot.get("experiments") or []
+        mcp["progress"] = {
+            "autoresearch_job_id": snapshot.get("job_id"),
+            "status": status,
+            "stop_reason": snapshot.get("stop_reason"),
+            "iterations_completed": iters,
+            "max_iterations": max_iters,
+            "max_minutes": snapshot.get("max_minutes"),
+            "kept_count": kept,
+            "discarded_count": snapshot.get("discarded_count", 0),
+            "crashed_count": snapshot.get("crashed_count", 0),
+            "metric": metric,
+            "verification_summary": snapshot.get("verification_summary"),
+            "experiments_count": len(exps),
+            "latest_experiments": exps[-10:],
+        }
+        artifacts: list[dict] = []
+        prompt_summary = snapshot.get("prompt_summary")
+        if isinstance(prompt_summary, str) and prompt_summary:
+            artifacts.append({"name": ".auto/prompt.md", "kind": "playbook", "summary": prompt_summary})
+        diag_tail = snapshot.get("diagnostic_tail")
+        if isinstance(diag_tail, str) and diag_tail:
+            artifacts.append({"name": "diagnostic_tail", "kind": "diagnostic", "summary": diag_tail})
+        mcp["artifacts"] = artifacts
+        store = getattr(job, "store", None)
+        if store is not None and hasattr(store, "project_job"):
+            store.project_job(job)
+
+    def _write_autoresearch_state(self, state_dir: Path, job, job_id: str, snapshot: dict) -> None:
+        write_state(state_dir, job_id, snapshot)
+        self._sync_mcp_autoresearch_projection(job, snapshot)
+
     def _sync_autoresearch_pr_state(
         self,
         state_dir,
@@ -338,7 +407,7 @@ class AutoresearchWorkflowMixin:
             run_id = self._run_id(job)
             if run_id:
                 snapshot["run_id"] = run_id
-        write_state(state_dir, job_id, snapshot)
+        self._write_autoresearch_state(state_dir, job, job_id, snapshot)
 
     @contextmanager
     def _autoresearch_environment(self, job, repo, checkout, *, baseline=False):
@@ -374,7 +443,7 @@ class AutoresearchWorkflowMixin:
                 finished_at=now,
                 diagnostic_tail=msg,
             )
-            write_state(state_dir, job_id, snapshot)
+            self._write_autoresearch_state(state_dir, job, job_id, snapshot)
             job.update(status="failed", implementation_status="failed", blocker=msg)
             raise wf.WorkflowError(msg)
         if not recipe:
@@ -515,7 +584,7 @@ class AutoresearchWorkflowMixin:
                 max_minutes=segment_minutes,
                 runtime=runtime,
                 on_progress=lambda parsed: save_snapshot("researching", log=parsed),
-                is_cancelled=lambda: is_cancelled(inbox_dir, job_id),
+                is_cancelled=lambda: self._is_autoresearch_cancelled(job, inbox_dir, job_id),
                 default_direction=direction,
             )
         except Exception as exc:
@@ -628,7 +697,7 @@ class AutoresearchWorkflowMixin:
 
     def _resume_interrupted_autoresearch(self, job, target, inbox_dir, job_id, save_snapshot):
         direction = job.meta.get("metric_direction")
-        if is_cancelled(inbox_dir, job_id) or job.local.get("pi_stop_reason") == "cancelled":
+        if self._is_autoresearch_cancelled(job, inbox_dir, job_id) or job.local.get("pi_stop_reason") == "cancelled":
             log = self._safe_parse_work_log(target.work, default_direction=direction)
             save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
             job.update(status="cancelled", implementation_status="cancelled", blocker=None)
@@ -664,7 +733,7 @@ class AutoresearchWorkflowMixin:
         if (
             ar_cfg.get("resume_on_restart") is True
             and job.local.get("pi_stop_reason") is None
-            and not is_cancelled(inbox_dir, job_id)
+            and not self._is_autoresearch_cancelled(job, inbox_dir, job_id)
         ):
             repo = self._repo(job)
             max_iterations, max_minutes, _ = self._autoresearch_limits(job)
@@ -768,7 +837,7 @@ class AutoresearchWorkflowMixin:
                     diagnostic_tail="Public title contains private or local data",
                 )
                 raise
-        if is_cancelled(inbox_dir, job_id):
+        if self._is_autoresearch_cancelled(job, inbox_dir, job_id):
             save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), branch_val=None)
             job.update(status="cancelled", implementation_status="cancelled", blocker=None)
             self._event(job, "cancelled", stop_reason="cancelled", kept_count=0)
@@ -937,13 +1006,13 @@ class AutoresearchWorkflowMixin:
                 work_dir=target_work,
                 diagnostic_tail=diagnostic_tail,
             )
-            write_state(state_dir, job_id, snapshot)
+            self._write_autoresearch_state(state_dir, job, job_id, snapshot)
 
         if (
             not job.local.get("pi_started")
             and not job.local.get("head")
             and not job.meta.get("implementation_pr")
-            and is_cancelled(inbox_dir, job_id)
+            and self._is_autoresearch_cancelled(job, inbox_dir, job_id)
         ):
             job.save_local()
             save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), branch_val=None)
@@ -1035,7 +1104,23 @@ class AutoresearchWorkflowMixin:
         url = self._public(job, pull["html_url"])
         job_id = self._autoresearch_job_id(job)
         state_dir, _ = self._autoresearch_state_dirs()
+        if job.local.get("pending", {}).get("kind") == "merge":
+            if self._recover_merge(job, repo, number, pull):
+                merged_at = pull.get("merged_at") or job.meta.get("merged_at") or self._utc_now()
+                self._sync_autoresearch_pr_state(
+                    state_dir,
+                    job,
+                    job_id,
+                    repo,
+                    status="completed",
+                    pr_url=url,
+                    stop_reason_default="merged",
+                    finished_at=merged_at,
+                    merged_at=merged_at,
+                )
+                return
         if pull.get("merged_at"):
+            job.local.pop("auto_merge_newly_enabled", None)
             job.update(status="completed", implementation_status="merged", merged_at=pull["merged_at"], blocker=None)
             self._sync_autoresearch_pr_state(
                 state_dir,
@@ -1066,6 +1151,54 @@ class AutoresearchWorkflowMixin:
             return
         head = self._pull_head(pull)
         branch = (pull.get("head") or {}).get("ref") or job.local.get("branch")
+        if self._is_mcp(job) and self._wants_auto_merge(job):
+            observed = job.local.get("head_observed")
+            if not isinstance(observed, dict) or observed.get("sha") != head:
+                job.local["head_observed"] = {"sha": head, "at": self._now_ts()}
+            checks = self.github.checks(repo, head)
+            decision = self.github.decision(repo, number)
+            job.local["checks"] = [
+                {
+                    "name": item.get("name") or item.get("context"),
+                    "status": item.get("status"),
+                    "conclusion": item.get("conclusion") or item.get("state"),
+                }
+                for item in checks
+                if isinstance(item, dict)
+            ]
+            job.local["review_decision"] = decision.get("reviewDecision")
+            job.save_local()
+            merge_result = self._try_auto_merge(job, repo, number, pull, head, checks, decision)
+            if merge_result == "merged":
+                merged_at = job.meta.get("merged_at") or self._utc_now()
+                self._sync_autoresearch_pr_state(
+                    state_dir,
+                    job,
+                    job_id,
+                    repo,
+                    status="completed",
+                    pr_url=url,
+                    head=head,
+                    branch=branch,
+                    stop_reason_default="merged",
+                    finished_at=merged_at,
+                    merged_at=merged_at,
+                )
+                return
+            if merge_result == "blocked":
+                self._sync_autoresearch_pr_state(
+                    state_dir,
+                    job,
+                    job_id,
+                    repo,
+                    status="blocked",
+                    pr_url=url,
+                    head=head,
+                    branch=branch,
+                    stop_reason_default="merge_blocked",
+                    finished_at=self._utc_now(),
+                )
+                return
         job.update(status="in_progress", implementation_status="pr_open", blocker=None)
         self._sync_autoresearch_pr_state(
             state_dir,

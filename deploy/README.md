@@ -9,17 +9,17 @@ The CI workflow publishes the tested Linux/amd64 image to `ghcr.io/<owner>/<repo
 
 The controller runs as UID 10001, drops all Linux capabilities, and has no Docker socket or host home mount. It shares the Linux host's network so its configured loopback model endpoint remains reachable. Docker's default seccomp and masked-system-path settings prevent nested bubblewrap from creating namespaces and disabling further namespace creation. The deployment script relaxes these outer policies for this container. The inner OpenCode, `pi-autoresearch`, and verification sandboxes retain their filesystem and network isolation. Use a dedicated worker host if this outer policy is unsuitable on a shared Docker daemon.
 
-Arondir runs one assignment and one monitoring pass sequentially on startup and then polls remote queues and PRs every `ARONDIR_POLL_SECONDS` (default 600). Between polls, the container entrypoint checks `/var/lib/arondir/inbox/job-*.json` every 5 seconds and wakes `arondir run` promptly when a UI/CLI/API autoresearch job is queued. Each run retains its normal process lock. Stop other schedulers for the same worker identity at cutover. The named volume `<service>-state` persists checkouts, action intents, manual specs, logs, autoresearch state snapshots, metadata, inbox files, and alert deduplication across image updates. Back it up as private data. Verification tools and offline dependencies can be staged under its `toolchains/` directory.
+Arondir runs `arondir serve`, polling the local `inbox/` every 2 seconds for immediate MCP command and autoresearch job wakeups, monitoring active MCP jobs every `mcp.monitor_interval_seconds` (default 60s), and running full assignment and PR-monitoring passes every `ARONDIR_POLL_SECONDS` (default 600s). Each active pass acquires the normal `worker.lock`. Stop other schedulers for the same worker identity at cutover. The named volume `<service>-state` persists checkouts, action intents, manual specs, inbox commands, public-state projections, autoresearch state snapshots, metadata, MCP auth sessions, logs, and alert deduplication across image updates. Back it up as private data. Verification tools and offline dependencies can be staged under its `toolchains/` directory.
 
 For a local build use `docker build -t arondir:local .`. The Dockerfile selects checksum-verified OpenCode, Node.js, and `pi-autoresearch` releases for amd64 or arm64 alongside a lockfile-pinned `pi` install. The published image and CI smoke test currently target amd64.
 
-## Activity dashboard
+## Activity dashboard and MCP server
 
-Enable **Publish HTTP port** on the worker service, select container port **8765** and keep **Require authentication** enabled. On the next deployment the worker script starts both containers from one digest. Open the published port shown in Nori. The dashboard joins the publish network, mounts only narrow volume subpaths (`logs`, `autoresearch-state`, and `meta` as `readonly`, plus `inbox` read-write for submitting and cancelling autoresearch jobs), retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and receives no worker credentials. The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
+Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
 ### Autoresearch UI and JSON API
 
-The **Activity** tab (`/` and `/runs/<run_id>`) shows recent runs and trace timelines. The **Autoresearch** tab provides zero-JS HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. For automation behind Nori's authentication proxy, the dashboard also exposes a secret-free JSON API:
+The **Activity** tab (`/` and `/runs/<run_id>`) shows recent runs and trace timelines. The **Autoresearch** tab provides zero-JS HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. For automation behind Nori's authentication proxy (or authenticated admin sessions), the web container also exposes a secret-free JSON API:
 
 - `GET /api/autoresearch/jobs` — list queued/active/completed jobs and operator metadata from `meta/allowed-repos.json`.
 - `POST /api/autoresearch/jobs` — enqueue `inbox/job-<job_id>.json` (`Content-Type: application/json`, 64 KiB body limit, same-origin check when `Origin` is sent, validated against `allowed_repos` and configured limits; returns `201`).
@@ -27,6 +27,22 @@ The **Activity** tab (`/` and `/runs/<run_id>`) shows recent runs and trace time
 - `POST /api/autoresearch/jobs/<job_id>/cancel` — write `inbox/cancel-<job_id>.json` (`Content-Type: application/json`; returns `202`).
 - `POST /api/autoresearch/jobs/<job_id>/retry` — re-enqueue an inbox-submitted terminal job from its stored `retry_spec` (`Content-Type: application/json`; returns `201`).
 
-The engine must support volume subpath mounts. On rootless Podman the deployment uses keep-id and the native remote client at `/config/podman-remote` (override with `ARONDIR_PODMAN_REMOTE`). It probes both `/` and `/autoresearch` before replacing the worker.
+### Exposing MCP over Tailscale
 
-To migrate from the former separate dashboard service, pause automatic updates on that service and release its published port. Enable publishing on the worker and deploy the combined script. Confirm login and run history on the assigned port before removing the old dashboard service. Keep the existing worker service name and state volume.
+To enable remote Streamable HTTP MCP (`/mcp`) and OAuth 2.1 (`/authorize`, `/token`, `/.well-known/*`) alongside the dashboard:
+
+1. In Nori's **Publish HTTP port** settings, **disable Nori's "Require authentication"** browser cookie gate on the published port so machine-to-machine OAuth metadata, dynamic client registration, token exchange, and `/mcp` Bearer requests are not redirected to a Nori login page.
+2. In Nori's service environment, set:
+   - `ARONDIR_MCP_ENABLED=true`
+   - `ARONDIR_MCP_PUBLIC_URL=https://<your-host>.<tailnet>.ts.net` (the public Tailscale HTTPS URL without a trailing path, used for OAuth metadata and redirect URIs)
+   - `ARONDIR_ADMIN_PASSWORD=<strong-password>` (recommended when Nori browser authentication is disabled — protects `/`, `/runs/*`, `/oauth/consent`, and `/mcp/sessions` with an HttpOnly login cookie while leaving `/healthz` open for deploy probes and `/mcp` protected by scoped Bearer tokens)
+3. Enable `[mcp]` settings in `config.toml` (for example `enabled = true`, `allow_auto_merge = false`, `allow_pr_maintenance = true`, `max_scopes`, and `monitor_interval_seconds`).
+4. Manage headless tokens and active OAuth sessions from `/mcp/sessions` in the dashboard or via the worker CLI (without holding `worker.lock`):
+   - `docker exec <service> arondir mcp-token create --label claude --scopes jobs:read,jobs:submit,jobs:steer`
+   - `docker exec <service> arondir mcp-token list`
+   - `docker exec <service> arondir mcp-token revoke <session-id>`
+5. For local `stdio` MCP access without HTTP, run `arondir mcp` (defaults to `jobs:read,jobs:submit,jobs:steer`, excluding `jobs:merge` unless explicitly requested with `--scopes` and allowed by `mcp.allow_auto_merge`).
+
+The engine must support volume subpath mounts. On rootless Podman the deployment uses keep-id and the native remote client at `/config/podman-remote` (override with `ARONDIR_PODMAN_REMOTE`). It probes `/healthz` before replacing the worker.
+
+To migrate from the former separate dashboard service, pause automatic updates on that service and release its published port. Enable publishing on the worker and deploy the combined script. Confirm `/healthz` and run history on the assigned port before removing the old dashboard service. Keep the existing worker service name and state volume.

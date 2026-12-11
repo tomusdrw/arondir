@@ -73,9 +73,9 @@ A [queued review](examples/queued-review.md) identifies a PR, the intended head 
 
 ## Autoresearch optimization loops
 
-Arondir supports `work_type: autoresearch` assignments powered by [`davebcn87/pi-autoresearch`](https://github.com/davebcn87/pi-autoresearch) running via `pi --mode rpc` inside a networkless `bwrap` sandbox. Each run uses a disposable remote-free local `.git` repository in `work/` (with no credentials or hooks), streams experiment metrics to `data_dir/autoresearch-state/<job_id>.json`, resets cleanly to the best kept commit when finished, and strips `.auto/` and `.pi*` runtime files before running verification and opening a PR.
+Arondir supports `work_type: autoresearch` assignments powered by [`davebcn87/pi-autoresearch`](https://github.com/davebcn87/pi-autoresearch) running via `pi --mode rpc` inside a networkless `bwrap` sandbox. Each run uses a disposable remote-free local `.git` repository in `work/` (with no credentials or hooks), streams experiment metrics to `data_dir/autoresearch-state/<job_id>.json` (and live MCP `public-state/jobs/<job_id>.json` projections when submitted over MCP), resets cleanly to the best kept commit when finished, and strips `.auto/` and `.pi*` runtime files before running verification and opening a PR.
 
-Submit, inspect, or cancel jobs from the CLI:
+Submit, inspect, or cancel jobs from the CLI (or via MCP `submit_autoresearch` / `submit_job` and the dashboard `/autoresearch` tab):
 
 ```sh
 arondir autoresearch --repo example-org/widget --goal "Reduce parser latency" \
@@ -93,13 +93,57 @@ When `open_pr` is `true` (the default), Arondir requires at least one configured
 
 Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml):
 
-- `enabled`: enable or disable UI/API/CLI autoresearch submissions (`true`).
+- `enabled`: enable or disable UI/API/CLI/MCP autoresearch submissions (`true`).
 - `pi_bin`, `extension_path`: optional overrides for source installs (container defaults to `/opt/pi/bin/pi` and `/opt/pi/pi-autoresearch`).
 - `default_max_iterations` / `max_iterations_limit`: default and ceiling for experiment count (`25` / `100`).
 - `default_max_minutes` / `max_minutes_limit`: default and ceiling for wall-clock budget in minutes (`60` / `480`).
 - `default_open_pr`: whether improvements open a PR by default (`true`).
 - `notify_on_complete`: send a completion email report when `[email]` is enabled (`true`).
 - `resume_on_restart`: resume interrupted runs from the last kept or baseline commit within remaining budgets instead of finalizing immediately on restart (`false`).
+
+## MCP server for external coding agents
+
+External coding agents (Claude Code, Codex, OpenCode) can delegate long-running tasks directly to Arondir over MCP without round-tripping through GitHub issues or the specs repository.
+
+Enable `[mcp]` in `config.toml` (see [config.example.toml](config.example.toml)):
+
+```toml
+[mcp]
+enabled = true
+allow_auto_merge = false
+auto_merge_require_checks = true
+merge_check_settle_seconds = 60
+allow_pr_maintenance = true
+default_merge_method = "squash"
+allowed_merge_methods = ["squash", "merge", "rebase"]
+max_scopes = ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"]
+monitor_interval_seconds = 60
+```
+
+Run the worker with `arondir serve` (default in the container image) so inbox commands wake the worker within 2 seconds while Git queue polling remains on `ARONDIR_POLL_SECONDS` (default 600s).
+
+### Connecting an agent
+
+- **Remote Streamable HTTP + OAuth 2.1 (recommended on Nori over Tailscale):** Point your MCP client at `https://<your-host>.<tailnet>.ts.net/mcp`. Connecting opens `/oauth/consent` in your browser where you toggle session scopes (`jobs:read`, `jobs:submit`, `jobs:steer`, and opt-in `jobs:merge` — unchecked by default) and can restrict allowed repositories. Manage or revoke sessions and static Bearer tokens at `/mcp/sessions` or via `arondir mcp-token {create,list,revoke}`. See [Exposing MCP over Tailscale](deploy/README.md#exposing-mcp-over-tailscale).
+- **Local `stdio` (same host, no HTTP):** Configure your agent to run `arondir mcp` (defaults to `jobs:read,jobs:submit,jobs:steer`; pass `--scopes` to opt into `jobs:merge` and `--repos` to restrict targets):
+
+```json
+{
+  "mcpServers": {
+    "arondir": {
+      "command": "arondir",
+      "args": ["mcp", "--config", "/path/to/config.toml"]
+    }
+  }
+}
+```
+
+### Tools
+
+- **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `submit_autoresearch` (`pi-autoresearch` optimization loop with goal, benchmark/check commands, iteration/minute budgets, metric direction, `open_pr`, and optional `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope).
+- **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job` (including live autoresearch experiment metrics and sanitized diagnostics), `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job` (also aborts active `pi-autoresearch` loops cleanly).
+
+Auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
 
 ## Automatic project preparation
 
@@ -189,15 +233,17 @@ For a recovery bug, start with the action's boundary:
 | What happened | Where to look | Regression test |
 |---|---|---|
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
-| GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py) and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
+| GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) and [Pi harness](arondir/pi_harness.py) | [Sandbox integration](tests/test_harness.py), [Pi harness and disposable git](tests/test_pi_harness.py) |
 | An autoresearch job, inbox claim, or dashboard route misbehaved | [Autoresearch store](arondir/autoresearch_store.py) and [Dashboard](arondir/dashboard.py) | [Store tests](tests/test_autoresearch_store.py), [Autoresearch workflow](tests/test_autoresearch_workflow.py), [Dashboard UI and API](tests/test_dashboard.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
+| An MCP tool call, OAuth consent, or token revocation behaved unexpectedly | [Web ASGI server](arondir/web.py), [OAuth provider](arondir/mcp_auth.py), [FastMCP server](arondir/mcp_server.py), and [Inbox bridge](arondir/inbox.py) | [Web/OAuth E2E](tests/test_web.py), [OAuth/revocation](tests/test_mcp_auth.py), [MCP tools](tests/test_mcp_server.py), [Inbox protocol](tests/test_inbox.py) |
+| An MCP job, `pr_maintenance`, steering, or `auto_merge` gate stalled or misfired | [MCP store](arondir/mcp_store.py), [PR maintenance](arondir/maintenance.py), [Coordination store](arondir/coordination.py), and [Workflow](arondir/workflow.py) (`Workflow.register_handler`) | [MCP coordination](tests/test_mcp_coordination.py), [MCP workflow & auto-merge](tests/test_mcp_workflow.py) |
 
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
-The [core design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary. The [pi-autoresearch design](docs/superpowers/specs/2026-12-11-pi-autoresearch-design.md) describes the disposable `.git` sandbox, volume-isolated `inbox/` / `autoresearch-state/` / `meta/` contract, dashboard routes, and PR privacy rules.
+The [core design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary; the [pi-autoresearch design](docs/superpowers/specs/2026-12-11-pi-autoresearch-design.md) describes the disposable `.git` sandbox, volume-isolated `inbox/` / `autoresearch-state/` / `meta/` contract, dashboard routes, and PR privacy rules; and the [MCP server design](docs/superpowers/specs/2026-12-11-arondir-mcp-server-design.md) covers OAuth 2.1 scoping, the volume-subpath inbox/state boundary, `pr_maintenance`, steering, guarded `auto_merge`, and extensible job types.
 
 ## Container deployment
 

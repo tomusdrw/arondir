@@ -28,12 +28,15 @@ from .autoresearch_store import (
     consume_inbox_job,
     list_inbox_jobs,
 )
+from arondir.inbox import InboxWorker
+from arondir.mcp_store import McpStoreMixin
 
 READY = "ready_for_implementation"
 ACTIVE = "in_progress"
 REVIEW = "pr_review"
 AUTORESEARCH = "autoresearch"
-WORK_TYPES = {"implementation", REVIEW, AUTORESEARCH}
+PR_MAINTENANCE = "pr_maintenance"
+WORK_TYPES = {"implementation", REVIEW, PR_MAINTENANCE, AUTORESEARCH}
 UNSUPPORTED = "unsupported work type"
 TECHNICAL_BLOCKER = "Technical failure. See the private run log."
 RETRY_DELAY = 900
@@ -283,11 +286,23 @@ class Job:
             self.source = "manual"
 
     @property
+    def is_mcp(self) -> bool:
+        return self.record.get("source") == "mcp"
+
+    @property
+    def mcp_id(self) -> str | None:
+        mcp = self.record.get("mcp")
+        return mcp.get("job_id") if isinstance(mcp, dict) else None
+
+    @property
     def is_manual(self):
-        return self.path is None
+        return self.path is None and not self.is_mcp
 
     def save_local(self, *, exclusive=False):
-        return self.store._save(self.key, self.record, exclusive=exclusive)
+        saved = self.store._save(self.key, self.record, exclusive=exclusive)
+        if saved and self.is_mcp:
+            self.store.project_job(self)
+        return saved
 
     def update(self, **fields):
         self.store._update(self, fields)
@@ -336,7 +351,7 @@ class Job:
         self.save_local()
 
 
-class Store:
+class Store(McpStoreMixin):
     def __init__(self, config: dict, emit: Callable):
         self.config = config
         self.owner = config["owner"]
@@ -353,7 +368,10 @@ class Store:
         _check_not_symlink(self.records)
         self.records.mkdir(mode=0o700, exist_ok=True)
         os.chmod(self.records, 0o700)
-        self.inbox = data_dir / "inbox"
+        self.attachments_dir = data_dir / "attachments"
+        self.inbox = InboxWorker(data_dir)
+        self.inbox_dir = self.inbox.inbox_dir
+        self.registered_work_types: set[str] = set(WORK_TYPES)
         self.allowed = {pattern.lower() for pattern in config["allowed_repos"]}
         self.emit = emit
         self.known_issue_urls = set()
@@ -472,7 +490,7 @@ class Store:
         ):
             raise ValueError("source repository disagrees with source URL")
         repo = raw.get("target_repo") or raw.get("repository") or raw.get("repo")
-        if not repo and work_type == REVIEW and pr_url:
+        if not repo and work_type in {REVIEW, PR_MAINTENANCE} and pr_url:
             repo = meta["source_pr_url"].split("/pull/")[0].split("github.com/")[1]
         repo = _repo(repo).lower()
         self._check_allowed(repo, "target")
@@ -480,6 +498,10 @@ class Store:
             f"https://github.com/{repo}/pull/"
         )):
             raise ValueError("review requires a source PR in its target repository")
+        if work_type == PR_MAINTENANCE and (not pr_url or not meta["source_pr_url"].startswith(
+            f"https://github.com/{repo}/pull/"
+        )):
+            raise ValueError("pr_maintenance requires a source PR in its target repository")
         request_url = raw.get("review_request_url")
         if request_url is not None:
             if work_type != REVIEW or not isinstance(request_url, str):
@@ -529,6 +551,8 @@ class Store:
             if meta.get("review_request_url"):
                 request = meta["review_request_url"].split("#", 1)[1]
             return f"review:{meta['source_pr_url']}:{request}"
+        if meta["work_type"] == PR_MAINTENANCE:
+            return f"pr_maintenance:{meta['source_pr_url']}"
         if meta.get("source_issue_url"):
             return f"issue:{meta['source_issue_url']}"
         return None
@@ -561,7 +585,7 @@ class Store:
                 self.emit("identity_conflict", path=job.path, reason="multiple active queue records")
                 continue
             if (
-                self._owned(job) and job.meta["work_type"] not in WORK_TYPES
+                self._owned(job) and job.meta["work_type"] not in self.registered_work_types
                 and job.meta.get("implementation_status") == "blocked"
             ):
                 self._report_unsupported(job)
@@ -572,6 +596,8 @@ class Store:
 
     @staticmethod
     def _is_followup(job):
+        if getattr(job, "is_mcp", False) and not bool(job.meta.get("publish_review")):
+            return False
         return job.meta["work_type"] == REVIEW and str(job.meta.get("review_outcome", "")).lower().replace(
             "-", "_",
         ) in {"changes_requested", "request_changes"}
@@ -596,13 +622,15 @@ class Store:
 
     @classmethod
     def _monitorable(cls, job):
+        work_types = job.store.registered_work_types if getattr(job, "store", None) else WORK_TYPES
         stage = (job.technical_failure["stage"] if job.technical_failure
                  else job.meta.get("implementation_status"))
         status = job.meta.get("status")
-        return job.meta["work_type"] in WORK_TYPES and not cls._is_terminal(job) and (
+        return job.meta["work_type"] in work_types and not cls._is_terminal(job) and (
             stage in {"pr_open", "merge_ready", "review_followup"}
             or cls._is_followup(job)
             or bool(job.meta.get("implementation_pr"))
+            or job.meta["work_type"] == PR_MAINTENANCE
             or job.meta["work_type"] == REVIEW
             and (status == "needs_clarification" or status == ACTIVE and stage == "blocked")
         )
@@ -614,7 +642,7 @@ class Store:
 
     def _runnable(self, job):
         return (
-            job.meta["work_type"] in WORK_TYPES and self._owned(job)
+            job.meta["work_type"] in self.registered_work_types and self._owned(job)
             and not self._is_terminal(job) and not self._monitorable(job)
             and job.meta.get("status") in {ACTIVE, "needs_clarification"}
         )
@@ -622,7 +650,7 @@ class Store:
     def _claim(self, git, job):
         stage = _initial_stage(job.meta["work_type"])
         fields = dict(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(), implementation_status=stage)
-        if job.meta["work_type"] not in WORK_TYPES:
+        if job.meta["work_type"] not in self.registered_work_types:
             fields.update(status="blocked", implementation_status="blocked", blocker=UNSUPPORTED)
         if job.record.get("manual") and fields["status"] == ACTIVE:
             manual = job.record["manual"]["meta"]
@@ -635,7 +663,7 @@ class Store:
             return False
         job.meta.update(fields)
         self.emit("assignment_claimed", path=job.path, assignment=job.key, stage=fields["implementation_status"])
-        if job.meta["work_type"] not in WORK_TYPES:
+        if job.meta["work_type"] not in self.registered_work_types:
             self._report_unsupported(job)
         return True
 
@@ -700,8 +728,8 @@ class Store:
 
     def _claim_inbox_entry(self, job_id, eligible):
         """Validate eligibility, persist assignments/<key>.json durably, then remove inbox/job-<id>.json."""
-        _check_not_symlink(self.inbox)
-        fresh = _read_json_file(self.inbox / f"job-{job_id}.json", missing_ok=True)
+        _check_not_symlink(self.inbox_dir)
+        fresh = _read_json_file(self.inbox_dir / f"job-{job_id}.json", missing_ok=True)
         if fresh is None:
             return None
         normalized = dict(fresh)
@@ -714,7 +742,7 @@ class Store:
         job = self._prepare_inbox_job(normalized, claiming=True)
         if not job.save_local(exclusive=True):
             return None
-        consume_inbox_job(self.inbox, job_id)
+        consume_inbox_job(self.inbox_dir, job_id)
         self.emit("assignment_claimed", path=None, assignment=job.key, stage=job.meta["implementation_status"])
         return job
 
@@ -724,14 +752,14 @@ class Store:
         for job in local:
             if self._runnable(job) and not job.technical_failure and eligible(job):
                 return job
-        for payload in list_inbox_jobs(self.inbox):
+        for payload in list_inbox_jobs(self.inbox_dir):
             job_id = payload.get("job_id")
             if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
-                self.emit("invalid_spec", path=str(self.inbox), reason="invalid job_id")
+                self.emit("invalid_spec", path=str(self.inbox_dir), reason="invalid job_id")
                 continue
-            inbox_path = self.inbox / f"job-{job_id}.json"
+            inbox_path = self.inbox_dir / f"job-{job_id}.json"
             if not inbox_path.is_file():
-                self.emit("invalid_spec", path=str(self.inbox), reason="inbox job_id mismatch")
+                self.emit("invalid_spec", path=str(self.inbox_dir), reason="inbox job_id mismatch")
                 continue
             key = _sha(f"inbox:{job_id}")
             try:
@@ -739,7 +767,7 @@ class Store:
                 if existing:
                     if existing.get("inbox", {}).get("job_id") == job_id:
                         # Recover from a crash after save_local() and before inbox file removal.
-                        consume_inbox_job(self.inbox, job_id)
+                        consume_inbox_job(self.inbox_dir, job_id)
                         continue
                     self.emit("identity_conflict", path=str(inbox_path),
                               reason="inbox job already has an assignment record")
@@ -765,23 +793,32 @@ class Store:
         if existing.get("inbox"):
             inbox = existing["inbox"]
             if inbox.get("job_id") == job_id:
-                _check_not_symlink(self.inbox)
-                if (self.inbox / f"job-{job_id}.json").exists():
-                    consume_inbox_job(self.inbox, job_id)
+                _check_not_symlink(self.inbox_dir)
+                if (self.inbox_dir / f"job-{job_id}.json").exists():
+                    consume_inbox_job(self.inbox_dir, job_id)
             job = Job(self, key, inbox["meta"], inbox["body"], record=existing, source="inbox")
             if self._runnable(job) and (not job.technical_failure or self._retry_due(job)) and eligible(job):
                 return job
             return None
         return self._claim_inbox_entry(job_id, eligible)
 
-    def next_job(self, manual: Path | None = None, eligible=lambda job: True):
+    def next_job(self, manual: Path | None = None, eligible=lambda job: True, *, inbox_only: bool = False):
         if manual is not None:
             return self._manual(Path(manual), eligible)
+        self.ingest_inbox()
+        mcp_jobs = sorted(self._mcp_jobs(), key=self._sort)
+        for job in mcp_jobs:
+            if self._mcp_actionable(job) and not job.technical_failure and eligible(job):
+                return job
         inbox_job = self._next_inbox_job(eligible)
         if inbox_job is not None:
             return inbox_job
-        if not self.url:
-            return None
+        mcp_retries = sorted(
+            (job for job in mcp_jobs if self._mcp_actionable(job) and job.technical_failure and self._retry_due(job)),
+            key=lambda job: job.technical_failure["retry_at"],
+        )
+        if inbox_only or not self.url:
+            return next((job for job in mcp_retries if eligible(job)), None)
         with self._git() as git:
             for _ in range(5):
                 jobs = sorted(self._queued(git), key=self._sort)
@@ -800,12 +837,23 @@ class Store:
                         (job for job in jobs if self._runnable(job) and job.technical_failure and self._retry_due(job)),
                         key=lambda job: job.technical_failure["retry_at"],
                     )
-                    return next((job for job in retries if eligible(job)), None)
+                    return next((job for job in (*retries, *mcp_retries) if eligible(job)), None)
         raise RuntimeError("coordination branch changed repeatedly during claim")
 
     def _update(self, job, fields):
         fields.pop("last_checked_at", None)
         if not fields:
+            return
+        if job.is_mcp:
+            if not self._owned(job):
+                raise RuntimeError("MCP assignment owner changed")
+            if all(job.meta.get(key) == value for key, value in fields.items()):
+                return
+            fields = {**fields, "claimed_by": self.owner, "last_checked_at": _now()}
+            updated = {**job.meta, **fields}
+            job.meta = {key: value for key, value in updated.items() if key not in fields or value is not None}
+            job.record["meta"] = job.meta
+            job.save_local()
             return
         if job.path is None:
             if not self._owned(job):
@@ -863,6 +911,22 @@ class Store:
         return spec, meta
 
     def _assert_current(self, job):
+        if job.is_mcp:
+            if not self._owned(job):
+                raise RuntimeError("MCP assignment owner changed")
+            disk = self._record(job.key)
+            disk_meta = disk.get("meta") if isinstance(disk.get("meta"), dict) else job.meta
+            if (
+                disk_meta.get("status") in {"cancelled", "canceled"}
+                or job.meta.get("status") in {"cancelled", "canceled"}
+            ):
+                raise RuntimeError("MCP job was cancelled")
+            if self._is_terminal(Job(self, job.key, disk_meta, job.body, record=disk)):
+                raise RuntimeError("MCP job is no longer active")
+            if job.mcp_id and self.inbox.has_pending_control(job.mcp_id)["cancel"]:
+                raise RuntimeError("MCP job was cancelled")
+            self._meta(job.meta)
+            return
         if job.path:
             with self._git() as git:
                 spec, _ = self._same_assignment(git, job)
@@ -929,7 +993,7 @@ class Store:
             contents = path.read_bytes().decode("utf-8")
             spec = _Spec.read(contents)
             meta = self._meta(spec.raw)
-            if meta["work_type"] not in WORK_TYPES:
+            if meta["work_type"] not in self.registered_work_types:
                 raise ValueError(UNSUPPORTED)
             if not spec.body.strip():
                 raise ValueError("assignment body is empty")
@@ -1042,7 +1106,21 @@ class Store:
     def _retry_due(job):
         return not job.technical_failure or job.local.get("pending") or time() >= job.technical_failure["retry_at"]
 
-    def monitor_jobs(self):
+    def monitor_jobs(self, *, mcp_only: bool = False):
+        self.ingest_inbox()
+        urgent_mcp: list[Job] = []
+        regular_mcp: list[Job] = []
+        for job in sorted(self._mcp_jobs(), key=self._sort):
+            if not self._monitorable(job) or not self._owned(job):
+                continue
+            if self._mcp_has_urgent_update(job):
+                urgent_mcp.append(job)
+            elif self._retry_due(job):
+                regular_mcp.append(job)
+        yield from urgent_mcp
+        yield from regular_mcp
+        if mcp_only:
+            return
         queued_keys = set()
         manuals = list(self._manual_jobs())
         inboxes = list(self._inbox_jobs())

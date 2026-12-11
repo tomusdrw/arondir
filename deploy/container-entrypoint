@@ -26,43 +26,4 @@ with tempfile.TemporaryDirectory(dir=state) as work:
 write_meta(state, config)
 PY
 [ "$1" != preflight ] || exit 0
-inbox_signature() {
-    sig=""
-    for f in /var/lib/arondir/inbox/job-*.json; do
-        if [ -f "$f" ] && [ ! -L "$f" ]; then
-            entry=$(stat -c '%n:%y:%s' "$f" 2>/dev/null || true)
-            [ -n "$entry" ] && sig="${sig}${entry}
-"
-        fi
-    done
-    printf '%s' "$sig"
-}
-next_poll=0
-last_inbox_sig=""
-while :; do
-    now=$(date +%s)
-    if [ "$now" -ge "$next_poll" ]; then
-        last_inbox_sig=$(inbox_signature)
-        arondir run || echo "Assignment run failed; inspect the run log." >&2
-        arondir monitor || echo "PR monitoring failed; inspect the run log." >&2
-        next_poll=$(($(date +%s) + interval))
-    else
-        current_sig=$(inbox_signature)
-        if [ -z "$current_sig" ]; then
-            last_inbox_sig=""
-        elif [ "$current_sig" != "$last_inbox_sig" ]; then
-            last_inbox_sig=$current_sig
-            arondir run || echo "Assignment run failed; inspect the run log." >&2
-        fi
-    fi
-    now=$(date +%s)
-    if [ "$now" -ge "$next_poll" ]; then
-        continue
-    fi
-    remaining=$((next_poll - now))
-    step=5
-    if [ "$remaining" -lt "$step" ]; then
-        step=$remaining
-    fi
-    sleep "$step"
-done
+exec arondir "$@"

@@ -21,7 +21,7 @@ RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
 _RUN_ROUTE = re.compile(r"/runs/([0-9a-f]{32})")
 
 STRICT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
-
+CSP_HEADER = STRICT_CSP
 STYLE = """
 *{box-sizing:border-box}
 body{margin:0;background:#f4f4ed;color:#172e27;font:15px/1.5 "Inter",system-ui,sans-serif}
@@ -29,8 +29,8 @@ header{background:#102e27;color:#fbf6df;border-bottom:3px solid #c1a668}
 .wrap,main{max-width:980px;margin:auto;padding:0 clamp(16px,5vw,52px)}
 .wrap{display:flex;align-items:center;gap:12px;min-height:76px;flex-wrap:wrap}.brand{font:600 26px Georgia,serif;letter-spacing:-.7px}
 .wrap img{width:48px;height:48px;object-fit:contain}.refresh{margin-left:auto;color:#c9d8c9;font-size:12px}
-.nav{display:flex;gap:8px;margin-left:16px}.nav a{color:#c9d8c9;text-decoration:none;padding:6px 12px;border-radius:8px;font-size:13px;font-weight:600}
-.nav a:hover,.nav a.active{background:#1d453b;color:#fbf6df}
+.nav{display:flex;align-items:center;gap:8px;margin-left:16px}.nav a{color:#c9d8c9;text-decoration:none;padding:6px 12px;border-radius:8px;font-size:13px;font-weight:600}
+.nav a:hover,.nav a:focus-visible,.nav a.active{background:#1d453b;color:#fbf6df}
 main{padding-top:32px;padding-bottom:48px}h1{font:500 clamp(32px,5vw,49px)/1.1 Georgia,serif;letter-spacing:-1.6px;margin:12px 0 24px}
 h2{font-size:17px;margin:28px 0 12px}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
 .stat,.panel{background:#fffefa;border:1px solid #ccd4c9;border-radius:12px}.stat{padding:14px 18px;border-top:3px solid #496e61}
@@ -89,9 +89,26 @@ def recent_events(path):
     return records
 
 
-def _page_shell(title: str, body_html: str, *, refresh_seconds: int = 15, active_nav: str = "activity", show_nav: bool = False) -> str:
+def _page_shell(
+    title: str,
+    body_html: str,
+    *,
+    refresh_seconds: int = 15,
+    active_nav: str = "activity",
+    show_nav: bool = False,
+    nav_links=None,
+) -> str:
     nav_html = ""
-    if show_nav:
+    if nav_links is not None:
+        items = []
+        for label, href in nav_links:
+            cls = ""
+            if (active_nav == "activity" and href == "/") or (active_nav == "autoresearch" and href == "/autoresearch"):
+                cls = ' class="active"'
+            items.append(f'<a href="{escape(href)}"{cls}>{escape(label)}</a>')
+        if items:
+            nav_html = f'<nav class="nav" aria-label="Primary">{"".join(items)}</nav>'
+    elif show_nav:
         act_cls = ' class="active"' if active_nav == "activity" else ""
         auto_cls = ' class="active"' if active_nav == "autoresearch" else ""
         nav_html = (
@@ -111,7 +128,7 @@ def _page_shell(title: str, body_html: str, *, refresh_seconds: int = 15, active
     )
 
 
-def render(logs, route, *, autoresearch_nav: bool = False):
+def render(logs, route, *, autoresearch_nav: bool = False, nav_links=None):
     selected = _RUN_ROUTE.fullmatch(route)
     if route != "/" and not selected:
         return None
@@ -201,13 +218,18 @@ def render(logs, route, *, autoresearch_nav: bool = False):
         heading = "Run history"
     content = "".join(rows) or '<p class="empty">No run events yet.</p>'
     body = f"{intro}<h1>{title}</h1>{summary}<h2>{heading}</h2><div class=\"panel\">{content}</div>"
-    return _page_shell(title, body, refresh_seconds=15, active_nav="activity", show_nav=autoresearch_nav)
+    return _page_shell(
+        title,
+        body,
+        refresh_seconds=15,
+        active_nav="activity",
+        show_nav=autoresearch_nav,
+        nav_links=nav_links,
+    )
 
 
 class DashboardApp(AutoresearchDashboardMixin):
     """Route handler for worker logs and volume-isolated autoresearch UI/API."""
-
-    _page_shell = staticmethod(_page_shell)
 
     def __init__(
         self,
@@ -217,13 +239,25 @@ class DashboardApp(AutoresearchDashboardMixin):
         inbox: Path | None = None,
         *,
         allowed_hosts: Iterable[str] | None = None,
+        nav_links=None,
     ):
         self.logs_dir = Path(logs)
         self.state_dir = Path(state) if state is not None else None
         self.meta_dir = Path(meta) if meta is not None else None
         self.inbox_dir = Path(inbox) if inbox is not None else None
         self.allowed_hosts = normalize_allowed_hosts(allowed_hosts)
+        self._nav_links = nav_links
         self._csrf_key = secrets.token_bytes(32)
+
+    def _page_shell(self, title: str, body_html: str, *, refresh_seconds: int = 15, active_nav: str = "activity", show_nav: bool = False) -> str:
+        return _page_shell(
+            title,
+            body_html,
+            refresh_seconds=refresh_seconds,
+            active_nav=active_nav,
+            show_nav=show_nav,
+            nav_links=self._nav_links,
+        )
 
     def handle_get(self, route: str, headers) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if route == "/logo.png":
