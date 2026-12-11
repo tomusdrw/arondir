@@ -339,3 +339,63 @@ class HarnessTests(unittest.TestCase):
             bundle.symlink_to(path)
             with self.assertRaisesRegex(HarnessError, "Missing prepared"):
                 Harness(config, lambda *a, **k: None)
+
+    def test_ask_mounts_attachments_readonly_and_rejects_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            checkout = path / "work"
+            checkout.mkdir()
+            att_dir = path / "attachments"
+            att_dir.mkdir()
+            (att_dir / "note.txt").write_text("hello")
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
+                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+            captured = []
+
+            class FakeProcess:
+                def __init__(self):
+                    self.stdout = self._pipe(
+                        b'{"type":"text","part":{"text":"ok"}}\n'
+                        b'{"type":"step_finish","part":{"reason":"stop"}}\n'
+                    )
+                    self.stderr = self._pipe(b"")
+                    self.pid = 99999
+
+                @staticmethod
+                def _pipe(data):
+                    r, w = os.pipe()
+                    os.write(w, data)
+                    os.close(w)
+                    return os.fdopen(r, "rb", buffering=0)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self.stdout.close()
+                    self.stderr.close()
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_popen(argv, **kwargs):
+                captured.append(argv)
+                return FakeProcess()
+
+            with patch("arondir.harness.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 patch("arondir.harness.subprocess.Popen", side_effect=fake_popen):
+                answer = harness.ask("planning", checkout, "Use attachments", attachments=att_dir)
+
+            self.assertEqual(answer, "ok")
+            self.assertEqual(len(captured), 1)
+            argv = captured[0]
+            bind_index = argv.index("/attachments")
+            self.assertEqual(argv[bind_index - 2:bind_index + 1], ["--ro-bind", str(att_dir), "/attachments"])
+
+            (att_dir / "link").symlink_to("note.txt")
+            with patch("arondir.harness.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                 self.assertRaises(HarnessError):
+                harness.ask("planning", checkout, "Use attachments", attachments=att_dir)

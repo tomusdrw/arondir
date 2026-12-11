@@ -224,3 +224,568 @@ def test_prune_error_preserves_command_outcome(tmp_path, monkeypatch, capsys, co
         alerts.finish_scan.assert_called_once_with(set())
         alerts.clear.assert_called_once_with("command:monitor")
         alerts.issue.assert_not_called()
+
+
+def test_cli_mcp_token_create_list_revoke(tmp_path, capsys):
+    import fcntl
+    from arondir.inbox import is_session_revoked
+
+    cfg = configuration(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+
+    # Hold worker.lock to prove mcp-token never blocks on or acquires worker.lock.
+    with (state / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        assert cli.main([
+            "--config", str(cfg), "mcp-token", "create",
+            "--label", "ci", "--scopes", "jobs:read,jobs:submit",
+        ]) == 0
+        out = capsys.readouterr().out
+        token_line = next(line for line in out.splitlines() if "arondir_" in line)
+        session_line = next(line for line in out.splitlines() if "sess-" in line)
+        session_id = next(tok for tok in session_line.replace(":", " ").split() if tok.startswith("sess-"))
+        assert "arondir_" in token_line
+
+        # Requesting jobs:merge when allow_auto_merge=false must fail instead of silently stripping.
+        assert cli.main([
+            "--config", str(cfg), "mcp-token", "create",
+            "--label", "bad", "--scopes", "jobs:read,jobs:merge",
+        ]) != 0
+        err = capsys.readouterr().err
+        assert "allow_auto_merge" in err or "jobs:merge" in err
+
+        assert cli.main(["--config", str(cfg), "mcp-token", "list"]) == 0
+        listed = capsys.readouterr().out
+        assert session_id in listed
+        assert "ci" in listed
+        assert "active" in listed
+        assert "bad" not in listed
+
+        assert cli.main(["--config", str(cfg), "mcp-token", "revoke", session_id]) == 0
+        assert is_session_revoked(state / "mcp-auth", session_id) is True
+
+        assert cli.main(["--config", str(cfg), "mcp-token", "list"]) == 0
+        listed_after = capsys.readouterr().out
+        assert "revoked" in listed_after
+
+        # Unknown session revoke fails cleanly.
+        assert cli.main(["--config", str(cfg), "mcp-token", "revoke", "sess-nonexistent"]) != 0
+
+
+def test_cli_mcp_stdio_defaults_exclude_merge(tmp_path, monkeypatch):
+    import fcntl
+
+    cfg = configuration(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n[mcp]\nallow_auto_merge = true\n")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700, exist_ok=True)
+    captured = {}
+
+    def fake_run_stdio(config, *, scopes, repos=None):
+        captured["config"] = config
+        captured["scopes"] = scopes
+        captured["repos"] = repos
+
+    monkeypatch.setattr(cli, "run_stdio", fake_run_stdio)
+
+    with (state / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert cli.main(["--config", str(cfg), "mcp"]) == 0
+
+    assert captured["scopes"] == ["jobs:read", "jobs:submit", "jobs:steer"]
+    assert "jobs:merge" not in captured["scopes"]
+    assert captured["repos"] is None
+
+
+def test_cli_serve_writes_capabilities_and_wakes_on_inbox(tmp_path, monkeypatch):
+    import signal
+    import time
+    from arondir.inbox import InboxClient
+
+    cfg = configuration(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    inbox = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    inbox.enqueue_command(
+        "submit",
+        job_id="mcp-1234567890abcdef",
+        session_id="sess-test",
+        granted_scopes=["jobs:read", "jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "# Spec\nDo it."},
+    )
+
+    calls = []
+    busy_during_pass = []
+
+    def fake_supervise(args, config, trace, alerts, events):
+        calls.append((
+            args.command,
+            bool(getattr(args, "inbox_only", False)),
+            bool(getattr(args, "mcp_only", False)),
+        ))
+        status = json.loads((state / "public-state/worker-status.json").read_text())
+        busy_during_pass.append(status["worker_busy"])
+        if args.command == "run":
+            for pending in (state / "inbox/pending").glob("*.json"):
+                pending.unlink()
+        if args.command == "monitor":
+            os.kill(os.getpid(), signal.SIGINT)
+        return True
+
+    monkeypatch.setattr(cli, "supervise", fake_supervise)
+
+    started = time.monotonic()
+    rc = cli.main(["--config", str(cfg), "serve", "--poll-seconds", "600", "--inbox-interval", "0.01"])
+    elapsed = time.monotonic() - started
+
+    assert rc == 0
+    assert elapsed < 5.0
+    assert calls == [("run", True, False), ("monitor", False, True)]
+    assert busy_during_pass == [True, True]
+
+    caps = json.loads((state / "public-state/capabilities.json").read_text())
+    assert caps["allowed_repos"] == ["example/*"]
+    assert set(caps["supported_job_types"]) == {"implementation", "pr_maintenance", "pr_review"}
+
+    final_status = json.loads((state / "public-state/worker-status.json").read_text())
+    assert final_status["worker_busy"] is False
+
+
+def test_cli_serve_wakes_from_sleep_on_inbox_and_monitors_active_mcp(tmp_path, monkeypatch):
+    import threading
+    import time
+    from arondir.inbox import InboxClient, InboxWorker
+
+    cfg = configuration(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n[mcp]\nmonitor_interval_seconds = 1\n")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+
+    calls = []
+    stop_event = threading.Event()
+    inbox_client = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    inbox_worker = InboxWorker(state)
+
+    def fake_supervise(args, config, trace, alerts, events):
+        entry = (
+            args.command,
+            bool(getattr(args, "inbox_only", False)),
+            bool(getattr(args, "mcp_only", False)),
+        )
+        calls.append(entry)
+        if len(calls) == 2:
+            # Initial full poll completed; project an active MCP job and enqueue an inbox command
+            # while serve sleeps with poll_seconds=600.
+            inbox_worker.write_job_projection({
+                "job_id": "mcp-active12345678",
+                "job_type": "implementation",
+                "status": "pr_open",
+                "stage": "pr_open",
+                "target_repo": "example/app",
+            })
+            inbox_client.enqueue_command(
+                "steer",
+                job_id="mcp-active12345678",
+                session_id="sess-test",
+                granted_scopes=["jobs:read", "jobs:steer"],
+                session_repos=None,
+                payload={"instruction": "Update tests"},
+            )
+        elif entry == ("run", True, False):
+            for pending in (state / "inbox/pending").glob("*.json"):
+                pending.unlink()
+        elif entry == ("monitor", False, True):
+            stop_event.set()
+        return True
+
+    monkeypatch.setattr(cli, "supervise", fake_supervise)
+
+    started = time.monotonic()
+    rc = cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.01, stop_event=stop_event)
+    elapsed = time.monotonic() - started
+
+    assert rc == 0
+    assert elapsed < 5.0
+    assert calls == [
+        ("run", False, False),
+        ("monitor", False, False),
+        ("run", True, False),
+        ("monitor", False, True),
+    ]
+
+
+def test_cli_serve_periodic_mcp_monitor_and_batch_drain_and_backoff(tmp_path, monkeypatch):
+    import threading
+    from arondir.inbox import InboxClient, InboxWorker
+
+    cfg = configuration(tmp_path)
+    cfg.write_text(cfg.read_text() + "\n[mcp]\nmonitor_interval_seconds = 1\n")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    inbox_worker = InboxWorker(state)
+    inbox_worker.ensure_dirs()
+
+    # 1. _has_active_mcp_jobs ignores terminal projections and triggers on active ones.
+    inbox_worker.write_job_projection({
+        "job_id": "mcp-done1234567890",
+        "job_type": "implementation",
+        "status": "completed",
+        "stage": "merged",
+        "target_repo": "example/app",
+    })
+    assert cli._has_active_mcp_jobs(inbox_worker) is False
+    inbox_worker.write_job_projection({
+        "job_id": "mcp-open1234567890",
+        "job_type": "pr_maintenance",
+        "status": "in_progress",
+        "stage": "pr_open",
+        "target_repo": "example/app",
+    })
+    assert cli._has_active_mcp_jobs(inbox_worker) is True
+
+    # 2. Periodic next_mcp branch fires monitor(mcp_only=True) with NO pending inbox commands.
+    fake_now = [100.0]
+    calls = []
+    waits = []
+    stop_event = threading.Event()
+
+    class _FakeStop:
+        def is_set(self):
+            return stop_event.is_set()
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            fake_now[0] += max(timeout or 0.0, 1.0)
+            return stop_event.is_set()
+
+    def fake_supervise_periodic(args, config, trace, alerts, events):
+        entry = (args.command, bool(getattr(args, "inbox_only", False)), bool(getattr(args, "mcp_only", False)))
+        calls.append(entry)
+        if entry == ("monitor", False, True):
+            stop_event.set()
+        return True
+
+    monkeypatch.setattr(cli.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(cli, "supervise", fake_supervise_periodic)
+    rc = cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.5, stop_event=_FakeStop())
+    assert rc == 0
+    assert ("monitor", False, True) in calls
+
+    # 3. Batch-submitted MCP jobs drain consecutively without waiting for poll_seconds=600,
+    #    and undrained pending files under overdue next_full back off by inbox_interval (no 0s spin).
+    inbox_client = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    inbox_client.enqueue_command(
+        "submit",
+        job_id="mcp-batch111122223333",
+        session_id="sess-b",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "One"},
+    )
+    batch_calls = []
+    batch_waits = []
+    stop_batch = threading.Event()
+
+    class _BatchStop:
+        def is_set(self):
+            return stop_batch.is_set()
+        def wait(self, timeout=None):
+            batch_waits.append(timeout)
+            stop_batch.set()
+            return True
+
+    def fake_supervise_batch(args, config, trace, alerts, events):
+        entry = (args.command, bool(getattr(args, "inbox_only", False)), bool(getattr(args, "mcp_only", False)))
+        batch_calls.append(entry)
+        if len(batch_calls) == 1:
+            # Drain pending file and leave a second runnable MCP job projected on disk.
+            for p in (state / "inbox/pending").glob("*.json"):
+                p.unlink()
+            inbox_worker.write_job_projection({
+                "job_id": "mcp-batch222233334444",
+                "job_type": "implementation",
+                "status": "in_progress",
+                "stage": "planning",
+                "target_repo": "example/app",
+            })
+        elif len(batch_calls) == 3:
+            # Second runnable job transitions to pr_open.
+            inbox_worker.write_job_projection({
+                "job_id": "mcp-batch222233334444",
+                "job_type": "implementation",
+                "status": "in_progress",
+                "stage": "pr_open",
+                "target_repo": "example/app",
+            })
+        return True
+
+    monkeypatch.setattr(cli, "supervise", fake_supervise_batch)
+    assert cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.25, stop_event=_BatchStop()) == 0
+    assert batch_calls.count(("run", True, False)) == 2
+
+    # 4. Lock contention with pending inbox file and overdue next_full backs off by inbox_interval (>0).
+    import fcntl
+    inbox_client.enqueue_command(
+        "submit",
+        job_id="mcp-locked111122223333",
+        session_id="sess-l",
+        granted_scopes=["jobs:submit"],
+        session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Locked"},
+    )
+    backoff_waits = []
+    stop_backoff = threading.Event()
+
+    class _BackoffStop:
+        def is_set(self):
+            return stop_backoff.is_set()
+        def wait(self, timeout=None):
+            backoff_waits.append(timeout)
+            stop_backoff.set()
+            return True
+
+    with (state / "worker.lock").open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            assert cli.serve(cli.load(cfg), state, poll_seconds=600, inbox_interval=0.75, stop_event=_BackoffStop()) == 0
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+    assert backoff_waits == [0.75]
+
+
+def test_process_job_emits_mcp_job_id_readable_via_get_job_logs(tmp_path):
+    from arondir.coordination import Store
+    from arondir.inbox import InboxClient, InboxWorker
+    from arondir.telemetry import Alerts, Trace
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    config = {
+        "data_dir": str(state),
+        "owner": "worker",
+        "specs_url": "",
+        "specs_branch": "main",
+        "allowed_repos": ["example/*"],
+        "mcp": {"enabled": True},
+    }
+    InboxWorker(state).ensure_dirs()
+    client = InboxClient(state / "inbox", state / "public-state", state / "logs")
+    trace = Trace(state, "run", 30)
+    alerts = Alerts(state, {"enabled": False}, trace)
+    store = Store(config, lambda event, **fields: trace.emit(event, **fields))
+
+    job_id = "mcp-logs11223344556677"
+    other_id = "mcp-other1223344556677"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-logs",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Build feature"},
+    )
+    client.enqueue_command(
+        "submit",
+        job_id=other_id,
+        session_id="sess-logs",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Other feature"},
+    )
+    assert store.ingest_inbox() == 2
+    job = store._find_mcp_job(job_id)
+    assert job is not None
+
+    def fake_action(active_job):
+        trace.emit("workflow", assignment=active_job.key, stage="implementing", next_condition="PR open")
+
+    assert cli.process_job(job, fake_action, trace, alerts) is True
+
+    proj = client.get_job(job_id)
+    assert proj is not None
+    assert trace.run_id in proj.get("run_ids", [])
+
+    # Even after >50 newer unrelated run logs accumulate, job logs remain accessible via recorded run_ids.
+    from arondir.inbox import MAX_LOG_FILES_SCAN
+    logs_dir = tmp_path / "state" / "logs"
+    for idx in range(MAX_LOG_FILES_SCAN + 5):
+        pad = logs_dir / f"run-{idx + 1000:032x}.jsonl"
+        pad.write_text(json.dumps({"event": "unrelated"}) + "\n", encoding="utf-8")
+        ts = 2_000_000_000 + idx
+        os.utime(pad, (ts, ts))
+
+    entries = client.get_job_logs(job_id)
+    events = [entry["event"] for entry in entries]
+    assert "job.started" in events
+    assert "workflow" in events
+    assert "job.finished" in events
+    assert all(entry.get("job_id") == job_id for entry in entries)
+    # Other job's logs do not contain this job's run events
+    other_events = [entry["event"] for entry in client.get_job_logs(other_id)]
+    assert "job.started" not in other_events
+
+
+def test_cli_serve_survives_transient_pass_error_and_backs_off(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    cfg_path = configuration(tmp_path)
+    with cfg_path.open("a") as fh:
+        fh.write("\n[mcp]\nenabled = true\nmonitor_interval_seconds = 60\n")
+
+    from arondir.config import load as load_config
+    from arondir.inbox import InboxWorker
+
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    InboxWorker(root).ensure_dirs()
+
+    attempts = []
+
+    def flaky_run_pass(command, cfg, data_root, *, inbox_only=False, mcp_only=False, inbox=None):
+        attempts.append((command, inbox_only, mcp_only))
+        if len(attempts) == 1:
+            raise OSError("transient storage hiccup")
+        return 0
+
+    waits = []
+
+    class FakeStop:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def set(self):
+            self.stopped = True
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if len(waits) >= 2:
+                self.stopped = True
+            return self.stopped
+
+    monkeypatch.setattr(cli, "_run_pass", flaky_run_pass)
+
+    rc = cli.serve(config, root, poll_seconds=300, inbox_interval=2.0, stop_event=FakeStop())
+    assert rc == 0
+    assert len(attempts) >= 2
+    assert waits[0] == pytest.approx(2.0, abs=0.01)
+    assert "transient storage hiccup" in capsys.readouterr().err
+
+
+def test_cli_narrowed_pass_does_not_clear_full_command_alert(tmp_path, monkeypatch):
+    from pathlib import Path
+    cfg_path = configuration(tmp_path)
+    with cfg_path.open("a") as fh:
+        fh.write("\n[mcp]\nenabled = true\n")
+
+    from arondir.config import load as load_config
+    from arondir.telemetry import Alerts, Trace
+
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    trace = Trace(root, "run", 7, [])
+    alerts = Alerts(root, config["email"], trace)
+    with alerts._ledger() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO alerts (source, fingerprint, accepted) VALUES (?, ?, NULL)",
+            ("command:run", "git-specs-outage"),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO alerts (source, fingerprint, accepted) VALUES (?, ?, NULL)",
+            ("command:monitor", "git-specs-outage"),
+        )
+
+    # Narrowed inbox_only pass succeeds without touching Git specs; alert must stay recorded.
+    monkeypatch.setattr(cli, "supervise", lambda *a, **k: True)
+    assert cli._run_pass("run", config, root, inbox_only=True) == 0
+    with alerts._ledger() as db:
+        row = db.execute("SELECT fingerprint FROM alerts WHERE source = ?", ("command:run",)).fetchone()
+    assert row is not None and row[0] == "git-specs-outage"
+
+    # Narrowed mcp_only monitor pass must also leave command:monitor alert intact.
+    assert cli._run_pass("monitor", config, root, mcp_only=True) == 0
+    with alerts._ledger() as db:
+        mon_row = db.execute("SELECT fingerprint FROM alerts WHERE source = ?", ("command:monitor",)).fetchone()
+    assert mon_row is not None and mon_row[0] == "git-specs-outage"
+
+    # Full-scope pass clears the command alert.
+    assert cli._run_pass("run", config, root) == 0
+    with alerts._ledger() as db:
+        cleared = db.execute("SELECT fingerprint FROM alerts WHERE source = ?", ("command:run",)).fetchone()
+    assert cleared is None
+
+
+def test_cli_serve_deferred_pending_does_not_starve_full_pass_or_spin(tmp_path, monkeypatch):
+    from pathlib import Path
+    import arondir.inbox as inbox_mod
+    from arondir.config import load as load_config
+    from arondir.inbox import InboxClient, InboxWorker
+
+    cfg_path = configuration(tmp_path)
+    with cfg_path.open("a") as fh:
+        fh.write("\n[mcp]\nenabled = true\nmonitor_interval_seconds = 60\n")
+
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    worker = InboxWorker(root)
+    worker.ensure_dirs()
+    client = InboxClient(root / "inbox", root / "public-state", root / "logs")
+
+    client.enqueue_command(
+        "submit",
+        job_id="mcp-deferred1122334455",
+        session_id="sess-def",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Deferred"},
+    )
+    # Mark the pending command as backed off into the future (simulating a deferred coordination outage).
+    pending_file = worker.pending_files()[0]
+    cmd = json.loads(pending_file.read_text(encoding="utf-8"))
+    cmd["defer_attempts"] = 3
+    cmd["retry_after_ts"] = 1_700_000_200.0
+    pending_file.write_text(json.dumps(cmd), encoding="utf-8")
+
+    monkeypatch.setattr(inbox_mod.time, "time", lambda: 1_700_000_000.0)
+    mono = [100.0]
+    monkeypatch.setattr(cli.time, "monotonic", lambda: mono[0])
+
+    passes = []
+
+    def fake_run_pass(command, cfg, data_root, *, inbox_only=False, mcp_only=False, inbox=None):
+        passes.append((command, inbox_only, mcp_only))
+        return 0
+
+    waits = []
+
+    class FakeStop:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def set(self):
+            self.stopped = True
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            mono[0] += max(timeout or 0.0, 2.0)
+            if len(waits) >= 3:
+                self.stopped = True
+            return self.stopped
+
+    monkeypatch.setattr(cli, "_run_pass", fake_run_pass)
+    assert cli.serve(config, root, poll_seconds=300, inbox_interval=2.0, stop_event=FakeStop()) == 0
+    # Full pass ran on schedule despite deferred pending file, and zero inbox_only passes spun during backoff.
+    assert passes == [("run", False, False), ("monitor", False, False)]
+    assert len(waits) == 3
+
+
+

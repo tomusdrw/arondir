@@ -39,3 +39,15 @@ resend_api_key_env = "RESEND_API_KEY"
 # security = "starttls"
 # username = "arondir@example.org"
 # password_env = "ARONDIR_SMTP_PASSWORD"
+
+# Optional MCP server policy settings (run stdio MCP via `arondir mcp` and worker via `arondir serve`).
+# [mcp]
+# enabled = false
+# allow_auto_merge = false
+# auto_merge_require_checks = true
+# merge_check_settle_seconds = 60
+# allow_pr_maintenance = true
+# default_merge_method = "squash"
+# allowed_merge_methods = ["squash", "merge", "rebase"]
+# max_scopes = ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"]
+# monitor_interval_seconds = 60

@@ -206,3 +206,72 @@ def test_thread_reply_recovery_resolves_only_after_published_fix(tmp_path):
     worker._resume_maintenance_actions(job, "example/project", 1, head)
     assert forge.replies == 1 and forge.resolved
     assert job.local["addressed"] == [17]
+
+
+def test_nori_deploy_and_entrypoint_wire_web_mcp_and_serve():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    deploy = (root / "deploy/nori-deploy.sh").read_text(encoding="utf-8")
+    entrypoint = (root / "deploy/container-entrypoint").read_text(encoding="utf-8")
+
+    # Entrypoint delegates serve to `arondir` after preflight instead of a fixed sleep loop.
+    assert "exec arondir" in entrypoint
+    assert "arondir run ||" not in entrypoint
+
+    # Dashboard section of nori-deploy.sh starts after `dashboard_name=` and before worker swap.
+    dash_section = deploy.split('if [[ -n "${NORI_PUBLISH_NETWORK:-}" ]]; then', 1)[1].split(
+        'if [[ -n "$previous" ]]; then', 1
+    )[0]
+
+    # Pre-create the 4 volume subdirectories with mode 0700.
+    for subdir in ("logs", "inbox", "public-state", "mcp-auth"):
+        assert subdir in dash_section
+
+    # Mount only the 4 volume subpaths with exact ro/rw permissions.
+    assert "target=/var/lib/arondir-web/logs,volume-subpath=logs,readonly" in dash_section
+    assert "target=/var/lib/arondir-web/public-state,volume-subpath=public-state,readonly" in dash_section
+    assert "target=/var/lib/arondir-web/inbox,volume-subpath=inbox\"" in dash_section
+    assert "target=/var/lib/arondir-web/mcp-auth,volume-subpath=mcp-auth\"" in dash_section
+
+    # Never pass worker --env-file to the credential-free dashboard container.
+    assert "--env-file" not in dash_section
+    assert "ARONDIR_MCP_ENABLED" in dash_section
+    assert "ARONDIR_MCP_PUBLIC_URL" in dash_section
+    assert "ARONDIR_ADMIN_PASSWORD" in dash_section
+
+    # Launch unified arondir.web server and probe /healthz.
+    assert "-m arondir.web" in dash_section
+    assert "--logs /var/lib/arondir-web/logs" in dash_section
+    assert "--public-state /var/lib/arondir-web/public-state" in dash_section
+    assert "--inbox /var/lib/arondir-web/inbox" in dash_section
+    assert "--mcp-auth /var/lib/arondir-web/mcp-auth" in dash_section
+    assert "/healthz" in dash_section
+    assert "arondir.dashboard" not in dash_section
+
+
+def test_ci_workflow_exercises_credential_free_web_and_mcp_container():
+    from pathlib import Path
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/test.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["image"]["steps"]
+    step = next(
+        s for s in steps
+        if isinstance(s, dict) and s.get("name") == "Exercise the credential-free web + MCP server inside the container"
+    )
+    script = step["run"]
+
+    assert "--read-only" in script
+    assert "--cap-drop ALL" in script
+    assert "--security-opt no-new-privileges" in script
+    assert "-m arondir.web" in script
+    assert "/healthz" in script
+    assert "/.well-known/oauth-authorization-server" in script
+    assert "/.well-known/oauth-protected-resource" in script
+    assert "/mcp" in script
+    assert "401" in script
+    assert "/login" in script
+
+
