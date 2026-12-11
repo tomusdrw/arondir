@@ -2,11 +2,28 @@
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 from .github import SHA
+
+_SAFE_WORK_GIT_CONFIG = (
+    "[core]\n"
+    "\trepositoryformatversion = 0\n"
+    "\tfilemode = true\n"
+    "\tbare = false\n"
+    "\tlogallrefupdates = true\n"
+    "\thooksPath = /dev/null\n"
+    "\tfsmonitor = false\n"
+    "[commit]\n"
+    "\tgpgsign = false\n"
+    "[user]\n"
+    "\tname = Arondir\n"
+    "\temail = arondir@example.invalid\n"
+)
 
 
 class TargetGitError(RuntimeError):
@@ -25,17 +42,22 @@ class TargetGit:
         self.remote = f"https://github.com/{repo}.git"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    def git(self, *args, cwd=None, soft=False, local_only=False):
+    def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None):
         env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         env.update(
             GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
             GIT_TERMINAL_PROMPT="0",
         )
-        argv = [
-            "git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
+        argv = ["git"]
+        if git_dir is not None:
+            argv.extend(["--git-dir", str(git_dir)])
+        if work_tree is not None:
+            argv.extend(["--work-tree", str(work_tree)])
+        argv.extend([
+            "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
             "-c", "http.followRedirects=false",
             "-c", "core.protectNTFS=true", "-c", "core.protectHFS=true", "-c", "credential.helper=",
-        ]
+        ])
         if local_only:
             argv.extend(["-c", "user.name=Arondir", "-c", "user.email=arondir@example.invalid"])
         else:
@@ -109,7 +131,64 @@ class TargetGit:
     def _work_git(self, *args, soft=False):
         if self.work.is_symlink() or not self.work.is_dir():
             raise TargetGitError("Missing repository work directory")
-        return self.git(*args, cwd=self.work, soft=soft, local_only=True)
+        return self.git(
+            *args,
+            cwd=self.work,
+            soft=soft,
+            local_only=True,
+            git_dir=self.work / ".git",
+            work_tree=self.work,
+        )
+
+    @staticmethod
+    def _write_safe_work_config(git_dir: Path) -> None:
+        config_path = git_dir / "config"
+        if config_path.is_symlink():
+            raise TargetGitError("Symbolic link in disposable Git metadata")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=git_dir,
+            prefix=".config.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            try:
+                os.chmod(tmp_path, 0o600)
+                tmp.write(_SAFE_WORK_GIT_CONFIG)
+                tmp.flush()
+                os.replace(tmp_path, config_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+    def _sanitize_disposable_git(self) -> Path:
+        if self.work.is_symlink() or not self.work.is_dir():
+            raise TargetGitError("Missing repository work directory")
+        git_dir = self.work / ".git"
+        if git_dir.is_symlink() or not git_dir.is_dir():
+            raise TargetGitError("Missing disposable Git repository in work")
+        for directory, dirs, files in os.walk(git_dir):
+            cur = Path(directory)
+            for name in (*dirs, *files):
+                entry = cur / name
+                mode = entry.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    raise TargetGitError("Symbolic link in disposable Git metadata")
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise TargetGitError("Unexpected special file in disposable Git metadata")
+        for forbidden in (
+            git_dir / "objects" / "info" / "alternates",
+            git_dir / "objects" / "info" / "http-alternates",
+            git_dir / "info" / "grafts",
+            git_dir / "commondir",
+            git_dir / "gitdir",
+        ):
+            if forbidden.exists() or forbidden.is_symlink():
+                raise TargetGitError(f"Unsupported disposable Git metadata: {forbidden.name}")
+        os.chmod(git_dir, 0o700)
+        self._write_safe_work_config(git_dir)
+        return git_dir
 
     def _copy_validated(self, source, destination, *, skip_top=None):
         source = Path(source)
@@ -172,16 +251,11 @@ class TargetGit:
         git_dir = self.work / ".git"
         if git_dir.is_symlink() or (git_dir.exists() and not git_dir.is_dir()):
             raise TargetGitError("Nested Git metadata in repository work")
-        if not git_dir.exists():
+        if git_dir.exists():
+            self._sanitize_disposable_git()
+        else:
             self._work_git("-c", "init.defaultBranch=main", "init", "--template=", "--quiet")
-        for key, value in (
-            ("core.hooksPath", "/dev/null"),
-            ("commit.gpgsign", "false"),
-            ("core.fsmonitor", "false"),
-            ("user.name", "Arondir"),
-            ("user.email", "arondir@example.invalid"),
-        ):
-            self._work_git("config", "--local", key, value)
+            self._write_safe_work_config(git_dir)
         info_dir = git_dir / "info"
         if info_dir.is_symlink():
             raise TargetGitError("Invalid Git info directory in repository work")
@@ -198,15 +272,13 @@ class TargetGit:
         if self._work_git("rev-parse", "--verify", "HEAD", soft=True)[0] != 0:
             self._work_git("add", "--all", "--", ".")
             self._work_git("commit", "--no-verify", "--allow-empty", "-m", baseline_message)
-        return self.text("rev-parse", "HEAD", cwd=self.work, local_only=True)
+        return self._work_git("rev-parse", "HEAD")[1].decode("utf-8", errors="replace").strip()
 
     def reset_work_commit(self, sha: str) -> None:
         """Reset work/ to a kept commit SHA while preserving .auto/ logs."""
         if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{7,40}", sha):
             raise TargetGitError("Invalid checkout SHA")
-        git_dir = self.work / ".git"
-        if git_dir.is_symlink() or not git_dir.is_dir():
-            raise TargetGitError("Missing disposable Git repository in work")
+        self._sanitize_disposable_git()
         code, out = self._work_git("rev-parse", "--verify", f"{sha}^{{commit}}", soft=True)
         resolved = out.decode("utf-8", errors="replace").strip()
         if code != 0 or not SHA.fullmatch(resolved):

@@ -105,16 +105,16 @@ class PiHarness:
         ar_cfg = self._autoresearch_config()
         configured = ar_cfg.get("pi_bin")
         if configured:
-            pi_path = Path(configured)
+            pi_path = Path(configured).expanduser().absolute()
             if not pi_path.exists():
                 raise HarnessError(f"Configured pi binary not found: {configured}")
         elif _DEFAULT_PI_BIN.exists():
-            pi_path = _DEFAULT_PI_BIN
+            pi_path = _DEFAULT_PI_BIN.absolute()
         else:
             found = shutil.which("pi")
             if not found:
                 raise HarnessError("pi binary must be installed for autoresearch jobs")
-            pi_path = Path(found)
+            pi_path = Path(found).expanduser().absolute()
 
         try:
             pi_resolved = pi_path.resolve(strict=True)
@@ -140,8 +140,24 @@ class PiHarness:
             extra_bin = parent if parent not in {"/usr/bin", "/bin"} else None
             return [], str(pi_path), extra_bin, None
 
-        if pi_path.parent.name == "bin":
-            bundle_root = pi_path.parent.parent
+        home_resolved = Path.home().resolve()
+        local_dir = home_resolved / ".local"
+        excluded_bundle_roots = {
+            Path("/"),
+            home_resolved,
+            local_dir,
+            *home_resolved.parents,
+            *(
+                p.resolve()
+                for p in (Path("/tmp"), Path("/var"), Path("/etc"), Path("/opt"), Path("/usr"), Path("/usr/local"), local_dir)
+                if p.exists()
+            ),
+        }
+
+        for candidate in (pi_path, pi_resolved):
+            if candidate.parent.name != "bin":
+                continue
+            bundle_root = candidate.parent.parent
             try:
                 bundle_resolved = bundle_root.resolve(strict=True)
             except OSError as exc:
@@ -149,18 +165,18 @@ class PiHarness:
             is_bundle = (
                 (bundle_root / "lib").is_dir()
                 or (bundle_root / "bin" / "node").exists()
-                or pi_resolved != pi_path
+                or pi_resolved != candidate
             )
             if (
                 is_bundle
-                and bundle_resolved not in {Path("/"), Path("/tmp"), Path("/var"), Path("/home")}
+                and bundle_resolved not in excluded_bundle_roots
                 and not resolved_checkout.is_relative_to(bundle_resolved)
                 and pi_resolved.is_relative_to(bundle_resolved)
             ):
                 _check_tree(bundle_resolved, "pi runtime")
                 return (
                     ["--ro-bind", str(bundle_resolved), "/opt/pi"],
-                    f"/opt/pi/bin/{pi_path.name}",
+                    f"/opt/pi/bin/{candidate.name}",
                     "/opt/pi/bin",
                     bundle_resolved,
                 )
@@ -171,7 +187,7 @@ class PiHarness:
         ar_cfg = self._autoresearch_config()
         configured = ar_cfg.get("extension_path")
         if configured:
-            ext_path = Path(configured)
+            ext_path = Path(configured).expanduser().absolute()
         elif _DEFAULT_EXTENSION_PATH.exists():
             ext_path = _DEFAULT_EXTENSION_PATH
         else:
@@ -229,13 +245,25 @@ class PiHarness:
 
     @staticmethod
     def _log_signature(checkout: Path) -> tuple[str, int, int] | None:
-        for candidate in (checkout / ".auto" / "log.jsonl", checkout / "autoresearch.jsonl"):
+        auto_dir = checkout / ".auto"
+        if auto_dir.is_symlink():
+            raise HarnessError("Refusing symbolic link at .auto")
+        if auto_dir.exists() and not auto_dir.is_dir():
+            raise HarnessError("Expected directory at .auto")
+        for candidate in (auto_dir / "log.jsonl", checkout / "autoresearch.jsonl"):
             if candidate.is_symlink():
                 raise HarnessError(f"Refusing symbolic link at experiment log: {candidate.name}")
             if candidate.is_file():
                 st = candidate.stat(follow_symlinks=False)
                 return (str(candidate), st.st_mtime_ns, st.st_size)
         return None
+
+    @staticmethod
+    def _parse_log(checkout: Path) -> dict:
+        try:
+            return parse_experiment_log(checkout)
+        except ValueError as exc:
+            raise HarnessError(str(exc)) from exc
 
     def _poll_progress(
         self,
@@ -246,7 +274,7 @@ class PiHarness:
         sig = self._log_signature(checkout)
         if sig is None or sig == last_sig:
             return last_sig, None
-        parsed = parse_experiment_log(checkout)
+        parsed = self._parse_log(checkout)
         if on_progress is not None:
             on_progress(parsed)
         return sig, parsed
@@ -304,9 +332,13 @@ class PiHarness:
         elif raw_type == "message_end":
             message = record.get("message")
             if isinstance(message, dict):
-                fields["role"] = _label(message.get("role"))
+                role = message.get("role")
+                fields["role"] = _label(role)
                 if "stopReason" in message:
-                    fields["stop_reason"] = _label(message.get("stopReason"))
+                    stop_reason_val = message.get("stopReason")
+                    fields["stop_reason"] = _label(stop_reason_val)
+                    if role == "assistant":
+                        state["last_assistant_stop_reason"] = stop_reason_val
                 if usage := _extract_pi_usage(message):
                     fields["usage"] = usage
         elif raw_type == "turn_end":
@@ -323,6 +355,7 @@ class PiHarness:
                 state["unexpected_abort"] = True
             self._close_stdin(process)
         elif raw_type == "auto_retry_start":
+            state["retry_failed"] = False
             if type(record.get("attempt")) is int:
                 fields["attempt"] = record["attempt"]
             if type(record.get("maxAttempts")) is int:
@@ -332,8 +365,10 @@ class PiHarness:
                 fields["attempt"] = record["attempt"]
             if isinstance(record.get("success"), bool):
                 fields["success"] = record["success"]
+                state["retry_failed"] = not record["success"]
         elif raw_type == "extension_error":
             fields["extension_event"] = _label(record.get("event"))
+            state["extension_errored"] = True
             state["error_detail"] = f"Extension error during {fields['extension_event']}"
         elif raw_type == "extension_ui_request":
             method = record.get("method")
@@ -617,7 +652,7 @@ class PiHarness:
         self._seed_workspace(resolved_checkout, max_iterations)
 
         if is_cancelled is not None and is_cancelled():
-            log = parse_experiment_log(resolved_checkout)
+            log = self._parse_log(resolved_checkout)
             return PiRunResult(
                 stop_reason="cancelled",
                 exit_status=None,
@@ -654,8 +689,12 @@ class PiHarness:
                     "grace_deadline": None,
                     "prompt_failed": False,
                     "unexpected_abort": False,
+                    "extension_errored": False,
+                    "last_assistant_stop_reason": None,
+                    "retry_failed": False,
                     "error_detail": "",
                 }
+                finished_status: object = "error"
                 try:
                     with subprocess.Popen(
                         argv,
@@ -675,16 +714,15 @@ class PiHarness:
                             is_cancelled,
                             state,
                         )
+                    finished_status = state["stop_reason"] or status
                 finally:
                     for detail in dict.fromkeys(broker.diagnostics.copy()):
                         self.emit("model_endpoint_error", stage="autoresearch", detail=detail)
-
-                duration_ms = int((self._clock() - start) * 1000)
-                finished_status = state["stop_reason"] or status
-                self.emit("sandbox_finished", stage="autoresearch", status=finished_status, duration_ms=duration_ms)
+                    duration_ms = int((self._clock() - start) * 1000)
+                    self.emit("sandbox_finished", stage="autoresearch", status=finished_status, duration_ms=duration_ms)
 
         _, polled = self._poll_progress(resolved_checkout, last_sig, on_progress)
-        final_log = polled if polled is not None else parse_experiment_log(resolved_checkout)
+        final_log = polled if polled is not None else self._parse_log(resolved_checkout)
 
         if state["stop_reason"] == "cancelled":
             return PiRunResult(
@@ -703,17 +741,37 @@ class PiHarness:
             )
 
         stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-        if state["prompt_failed"] or state["unexpected_abort"] or status != 0:
+        has_provider_failure = (
+            state["last_assistant_stop_reason"] == "error"
+            or state["retry_failed"]
+            or (bool(broker.diagnostics) and final_log["kept_count"] == 0)
+        )
+        if (
+            state["prompt_failed"]
+            or state["unexpected_abort"]
+            or state["extension_errored"]
+            or bool(state["error_detail"])
+            or has_provider_failure
+            or status != 0
+        ):
             parts = []
             if state["error_detail"]:
                 parts.append(state["error_detail"])
             elif state["unexpected_abort"]:
                 parts.append("Pi aborted unexpectedly")
-            else:
+            elif state["retry_failed"]:
+                parts.append("Pi model retry failed")
+            elif state["last_assistant_stop_reason"] == "error":
+                parts.append("Pi model turn ended with error")
+            elif status != 0:
                 parts.append(f"Sandbox autoresearch exited with status {status}")
-            if broker.diagnostics:
+            elif broker.diagnostics:
                 parts.append(broker.diagnostics[-1])
-            elif stderr_text:
+            else:
+                parts.append("Pi autoresearch failed")
+            if broker.diagnostics and broker.diagnostics[-1] not in parts:
+                parts.append(broker.diagnostics[-1])
+            elif stderr_text and not broker.diagnostics:
                 parts.append(stderr_text[-1000:])
             return PiRunResult(
                 stop_reason="error",

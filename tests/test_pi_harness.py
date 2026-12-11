@@ -628,3 +628,258 @@ def test_pi_harness_missing_binary_raises_harness_error(tmp_path):
     }
     with pytest.raises(HarnessError, match=r"\.git"):
         PiHarness(cfg_ok, harness, lambda *a, **k: None).run(checkout, "Optimize", max_iterations=5, max_minutes=1)
+
+
+def test_reset_work_commit_sanitizes_tampered_git_metadata(tmp_path):
+    target, work, _base_sha = _setup_repo_and_target(tmp_path)
+    target.init_disposable_git()
+
+    (work / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
+    (work / "app.py").write_text("value = 2\n", encoding="utf-8")
+    _git(work, "add", "--all", "--", ".")
+    _git(work, "commit", "--no-verify", "-m", "kept")
+    kept_sha = _git(work, "rev-parse", "HEAD")
+
+    victim_dir = tmp_path / "victim"
+    victim_dir.mkdir()
+    victim_file = victim_dir / "keep_me.txt"
+    victim_file.write_text("precious\n", encoding="utf-8")
+    pwned_marker = tmp_path / "pwned"
+
+    # Tamper with work/.git/config as an untrusted sandbox command could.
+    (work / ".git" / "config").write_text(
+        f'[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {victim_dir}\n'
+        f'[filter "evil"]\n\tsmudge = touch {pwned_marker}\n\tclean = cat\n',
+        encoding="utf-8",
+    )
+    target.reset_work_commit(kept_sha)
+    assert victim_file.read_text(encoding="utf-8") == "precious\n"
+    assert not pwned_marker.exists()
+    sanitized_cfg = (work / ".git" / "config").read_text(encoding="utf-8")
+    assert "worktree =" not in sanitized_cfg
+    assert '[filter "evil"]' not in sanitized_cfg
+    assert _git(work, "config", "--local", "--get", "core.hooksPath") == "/dev/null"
+
+    # Symlink planted inside work/.git/ must be rejected before host git runs.
+    evil_link = work / ".git" / "refs" / "evil"
+    evil_link.symlink_to(tmp_path)
+    with pytest.raises(TargetGitError, match="Symbolic link"):
+        target.reset_work_commit(kept_sha)
+    evil_link.unlink()
+
+    # Alternates and grafts inside work/.git/ must be rejected.
+    alt = work / ".git" / "objects" / "info" / "alternates"
+    alt.parent.mkdir(parents=True, exist_ok=True)
+    alt.write_text(str(tmp_path) + "\n", encoding="utf-8")
+    with pytest.raises(TargetGitError, match="alternates"):
+        target.reset_work_commit(kept_sha)
+    alt.unlink()
+
+    grafts = work / ".git" / "info" / "grafts"
+    grafts.write_text(f"{kept_sha}\n", encoding="utf-8")
+    with pytest.raises(TargetGitError, match="grafts"):
+        target.reset_work_commit(kept_sha)
+    grafts.unlink()
+
+    # init_disposable_git also sanitizes pre-existing work/.git/config and rejects links.
+    (work / ".git" / "config").write_text(f"[core]\n\tworktree = {victim_dir}\n", encoding="utf-8")
+    target.init_disposable_git()
+    assert "worktree =" not in (work / ".git" / "config").read_text(encoding="utf-8")
+
+
+def test_pi_harness_does_not_mount_home_or_dot_local_bundle(tmp_path, monkeypatch):
+    _require_sandbox()
+    fake_home = tmp_path / "fake_home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    (fake_home / ".ssh" / "id_rsa").write_text("SECRET_KEY", encoding="utf-8")
+    (fake_home / "lib").mkdir()
+    (fake_home / ".local" / "lib").mkdir(parents=True)
+    (fake_home / ".local" / "share").mkdir(parents=True)
+    (fake_home / ".local" / "share" / "secret.txt").write_text("SECRET_LOCAL", encoding="utf-8")
+
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+    pi_body = """
+import json, pathlib, sys
+assert not pathlib.Path("/opt/pi/.ssh").exists(), "HOME leaked into /opt/pi"
+assert not pathlib.Path("/opt/pi/share/secret.txt").exists(), ".local leaked into /opt/pi"
+assert not pathlib.Path("/opt/pi/lib").exists(), "HOME/.local lib dir mounted into /opt/pi"
+sys.stdin.readline()
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+"""
+    (fake_home / "bin").mkdir()
+    (fake_home / ".local" / "bin").mkdir(parents=True)
+    _make_fake_pi(fake_home / "bin" / "pi", pi_body)
+    _make_fake_pi(fake_home / ".local" / "bin" / "pi", pi_body)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    for idx, pi_spec in enumerate(("~/bin/pi", "~/.local/bin/pi")):
+        target, checkout, _ = _setup_repo_and_target(tmp_path / f"case_{idx}")
+        target.init_disposable_git()
+        cfg = {
+            "endpoint": "http://127.0.0.1:9/v1",
+            "model": "fixture-model",
+            "timeout": 5,
+            "data_dir": str(tmp_path / f"state_{idx}"),
+            "autoresearch": {"pi_bin": pi_spec, "extension_path": str(ext_path)},
+        }
+        harness = Harness(cfg, lambda *a, **k: None)
+        result = PiHarness(cfg, harness, lambda *a, **k: None, poll_interval=0.05).run(
+            checkout, "Check home isolation", max_iterations=2, max_minutes=1
+        )
+        assert result.stop_reason == "completed"
+
+
+def test_pi_harness_extension_error_and_provider_error_on_zero_exit(tmp_path):
+    _require_sandbox()
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+    base_config = {
+        "endpoint": "http://127.0.0.1:9/v1",
+        "model": "fixture-model",
+        "timeout": 10,
+        "data_dir": str(tmp_path / "state"),
+    }
+
+    # 1. extension_error followed by exit 0 -> stop_reason="error".
+    t1, c1, _ = _setup_repo_and_target(tmp_path / "ext_err")
+    t1.init_disposable_git()
+    pi1 = _make_fake_pi(
+        tmp_path / "pi_ext_err",
+        """
+import json, sys
+sys.stdin.readline()
+print(json.dumps({"type": "extension_error", "event": "tool_call", "error": "boom"}), flush=True)
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+    )
+    cfg1 = {**base_config, "autoresearch": {"pi_bin": str(pi1), "extension_path": str(ext_path)}}
+    res1 = PiHarness(cfg1, Harness(cfg1, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
+        c1, "Ext error", max_iterations=3, max_minutes=1
+    )
+    assert res1.stop_reason == "error"
+    assert "extension" in res1.error_detail.lower()
+
+    # 2. message_end stopReason="error" + auto_retry_end success=False exiting 0 -> stop_reason="error".
+    t2, c2, _ = _setup_repo_and_target(tmp_path / "prov_err")
+    t2.init_disposable_git()
+    pi2 = _make_fake_pi(
+        tmp_path / "pi_prov_err",
+        """
+import json, sys
+sys.stdin.readline()
+print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}), flush=True)
+print(json.dumps({"type": "auto_retry_end", "attempt": 3, "success": False}), flush=True)
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+    )
+    cfg2 = {**base_config, "autoresearch": {"pi_bin": str(pi2), "extension_path": str(ext_path)}}
+    res2 = PiHarness(cfg2, Harness(cfg2, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
+        c2, "Provider error", max_iterations=3, max_minutes=1
+    )
+    assert res2.stop_reason == "error"
+
+    # 3. Model socket connection refused diagnostic with zero kept experiments and exit 0 -> stop_reason="error".
+    t3, c3, _ = _setup_repo_and_target(tmp_path / "sock_err")
+    t3.init_disposable_git()
+    pi3 = _make_fake_pi(
+        tmp_path / "pi_sock_err",
+        """
+import json, sys, urllib.error, urllib.request
+sys.stdin.readline()
+req = urllib.request.Request(
+    "http://127.0.0.1:18491/v1/chat/completions",
+    data=json.dumps({"model": "fixture-model", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Content-Type": "application/json"},
+)
+try:
+    urllib.request.urlopen(req, timeout=2)
+except Exception:
+    pass
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+    )
+    cfg3 = {**base_config, "autoresearch": {"pi_bin": str(pi3), "extension_path": str(ext_path)}}
+    res3 = PiHarness(cfg3, Harness(cfg3, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
+        c3, "Socket refused", max_iterations=3, max_minutes=1
+    )
+    assert res3.stop_reason == "error"
+    assert "refused" in res3.error_detail.lower()
+
+    # 4. Transient error that recovers via retry and keeps an experiment -> stop_reason="completed".
+    t4, c4, _ = _setup_repo_and_target(tmp_path / "recovered")
+    t4.init_disposable_git()
+    pi4 = _make_fake_pi(
+        tmp_path / "pi_recovered",
+        """
+import json, pathlib, subprocess, sys
+sys.stdin.readline()
+print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "error"}}), flush=True)
+print(json.dumps({"type": "auto_retry_end", "attempt": 1, "success": True}), flush=True)
+pathlib.Path("/workspace/app.py").write_text("value = 9\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app.py"], check=True)
+subprocess.run(["git", "commit", "--no-verify", "-m", "kept"], check=True, stdout=subprocess.DEVNULL)
+sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+with open("/workspace/.auto/log.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps({"status": "keep", "metric": 12, "commit": sha}) + "\\n")
+print(json.dumps({"type": "message_end", "message": {"role": "assistant", "stopReason": "stop"}}), flush=True)
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+    )
+    cfg4 = {**base_config, "autoresearch": {"pi_bin": str(pi4), "extension_path": str(ext_path)}}
+    res4 = PiHarness(cfg4, Harness(cfg4, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
+        c4, "Recovered run", max_iterations=3, max_minutes=1
+    )
+    assert res4.stop_reason == "completed"
+
+
+def test_pi_harness_symlinked_auto_dir_raises_harness_error(tmp_path):
+    _require_sandbox()
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+    decoy = tmp_path / "decoy_auto"
+    decoy.mkdir()
+    (decoy / "log.jsonl").write_text('{"status":"keep","metric":1}\n', encoding="utf-8")
+
+    # 1. Symlinked .auto planted inside sandbox raises HarnessError (not ValueError) and still emits sandbox_finished.
+    t1, c1, _ = _setup_repo_and_target(tmp_path / "sym_midrun")
+    t1.init_disposable_git()
+    pi1 = _make_fake_pi(
+        tmp_path / "pi_sym",
+        """
+import json, pathlib, shutil, sys
+sys.stdin.readline()
+shutil.rmtree("/workspace/.auto")
+pathlib.Path("/workspace/.auto").symlink_to("/tmp")
+print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+    )
+    events = []
+    cfg1 = {
+        "endpoint": "http://127.0.0.1:9/v1",
+        "model": "fixture-model",
+        "timeout": 5,
+        "data_dir": str(tmp_path / "state_1"),
+        "autoresearch": {"pi_bin": str(pi1), "extension_path": str(ext_path)},
+    }
+    emit = lambda event, **fields: events.append((event, fields))
+    with pytest.raises(HarnessError):
+        PiHarness(cfg1, Harness(cfg1, emit), emit, poll_interval=0.05).run(
+            c1, "Symlink auto", max_iterations=3, max_minutes=1
+        )
+    assert any(name == "sandbox_finished" for name, _ in events)
+
+    # 2. Pre-existing symlinked autoresearch.jsonl when cancelled before start raises HarnessError (not ValueError).
+    t2, c2, _ = _setup_repo_and_target(tmp_path / "sym_pre")
+    t2.init_disposable_git()
+    (c2 / "autoresearch.jsonl").symlink_to(decoy / "log.jsonl")
+    cfg2 = {
+        "endpoint": "http://127.0.0.1:9/v1",
+        "model": "fixture-model",
+        "timeout": 5,
+        "data_dir": str(tmp_path / "state_2"),
+        "autoresearch": {"pi_bin": str(pi1), "extension_path": str(ext_path)},
+    }
+    with pytest.raises(HarnessError):
+        PiHarness(cfg2, Harness(cfg2, lambda *a, **k: None), lambda *a, **k: None).run(
+            c2, "Pre symlink", max_iterations=3, max_minutes=1, is_cancelled=lambda: True
+        )
+
