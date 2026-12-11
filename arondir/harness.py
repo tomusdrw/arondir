@@ -322,7 +322,7 @@ class Harness:
                 if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
                     raise HarnessError(f"Prepared toolchain {root.name} contains a special file")
 
-    def ask(self, stage, checkout, prompt, *, runtime: Path | None = None):
+    def ask(self, stage, checkout, prompt, *, runtime: Path | None = None, attachments: Path | None = None):
         opencode = shutil.which("opencode")
         if not opencode:
             raise HarnessError("OpenCode must be installed for model stages")
@@ -335,6 +335,7 @@ class Harness:
             permissions["edit"] = "deny"
             permissions["write"] = "deny"
         project_mounts = self._project_mounts(runtime) if runtime is not None and not review else []
+        attachment_mounts = self._attachment_mounts(attachments) if attachments is not None else []
         provider = {
             "npm": "@ai-sdk/openai-compatible",
             "name": "Arondir local model",
@@ -365,6 +366,7 @@ class Harness:
                     "--setenv", "OPENCODE_DISABLE_FREE_MODELS", "1",
                     "--setenv", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1",
                     *project_mounts,
+                    *attachment_mounts,
                 ]
                 command = [
                     "/usr/bin/python3", "-I", "-c", _LAUNCH, "/opt/opencode", "run",
@@ -386,6 +388,21 @@ class Harness:
 
     def check(self, checkout, command):
         return self._run("verification", checkout, [], ["/bin/bash", "-c", command], limit=65536)
+
+    def _attachment_mounts(self, attachments: Path) -> list[str]:
+        attachments = Path(attachments)
+        if attachments.is_symlink() or not attachments.is_dir():
+            raise HarnessError("Attachments path must be a real directory")
+
+        def unreadable(error):
+            raise HarnessError("Cannot inspect attachments directory") from error
+
+        for directory, dirs, files in os.walk(attachments, onerror=unreadable):
+            for entry in (*dirs, *files):
+                mode = (Path(directory) / entry).lstat().st_mode
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise HarnessError("Attachments directory must contain only regular files and directories")
+        return ["--ro-bind", str(attachments), "/attachments"]
 
     def _project_mounts(self, runtime):
         for path in (runtime, runtime / "bin", runtime / "store"):
