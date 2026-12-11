@@ -192,12 +192,12 @@ For a recovery bug, start with the action's boundary:
 | What happened | Where to look | Regression test |
 |---|---|---|
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
-| GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py) and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
+| GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) | [Sandbox integration](tests/test_harness.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
 | An MCP tool call, OAuth consent, or token revocation behaved unexpectedly | [Web ASGI server](arondir/web.py), [OAuth provider](arondir/mcp_auth.py), [FastMCP server](arondir/mcp_server.py), and [Inbox bridge](arondir/inbox.py) | [Web/OAuth E2E](tests/test_web.py), [OAuth/revocation](tests/test_mcp_auth.py), [MCP tools](tests/test_mcp_server.py), [Inbox protocol](tests/test_inbox.py) |
-| An MCP job, `pr_maintenance`, steering, or `auto_merge` gate stalled or misfired | [Coordination store](arondir/coordination.py) and [Workflow](arondir/workflow.py) (`Workflow.register_handler`) | [MCP coordination](tests/test_mcp_coordination.py), [MCP workflow & auto-merge](tests/test_mcp_workflow.py) |
+| An MCP job, `pr_maintenance`, steering, or `auto_merge` gate stalled or misfired | [MCP store](arondir/mcp_store.py), [PR maintenance](arondir/maintenance.py), [Coordination store](arondir/coordination.py), and [Workflow](arondir/workflow.py) (`Workflow.register_handler`) | [MCP coordination](tests/test_mcp_coordination.py), [MCP workflow & auto-merge](tests/test_mcp_workflow.py) |
 
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
