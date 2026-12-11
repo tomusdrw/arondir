@@ -18,10 +18,14 @@ from time import time
 
 import yaml
 
+from arondir.config import MCP_SCOPES, MERGE_METHODS
+from arondir.inbox import SCHEMA_VERSION, InboxError, InboxWorker, _is_valid_id, is_session_revoked
+
 READY = "ready_for_implementation"
 ACTIVE = "in_progress"
 REVIEW = "pr_review"
-WORK_TYPES = {"implementation", REVIEW}
+PR_MAINTENANCE = "pr_maintenance"
+WORK_TYPES = {"implementation", REVIEW, PR_MAINTENANCE}
 UNSUPPORTED = "unsupported work type"
 TECHNICAL_BLOCKER = "Technical failure. See the private run log."
 RETRY_DELAY = 900
@@ -230,11 +234,22 @@ class Job:
         self.local = self.record.setdefault("local", {})
 
     @property
+    def is_mcp(self) -> bool:
+        return self.record.get("source") == "mcp"
+
+    @property
+    def mcp_id(self) -> str | None:
+        mcp = self.record.get("mcp")
+        return mcp.get("job_id") if isinstance(mcp, dict) else None
+
+    @property
     def is_manual(self):
-        return self.path is None
+        return self.path is None and not self.is_mcp
 
     def save_local(self):
         self.store._save(self.key, self.record)
+        if self.is_mcp:
+            self.store.project_job(self)
 
     def update(self, **fields):
         self.store._update(self, fields)
@@ -286,6 +301,9 @@ class Store:
         self.records = Path(config["data_dir"]) / "assignments"
         self.records.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.records.mkdir(mode=0o700, exist_ok=True)
+        self.attachments_dir = Path(config["data_dir"]) / "attachments"
+        self.inbox = InboxWorker(Path(config["data_dir"]))
+        self.registered_work_types: set[str] = set(WORK_TYPES)
         self.allowed = {pattern.lower() for pattern in config["allowed_repos"]}
         self.emit = emit
         self.known_issue_urls = set()
@@ -360,7 +378,7 @@ class Store:
         ):
             raise ValueError("source repository disagrees with source URL")
         repo = raw.get("target_repo") or raw.get("repository") or raw.get("repo")
-        if not repo and work_type == REVIEW and pr_url:
+        if not repo and work_type in {REVIEW, PR_MAINTENANCE} and pr_url:
             repo = meta["source_pr_url"].split("/pull/")[0].split("github.com/")[1]
         repo = _repo(repo).lower()
         self._check_allowed(repo, "target")
@@ -368,6 +386,10 @@ class Store:
             f"https://github.com/{repo}/pull/"
         )):
             raise ValueError("review requires a source PR in its target repository")
+        if work_type == PR_MAINTENANCE and (not pr_url or not meta["source_pr_url"].startswith(
+            f"https://github.com/{repo}/pull/"
+        )):
+            raise ValueError("pr_maintenance requires a source PR in its target repository")
         request_url = raw.get("review_request_url")
         if request_url is not None:
             if work_type != REVIEW or not isinstance(request_url, str):
@@ -416,6 +438,8 @@ class Store:
             if meta.get("review_request_url"):
                 request = meta["review_request_url"].split("#", 1)[1]
             return f"review:{meta['source_pr_url']}:{request}"
+        if meta["work_type"] == PR_MAINTENANCE:
+            return f"pr_maintenance:{meta['source_pr_url']}"
         if meta.get("source_issue_url"):
             return f"issue:{meta['source_issue_url']}"
         return None
@@ -448,7 +472,7 @@ class Store:
                 self.emit("identity_conflict", path=job.path, reason="multiple active queue records")
                 continue
             if (
-                self._owned(job) and job.meta["work_type"] not in WORK_TYPES
+                self._owned(job) and job.meta["work_type"] not in self.registered_work_types
                 and job.meta.get("implementation_status") == "blocked"
             ):
                 self._report_unsupported(job)
@@ -481,13 +505,15 @@ class Store:
 
     @classmethod
     def _monitorable(cls, job):
+        work_types = job.store.registered_work_types if getattr(job, "store", None) else WORK_TYPES
         stage = (job.technical_failure["stage"] if job.technical_failure
                  else job.meta.get("implementation_status"))
         status = job.meta.get("status")
-        return job.meta["work_type"] in WORK_TYPES and not cls._is_terminal(job) and (
+        return job.meta["work_type"] in work_types and not cls._is_terminal(job) and (
             stage in {"pr_open", "merge_ready", "review_followup"}
             or cls._is_followup(job)
             or bool(job.meta.get("implementation_pr"))
+            or job.meta["work_type"] == PR_MAINTENANCE
             or job.meta["work_type"] == REVIEW
             and (status == "needs_clarification" or status == ACTIVE and stage == "blocked")
         )
@@ -499,7 +525,7 @@ class Store:
 
     def _runnable(self, job):
         return (
-            job.meta["work_type"] in WORK_TYPES and self._owned(job)
+            job.meta["work_type"] in self.registered_work_types and self._owned(job)
             and not self._is_terminal(job) and not self._monitorable(job)
             and job.meta.get("status") in {ACTIVE, "needs_clarification"}
         )
@@ -508,7 +534,7 @@ class Store:
         review = job.meta["work_type"] == REVIEW
         stage = "reviewing" if review else "planning"
         fields = dict(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(), implementation_status=stage)
-        if job.meta["work_type"] not in WORK_TYPES:
+        if job.meta["work_type"] not in self.registered_work_types:
             fields.update(status="blocked", implementation_status="blocked", blocker=UNSUPPORTED)
         if job.record.get("manual") and fields["status"] == ACTIVE:
             manual = job.record["manual"]["meta"]
@@ -521,9 +547,510 @@ class Store:
             return False
         job.meta.update(fields)
         self.emit("assignment_claimed", path=job.path, assignment=job.key, stage=fields["implementation_status"])
-        if job.meta["work_type"] not in WORK_TYPES:
+        if job.meta["work_type"] not in self.registered_work_types:
             self._report_unsupported(job)
         return True
+
+    def _mcp_config(self) -> dict:
+        mcp = self.config.get("mcp")
+        return mcp if isinstance(mcp, dict) else {}
+
+    def _check_mcp_repo(self, repo: str, session_repos: list[str] | None, role: str = "target") -> None:
+        self._check_allowed(repo, role)
+        if session_repos is not None:
+            allowed_session = {p.lower() for p in session_repos if isinstance(p, str)}
+            if repo not in allowed_session and f"{repo.split('/')[0]}/*" not in allowed_session:
+                raise ValueError(f"{role} repository {repo} is outside session_repos")
+
+    def _mcp_jobs(self):
+        for path in sorted(self.records.glob("*.json")):
+            if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
+                continue
+            record = self._record(path.stem)
+            if record.get("source") == "mcp" and isinstance(record.get("meta"), dict):
+                yield Job(self, path.stem, record["meta"], record.get("body", ""), record=record)
+
+    def _find_mcp_job(self, job_id: str) -> Job | None:
+        for job in self._mcp_jobs():
+            if job.mcp_id == job_id or job.key == job_id:
+                return job
+        return None
+
+    def _mcp_actionable(self, job: Job) -> bool:
+        if not job.is_mcp or not self._owned(job) or self._is_terminal(job):
+            return False
+        if job.meta["work_type"] not in self.registered_work_types:
+            return False
+        if job.meta["work_type"] == PR_MAINTENANCE:
+            return (
+                job.meta.get("status") == ACTIVE
+                and job.meta.get("implementation_status") in {"queued", "planning"}
+            )
+        return self._runnable(job)
+
+    @staticmethod
+    def _mcp_has_urgent_update(job: Job) -> bool:
+        if not job.is_mcp:
+            return False
+        mcp = job.record.get("mcp") if isinstance(job.record.get("mcp"), dict) else {}
+        if any(isinstance(item, dict) and not item.get("applied") for item in (mcp.get("steering") or [])):
+            return True
+        return bool(job.local.get("auto_merge_newly_enabled"))
+
+    def project_job(self, job: Job) -> None:
+        """Project sanitized MCP job state to public-state/ (no-op for non-MCP jobs)."""
+        if not job.is_mcp:
+            return
+        mcp = job.record.get("mcp")
+        if not isinstance(mcp, dict):
+            return
+        job_id = mcp.get("job_id")
+        if not _is_valid_id(job_id):
+            return
+        now = _now()
+        mcp["updated_at"] = now
+        projection = {
+            "schema_version": SCHEMA_VERSION,
+            "job_id": job_id,
+            "job_type": job.meta.get("work_type", "implementation"),
+            "status": job.meta.get("status"),
+            "stage": job.meta.get("implementation_status"),
+            "target_repo": job.meta.get("target_repo"),
+            "title": job.meta.get("title"),
+            "pr_url": job.meta.get("implementation_pr") or job.meta.get("source_pr_url"),
+            "source_issue_url": job.meta.get("source_issue_url"),
+            "auto_merge": bool(mcp.get("auto_merge", False)),
+            "merge_method": mcp.get("merge_method"),
+            "publish_review": bool(mcp.get("publish_review", False)),
+            "blocker": job.meta.get("blocker"),
+            "progress_summary": mcp.get("progress_summary") or job.meta.get("implementation_status"),
+            "progress": dict(mcp.get("progress") or {}),
+            "artifacts": list(mcp.get("artifacts") or []),
+            "events": list(mcp.get("events") or []),
+            "attachments_manifest": list(mcp.get("attachments_manifest") or []),
+            "pending_steering_count": sum(
+                1 for item in (mcp.get("steering") or [])
+                if isinstance(item, dict) and not item.get("applied")
+            ),
+            "clarifications_count": len(mcp.get("clarifications") or []),
+            "idempotency_key": mcp.get("idempotency_key"),
+            "command_id": mcp.get("command_id"),
+            "created_at": mcp.get("created_at") or job.meta.get("created_at"),
+            "updated_at": now,
+        }
+        self.inbox.write_job_projection(projection)
+
+    def ingest_inbox(self, *, check_git: bool = True) -> int:
+        """Drain inbox/pending/, validate commands, update MCP jobs, and write projections."""
+        if not self.inbox.pending_files():
+            return 0
+        return self.inbox.drain_pending(lambda cmd: self._handle_inbox_command(cmd, check_git=check_git))
+
+    def _handle_inbox_command(self, cmd: dict, *, check_git: bool = True) -> tuple[bool, str | None]:
+        session_id = cmd.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return False, "missing or invalid session_id"
+        if is_session_revoked(self.inbox.mcp_auth_dir, session_id):
+            return False, "session has been revoked"
+
+        job_id = cmd.get("job_id")
+        if not _is_valid_id(job_id):
+            return False, "invalid job_id"
+
+        granted_scopes = cmd.get("granted_scopes")
+        if not isinstance(granted_scopes, list) or not all(isinstance(s, str) for s in granted_scopes):
+            return False, "granted_scopes must be a list of strings"
+
+        session_repos = cmd.get("session_repos")
+        if session_repos is not None and (
+            not isinstance(session_repos, list) or not all(isinstance(r, str) for r in session_repos)
+        ):
+            return False, "session_repos must be a list of strings or null"
+
+        payload = cmd.get("payload")
+        if not isinstance(payload, dict):
+            return False, "payload must be an object"
+
+        max_scopes = set(self._mcp_config().get("max_scopes", MCP_SCOPES))
+        effective_scopes = set(granted_scopes) & max_scopes
+
+        command_type = cmd.get("command_type")
+        if command_type == "submit":
+            return self._apply_inbox_submit(cmd, effective_scopes, check_git=check_git)
+        if command_type == "clarify":
+            return self._apply_inbox_clarify(cmd, effective_scopes)
+        if command_type == "steer":
+            return self._apply_inbox_steer(cmd, effective_scopes)
+        if command_type == "cancel":
+            return self._apply_inbox_cancel(cmd, effective_scopes)
+        return False, f"unsupported command_type: {command_type}"
+
+    def _apply_inbox_submit(
+        self,
+        cmd: dict,
+        effective_scopes: set[str],
+        *,
+        check_git: bool = True,
+    ) -> tuple[bool, str | None]:
+        if "jobs:submit" not in effective_scopes:
+            return False, "missing required scope: jobs:submit"
+
+        payload = cmd["payload"]
+        job_id = cmd["job_id"]
+        session_repos = cmd.get("session_repos")
+        mcp_cfg = self._mcp_config()
+
+        job_type = payload.get("job_type", "implementation")
+        if job_type == "review":
+            job_type = REVIEW
+        elif job_type == "handoff_pr":
+            job_type = PR_MAINTENANCE
+        if not isinstance(job_type, str) or job_type not in self.registered_work_types:
+            return False, f"unsupported job_type: {job_type}"
+        if job_type == PR_MAINTENANCE and not mcp_cfg.get("allow_pr_maintenance", True):
+            return False, "pr_maintenance is disabled by policy"
+
+        idempotency_key = cmd.get("idempotency_key")
+        for existing in self._mcp_jobs():
+            if existing.mcp_id == job_id:
+                if idempotency_key and existing.record.get("mcp", {}).get("idempotency_key") == idempotency_key:
+                    return True, None
+                return False, f"duplicate job_id: {job_id}"
+            if idempotency_key and existing.record.get("mcp", {}).get("idempotency_key") == idempotency_key:
+                return True, None
+
+        raw_auto_merge = payload.get("auto_merge", False)
+        if type(raw_auto_merge) is not bool:
+            return False, "auto_merge must be a boolean"
+        auto_merge = raw_auto_merge
+        if auto_merge:
+            if "jobs:merge" not in effective_scopes:
+                return False, "auto_merge requires jobs:merge scope"
+            if not mcp_cfg.get("allow_auto_merge", False):
+                return False, "auto_merge is disabled by policy"
+
+        allowed_methods = list(mcp_cfg.get("allowed_merge_methods", list(MERGE_METHODS)))
+        default_method = str(mcp_cfg.get("default_merge_method", "squash"))
+        merge_method = payload.get("merge_method")
+        if merge_method is None:
+            merge_method = default_method
+        elif not isinstance(merge_method, str) or merge_method not in allowed_methods:
+            return False, f"merge_method {merge_method!r} is not allowed"
+
+        publish_review = payload.get("publish_review", False)
+        if type(publish_review) is not bool:
+            return False, "publish_review must be a boolean"
+
+        raw_meta: dict = {"work_type": job_type}
+        if payload.get("target_repo") is not None:
+            raw_meta["target_repo"] = payload["target_repo"]
+        if payload.get("source_issue_url") is not None:
+            raw_meta["source_issue_url"] = payload["source_issue_url"]
+        pr_url = payload.get("pr_url") or payload.get("source_pr_url")
+        if pr_url is not None:
+            raw_meta["source_pr_url"] = pr_url
+        if payload.get("title") is not None:
+            if not isinstance(payload["title"], str):
+                return False, "title must be a string"
+            raw_meta["title"] = payload["title"]
+        if job_type == REVIEW:
+            raw_meta["publish_review"] = publish_review
+            if payload.get("review_request_url") is not None:
+                raw_meta["review_request_url"] = payload["review_request_url"]
+            if payload.get("review_request_id") is not None:
+                raw_meta["review_request_id"] = payload["review_request_id"]
+
+        meta = self._meta(raw_meta)
+        self._check_mcp_repo(meta["target_repo"], session_repos, "target")
+        if meta.get("source_issue_url"):
+            source_repo = SOURCE.fullmatch(meta["source_issue_url"])[1].lower()
+            self._check_mcp_repo(source_repo, session_repos, "source")
+
+        now = _now()
+        steering: list[dict] = []
+        if job_type == "implementation":
+            body = payload.get("spec") if payload.get("spec") is not None else payload.get("body", "")
+            if not isinstance(body, str) or not body.strip():
+                return False, "implementation spec must be a non-empty string"
+        elif job_type == REVIEW:
+            body = payload.get("context") or payload.get("spec") or f"Review pull request {meta['source_pr_url']}."
+            if not isinstance(body, str) or not body.strip():
+                return False, "review context must be a string"
+        else:  # PR_MAINTENANCE
+            body = payload.get("context") or payload.get("spec") or f"Maintain pull request {meta['source_pr_url']}."
+            if not isinstance(body, str) or not body.strip():
+                return False, "pr_maintenance context must be a string"
+            initial_instruction = payload.get("initial_instruction")
+            if initial_instruction is not None:
+                if not isinstance(initial_instruction, str) or not initial_instruction.strip():
+                    return False, "initial_instruction must be a non-empty string"
+                steering.append({
+                    "command_id": cmd.get("command_id"),
+                    "instruction": initial_instruction.strip(),
+                    "created_at": cmd.get("created_at") or now,
+                    "applied": False,
+                    "applied_at": None,
+                })
+
+        identity = self._identity(meta)
+        key = _sha(identity or f"mcp:{job_id}")
+
+        # Identity conflict checks against existing local MCP and manual jobs
+        existing_record = self._record(key)
+        if existing_record.get("source") == "mcp" and isinstance(existing_record.get("meta"), dict):
+            existing_job = Job(self, key, existing_record["meta"], existing_record.get("body", ""), record=existing_record)
+            if not self._is_terminal(existing_job):
+                return False, f"identity conflict with active MCP job {existing_job.mcp_id or key}"
+        if existing_record.get("manual"):
+            manual = existing_record["manual"]
+            manual_job = Job(self, key, manual["meta"], manual["body"], record=existing_record)
+            if not self._is_terminal(manual_job):
+                return False, f"identity conflict with active manual assignment {key}"
+
+        if job_type == PR_MAINTENANCE:
+            target_pr = meta["source_pr_url"]
+            for active in (*self._mcp_jobs(), *self._manual_jobs()):
+                if not self._is_terminal(active) and active.meta.get("implementation_pr") == target_pr:
+                    return False, f"identity conflict with active job targeting {target_pr}"
+
+        if identity and check_git and self.url:
+            try:
+                with self._git() as git:
+                    for other in self._queued_for_identity(git, key):
+                        if not self._is_terminal(other):
+                            return False, f"identity conflict with active queue record {other.path}"
+            except RuntimeError as error:
+                self.emit("coordination_unavailable", reason=str(error))
+
+        att_dest = self.attachments_dir / key
+        try:
+            claimed_manifest = self.inbox.claim_attachments(job_id, att_dest)
+        except InboxError as exc:
+            return False, str(exc)
+
+        desc_by_path = {
+            item["path"]: item["description"]
+            for item in (cmd.get("attachments_manifest") or [])
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and isinstance(item.get("description"), str)
+        }
+        for entry in claimed_manifest:
+            if entry["path"] in desc_by_path:
+                entry["description"] = desc_by_path[entry["path"]]
+
+        stage = "reviewing" if job_type == REVIEW else ("queued" if job_type == PR_MAINTENANCE else "planning")
+        meta.update(
+            status=ACTIVE,
+            claimed_by=self.owner,
+            claimed_at=now,
+            implementation_status=stage,
+            last_checked_at=now,
+        )
+        meta.setdefault("created_at", cmd.get("created_at") or now)
+        if job_type == PR_MAINTENANCE:
+            meta["implementation_pr"] = meta["source_pr_url"]
+
+        record = {
+            "source": "mcp",
+            "meta": meta,
+            "body": body,
+            "local": {
+                "auto_merge": auto_merge,
+                "merge_method": merge_method,
+            },
+            "mcp": {
+                "job_id": job_id,
+                "command_id": cmd.get("command_id"),
+                "session_id": cmd["session_id"],
+                "granted_scopes": sorted(effective_scopes),
+                "session_repos": list(session_repos) if session_repos is not None else None,
+                "idempotency_key": idempotency_key,
+                "auto_merge": auto_merge,
+                "merge_method": merge_method,
+                "publish_review": publish_review if job_type == REVIEW else False,
+                "steering": steering,
+                "clarifications": [],
+                "attachments_manifest": claimed_manifest,
+                "attachments_dir": str(att_dest) if claimed_manifest else None,
+                "created_at": cmd.get("created_at") or now,
+                "updated_at": now,
+                "events": [
+                    {
+                        "time": now,
+                        "event": "submitted",
+                        "stage": stage,
+                        "summary": f"Accepted {job_type} job via MCP",
+                    }
+                ],
+                "artifacts": [],
+                "progress": {},
+                "progress_summary": f"Accepted ({stage})",
+            },
+        }
+        job = Job(self, key, meta, body, record=record)
+        job.save_local()
+        self.emit("mcp_job_submitted", assignment=key, job_id=job_id, work_type=job_type)
+        return True, None
+
+    def _apply_inbox_clarify(self, cmd: dict, effective_scopes: set[str]) -> tuple[bool, str | None]:
+        if "jobs:steer" not in effective_scopes:
+            return False, "missing required scope: jobs:steer"
+        job = self._find_mcp_job(cmd["job_id"])
+        if job is None:
+            return False, f"unknown job_id: {cmd['job_id']}"
+        self._check_mcp_repo(job.meta["target_repo"], cmd.get("session_repos"), "target")
+        if self._is_terminal(job):
+            return False, "cannot clarify a terminal job"
+
+        payload = cmd["payload"]
+        answer = payload.get("answer") or payload.get("clarification") or payload.get("message")
+        if not isinstance(answer, str) or not answer.strip():
+            return False, "clarify requires a non-empty answer"
+
+        now = _now()
+        mcp = job.record["mcp"]
+        mcp.setdefault("clarifications", []).append({
+            "command_id": cmd.get("command_id"),
+            "answer": answer.strip(),
+            "created_at": cmd.get("created_at") or now,
+        })
+        mcp.setdefault("events", []).append({
+            "time": now,
+            "event": "clarified",
+            "summary": "Clarification received via MCP",
+        })
+        mcp["updated_at"] = now
+        job.local.pop("waiting", None)
+        job.local.pop("technical_failure", None)
+
+        updates: dict = {}
+        if job.meta.get("blocker") is not None:
+            updates["blocker"] = None
+        if job.meta.get("status") == "needs_clarification" or job.meta.get("implementation_status") == "blocked":
+            updates["status"] = ACTIVE
+            if job.meta.get("implementation_status") == "blocked":
+                if job.meta["work_type"] == REVIEW:
+                    updates["implementation_status"] = "reviewing"
+                elif job.meta.get("implementation_pr"):
+                    updates["implementation_status"] = "pr_open"
+                else:
+                    updates["implementation_status"] = "planning"
+        if updates:
+            job.update(**updates)
+        else:
+            job.save_local()
+        self.emit("mcp_job_clarified", assignment=job.key, job_id=job.mcp_id)
+        return True, None
+
+    def _apply_inbox_steer(self, cmd: dict, effective_scopes: set[str]) -> tuple[bool, str | None]:
+        if "jobs:steer" not in effective_scopes:
+            return False, "missing required scope: jobs:steer"
+        job = self._find_mcp_job(cmd["job_id"])
+        if job is None:
+            return False, f"unknown job_id: {cmd['job_id']}"
+        self._check_mcp_repo(job.meta["target_repo"], cmd.get("session_repos"), "target")
+        if self._is_terminal(job):
+            return False, "cannot steer a terminal job"
+
+        payload = cmd["payload"]
+        instruction = payload.get("instruction")
+        has_auto_merge = "auto_merge" in payload and payload["auto_merge"] is not None
+        auto_merge = payload.get("auto_merge") if has_auto_merge else None
+        has_merge_method = "merge_method" in payload and payload["merge_method"] is not None
+        merge_method = payload.get("merge_method") if has_merge_method else None
+
+        if instruction is None and not has_auto_merge and not has_merge_method:
+            return False, "steer requires instruction, auto_merge, or merge_method"
+        if instruction is not None and (not isinstance(instruction, str) or not instruction.strip()):
+            return False, "instruction must be a non-empty string"
+
+        mcp_cfg = self._mcp_config()
+        if has_auto_merge:
+            if type(auto_merge) is not bool:
+                return False, "auto_merge must be a boolean"
+            if auto_merge:
+                if "jobs:merge" not in effective_scopes:
+                    return False, "enabling auto_merge requires jobs:merge scope"
+                if not mcp_cfg.get("allow_auto_merge", False):
+                    return False, "auto_merge is disabled by policy"
+
+        if has_merge_method:
+            allowed_methods = list(mcp_cfg.get("allowed_merge_methods", list(MERGE_METHODS)))
+            if not isinstance(merge_method, str) or merge_method not in allowed_methods:
+                return False, f"merge_method {merge_method!r} is not allowed"
+
+        now = _now()
+        mcp = job.record["mcp"]
+        if instruction is not None:
+            mcp.setdefault("steering", []).append({
+                "command_id": cmd.get("command_id"),
+                "instruction": instruction.strip(),
+                "created_at": cmd.get("created_at") or now,
+                "applied": False,
+                "applied_at": None,
+            })
+        if has_auto_merge:
+            prev = bool(mcp.get("auto_merge", False))
+            mcp["auto_merge"] = auto_merge
+            job.local["auto_merge"] = auto_merge
+            if auto_merge and not prev:
+                job.local["auto_merge_newly_enabled"] = True
+            elif not auto_merge:
+                job.local.pop("auto_merge_newly_enabled", None)
+        if has_merge_method:
+            mcp["merge_method"] = merge_method
+            job.local["merge_method"] = merge_method
+
+        mcp["updated_at"] = now
+        mcp.setdefault("events", []).append({
+            "time": now,
+            "event": "steered",
+            "summary": "Steering update applied via MCP",
+        })
+        job.save_local()
+        self.emit("mcp_job_steered", assignment=job.key, job_id=job.mcp_id)
+        return True, None
+
+    def _apply_inbox_cancel(self, cmd: dict, effective_scopes: set[str]) -> tuple[bool, str | None]:
+        if "jobs:steer" not in effective_scopes:
+            return False, "missing required scope: jobs:steer"
+        job = self._find_mcp_job(cmd["job_id"])
+        if job is None:
+            return False, f"unknown job_id: {cmd['job_id']}"
+        self._check_mcp_repo(job.meta["target_repo"], cmd.get("session_repos"), "target")
+        if self._is_terminal(job):
+            if job.meta.get("status") in {"cancelled", "canceled"}:
+                return True, None
+            return False, f"job is already terminal ({job.meta.get('status')})"
+
+        now = _now()
+        reason = cmd["payload"].get("reason")
+        mcp = job.record["mcp"]
+        mcp["auto_merge"] = False
+        job.local["auto_merge"] = False
+        job.local.pop("auto_merge_newly_enabled", None)
+        mcp["updated_at"] = now
+        mcp.setdefault("events", []).append({
+            "time": now,
+            "event": "cancelled",
+            "summary": reason.strip() if isinstance(reason, str) and reason.strip() else "Cancelled via MCP",
+        })
+        fields: dict = {"status": "cancelled", "implementation_status": "cancelled"}
+        if isinstance(reason, str) and reason.strip():
+            fields["blocker"] = reason.strip()
+        job.update(**fields)
+        self.emit("mcp_job_cancelled", assignment=job.key, job_id=job.mcp_id)
+        return True, None
+
+    def is_auto_merge_disarmed(self, job: Job) -> bool:
+        """Return True if auto_merge is disabled on the job or a pending disarm steer exists."""
+        if not job.is_mcp:
+            return True
+        mcp = job.record.get("mcp") if isinstance(job.record.get("mcp"), dict) else {}
+        if not bool(job.local.get("auto_merge", mcp.get("auto_merge", False))):
+            return True
+        if job.mcp_id and self.inbox.has_pending_control(job.mcp_id)["disable_auto_merge"]:
+            return True
+        return False
 
     def _manual_can_transfer(self, candidate):
         manual = candidate.record.get("manual")
@@ -536,11 +1063,20 @@ class Store:
             self.emit("assignment_deferred", assignment=candidate.key, reason=str(error))
             return False
 
-    def next_job(self, manual: Path | None = None, eligible=lambda job: True):
+    def next_job(self, manual: Path | None = None, eligible=lambda job: True, *, inbox_only: bool = False):
         if manual is not None:
             return self._manual(Path(manual), eligible)
-        if not self.url:
-            return None
+        self.ingest_inbox(check_git=not inbox_only)
+        mcp_jobs = sorted(self._mcp_jobs(), key=self._sort)
+        for job in mcp_jobs:
+            if self._mcp_actionable(job) and not job.technical_failure and eligible(job):
+                return job
+        mcp_retries = sorted(
+            (job for job in mcp_jobs if self._mcp_actionable(job) and job.technical_failure and self._retry_due(job)),
+            key=lambda job: job.technical_failure["retry_at"],
+        )
+        if inbox_only or not self.url:
+            return next((job for job in mcp_retries if eligible(job)), None)
         with self._git() as git:
             for _ in range(5):
                 jobs = sorted(self._queued(git), key=self._sort)
@@ -559,12 +1095,23 @@ class Store:
                         (job for job in jobs if self._runnable(job) and job.technical_failure and self._retry_due(job)),
                         key=lambda job: job.technical_failure["retry_at"],
                     )
-                    return next((job for job in retries if eligible(job)), None)
+                    return next((job for job in (*retries, *mcp_retries) if eligible(job)), None)
         raise RuntimeError("coordination branch changed repeatedly during claim")
 
     def _update(self, job, fields):
         fields.pop("last_checked_at", None)
         if not fields:
+            return
+        if job.is_mcp:
+            if not self._owned(job):
+                raise RuntimeError("MCP assignment owner changed")
+            if all(job.meta.get(key) == value for key, value in fields.items()):
+                return
+            fields = {**fields, "claimed_by": self.owner, "last_checked_at": _now()}
+            updated = {**job.meta, **fields}
+            job.meta = {key: value for key, value in updated.items() if key not in fields or value is not None}
+            job.record["meta"] = job.meta
+            job.save_local()
             return
         if job.path is None:
             if not self._owned(job):
@@ -619,6 +1166,22 @@ class Store:
         return spec, meta
 
     def _assert_current(self, job):
+        if job.is_mcp:
+            if not self._owned(job):
+                raise RuntimeError("MCP assignment owner changed")
+            disk = self._record(job.key)
+            disk_meta = disk.get("meta") if isinstance(disk.get("meta"), dict) else job.meta
+            if (
+                disk_meta.get("status") in {"cancelled", "canceled"}
+                or job.meta.get("status") in {"cancelled", "canceled"}
+            ):
+                raise RuntimeError("MCP job was cancelled")
+            if self._is_terminal(Job(self, job.key, disk_meta, job.body, record=disk)):
+                raise RuntimeError("MCP job is no longer active")
+            if job.mcp_id and self.inbox.has_pending_control(job.mcp_id)["cancel"]:
+                raise RuntimeError("MCP job was cancelled")
+            self._meta(job.meta)
+            return
         if job.path:
             with self._git() as git:
                 spec, _ = self._same_assignment(git, job)
@@ -680,7 +1243,7 @@ class Store:
             contents = path.read_bytes().decode("utf-8")
             spec = _Spec.read(contents)
             meta = self._meta(spec.raw)
-            if meta["work_type"] not in WORK_TYPES:
+            if meta["work_type"] not in self.registered_work_types:
                 raise ValueError(UNSUPPORTED)
             if not spec.body.strip():
                 raise ValueError("assignment body is empty")
@@ -783,7 +1346,21 @@ class Store:
     def _retry_due(job):
         return not job.technical_failure or job.local.get("pending") or time() >= job.technical_failure["retry_at"]
 
-    def monitor_jobs(self):
+    def monitor_jobs(self, *, mcp_only: bool = False):
+        self.ingest_inbox(check_git=not mcp_only)
+        urgent_mcp: list[Job] = []
+        regular_mcp: list[Job] = []
+        for job in sorted(self._mcp_jobs(), key=self._sort):
+            if not self._monitorable(job) or not self._owned(job):
+                continue
+            if self._mcp_has_urgent_update(job):
+                urgent_mcp.append(job)
+            elif self._retry_due(job):
+                regular_mcp.append(job)
+        yield from urgent_mcp
+        yield from regular_mcp
+        if mcp_only:
+            return
         queued_keys = set()
         manuals = list(self._manual_jobs())
         if self.url:
