@@ -692,3 +692,76 @@ def test_dashboard_state_only_mode_is_read_only(tmp_path, monkeypatch):
         ):
             status, _, _, _ = request(method, path, body=body, headers=headers)
             assert status == 404
+
+
+def test_non_ascii_csrf_and_overlong_content_length_rejected(tmp_path, monkeypatch):
+    import socket
+    from urllib.parse import urlencode
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (server, base_url, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        host, port = server.server_address
+
+        # Non-ASCII CSRF cookie on GET /autoresearch mints a fresh cookie and returns 200
+        with socket.create_connection((host, port), timeout=5) as sock:
+            raw_get = (
+                f"GET /autoresearch HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Cookie: arondir_csrf=caf\xe9.sig\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            sock.sendall(raw_get)
+            raw_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
+        assert raw_resp.splitlines()[0].startswith("HTTP/1.0 200") or raw_resp.splitlines()[0].startswith("HTTP/1.1 200")
+        assert "Set-Cookie: arondir_csrf=" in raw_resp
+
+        # Fetch valid CSRF token for comparison
+        st, _, cookies, body = request("GET", "/autoresearch")
+        assert st == 200
+        csrf = _extract_csrf(cookies, body.decode())
+
+        # Non-ASCII CSRF cookie on POST /autoresearch/new -> 403, writes zero files
+        form_bytes = urlencode({"_csrf": csrf, "repo": "acme/app", "goal": "test"}).encode("utf-8")
+        with socket.create_connection((host, port), timeout=5) as sock:
+            raw_post = (
+                f"POST /autoresearch/new HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Origin: {base_url}\r\n"
+                f"Cookie: arondir_csrf=caf\xe9.sig\r\n"
+                f"Content-Type: application/x-www-form-urlencoded\r\n"
+                f"Content-Length: {len(form_bytes)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin-1") + form_bytes
+            sock.sendall(raw_post)
+            raw_post_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
+        assert "403" in raw_post_resp.splitlines()[0]
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+        # Non-ASCII _csrf form value with valid ASCII cookie -> 403, writes zero files
+        non_ascii_form = urlencode({"_csrf": "café.sig", "repo": "acme/app", "goal": "test"}).encode("utf-8")
+        st_non_ascii_form, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=non_ascii_form,
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_non_ascii_form == 403
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+        # Overlong Content-Length (>4300 digits) -> 413 instead of unhandled ValueError
+        huge_cl = "9" * 5000
+        with socket.create_connection((host, port), timeout=5) as sock:
+            raw_cl_req = (
+                f"POST /api/autoresearch/jobs HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {huge_cl}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(raw_cl_req)
+            raw_cl_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
+        assert "413" in raw_cl_resp.splitlines()[0]

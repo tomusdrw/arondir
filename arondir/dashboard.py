@@ -487,6 +487,8 @@ def _read_request_body(headers, rfile) -> bytes:
     raw_len = cl_values[0].strip()
     if not re.fullmatch(r"[0-9]+", raw_len):
         raise _HttpError(411, "Invalid Content-Length header")
+    if len(raw_len) > 10:
+        raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
     length = int(raw_len)
     if length > MAX_BODY_BYTES:
         raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
@@ -542,13 +544,13 @@ class DashboardApp:
         return f"{nonce}.{sig}"
 
     def _is_valid_csrf_token(self, token: str | None) -> bool:
-        if not isinstance(token, str) or "." not in token:
+        if not isinstance(token, str) or not token.isascii() or "." not in token:
             return False
         nonce, sig = token.split(".", 1)
         if not nonce or not sig:
             return False
         expected = hmac.new(self._csrf_key, nonce.encode("ascii"), "sha256").hexdigest()
-        return hmac.compare_digest(sig, expected)
+        return hmac.compare_digest(sig.encode("ascii"), expected.encode("ascii"))
 
     def _extract_csrf_cookie(self, headers) -> str | None:
         found = []
@@ -577,8 +579,9 @@ class DashboardApp:
         if (
             not cookie_token
             or not isinstance(form_token, str)
+            or not form_token.isascii()
             or not self._is_valid_csrf_token(cookie_token)
-            or not hmac.compare_digest(cookie_token, form_token)
+            or not hmac.compare_digest(cookie_token.encode("utf-8"), form_token.encode("utf-8"))
         ):
             raise _HttpError(403, "Invalid or missing CSRF token")
 
