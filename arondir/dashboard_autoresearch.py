@@ -6,6 +6,7 @@ import json
 import math
 import re
 import secrets
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlsplit
 
@@ -16,6 +17,7 @@ from .autoresearch_store import (
     format_metric_number,
     is_cancelled,
     list_inbox_jobs,
+    list_state_ids,
     list_states,
     read_meta,
     read_state,
@@ -31,6 +33,7 @@ _API_CANCEL_ROUTE = re.compile(rf"/api/autoresearch/jobs/({JOB_ID_RE.pattern})/c
 _API_RETRY_ROUTE = re.compile(rf"/api/autoresearch/jobs/({JOB_ID_RE.pattern})/retry")
 
 MAX_BODY_BYTES = 65536
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _ACTIVE_STATUSES = frozenset({"queued", "researching", "verifying"})
 _TERMINAL_RETRY_STATUSES = frozenset({"completed", "failed", "cancelled", "blocked", "merged"})
 _CLOSED_META_DEFAULT = {
@@ -61,6 +64,28 @@ def _finite_or_none(value) -> int | float | None:
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
+
+
+def _positive_int_or_default(value: object, default: int) -> int:
+    return value if type(value) is int and value >= 1 else default
+
+
+def normalize_allowed_hosts(hosts: Iterable[str] | None) -> frozenset[str] | None:
+    if hosts is None:
+        return None
+    normalized: set[str] = set()
+    for raw in hosts:
+        if not isinstance(raw, str):
+            raise ValueError("allowed host must be a string")
+        entry = raw.strip()
+        if not entry:
+            raise ValueError("allowed host must not be empty")
+        probe = f"[{entry}]" if ":" in entry and not (entry.startswith("[") and entry.endswith("]")) else entry
+        parts = _parse_netloc_host_port(probe)
+        if parts is None or parts[1] is not None:
+            raise ValueError(f"invalid allowed host: {raw}")
+        normalized.add(parts[0])
+    return frozenset(normalized)
 
 
 _format_metric_number = format_metric_number
@@ -385,10 +410,18 @@ class AutoresearchDashboardMixin:
         ):
             raise _HttpError(403, "Invalid or missing CSRF token")
 
-    def _check_html_same_origin(self, headers) -> None:
+    def _validated_host(self, headers) -> str:
         host = _single_host_header(headers)
-        if host is None:
+        host_parts = _parse_netloc_host_port(host) if host is not None else None
+        if host is None or host_parts is None:
             raise _HttpError(403, "Invalid Host header")
+        allowed = getattr(self, "allowed_hosts", None)
+        if allowed is not None and host_parts[0] not in allowed:
+            raise _HttpError(403, "Host header is not allowlisted")
+        return host
+
+    def _check_html_same_origin(self, headers) -> None:
+        host = self._validated_host(headers)
         origins = headers.get_all("Origin") or []
         referers = headers.get_all("Referer") or []
         if len(origins) > 1 or len(referers) > 1:
@@ -401,13 +434,13 @@ class AutoresearchDashboardMixin:
             raise _HttpError(403, "Cross-origin Referer rejected")
 
     def _check_json_origin(self, headers) -> None:
+        host = self._validated_host(headers)
         origins = headers.get_all("Origin") or []
         if not origins:
             return
         if len(origins) > 1:
             raise _HttpError(403, "Ambiguous Origin header")
-        host = _single_host_header(headers)
-        if host is None or not _url_matches_host(origins[0], host, require_origin_shape=True):
+        if not _url_matches_host(origins[0], host, require_origin_shape=True):
             raise _HttpError(403, "Cross-origin request rejected")
 
     def _load_meta(self, *, strict: bool = False) -> dict:
@@ -425,10 +458,10 @@ class AutoresearchDashboardMixin:
         payload = {
             "allowed_repos": allowed,
             "enabled": bool(meta.get("enabled", False)),
-            "default_max_iterations": int(meta.get("default_max_iterations", 25)),
-            "max_iterations_limit": int(meta.get("max_iterations_limit", 100)),
-            "default_max_minutes": int(meta.get("default_max_minutes", 60)),
-            "max_minutes_limit": int(meta.get("max_minutes_limit", 480)),
+            "default_max_iterations": _positive_int_or_default(meta.get("default_max_iterations"), 25),
+            "max_iterations_limit": _positive_int_or_default(meta.get("max_iterations_limit"), 100),
+            "default_max_minutes": _positive_int_or_default(meta.get("default_max_minutes"), 60),
+            "max_minutes_limit": _positive_int_or_default(meta.get("max_minutes_limit"), 480),
             "default_open_pr": bool(meta.get("default_open_pr", True)),
         }
         if isinstance(meta.get("updated_at"), str):
@@ -611,15 +644,18 @@ class AutoresearchDashboardMixin:
             if isinstance(jid, str):
                 seen_ids.add(jid)
 
+        all_state_ids: set[str] | None = None
         for item in inbox_items:
             jid = item.get("job_id")
             if not isinstance(jid, str) or jid in seen_ids:
                 continue
             if self.state_dir is not None and not self.state_dir.is_symlink():
-                try:
-                    if read_state(self.state_dir, jid) is not None:
-                        continue
-                except (ValueError, json.JSONDecodeError, OSError):
+                if all_state_ids is None:
+                    try:
+                        all_state_ids = list_state_ids(self.state_dir)
+                    except (ValueError, OSError):
+                        all_state_ids = set()
+                if jid in all_state_ids:
                     continue
             jobs.append(self._sanitize_queued_job(item))
 

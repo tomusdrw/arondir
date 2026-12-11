@@ -898,3 +898,73 @@ def test_autoresearch_record_failure_keeps_pushed_head_and_pr_open_retryable(tmp
     monitored[0].finish_work()
     assert monitored[0].meta["implementation_status"] == "pr_open"
     assert not monitored[0].meta.get("blocker")
+
+
+def test_inbox_claim_persists_before_unlinking_and_recovers_leftover_file(tmp_path, monkeypatch):
+    import json
+
+    from arondir import autoresearch_store, coordination
+
+    events = []
+    queue = Queue(tmp_path)
+    store = queue.store(specs_url="")
+    store.emit = lambda name, **fields: events.append((name, fields))
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    inbox_dir = tmp_path / "controller" / "inbox"
+
+    # Case 1: failure during save_local() must leave inbox/job-<id>.json intact on disk.
+    first = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Durable claim"}, meta)
+    first_id = first["job_id"]
+    first_file = inbox_dir / f"job-{first_id}.json"
+    orig_save_local = coordination.Job.save_local
+
+    def fail_save(self):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(coordination.Job, "save_local", fail_save)
+    with pytest.raises(OSError, match="simulated disk full"):
+        store.next_job()
+    assert first_file.exists()
+
+    monkeypatch.setattr(coordination.Job, "save_local", orig_save_local)
+    claimed = store.next_job()
+    assert claimed is not None
+    assert claimed.meta["job_id"] == first_id
+    assert not first_file.exists()
+
+    # Case 2: crash after save_local() and before unlink leaves both assignment record and inbox file.
+    # Re-create the leftover inbox file and confirm claim_inbox_job & next_job clean it up cleanly.
+    first_file.write_text(json.dumps(first), encoding="utf-8")
+    resumed = store.claim_inbox_job(first_id)
+    assert resumed is not None and resumed.key == claimed.key
+    assert not first_file.exists()
+
+    # Even after the job becomes terminal, a leftover duplicate inbox file is cleaned up without identity_conflict.
+    resumed.update(status="completed", implementation_status="completed")
+    first_file.write_text(json.dumps(first), encoding="utf-8")
+    events.clear()
+    assert store.next_job() is None
+    assert not first_file.exists()
+    assert not any(name == "identity_conflict" for name, _ in events)
+
+    # Case 3: a non-matching existing record still emits identity_conflict and leaves inbox file alone.
+    second = autoresearch_store.enqueue_job(inbox_dir, {"repo": "example/project", "goal": "Conflict test"}, meta)
+    second_id = second["job_id"]
+    second_key = coordination._sha(f"inbox:{second_id}")
+    store.records.mkdir(parents=True, exist_ok=True)
+    (store.records / f"{second_key}.json").write_text(
+        json.dumps({"manual": {"meta": {"target_repo": "example/project"}, "body": "other"}}),
+        encoding="utf-8",
+    )
+    events.clear()
+    assert store.next_job() is None
+    assert any(name == "identity_conflict" for name, _ in events)
+    assert (inbox_dir / f"job-{second_id}.json").exists()

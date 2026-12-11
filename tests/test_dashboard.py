@@ -65,7 +65,7 @@ def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
     assert "Needs input" in render(tmp_path, f"/runs/{run_id}")
 
 
-def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False):
+def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False, extra_argv=()):
     from contextlib import contextmanager
     from http.client import HTTPConnection
     from threading import Thread
@@ -73,7 +73,7 @@ def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_on
     from arondir import dashboard
 
     logs = tmp_path / "logs"
-    logs.mkdir(exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
     state = tmp_path / "autoresearch-state"
     meta = tmp_path / "meta"
     inbox = tmp_path / "inbox"
@@ -86,6 +86,7 @@ def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_on
             argv.extend(["--state", str(state)])
         elif not logs_only:
             argv.extend(["--state", str(state), "--meta", str(meta), "--inbox", str(inbox)])
+        argv.extend(extra_argv)
         monkeypatch.setattr("sys.argv", argv)
 
         orig_serve = dashboard.ThreadingHTTPServer.serve_forever
@@ -108,12 +109,13 @@ def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_on
             time.sleep(0.01)
         server = server_box["server"]
         host, port = server.server_address
-        base_url = f"http://{host}:{port}"
+        connect_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host
+        base_url = f"http://{connect_host}:{port}"
 
         def request(method, path, body=None, headers=None):
-            client = HTTPConnection(host, port, timeout=5)
+            client = HTTPConnection(connect_host, port, timeout=5)
             try:
-                req_headers = {"Host": f"{host}:{port}"}
+                req_headers = {"Host": f"{connect_host}:{port}"}
                 if headers:
                     req_headers.update(headers)
                 client.request(method, path, body=body, headers=req_headers)
@@ -1166,3 +1168,188 @@ def test_autoresearch_diagnostics_and_playbook_rendering_and_xss_escaping(tmp_pa
         html_done = body_done.decode("utf-8")
         assert '<details class="diag-box"><summary>Diagnostic tail</summary><pre class="diag">minor warning</pre></details>' in html_done
         assert '<details class="diag-box" open>' not in html_done
+
+
+def test_dashboard_host_allowlist_blocks_dns_rebinding_and_supports_proxied_mode(tmp_path, monkeypatch):
+    from urllib.parse import urlencode
+
+    # 1. Default loopback bind rejects DNS-rebinding Host even when Origin matches forged Host.
+    with _start_dashboard_harness(tmp_path / "loopback", monkeypatch) as (server, _, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        _, port = server.server_address
+        st_get, _, cookies, body_get = request("GET", "/autoresearch")
+        assert st_get == 200
+        csrf = _extract_csrf(cookies, body_get.decode("utf-8"))
+        assert csrf
+
+        rebind_host = f"evil.example:{port}"
+        form_body = urlencode({"_csrf": csrf, "repo": "acme/app", "goal": "Rebind HTML"}).encode("utf-8")
+        st_html, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=form_body,
+            headers={
+                "Host": rebind_host,
+                "Origin": f"http://{rebind_host}",
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_html == 403
+
+        json_body = json.dumps({"repo": "acme/app", "goal": "Rebind JSON"}).encode("utf-8")
+        st_json_origin, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": rebind_host,
+                "Origin": f"http://{rebind_host}",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_json_origin == 403
+
+        st_json_no_origin, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={"Host": rebind_host, "Content-Type": "application/json"},
+        )
+        assert st_json_no_origin == 403
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+    # 2. Explicit --allowed-host allows configured proxy host and blocks unallowlisted hosts.
+    with _start_dashboard_harness(
+        tmp_path / "explicit",
+        monkeypatch,
+        extra_argv=("--allowed-host", "arondir.example.com"),
+    ) as (_, _, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        json_body = json.dumps({"repo": "acme/app", "goal": "Allowed host"}).encode("utf-8")
+        st_ok, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "arondir.example.com",
+                "Origin": "https://arondir.example.com",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_ok == 201
+
+        st_denied, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "evil.example",
+                "Origin": "https://evil.example",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_denied == 403
+        assert len(list(inbox.glob("job-*.json"))) == 1
+
+    # 3. Non-loopback bind (e.g. Nori --bind 0.0.0.0) without --allowed-host preserves proxy Host forwarding.
+    with _start_dashboard_harness(
+        tmp_path / "proxied",
+        monkeypatch,
+        extra_argv=("--bind", "0.0.0.0"),
+    ) as (_, _, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        json_body = json.dumps({"repo": "acme/app", "goal": "Proxied Nori host"}).encode("utf-8")
+        st_proxy, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "arondir.nori.internal",
+                "Origin": "https://arondir.nori.internal",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_proxy == 201
+
+        st_cross, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "arondir.nori.internal",
+                "Origin": "https://evil.example",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_cross == 403
+
+
+def test_dashboard_list_jobs_avoids_per_inbox_read_state_and_handles_bad_meta(tmp_path, monkeypatch):
+    from arondir import dashboard_autoresearch
+    from arondir.autoresearch_store import enqueue_job, read_meta, write_state
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, _, request, (_, state, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+
+        # Seed 55 state snapshots so oldest 5 fall outside the top-50 list_states window.
+        oldest_ids = []
+        for idx in range(55):
+            jid = f"{idx + 1:032x}"
+            write_state(
+                state,
+                jid,
+                {
+                    "job_id": jid,
+                    "repo": "acme/app",
+                    "status": "completed",
+                    "updated_at": f"2026-12-01T00:{idx // 60:02d}:{idx % 60:02d}+00:00",
+                },
+            )
+            if idx < 3:
+                oldest_ids.append(jid)
+
+        # Create leftover inbox files matching older states plus one genuinely queued job.
+        inbox.mkdir(parents=True, exist_ok=True)
+        for jid in oldest_ids:
+            (inbox / f"job-{jid}.json").write_text(
+                json.dumps({"job_id": jid, "repo": "acme/app", "goal": "Old already materialized"}),
+                encoding="utf-8",
+            )
+        queued = enqueue_job(inbox, {"repo": "acme/app", "goal": "Freshly queued"}, read_meta(meta))
+
+        # Corrupt meta numeric fields with float/bool to verify _meta_public falls back safely.
+        bad_meta = {
+            "allowed_repos": ["acme/app"],
+            "enabled": True,
+            "default_max_iterations": 2.5,
+            "max_iterations_limit": True,
+            "default_max_minutes": 0,
+            "max_minutes_limit": "bad",
+        }
+        (meta / "allowed-repos.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+
+        def forbid_read_state(*args, **kwargs):
+            raise AssertionError("read_state must not be called per inbox item during _list_jobs")
+
+        monkeypatch.setattr(dashboard_autoresearch, "read_state", forbid_read_state)
+        st, _, _, body = request("GET", "/api/autoresearch/jobs")
+        assert st == 200
+        payload = json.loads(body.decode("utf-8"))
+        returned_ids = [job["job_id"] for job in payload["jobs"]]
+        assert queued["job_id"] in returned_ids
+        for old_id in oldest_ids:
+            assert old_id not in returned_ids
+        assert payload["meta"]["default_max_iterations"] == 25
+        assert payload["meta"]["max_iterations_limit"] == 100
+        assert payload["meta"]["default_max_minutes"] == 60
+        assert payload["meta"]["max_minutes_limit"] == 480
+
+        # Strict submission against malformed meta returns 400 instead of truncating.
+        st_post, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json.dumps({"repo": "acme/app", "goal": "Should fail strict meta"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_post == 400

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import selectors
 import shutil
@@ -668,10 +669,32 @@ class PiHarness:
         if git_dir.is_symlink() or not git_dir.is_dir():
             raise HarnessError("Autoresearch checkout requires a real disposable .git directory")
 
-        effective_deadline = float(deadline_seconds) if deadline_seconds is not None else float(max_minutes) * 60.0
+        if type(max_iterations) is not int or max_iterations < 1:
+            raise HarnessError("Autoresearch max_iterations must be a positive integer")
+        if type(max_minutes) is not int or max_minutes < 1:
+            raise HarnessError("Autoresearch max_minutes must be a positive integer")
+        if deadline_seconds is not None:
+            if (
+                isinstance(deadline_seconds, bool)
+                or not isinstance(deadline_seconds, (int, float))
+                or not math.isfinite(deadline_seconds)
+            ):
+                raise HarnessError("Autoresearch deadline_seconds must be a finite number")
+            effective_deadline = float(deadline_seconds)
+        else:
+            effective_deadline = float(max_minutes) * 60.0
         if effective_deadline <= 0:
             raise HarnessError("Autoresearch deadline must be positive")
-        effective_grace = max(0.05, float(grace_seconds)) if grace_seconds is not None else self._grace_seconds
+        if grace_seconds is not None:
+            if (
+                isinstance(grace_seconds, bool)
+                or not isinstance(grace_seconds, (int, float))
+                or not math.isfinite(grace_seconds)
+            ):
+                raise HarnessError("Autoresearch grace_seconds must be a finite number")
+            effective_grace = max(0.05, float(grace_seconds))
+        else:
+            effective_grace = self._grace_seconds
 
         resolved_inputs = self._resolve_sandbox_inputs(resolved_checkout, runtime)
         self._seed_workspace(resolved_checkout, max_iterations)

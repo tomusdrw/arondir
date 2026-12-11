@@ -288,6 +288,12 @@ def _validate_optional_text(value: object, field: str, *, max_bytes: int, allow_
     return stripped or None
 
 
+def _require_positive_int(value: object, field: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{field} must be a positive integer")
+    return value
+
+
 def write_meta(data_dir: Path, config: dict) -> Path:
     """Atomically write meta/allowed-repos.json from operator configuration."""
     root = Path(data_dir)
@@ -296,10 +302,18 @@ def write_meta(data_dir: Path, config: dict) -> Path:
     payload = {
         "allowed_repos": list(config["allowed_repos"]),
         "enabled": bool(ar.get("enabled", True)),
-        "default_max_iterations": int(ar.get("default_max_iterations", 25)),
-        "max_iterations_limit": int(ar.get("max_iterations_limit", 100)),
-        "default_max_minutes": int(ar.get("default_max_minutes", 60)),
-        "max_minutes_limit": int(ar.get("max_minutes_limit", 480)),
+        "default_max_iterations": _require_positive_int(
+            ar.get("default_max_iterations", 25), "default_max_iterations"
+        ),
+        "max_iterations_limit": _require_positive_int(
+            ar.get("max_iterations_limit", 100), "max_iterations_limit"
+        ),
+        "default_max_minutes": _require_positive_int(
+            ar.get("default_max_minutes", 60), "default_max_minutes"
+        ),
+        "max_minutes_limit": _require_positive_int(
+            ar.get("max_minutes_limit", 480), "max_minutes_limit"
+        ),
         "default_open_pr": bool(ar.get("default_open_pr", True)),
         "updated_at": _now(),
     }
@@ -365,10 +379,16 @@ def validate_submission(payload: dict, meta: dict) -> dict:
     else:
         raise ValueError("invalid base_branch ref name")
 
-    iter_limit = int(ar_meta.get("max_iterations_limit", 100))
-    iter_default = min(int(ar_meta.get("default_max_iterations", 25)), iter_limit)
-    min_limit = int(ar_meta.get("max_minutes_limit", 480))
-    min_default = min(int(ar_meta.get("default_max_minutes", 60)), min_limit)
+    iter_limit = _require_positive_int(ar_meta.get("max_iterations_limit", 100), "max_iterations_limit")
+    iter_default = min(
+        _require_positive_int(ar_meta.get("default_max_iterations", 25), "default_max_iterations"),
+        iter_limit,
+    )
+    min_limit = _require_positive_int(ar_meta.get("max_minutes_limit", 480), "max_minutes_limit")
+    min_default = min(
+        _require_positive_int(ar_meta.get("default_max_minutes", 60), "default_max_minutes"),
+        min_limit,
+    )
     open_pr_default = bool(ar_meta.get("default_open_pr", True))
 
     raw_iters = payload.get("max_iterations")
@@ -747,6 +767,29 @@ def read_state(state_dir: Path, job_id: str) -> dict | None:
     directory = Path(state_dir)
     _check_not_symlink(directory)
     return _read_json_file(directory / f"{job_id}.json", missing_ok=True)
+
+
+def list_state_ids(state_dir: Path) -> set[str]:
+    """Return job IDs present in autoresearch-state without opening files."""
+    directory = Path(state_dir)
+    _check_not_symlink(directory)
+    if not directory.exists():
+        return set()
+    if not directory.is_dir():
+        raise ValueError(f"expected directory: {directory}")
+    ids: set[str] = set()
+    for entry in directory.iterdir():
+        match = _STATE_FILE_RE.fullmatch(entry.name)
+        if not match or entry.is_symlink():
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        ids.add(match[1])
+    return ids
 
 
 def list_states(state_dir: Path, limit: int = 50) -> list[dict]:

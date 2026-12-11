@@ -1291,4 +1291,31 @@ print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
     assert res_py.stop_reason == "completed", res_py.error_detail
 
 
+def test_pi_harness_rejects_non_int_and_bool_budgets(tmp_path):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    _git(checkout, "init", "--quiet")
+
+    cfg = {
+        "endpoint": "http://127.0.0.1:9/v1",
+        "model": "fixture-model",
+        "timeout": 10,
+        "data_dir": str(tmp_path / "state"),
+        "autoresearch": {},
+    }
+    pi_h = PiHarness(cfg, Harness(cfg, lambda *a, **k: None), lambda *a, **k: None)
+
+    for bad in (True, False, 2.5, 0, -1, "5"):
+        with pytest.raises(HarnessError, match="max_iterations"):
+            pi_h.run(checkout, "Optimize", max_iterations=bad, max_minutes=1)
+        with pytest.raises(HarnessError, match="max_minutes"):
+            pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=bad)
+
+    for bad_num in (True, False, float("nan"), float("inf"), "5"):
+        with pytest.raises(HarnessError, match="deadline_seconds"):
+            pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=1, deadline_seconds=bad_num)
+        with pytest.raises(HarnessError, match="grace_seconds"):
+            pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=1, grace_seconds=bad_num)
+
+
 

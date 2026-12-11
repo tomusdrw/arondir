@@ -23,6 +23,7 @@ from .autoresearch_store import (
     _atomic_write_json,
     _check_not_symlink,
     _read_json_file,
+    _require_positive_int,
     _valid_branch,
     consume_inbox_job,
     list_inbox_jobs,
@@ -408,10 +409,16 @@ class Store:
         if work_type != AUTORESEARCH:
             return
         ar = self.config.get("autoresearch") or {}
-        iter_limit = int(ar.get("max_iterations_limit", 100))
-        iter_default = min(int(ar.get("default_max_iterations", 25)), iter_limit)
-        min_limit = int(ar.get("max_minutes_limit", 480))
-        min_default = min(int(ar.get("default_max_minutes", 60)), min_limit)
+        iter_limit = _require_positive_int(ar.get("max_iterations_limit", 100), "max_iterations_limit")
+        iter_default = min(
+            _require_positive_int(ar.get("default_max_iterations", 25), "default_max_iterations"),
+            iter_limit,
+        )
+        min_limit = _require_positive_int(ar.get("max_minutes_limit", 480), "max_minutes_limit")
+        min_default = min(
+            _require_positive_int(ar.get("default_max_minutes", 60), "default_max_minutes"),
+            min_limit,
+        )
         open_pr_default = bool(ar.get("default_open_pr", True))
         meta["max_iterations"] = (
             iter_default if meta.get("max_iterations") is None else min(meta["max_iterations"], iter_limit)
@@ -685,24 +692,22 @@ class Store:
         }
         return Job(self, key, meta, body, record=record, source="inbox")
 
-    def _claim_inbox_entry(self, job_id, payload, eligible):
-        """Validate eligibility, consume inbox/job-<id>.json, and persist assignments/<key>.json."""
-        normalized = dict(payload)
+    def _claim_inbox_entry(self, job_id, eligible):
+        """Validate eligibility, persist assignments/<key>.json durably, then remove inbox/job-<id>.json."""
+        _check_not_symlink(self.inbox)
+        fresh = _read_json_file(self.inbox / f"job-{job_id}.json", missing_ok=True)
+        if fresh is None:
+            return None
+        normalized = dict(fresh)
         normalized.setdefault("job_id", job_id)
         if normalized["job_id"] != job_id:
             raise ValueError("inbox job_id mismatch")
         candidate = self._prepare_inbox_job(normalized)
         if not eligible(candidate):
             return None
-        consumed = consume_inbox_job(self.inbox, job_id)
-        if consumed is None:
-            return None
-        consumed = dict(consumed)
-        consumed.setdefault("job_id", job_id)
-        if consumed["job_id"] != job_id:
-            raise ValueError("inbox job_id mismatch")
-        job = self._prepare_inbox_job(consumed, claiming=True)
+        job = self._prepare_inbox_job(normalized, claiming=True)
         job.save_local()
+        consume_inbox_job(self.inbox, job_id)
         self.emit("assignment_claimed", path=None, assignment=job.key, stage=job.meta["implementation_status"])
         return job
 
@@ -723,11 +728,16 @@ class Store:
                 continue
             key = _sha(f"inbox:{job_id}")
             try:
-                if self._record(key):
+                existing = self._record(key)
+                if existing:
+                    if existing.get("inbox", {}).get("job_id") == job_id:
+                        # Recover from a crash after save_local() and before inbox file removal.
+                        consume_inbox_job(self.inbox, job_id)
+                        continue
                     self.emit("identity_conflict", path=str(inbox_path),
                               reason="inbox job already has an assignment record")
                     continue
-                claimed = self._claim_inbox_entry(job_id, payload, eligible)
+                claimed = self._claim_inbox_entry(job_id, eligible)
             except ValueError as error:
                 self.emit("invalid_spec", path=str(inbox_path), reason=_reason(error))
                 continue
@@ -747,15 +757,15 @@ class Store:
         existing = self._record(key)
         if existing.get("inbox"):
             inbox = existing["inbox"]
+            if inbox.get("job_id") == job_id:
+                _check_not_symlink(self.inbox)
+                if (self.inbox / f"job-{job_id}.json").exists():
+                    consume_inbox_job(self.inbox, job_id)
             job = Job(self, key, inbox["meta"], inbox["body"], record=existing, source="inbox")
             if self._runnable(job) and (not job.technical_failure or self._retry_due(job)) and eligible(job):
                 return job
             return None
-        _check_not_symlink(self.inbox)
-        payload = _read_json_file(self.inbox / f"job-{job_id}.json", missing_ok=True)
-        if payload is None:
-            return None
-        return self._claim_inbox_entry(job_id, payload, eligible)
+        return self._claim_inbox_entry(job_id, eligible)
 
     def next_job(self, manual: Path | None = None, eligible=lambda job: True):
         if manual is not None:

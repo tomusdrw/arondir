@@ -3,15 +3,18 @@ import argparse
 import json
 import re
 import secrets
+from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .dashboard_autoresearch import (
+    LOOPBACK_HOSTS,
     MAX_BODY_BYTES,
     AutoresearchDashboardMixin,
     _HttpError,
     escape,
+    normalize_allowed_hosts,
 )
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
@@ -206,11 +209,20 @@ class DashboardApp(AutoresearchDashboardMixin):
 
     _page_shell = staticmethod(_page_shell)
 
-    def __init__(self, logs: Path, state: Path | None = None, meta: Path | None = None, inbox: Path | None = None):
+    def __init__(
+        self,
+        logs: Path,
+        state: Path | None = None,
+        meta: Path | None = None,
+        inbox: Path | None = None,
+        *,
+        allowed_hosts: Iterable[str] | None = None,
+    ):
         self.logs_dir = Path(logs)
         self.state_dir = Path(state) if state is not None else None
         self.meta_dir = Path(meta) if meta is not None else None
         self.inbox_dir = Path(inbox) if inbox is not None else None
+        self.allowed_hosts = normalize_allowed_hosts(allowed_hosts)
         self._csrf_key = secrets.token_bytes(32)
 
     def handle_get(self, route: str, headers) -> tuple[int, str, bytes, list[tuple[str, str]]]:
@@ -306,9 +318,31 @@ def main():
     parser.add_argument("--inbox", type=Path, default=None)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Allowed Host header hostname for mutating requests (repeatable; defaults to loopback hosts when --bind is loopback)",
+    )
     args = parser.parse_args()
 
-    app = DashboardApp(args.logs, state=args.state, meta=args.meta, inbox=args.inbox)
+    if args.allowed_host:
+        allowed_hosts = args.allowed_host
+    elif args.bind.strip().lower().strip("[]") in LOOPBACK_HOSTS:
+        allowed_hosts = LOOPBACK_HOSTS
+    else:
+        allowed_hosts = None
+
+    try:
+        app = DashboardApp(
+            args.logs,
+            state=args.state,
+            meta=args.meta,
+            inbox=args.inbox,
+            allowed_hosts=allowed_hosts,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     with ThreadingHTTPServer((args.bind, args.port), make_handler(app)) as server:
         server.serve_forever()
 

@@ -634,3 +634,45 @@ def test_read_prompt_and_log_reject_fifos_non_dir_and_redact_prefixed_secrets(tm
     assert parsed["metric"]["name"] == "latency"
     assert parsed["best_commit"] == "abc1234"
     assert len(parsed["experiments"]) < 30
+
+
+def test_write_meta_and_validate_submission_reject_non_positive_int_limits(tmp_path):
+    limit_fields = (
+        "default_max_iterations",
+        "max_iterations_limit",
+        "default_max_minutes",
+        "max_minutes_limit",
+    )
+    for field in limit_fields:
+        for bad in (True, False, 2.5, 0, -3, "10"):
+            with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
+                autoresearch_store.write_meta(
+                    tmp_path / "data",
+                    {"allowed_repos": ["acme/app"], "autoresearch": {field: bad}},
+                )
+            with pytest.raises(ValueError, match=f"{field} must be a positive integer"):
+                autoresearch_store.validate_submission(
+                    {"repo": "acme/app", "goal": "Speed up parser"},
+                    {"allowed_repos": ["acme/app"], "enabled": True, field: bad},
+                )
+
+
+def test_list_state_ids_returns_regular_matching_ids_without_opening(tmp_path):
+    state_dir = tmp_path / "state"
+    assert autoresearch_store.list_state_ids(state_dir) == set()
+
+    state_dir.mkdir()
+    valid_a = "a" * 32
+    valid_b = "b" * 32
+    sym_id = "c" * 32
+    dir_id = "d" * 32
+
+    (state_dir / f"{valid_a}.json").write_text("{not even parsed", encoding="utf-8")
+    (state_dir / f"{valid_b}.json").write_text("{}", encoding="utf-8")
+    target = tmp_path / "outside.json"
+    target.write_text("{}", encoding="utf-8")
+    (state_dir / f"{sym_id}.json").symlink_to(target)
+    (state_dir / f"{dir_id}.json").mkdir()
+    (state_dir / "not-a-job.json").write_text("{}", encoding="utf-8")
+
+    assert autoresearch_store.list_state_ids(state_dir) == {valid_a, valid_b}
