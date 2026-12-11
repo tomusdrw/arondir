@@ -133,8 +133,8 @@ class McpStoreMixin:
         self.inbox.write_job_projection(projection)
 
     def ingest_inbox(self) -> int:
-        """Drain inbox/pending/, validate commands, update MCP jobs, and write projections."""
-        if not self.inbox.pending_files():
+        """Drain due inbox/pending/ commands, validate them, update MCP jobs, and write projections."""
+        if not self.inbox.due_pending_files():
             return 0
         return self.inbox.drain_pending(self._handle_inbox_command)
 

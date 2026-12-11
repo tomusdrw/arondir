@@ -721,3 +721,71 @@ def test_cli_narrowed_pass_does_not_clear_full_command_alert(tmp_path, monkeypat
     assert cleared is None
 
 
+def test_cli_serve_deferred_pending_does_not_starve_full_pass_or_spin(tmp_path, monkeypatch):
+    from pathlib import Path
+    import arondir.inbox as inbox_mod
+    from arondir.config import load as load_config
+    from arondir.inbox import InboxClient, InboxWorker
+
+    cfg_path = configuration(tmp_path)
+    with cfg_path.open("a") as fh:
+        fh.write("\n[mcp]\nenabled = true\nmonitor_interval_seconds = 60\n")
+
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    worker = InboxWorker(root)
+    worker.ensure_dirs()
+    client = InboxClient(root / "inbox", root / "public-state", root / "logs")
+
+    client.enqueue_command(
+        "submit",
+        job_id="mcp-deferred1122334455",
+        session_id="sess-def",
+        granted_scopes=["jobs:submit"],
+        session_repos=["example/*"],
+        payload={"job_type": "implementation", "target_repo": "example/app", "spec": "Deferred"},
+    )
+    # Mark the pending command as backed off into the future (simulating a deferred coordination outage).
+    pending_file = worker.pending_files()[0]
+    cmd = json.loads(pending_file.read_text(encoding="utf-8"))
+    cmd["defer_attempts"] = 3
+    cmd["retry_after_ts"] = 1_700_000_200.0
+    pending_file.write_text(json.dumps(cmd), encoding="utf-8")
+
+    monkeypatch.setattr(inbox_mod.time, "time", lambda: 1_700_000_000.0)
+    mono = [100.0]
+    monkeypatch.setattr(cli.time, "monotonic", lambda: mono[0])
+
+    passes = []
+
+    def fake_run_pass(command, cfg, data_root, *, inbox_only=False, mcp_only=False, inbox=None):
+        passes.append((command, inbox_only, mcp_only))
+        return 0
+
+    waits = []
+
+    class FakeStop:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def set(self):
+            self.stopped = True
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            mono[0] += max(timeout or 0.0, 2.0)
+            if len(waits) >= 3:
+                self.stopped = True
+            return self.stopped
+
+    monkeypatch.setattr(cli, "_run_pass", fake_run_pass)
+    assert cli.serve(config, root, poll_seconds=300, inbox_interval=2.0, stop_event=FakeStop()) == 0
+    # Full pass ran on schedule despite deferred pending file, and zero inbox_only passes spun during backoff.
+    assert passes == [("run", False, False), ("monitor", False, False)]
+    assert len(waits) == 3
+
+
+

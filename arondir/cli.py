@@ -329,11 +329,13 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
             now = time.monotonic()
             force_backoff = False
             try:
-                if inbox.pending_files():
+                did_inbox = False
+                if inbox.due_pending_files():
+                    did_inbox = True
                     _run_pass("run", config, root, inbox_only=True, inbox=inbox)
                     if not stop.is_set():
                         _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
-                    if inbox.pending_files():
+                    if inbox.due_pending_files():
                         # Lock contention or pre-ingestion failure: sleep inbox_interval instead of busy-looping.
                         force_backoff = True
                     else:
@@ -349,14 +351,16 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                                 force_backoff = True
                                 break
                     next_mcp = time.monotonic() + mcp_interval
-                elif now >= next_full:
+
+                # Evaluate full-pass schedule independently so due/deferred pending files cannot starve it.
+                if not force_backoff and not stop.is_set() and time.monotonic() >= next_full:
                     _run_pass("run", config, root, inbox=inbox)
                     if not stop.is_set():
                         _run_pass("monitor", config, root, inbox=inbox)
                     now_after = time.monotonic()
                     next_full = now_after + poll_seconds
                     next_mcp = now_after + mcp_interval
-                elif now >= next_mcp:
+                elif not did_inbox and not stop.is_set() and now >= next_mcp:
                     if _has_active_mcp_jobs(inbox):
                         _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
                     next_mcp = time.monotonic() + mcp_interval

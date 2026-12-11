@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -23,6 +24,8 @@ MAX_TOTAL_ATTACHMENT_BYTES = 524288
 MAX_COMMAND_BYTES = 1024 * 1024
 MAX_LOG_READ_BYTES = 256 * 1024
 MAX_LOG_FILES_SCAN = 50
+DEFER_BASE_SECONDS = 5.0
+DEFER_MAX_SECONDS = 300.0
 
 _VALID_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}\Z")
 _COMMAND_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}\Z")
@@ -641,9 +644,8 @@ class InboxClient:
         if (
             isinstance(tail, bool)
             or not isinstance(tail, (int, float))
-            or not math.isfinite(tail)
+            or (isinstance(tail, float) and (not math.isfinite(tail) or not tail.is_integer()))
             or tail <= 0
-            or (isinstance(tail, float) and not tail.is_integer())
             or not self.logs_dir.is_dir()
         ):
             return []
@@ -797,6 +799,27 @@ class InboxWorker:
         """Return sorted pending command file paths."""
         return _sorted_json_files(self.pending_dir)
 
+    @staticmethod
+    def _is_deferred(cmd: dict, now_ts: float) -> bool:
+        retry_after = cmd.get("retry_after_ts")
+        return (
+            isinstance(retry_after, (int, float))
+            and not isinstance(retry_after, bool)
+            and (not isinstance(retry_after, float) or math.isfinite(retry_after))
+            and now_ts < retry_after
+        )
+
+    def due_pending_files(self, now_ts: float | None = None) -> list[Path]:
+        """Return pending command files that are ready to process (excluding backed-off deferrals)."""
+        current = time.time() if now_ts is None else float(now_ts)
+        due: list[Path] = []
+        for path in self.pending_files():
+            data = _read_json(path)
+            if isinstance(data, dict) and self._is_deferred(data, current):
+                continue
+            due.append(path)
+        return due
+
     def _quarantine(self, path: Path, rejection: dict, sub_key: str) -> None:
         _mkdir_private(self.rejected_dir)
         _mkdir_private(self.submissions_dir)
@@ -863,6 +886,10 @@ class InboxWorker:
                 )
                 continue
 
+            now_ts = time.time()
+            if self._is_deferred(cmd, now_ts):
+                continue
+
             try:
                 accepted, reason = handler(cmd)
             except ValueError as exc:
@@ -875,7 +902,16 @@ class InboxWorker:
                 _fsync_dir(self.processed_dir)
                 accepted_count += 1
             elif accepted is None:
-                # Transient deferral (e.g. coordination store unavailable): leave in pending/ for retry.
+                # Transient deferral (e.g. coordination store unavailable): stamp exponential
+                # backoff and leave in pending/ so serve() does not spin on a failing remote.
+                raw_attempts = cmd.get("defer_attempts")
+                attempts = (raw_attempts + 1) if (type(raw_attempts) is int and raw_attempts >= 0) else 1
+                delay = min(DEFER_MAX_SECONDS, DEFER_BASE_SECONDS * (2 ** min(attempts - 1, 10)))
+                cmd["defer_attempts"] = attempts
+                cmd["retry_after_ts"] = time.time() + delay
+                if isinstance(reason, str) and reason:
+                    cmd["last_defer_reason"] = reason
+                _atomic_write_json(path, cmd)
                 continue
             else:
                 payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}

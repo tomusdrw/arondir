@@ -563,6 +563,10 @@ def test_get_job_logs_bounded_newest_first_and_invalid_tail(tmp_path: Path):
     assert client.get_job_logs(job_id, tail=float("-inf")) == []
     assert client.get_job_logs(job_id, tail=1.5) == []
 
+    # Very large integers (exceeding float range) must clamp to 500 instead of raising OverflowError.
+    huge_tail = client.get_job_logs(job_id, tail=10**400)
+    assert [entry["stage"] for entry in huge_tail] == ["old-1", "old-2", "new-1", "new-2"]
+
     # Tail=3 walks newest-first across log_new then log_old, returning chronological order.
     tail_3 = client.get_job_logs(job_id, tail=3)
     assert [entry["stage"] for entry in tail_3] == ["old-2", "new-1", "new-2"]

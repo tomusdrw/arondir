@@ -564,8 +564,12 @@ def test_resubmit_same_identity_clears_stale_attachments(tmp_path: Path):
     assert (att_dir / "fresh.txt").read_text(encoding="utf-8") == "new-note"
 
 
-def test_identity_submit_fails_closed_when_coordination_git_unavailable(tmp_path: Path):
+def test_identity_submit_fails_closed_when_coordination_git_unavailable(tmp_path: Path, monkeypatch):
     from contextlib import contextmanager
+    import arondir.inbox as inbox_mod
+
+    now = [1_700_000_000.0]
+    monkeypatch.setattr(inbox_mod.time, "time", lambda: now[0])
 
     store, client, _ = _make_store(tmp_path, specs_url="https://github.com/example/private-specs.git")
     job_id = "mcp-gitfail11223344556"
@@ -582,21 +586,43 @@ def test_identity_submit_fails_closed_when_coordination_git_unavailable(tmp_path
         attachments=[{"path": "note.txt", "content": "kept for retry"}],
     )
 
+    git_calls = [0]
+
     def fail_git():
+        git_calls[0] += 1
         raise RuntimeError("coordination repo fetch timed out")
 
     store._git = fail_git
-    # Transient coordination failure leaves command pending + attachments intact (never rejected).
+    # Transient coordination failure leaves command pending with exponential backoff + attachments intact.
     assert store.ingest_inbox() == 0
+    assert git_calls[0] == 1
     assert len(store.inbox.pending_files()) == 1
+    assert store.inbox.due_pending_files() == []
     assert list(store.inbox.rejected_dir.glob("*.json")) == []
     assert (tmp_path / "state" / "inbox" / "attachments" / job_id / "note.txt").is_file()
+    pending_cmd = json.loads(store.inbox.pending_files()[0].read_text(encoding="utf-8"))
+    assert pending_cmd["defer_attempts"] == 1
+    assert pending_cmd["retry_after_ts"] == pytest.approx(now[0] + inbox_mod.DEFER_BASE_SECONDS)
     queued = client.get_job(job_id)
     assert queued is not None
     assert queued["status"] == "queued"
     assert store._find_mcp_job(job_id) is None
 
-    # Once coordination store recovers, the deferred pending submit ingests cleanly with its attachment.
+    # Immediate re-ingest while backed off must NOT re-attempt the failing git fetch.
+    assert store.ingest_inbox() == 0
+    assert git_calls[0] == 1
+
+    # Advancing past first backoff retries once and doubles backoff (10s).
+    now[0] += inbox_mod.DEFER_BASE_SECONDS + 0.1
+    assert store.ingest_inbox() == 0
+    assert git_calls[0] == 2
+    pending_cmd_2 = json.loads(store.inbox.pending_files()[0].read_text(encoding="utf-8"))
+    assert pending_cmd_2["defer_attempts"] == 2
+    assert pending_cmd_2["retry_after_ts"] == pytest.approx(now[0] + 2 * inbox_mod.DEFER_BASE_SECONDS)
+
+    # Once backoff elapses and coordination store recovers, deferred submit ingests cleanly with its attachment.
+    now[0] += 2 * inbox_mod.DEFER_BASE_SECONDS + 0.1
+
     @contextmanager
     def ok_git():
         yield object()
