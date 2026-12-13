@@ -398,6 +398,7 @@ class Store(McpStoreMixin):
             if exclusive:
                 return False
             raise
+        self._note_record_saved(key, record)
         return True
 
     def _validate_autoresearch_meta(self, meta, work_type):
@@ -806,7 +807,7 @@ class Store(McpStoreMixin):
         if manual is not None:
             return self._manual(Path(manual), eligible)
         self.ingest_inbox()
-        mcp_jobs = sorted(self._mcp_jobs(), key=self._sort)
+        mcp_jobs = sorted(self._mcp_jobs(active_only=True), key=self._sort)
         for job in mcp_jobs:
             if self._mcp_actionable(job) and not job.technical_failure and eligible(job):
                 return job
@@ -1110,7 +1111,7 @@ class Store(McpStoreMixin):
         self.ingest_inbox()
         urgent_mcp: list[Job] = []
         regular_mcp: list[Job] = []
-        for job in sorted(self._mcp_jobs(), key=self._sort):
+        for job in sorted(self._mcp_jobs(active_only=True), key=self._sort):
             if not self._monitorable(job) or not self._owned(job):
                 continue
             if self._mcp_has_urgent_update(job):

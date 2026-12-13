@@ -1127,3 +1127,77 @@ def test_cli_serve_wakes_promptly_on_autoresearch_inbox_job(tmp_path, monkeypatc
     assert time.monotonic() - started < 5.0
     assert calls == [("run", True, False), ("monitor", False, True)]
 
+
+def test_cli_serve_backs_off_on_unclaimable_autoresearch_inbox_job(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from arondir.autoresearch_store import enqueue_job
+    from arondir.config import load as load_config
+
+    cfg_path = configuration(tmp_path)
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    root.mkdir(mode=0o700, exist_ok=True)
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    enqueued = enqueue_job(root / "inbox", {"repo": "example/app", "goal": "Unclaimable"}, meta)
+    assert (root / "inbox" / f"job-{enqueued['job_id']}.json").is_file()
+
+    mono = [100.0]
+    monkeypatch.setattr(cli.time, "monotonic", lambda: mono[0])
+
+    passes = []
+
+    def fake_run_pass(command, cfg, data_root, *, inbox_only=False, mcp_only=False, inbox=None):
+        passes.append((command, inbox_only, mcp_only))
+        # Simulate an unclaimable job that stays untouched in inbox/job-*.json.
+        return 0
+
+    waits = []
+
+    class FakeStop:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def set(self):
+            self.stopped = True
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            # Advance 2s per tick: 100 -> 102 (full pass) -> 104 (backed off, still < 105) -> stop.
+            mono[0] += 2.0
+            if len(waits) == 3:
+                # Dropping a brand-new job must wake immediately without waiting for backoff.
+                enqueue_job(root / "inbox", {"repo": "example/app", "goal": "Brand new"}, meta)
+            if len(waits) >= 4:
+                self.stopped = True
+            return self.stopped
+
+    monkeypatch.setattr(cli, "_run_pass", fake_run_pass)
+    assert cli.serve(config, root, poll_seconds=300, inbox_interval=2.0, stop_event=FakeStop()) == 0
+    # Tick 1 (t=100): inbox attempt fails to make progress -> backs off to t=105.
+    # Tick 2 (t=102): backed off for inbox, so runs scheduled full pass once (no hot loop).
+    # Tick 3 (t=104): still backed off for inbox -> zero passes.
+    # Tick 4 (t=106, new job dropped): wakes immediately for the new job.
+    assert passes == [
+        ("run", True, False),
+        ("monitor", False, True),
+        ("run", False, False),
+        ("monitor", False, False),
+        ("run", True, False),
+        ("monitor", False, True),
+    ]
+
+    with pytest.raises(ValueError, match="inbox_interval"):
+        cli.serve(config, root, poll_seconds=60, inbox_interval=float("nan"))
+

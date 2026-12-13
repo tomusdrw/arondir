@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -36,7 +37,7 @@ from .cache import prune
 from .config import MCP_SCOPES, REPO_NAME, load
 from .coordination import WORK_TYPES
 from .discovery import PreparationBlocked
-from .inbox import InboxWorker
+from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
 from .telemetry import Alerts, Trace
@@ -436,11 +437,28 @@ def _supported_job_types(config: dict) -> list[str]:
     return sorted(types)
 
 
-def _has_queued_autoresearch(root: Path) -> bool:
+_INBOX_JOB_FILE_RE = re.compile(r"^job-[0-9a-f]{32}\.json\Z")
+
+
+def _autoresearch_inbox_signature(root: Path) -> frozenset[tuple[str, int, int]]:
+    inbox_dir = root / "inbox"
+    if inbox_dir.is_symlink() or not inbox_dir.is_dir():
+        return frozenset()
+    entries: set[tuple[str, int, int]] = set()
     try:
-        return bool(list_inbox_jobs(root / "inbox"))
-    except (OSError, ValueError):
-        return False
+        with os.scandir(inbox_dir) as it:
+            for entry in it:
+                if not _INBOX_JOB_FILE_RE.fullmatch(entry.name):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if entry.is_file(follow_symlinks=False):
+                    entries.add((entry.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return frozenset()
+    return frozenset(entries)
 
 
 def _parse_csv(raw, *, field):
@@ -560,7 +578,12 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     """Run the worker supervision loop with fast inbox wakeups, MCP monitoring, and full polling."""
     if type(poll_seconds) is not int or poll_seconds < 1:
         raise ValueError("poll_seconds must be a positive integer")
-    if isinstance(inbox_interval, bool) or not isinstance(inbox_interval, (int, float)) or inbox_interval <= 0:
+    if (
+        isinstance(inbox_interval, bool)
+        or not isinstance(inbox_interval, (int, float))
+        or not math.isfinite(inbox_interval)
+        or inbox_interval <= 0
+    ):
         raise ValueError("inbox_interval must be a positive number")
 
     inbox = InboxWorker(root)
@@ -581,19 +604,42 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     now = time.monotonic()
     next_full = now
     next_mcp = now + mcp_interval
+    ar_backoff = DEFER_BASE_SECONDS
+    next_ar_attempt = 0.0
+    last_unclaimed_ar_sig: frozenset[tuple[str, int, int]] = frozenset()
     try:
         while not stop.is_set():
             now = time.monotonic()
             force_backoff = False
             try:
                 did_inbox = False
-                if inbox.due_pending_files() or _has_queued_autoresearch(root):
+                pending_mcp = bool(inbox.due_pending_files())
+                ar_sig = _autoresearch_inbox_signature(root)
+                if not ar_sig:
+                    ar_backoff = DEFER_BASE_SECONDS
+                    next_ar_attempt = 0.0
+                    last_unclaimed_ar_sig = frozenset()
+                elif ar_sig != last_unclaimed_ar_sig:
+                    ar_backoff = DEFER_BASE_SECONDS
+                    next_ar_attempt = 0.0
+                ar_due = bool(ar_sig) and now >= next_ar_attempt
+                if pending_mcp or ar_due:
                     did_inbox = True
                     _run_pass("run", config, root, inbox_only=True, inbox=inbox)
                     if not stop.is_set():
                         _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
-                    if inbox.due_pending_files():
-                        # Lock contention or pre-ingestion failure: sleep inbox_interval instead of busy-looping.
+                    ar_sig_after = _autoresearch_inbox_signature(root)
+                    ar_stalled = bool(ar_sig_after) and ar_sig_after == ar_sig
+                    if ar_stalled:
+                        last_unclaimed_ar_sig = ar_sig_after
+                        next_ar_attempt = time.monotonic() + ar_backoff
+                        ar_backoff = min(DEFER_MAX_SECONDS, ar_backoff * 2)
+                    else:
+                        ar_backoff = DEFER_BASE_SECONDS
+                        next_ar_attempt = 0.0
+                        last_unclaimed_ar_sig = frozenset()
+                    if inbox.due_pending_files() or ar_stalled:
+                        # Lock contention, pre-ingestion failure, or unclaimable autoresearch job: avoid hot loop.
                         force_backoff = True
                     else:
                         # Drain any additional batch-submitted runnable MCP jobs while making progress.
