@@ -636,3 +636,94 @@ def test_identity_submit_fails_closed_when_coordination_git_unavailable(tmp_path
     assert job is not None
     assert (store.attachments_dir / job.key / "note.txt").read_text(encoding="utf-8") == "kept for retry"
 
+
+def test_mcp_jobs_index_skips_unchanged_non_mcp_and_terminal_records(tmp_path: Path, monkeypatch):
+    store, client, _ = _make_store(tmp_path)
+
+    # Create 2 non-MCP assignment files directly on disk.
+    non_mcp_keys = [f"{idx:064x}" for idx in (1, 2)]
+    for key in non_mcp_keys:
+        (store.records / f"{key}.json").write_text(
+            json.dumps({"manual": {"meta": {"target_repo": "example/app"}, "body": "manual"}}),
+            encoding="utf-8",
+        )
+
+    # Create 1 terminal MCP job and 1 active MCP job via inbox.
+    term_id = "mcp-term1111222233334444"
+    active_id = "mcp-actv1111222233334444"
+    for jid, spec in ((term_id, "Done job"), (active_id, "Active job")):
+        client.enqueue_command(
+            "submit",
+            job_id=jid,
+            session_id="sess-idx",
+            granted_scopes=["jobs:submit"],
+            session_repos=["example/*"],
+            payload={"job_type": "implementation", "target_repo": "example/app", "spec": spec},
+        )
+    assert store.ingest_inbox() == 2
+    term_job = store._find_mcp_job(term_id)
+    active_job = store._find_mcp_job(active_id)
+    assert term_job is not None and active_job is not None
+    term_job.update(status="completed", implementation_status="merged")
+
+    # Warm index on a fresh Store (simulating a new worker pass reading .mcp-keys.json).
+    store2, _, _ = _make_store(tmp_path)
+    assert list(store2._mcp_jobs(active_only=True))  # warms & persists .mcp-keys.json
+
+    # Fresh Store pass #3 must NOT open/parse unchanged non-MCP or terminal MCP records.
+    store3, _, _ = _make_store(tmp_path)
+    parsed_keys: list[str] = []
+    orig_record = store3._record
+
+    def counting_record(key):
+        parsed_keys.append(key)
+        return orig_record(key)
+
+    monkeypatch.setattr(store3, "_record", counting_record)
+    next_found = store3.next_job(inbox_only=True)
+    assert next_found is not None and next_found.mcp_id == active_id
+    assert parsed_keys == [active_job.key]
+    for skipped_key in (*non_mcp_keys, term_job.key):
+        assert skipped_key not in parsed_keys
+
+    # Direct on-disk edit to a terminal record invalidates its stat entry and is discovered automatically.
+    term_path = store3.records / f"{term_job.key}.json"
+    edited = json.loads(term_path.read_text(encoding="utf-8"))
+    edited["meta"]["status"] = "in_progress"
+    edited["meta"]["implementation_status"] = "planning"
+    term_path.write_text(json.dumps(edited, indent=2), encoding="utf-8")
+    refreshed_active = {j.mcp_id for j in store3._mcp_jobs(active_only=True)}
+    assert refreshed_active == {active_id, term_id}
+
+
+def test_apply_inbox_submit_rejects_invalid_autoresearch_field_types(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path, allow_auto_merge=True)
+    bad_payloads = [
+        {"open_pr": "false", "auto_merge": True},
+        {"open_pr": 0, "auto_merge": True},
+        {"max_iterations": True},
+        {"max_iterations": 2.5},
+        {"max_iterations": 0},
+        {"max_minutes": "10"},
+        {"public_title": 123},
+        {"measure_cmd": ["pytest"]},
+    ]
+    for idx, extra in enumerate(bad_payloads):
+        jid = f"mcp-badar{idx:016d}"
+        client.enqueue_command(
+            "submit",
+            job_id=jid,
+            session_id="sess-ar-val",
+            granted_scopes=["jobs:submit", "jobs:merge"],
+            session_repos=["example/*"],
+            payload={
+                "job_type": "autoresearch",
+                "target_repo": "example/app",
+                "goal": "Reduce latency",
+                **extra,
+            },
+        )
+    assert store.ingest_inbox() == 0
+    assert list(store._mcp_jobs()) == []
+    assert len(list(store.inbox.rejected_dir.glob("*.json"))) == len(bad_payloads)
+

@@ -327,12 +327,29 @@ class InboxClient:
                 "allowed_merge_methods": list(MERGE_METHODS),
                 "default_merge_method": "squash",
                 "max_scopes": list(MCP_SCOPES),
+                "autoresearch": {
+                    "enabled": False,
+                    "default_max_iterations": 25,
+                    "max_iterations_limit": 100,
+                    "default_max_minutes": 60,
+                    "max_minutes_limit": 480,
+                    "default_open_pr": True,
+                },
                 "worker_busy": False,
                 "worker_ready": False,
             }
         else:
             caps = dict(caps)
             caps.setdefault("worker_ready", True)
+            if not isinstance(caps.get("autoresearch"), dict):
+                caps["autoresearch"] = {
+                    "enabled": "autoresearch" in (caps.get("supported_job_types") or []),
+                    "default_max_iterations": 25,
+                    "max_iterations_limit": 100,
+                    "default_max_minutes": 60,
+                    "max_minutes_limit": 480,
+                    "default_open_pr": True,
+                }
         status = _read_json(self.public_state_dir / "worker-status.json")
         if isinstance(status, dict) and isinstance(status.get("worker_busy"), bool):
             caps["worker_busy"] = status["worker_busy"]
@@ -765,6 +782,7 @@ class InboxWorker:
         """Atomically write non-secret policy to public-state/capabilities.json."""
         _mkdir_private(self.public_state_dir)
         mcp_cfg = config.get("mcp") if isinstance(config.get("mcp"), dict) else {}
+        ar_cfg = config.get("autoresearch") if isinstance(config.get("autoresearch"), dict) else {}
         caps = {
             "schema_version": SCHEMA_VERSION,
             "enabled": bool(mcp_cfg.get("enabled", False)),
@@ -777,6 +795,14 @@ class InboxWorker:
             "allowed_merge_methods": list(mcp_cfg.get("allowed_merge_methods", list(MERGE_METHODS))),
             "default_merge_method": str(mcp_cfg.get("default_merge_method", "squash")),
             "max_scopes": list(mcp_cfg.get("max_scopes", list(MCP_SCOPES))),
+            "autoresearch": {
+                "enabled": bool(ar_cfg.get("enabled", True)),
+                "default_max_iterations": ar_cfg.get("default_max_iterations", 25),
+                "max_iterations_limit": ar_cfg.get("max_iterations_limit", 100),
+                "default_max_minutes": ar_cfg.get("default_max_minutes", 60),
+                "max_minutes_limit": ar_cfg.get("max_minutes_limit", 480),
+                "default_open_pr": bool(ar_cfg.get("default_open_pr", True)),
+            },
             "worker_busy": bool(worker_busy),
             "updated_at": _now(),
         }

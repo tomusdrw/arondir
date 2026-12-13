@@ -171,6 +171,9 @@ class Alerts:
             return
         self.trace.emit("alert.delivered", backend=backend, kind=kind)
 
+    def notify_autoresearch_complete(self, job_id, repo, detail, *, url=""):
+        self.issue(f"autoresearch:{job_id}:complete", "completed", detail, repo=repo, url=url)
+
     def _send(self, msg):
         c = self.config
         logo = files("arondir").joinpath("logo.png").read_bytes()

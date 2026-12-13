@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import stat
 from typing import TYPE_CHECKING
 
+from arondir.autoresearch_store import (
+    _atomic_write_json,
+    _read_json_file,
+    request_cancel as request_autoresearch_cancel,
+)
 from arondir.config import MCP_SCOPES, MERGE_METHODS
 from arondir.inbox import SCHEMA_VERSION, InboxError, _is_valid_id, _repo_allowed, is_session_revoked
+
+_RECORD_FILE_RE = re.compile(r"^([0-9a-f]{64})\.json\Z")
+_MCP_INDEX_FILENAME = "mcp-keys.json"
 
 if TYPE_CHECKING:
     from arondir.coordination import Job
@@ -30,14 +40,110 @@ class McpStoreMixin:
             if repo not in allowed_session and f"{repo.split('/')[0]}/*" not in allowed_session:
                 raise ValueError(f"{role} repository {repo} is outside session_repos")
 
-    def _mcp_jobs(self):
+    def _classify_record_for_index(self, key: str, record: dict) -> str:
         c = _coord()
-        for path in sorted(self.records.glob("*.json")):
-            if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
-                continue
-            record = self._record(path.stem)
-            if record.get("source") == "mcp" and isinstance(record.get("meta"), dict):
-                yield c.Job(self, path.stem, record["meta"], record.get("body", ""), record=record)
+        if record.get("source") == "mcp" and isinstance(record.get("meta"), dict):
+            job = c.Job(self, key, record["meta"], record.get("body", ""), record=record)
+            return "terminal_mcp" if self._is_terminal(job) else "active_mcp"
+        return "non_mcp"
+
+    def _load_mcp_index(self) -> dict[str, list]:
+        cached = getattr(self, "_mcp_index_mem", None)
+        if isinstance(cached, dict):
+            return cached
+        index: dict[str, list] = {}
+        index_path = self.records.parent / _MCP_INDEX_FILENAME
+        try:
+            raw = _read_json_file(index_path, missing_ok=True)
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
+            for key, val in raw["entries"].items():
+                if (
+                    isinstance(key, str)
+                    and len(key) == 64
+                    and isinstance(val, list)
+                    and len(val) == 3
+                    and val[0] in {"active_mcp", "terminal_mcp", "non_mcp"}
+                    and type(val[1]) is int
+                    and type(val[2]) is int
+                ):
+                    index[key] = val
+        self._mcp_index_mem = index
+        return index
+
+    def _persist_mcp_index(self, index: dict[str, list]) -> None:
+        self._mcp_index_mem = index
+        try:
+            _atomic_write_json(self.records.parent, _MCP_INDEX_FILENAME, {"schema_version": SCHEMA_VERSION, "entries": index})
+        except OSError:
+            pass
+
+    def _note_record_saved(self, key: str, record: dict) -> None:
+        if not isinstance(key, str) or len(key) != 64:
+            return
+        index = self._load_mcp_index()
+        path = self.records / f"{key}.json"
+        try:
+            st = path.stat(follow_symlinks=False)
+        except OSError:
+            return
+        kind = self._classify_record_for_index(key, record)
+        entry = [kind, st.st_mtime_ns, st.st_size]
+        if index.get(key) != entry:
+            index[key] = entry
+            self._persist_mcp_index(index)
+
+    def _mcp_jobs(self, *, active_only: bool = False):
+        c = _coord()
+        if not self.records.is_dir():
+            return
+        index = self._load_mcp_index()
+        disk_stats: dict[str, tuple[int, int]] = {}
+        with os.scandir(self.records) as it:
+            for entry in it:
+                match = _RECORD_FILE_RE.fullmatch(entry.name)
+                if not match:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                disk_stats[match[1]] = (st.st_mtime_ns, st.st_size)
+
+        dirty = False
+        stale_keys = [key for key in index if key not in disk_stats]
+        for key in stale_keys:
+            del index[key]
+            dirty = True
+
+        loaded_records: dict[str, dict] = {}
+        try:
+            for key in sorted(disk_stats):
+                mtime_ns, size = disk_stats[key]
+                cached_entry = index.get(key)
+                if cached_entry is not None and cached_entry[1] == mtime_ns and cached_entry[2] == size:
+                    kind = cached_entry[0]
+                else:
+                    record = self._record(key)
+                    loaded_records[key] = record
+                    kind = self._classify_record_for_index(key, record)
+                    index[key] = [kind, mtime_ns, size]
+                    dirty = True
+                if kind == "non_mcp":
+                    continue
+                if active_only and kind != "active_mcp":
+                    continue
+                record = loaded_records.get(key)
+                if record is None:
+                    record = self._record(key)
+                if record.get("source") == "mcp" and isinstance(record.get("meta"), dict):
+                    yield c.Job(self, key, record["meta"], record.get("body", ""), record=record)
+        finally:
+            if dirty:
+                self._persist_mcp_index(index)
 
     def _find_mcp_job(self, job_id: str) -> Job | None:
         for job in self._mcp_jobs():
@@ -216,6 +322,8 @@ class McpStoreMixin:
             return False, f"unsupported job_type: {job_type}"
         if job_type == c.PR_MAINTENANCE and not mcp_cfg.get("allow_pr_maintenance", True):
             return False, "pr_maintenance is disabled by policy"
+        if job_type == c.AUTORESEARCH and self.config.get("autoresearch", {}).get("enabled") is False:
+            return False, "autoresearch is disabled by policy"
 
         idempotency_key = cmd.get("idempotency_key")
         for existing in self._mcp_jobs():
@@ -271,8 +379,36 @@ class McpStoreMixin:
                 raw_meta["review_request_url"] = payload["review_request_url"]
             if payload.get("review_request_id") is not None:
                 raw_meta["review_request_id"] = payload["review_request_id"]
+        if job_type == c.AUTORESEARCH:
+            raw_meta["job_id"] = c._sha(f"mcp:{job_id}")[:32]
+            for field in (
+                "public_title",
+                "measure_cmd",
+                "checks_cmd",
+                "metric_name",
+                "metric_unit",
+                "metric_direction",
+            ):
+                if payload.get(field) is not None:
+                    if not isinstance(payload[field], str):
+                        return False, f"{field} must be a string"
+                    raw_meta[field] = payload[field]
+            for field in ("max_iterations", "max_minutes"):
+                value = payload.get(field)
+                if value is not None:
+                    if type(value) is not int or value < 1:
+                        return False, f"{field} must be a positive integer"
+                    raw_meta[field] = value
+            if payload.get("open_pr") is not None:
+                if type(payload["open_pr"]) is not bool:
+                    return False, "open_pr must be a boolean"
+                raw_meta["open_pr"] = payload["open_pr"]
+            if "title" not in raw_meta and isinstance(raw_meta.get("public_title"), str) and raw_meta["public_title"].strip():
+                raw_meta["title"] = raw_meta["public_title"].strip()
 
         meta = self._meta(raw_meta)
+        if job_type == c.AUTORESEARCH and auto_merge and meta.get("open_pr") is False:
+            return False, "auto_merge requires open_pr=true"
         self._check_mcp_repo(meta["target_repo"], session_repos, "target")
         if meta.get("source_issue_url"):
             source_repo = c.SOURCE.fullmatch(meta["source_issue_url"])[1].lower()
@@ -284,6 +420,15 @@ class McpStoreMixin:
             body = payload.get("spec") if payload.get("spec") is not None else payload.get("body", "")
             if not isinstance(body, str) or not body.strip():
                 return False, "implementation spec must be a non-empty string"
+        elif job_type == c.AUTORESEARCH:
+            goal = payload.get("goal") if payload.get("goal") is not None else payload.get("spec")
+            if not isinstance(goal, str) or not goal.strip():
+                return False, "autoresearch goal must be a non-empty string"
+            if "\x00" in goal:
+                return False, "goal must not contain NUL bytes"
+            if len(goal.encode("utf-8")) > 32 * 1024:
+                return False, "goal exceeds 32 KiB limit"
+            body = goal.strip()
         elif job_type == c.REVIEW:
             body = (
                 payload.get("scope") or payload.get("context") or payload.get("spec")
@@ -363,7 +508,15 @@ class McpStoreMixin:
             if entry["path"] in desc_by_path:
                 entry["description"] = desc_by_path[entry["path"]]
 
-        stage = "reviewing" if job_type == c.REVIEW else ("queued" if job_type == c.PR_MAINTENANCE else "planning")
+        stage = (
+            "reviewing"
+            if job_type == c.REVIEW
+            else (
+                "researching"
+                if job_type == c.AUTORESEARCH
+                else ("queued" if job_type == c.PR_MAINTENANCE else "planning")
+            )
+        )
         meta.update(
             status=c.ACTIVE,
             claimed_by=self.owner,
@@ -410,7 +563,11 @@ class McpStoreMixin:
                     }
                 ],
                 "artifacts": [],
-                "progress": {},
+                "progress": (
+                    {"autoresearch_job_id": meta["job_id"], "status": "queued"}
+                    if job_type == c.AUTORESEARCH
+                    else {}
+                ),
                 "progress_summary": f"Accepted ({stage})",
             },
         }
@@ -494,6 +651,8 @@ class McpStoreMixin:
             return False, "steer requires instruction, auto_merge, or merge_method"
         if instruction is not None and (not isinstance(instruction, str) or not instruction.strip()):
             return False, "instruction must be a non-empty string"
+        if instruction is not None and job.meta.get("work_type") == _coord().AUTORESEARCH:
+            return False, "steer_job instruction is not supported for autoresearch jobs"
 
         mcp_cfg = self._mcp_config()
         if has_auto_merge:
@@ -582,6 +741,11 @@ class McpStoreMixin:
         fields: dict = {"status": "cancelled", "implementation_status": "cancelled"}
         if isinstance(reason, str) and reason.strip():
             fields["blocker"] = reason.strip()
+        if job.meta.get("work_type") == _coord().AUTORESEARCH and isinstance(job.meta.get("job_id"), str):
+            try:
+                request_autoresearch_cancel(self.inbox.inbox_dir, job.meta["job_id"])
+            except (OSError, ValueError):
+                pass
         job.update(**fields)
         self.emit("mcp_job_cancelled", assignment=job.key, job_id=job.mcp_id)
         return True, None

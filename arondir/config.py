@@ -125,5 +125,32 @@ def load(path: Path) -> dict:
                 raise ValueError("email.security must be tls or starttls")
             if email.get("username") and not email.get("password_env"):
                 raise ValueError("set email.password_env to the name of the SMTP password variable")
+    autoresearch = config.setdefault("autoresearch", {})
+    if not isinstance(autoresearch, dict):
+        raise ValueError("autoresearch must be a configuration table")
+    for key, default in (
+        ("enabled", True),
+        ("default_open_pr", True),
+        ("notify_on_complete", True),
+        ("resume_on_restart", False),
+    ):
+        if type(autoresearch.setdefault(key, default)) is not bool:
+            raise ValueError(f"autoresearch.{key} must be a boolean")
+    for key in ("pi_bin", "extension_path"):
+        value = autoresearch.setdefault(key, None)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"autoresearch.{key} must be a nonempty string")
+    for key, default in (
+        ("default_max_iterations", 25),
+        ("max_iterations_limit", 100),
+        ("default_max_minutes", 60),
+        ("max_minutes_limit", 480),
+    ):
+        if type(autoresearch.setdefault(key, default)) is not int or autoresearch[key] < 1:
+            raise ValueError(f"autoresearch.{key} must be a positive integer")
+    if autoresearch["default_max_iterations"] > autoresearch["max_iterations_limit"]:
+        raise ValueError("autoresearch.default_max_iterations must not exceed autoresearch.max_iterations_limit")
+    if autoresearch["default_max_minutes"] > autoresearch["max_minutes_limit"]:
+        raise ValueError("autoresearch.default_max_minutes must not exceed autoresearch.max_minutes_limit")
     config["mcp"] = _validate_mcp(config.setdefault("mcp", {}))
     return config

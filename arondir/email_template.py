@@ -8,9 +8,12 @@ LOGO_CID = "arondir-logo"
 
 
 def render_alert(kind, detail, source, repo, url, run_id, log_name):
-    blocked = kind == "blocked"
-    heading = "Decision needed" if blocked else "Worker failure"
-    accent = "#82591e" if blocked else "#863f32"
+    if kind == "completed":
+        heading, accent = "Autoresearch complete", "#25533f"
+    elif kind == "blocked":
+        heading, accent = "Decision needed", "#82591e"
+    else:
+        heading, accent = "Worker failure", "#863f32"
     rows = []
     for label, value in (("Repository", repo), ("Assignment", source), ("Run", run_id), ("Diagnostic log", log_name)):
         if value:

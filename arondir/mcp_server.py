@@ -14,6 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import AnyHttpUrl
 
+from arondir.autoresearch_store import validate_submission as validate_autoresearch_submission
 from arondir.config import MCP_SCOPES, MERGE_METHODS
 from arondir.coordination import WORK_TYPES
 from arondir.inbox import InboxClient, InboxError, InboxWorker, _is_valid_id, _repo_allowed
@@ -24,7 +25,7 @@ _GITHUB_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)/?\Z",
     re.IGNORECASE | re.ASCII,
 )
-_TERMINAL_STATUSES = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn", "rejected"}
+_TERMINAL_STATUSES = {"completed", "failed", "merged", "reviewed", "cancelled", "canceled", "withdrawn", "rejected"}
 _JOB_TYPE_ALIASES = {
     "review": "pr_review",
     "handoff_pr": "pr_maintenance",
@@ -235,9 +236,75 @@ def create_mcp_server(
         normalized = _JOB_TYPE_ALIASES.get(job_type, job_type)
         if normalized == "pr_maintenance" and not caps.get("allow_pr_maintenance", True):
             raise ToolError("pr_maintenance is disabled by server policy")
+        ar_caps = caps.get("autoresearch") if isinstance(caps.get("autoresearch"), dict) else {}
+        if normalized == "autoresearch" and ar_caps.get("enabled") is False:
+            raise ToolError("autoresearch is disabled by server policy")
         supported = list(caps.get("supported_job_types", []))
         if caps.get("worker_ready") and normalized not in supported:
             raise ToolError(f"unsupported job_type: {job_type}")
+        return normalized
+
+    def _validate_autoresearch_payload(
+        raw_payload: dict[str, Any],
+        *,
+        session: dict[str, Any],
+        caps: dict[str, Any],
+        effective_scopes: list[str],
+    ) -> dict[str, Any]:
+        raw_repo = raw_payload.get("target_repo") if raw_payload.get("target_repo") is not None else raw_payload.get("repo")
+        norm_repo = _check_repo(raw_repo, session, caps, role="target")
+        clean_auto_merge, clean_merge_method = _validate_merge_options(
+            raw_payload.get("auto_merge", False),
+            raw_payload.get("merge_method"),
+            effective_scopes=effective_scopes,
+            session=session,
+            caps=caps,
+        )
+        ar_caps = caps.get("autoresearch") if isinstance(caps.get("autoresearch"), dict) else {}
+        ar_meta = {
+            "allowed_repos": list(caps.get("allowed_repos", [])),
+            "enabled": ar_caps.get("enabled", True) is not False,
+            "default_max_iterations": ar_caps.get("default_max_iterations", 25),
+            "max_iterations_limit": ar_caps.get("max_iterations_limit", 100),
+            "default_max_minutes": ar_caps.get("default_max_minutes", 60),
+            "max_minutes_limit": ar_caps.get("max_minutes_limit", 480),
+            "default_open_pr": ar_caps.get("default_open_pr", True),
+        }
+        submission_input = dict(raw_payload)
+        submission_input["repo"] = norm_repo
+        if submission_input.get("goal") is None and submission_input.get("spec") is not None:
+            submission_input["goal"] = submission_input["spec"]
+        if submission_input.get("public_title") is None and submission_input.get("title") is not None:
+            submission_input["public_title"] = submission_input["title"]
+        try:
+            validated = validate_autoresearch_submission(submission_input, ar_meta)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        if clean_auto_merge and not validated["open_pr"]:
+            raise ToolError("auto_merge requires open_pr=true")
+        normalized: dict[str, Any] = {
+            "job_type": "autoresearch",
+            "target_repo": norm_repo,
+            "goal": validated["goal"],
+            "max_iterations": validated["max_iterations"],
+            "max_minutes": validated["max_minutes"],
+            "open_pr": validated["open_pr"],
+            "auto_merge": clean_auto_merge,
+            "merge_method": clean_merge_method,
+        }
+        for key in (
+            "base_branch",
+            "public_title",
+            "measure_cmd",
+            "checks_cmd",
+            "metric_name",
+            "metric_unit",
+            "metric_direction",
+        ):
+            if validated.get(key) is not None:
+                normalized[key] = validated[key]
+        if validated.get("public_title"):
+            normalized["title"] = validated["public_title"]
         return normalized
 
     def _require_visible_job(
@@ -310,6 +377,7 @@ def create_mcp_server(
             "allowed_merge_methods": list(caps.get("allowed_merge_methods", list(MERGE_METHODS))),
             "default_merge_method": str(caps.get("default_merge_method", "squash")),
             "merge_check_settle_seconds": int(caps.get("merge_check_settle_seconds", 60)),
+            "autoresearch": dict(caps.get("autoresearch") or {}),
             "worker_busy": bool(caps.get("worker_busy", False)),
             "worker_ready": bool(caps.get("worker_ready", False)),
         }
@@ -451,6 +519,57 @@ def create_mcp_server(
         )
 
     @mcp.tool()
+    def submit_autoresearch(
+        target_repo: str,
+        goal: str,
+        public_title: str | None = None,
+        base_branch: str | None = None,
+        max_iterations: int | None = None,
+        max_minutes: int | None = None,
+        open_pr: bool | None = None,
+        measure_cmd: str | None = None,
+        checks_cmd: str | None = None,
+        metric_name: str | None = None,
+        metric_unit: str | None = None,
+        metric_direction: str | None = None,
+        auto_merge: bool = False,
+        merge_method: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Submit a pi-autoresearch optimization job to Arondir."""
+        session, caps, effective_scopes = _load_context("jobs:submit", mutating=True)
+        _check_job_type_supported("autoresearch", caps)
+        payload = _validate_autoresearch_payload(
+            {
+                "target_repo": target_repo,
+                "goal": goal,
+                "public_title": public_title,
+                "base_branch": base_branch,
+                "max_iterations": max_iterations,
+                "max_minutes": max_minutes,
+                "open_pr": open_pr,
+                "measure_cmd": measure_cmd,
+                "checks_cmd": checks_cmd,
+                "metric_name": metric_name,
+                "metric_unit": metric_unit,
+                "metric_direction": metric_direction,
+                "auto_merge": auto_merge,
+                "merge_method": merge_method,
+            },
+            session=session,
+            caps=caps,
+            effective_scopes=effective_scopes,
+        )
+        return _enqueue(
+            "submit",
+            job_id=f"mcp-{uuid.uuid4().hex[:24]}",
+            session=session,
+            effective_scopes=effective_scopes,
+            payload=payload,
+            idempotency_key=idempotency_key,
+        )
+
+    @mcp.tool()
     def submit_job(
         job_type: str,
         target_repo: str | None = None,
@@ -467,6 +586,25 @@ def create_mcp_server(
             clean_payload = dict(payload)
         else:
             raise ToolError("payload must be an object")
+
+        if normalized_type == "autoresearch":
+            if target_repo is not None:
+                clean_payload["target_repo"] = target_repo
+            validated_ar = _validate_autoresearch_payload(
+                clean_payload,
+                session=session,
+                caps=caps,
+                effective_scopes=effective_scopes,
+            )
+            return _enqueue(
+                "submit",
+                job_id=f"mcp-{uuid.uuid4().hex[:24]}",
+                session=session,
+                effective_scopes=effective_scopes,
+                payload=validated_ar,
+                idempotency_key=idempotency_key,
+                attachments=attachments,
+            )
 
         if "auto_merge" in clean_payload or "merge_method" in clean_payload:
             _validate_merge_options(
@@ -690,7 +828,10 @@ def run_stdio(
     if not caps_path.exists() and not caps_path.is_symlink():
         worker = InboxWorker(data_dir)
         worker.ensure_dirs()
-        worker.write_capabilities(config, sorted(WORK_TYPES), worker_busy=False)
+        supported = set(WORK_TYPES)
+        if config.get("autoresearch", {}).get("enabled") is False:
+            supported.discard("autoresearch")
+        worker.write_capabilities(config, sorted(supported), worker_busy=False)
 
     inbox = InboxClient(
         data_dir / "inbox",

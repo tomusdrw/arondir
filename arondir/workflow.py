@@ -8,7 +8,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .coordination import PR_MAINTENANCE
+from .autoresearch_workflow import AutoresearchWorkflowMixin
+from .coordination import AUTORESEARCH, PR_MAINTENANCE
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .harness import HarnessError
@@ -65,8 +66,19 @@ def structured(output):
     return data
 
 
-class Workflow(MaintenanceMixin, ReviewMixin):
-    def __init__(self, config, harness, emit, *, github=None, git_factory=None, revocation_check=None, now=None):
+class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
+    def __init__(
+        self,
+        config,
+        harness,
+        emit,
+        *,
+        github=None,
+        git_factory=None,
+        pi_harness=None,
+        revocation_check=None,
+        now=None,
+    ):
         self.config = config
         self.harness = harness
         self.emit = emit
@@ -75,6 +87,7 @@ class Workflow(MaintenanceMixin, ReviewMixin):
             raise WorkflowError("Invalid GitHub owner login")
         self.github = github or GitHub(config.get("git_timeout", 90), emit=emit)
         self.git_factory = git_factory
+        self.pi_harness = pi_harness
         self._revocation_check = revocation_check or (
             lambda sid: is_session_revoked(Path(self.config["data_dir"]) / "mcp-auth", sid)
         )
@@ -98,6 +111,12 @@ class Workflow(MaintenanceMixin, ReviewMixin):
             run_fn=self._maintain,
             monitor_fn=self._maintain,
             eligible_fn=self._eligible_pr_maintenance,
+        )
+        self.register_handler(
+            AUTORESEARCH,
+            run_fn=self._run_autoresearch,
+            monitor_fn=self._monitor_autoresearch,
+            eligible_fn=self._eligible_autoresearch,
         )
 
     def register_handler(self, job_type, *, run_fn, monitor_fn=None, eligible_fn=None):
@@ -287,6 +306,9 @@ class Workflow(MaintenanceMixin, ReviewMixin):
     def _review(self, job):
         return job.meta.get("work_type") in {"review", "pr_review"}
 
+    def _autoresearch_check(self, job):
+        return job.meta.get("work_type") == AUTORESEARCH
+
     def _login(self):
         if self.github.login().casefold() != self.owner.casefold():
             raise WorkflowError("Authenticated GitHub account does not match the configured owner")
@@ -383,6 +405,18 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         if eligible_fn is None:
             return True
         return bool(eligible_fn(job))
+
+    def _eligible_autoresearch(self, job):
+        if self._is_mcp(job) and not self._mcp_authorized(job):
+            return False
+        ar = self.config.get("autoresearch") or {}
+        if ar.get("enabled") is False and not (
+            job.local.get("pending") or job.meta.get("implementation_pr") or job.local.get("pi_started")
+        ):
+            return False
+        if job.local.get("pending") or job.meta.get("implementation_pr") or getattr(job, "technical_failure", None):
+            return True
+        return job.meta.get("implementation_status") != "blocked" and job.meta.get("status") != "needs_clarification"
 
     def _eligible_review(self, job):
         if self._is_mcp(job) and not self._mcp_authorized(job):
@@ -566,6 +600,7 @@ class Workflow(MaintenanceMixin, ReviewMixin):
             summary = job.local.get("public_summary", "")
             self._private_content(job, summary or title)
             body = self._public(job, f"{summary or title}{reference}\n\n## Verification\n{checks}".strip())
+            self._private_content(job, body)
             self._login()
             issue = self._live_issue(job)
             if self._is_mcp(job):
@@ -593,6 +628,27 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         self._event(job, "pr_open", branch=branch, pull_request=url, next_condition="CI or review")
 
     @contextmanager
+    def _recipe_runtime(self, job, repo, checkout, recipe):
+        self._event(job, "preparing", node=recipe.node, pnpm=recipe.pnpm, lock_digest=recipe.lock_digest)
+        root = Path(self.config["data_dir"])
+        key = digest([platform.machine(), recipe.node, recipe.pnpm, recipe.lock_digest])
+        relative = Path("provided-runtimes") / repo.lower() / key
+        try:
+            if (root / relative).is_dir():
+                runtime = root / relative
+                self.emit("preparation_operator_runtime", lock_digest=recipe.lock_digest)
+            else:
+                runtime = prepare_runtime(recipe, checkout, root / "project-cache", repo.lower(), self.emit)
+            yield runtime
+        except ProjectMetadataError:
+            raise
+        except PreparationBlocked as error:
+            raise PreparationBlocked(
+                f"{str(error).rstrip('.')}. Fix the cause or supply bin/node, bin/pnpm and an offline store/ "
+                f"under data_dir/{relative}. Arondir will retry."
+            ) from error
+
+    @contextmanager
     def _environment(self, job, repo, checkout, *, baseline=False):
         recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
         checks = self.config.get("checks", {})
@@ -606,24 +662,8 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         if not recipe:
             yield None, commands
             return
-        self._event(job, "preparing", node=recipe.node, pnpm=recipe.pnpm, lock_digest=recipe.lock_digest)
-        root = Path(self.config["data_dir"])
-        key = digest([platform.machine(), recipe.node, recipe.pnpm, recipe.lock_digest])
-        relative = Path("provided-runtimes") / repo.lower() / key
-        try:
-            if (root / relative).is_dir():
-                runtime = root / relative
-                self.emit("preparation_operator_runtime", lock_digest=recipe.lock_digest)
-            else:
-                runtime = prepare_runtime(recipe, checkout, root / "project-cache", repo.lower(), self.emit)
+        with self._recipe_runtime(job, repo, checkout, recipe) as runtime:
             yield runtime, commands
-        except ProjectMetadataError:
-            raise
-        except PreparationBlocked as error:
-            raise PreparationBlocked(
-                f"{str(error).rstrip('.')}. Fix the cause or supply bin/node, bin/pnpm and an offline store/ "
-                f"under data_dir/{relative}. Arondir will retry."
-            ) from error
 
     def _prepare_base(self, job, repo, target, sha):
         # target.control is the clean Git snapshot, including on an implementation retry.
@@ -638,7 +678,7 @@ class Workflow(MaintenanceMixin, ReviewMixin):
         job.save_local()
         return runtime
 
-    def _check(self, job, repo, checkout):
+    def _run_checks(self, job, checkout, runtime, commands):
         results = []
 
         def run_check(number, command, execute):
@@ -657,14 +697,18 @@ class Workflow(MaintenanceMixin, ReviewMixin):
             results.append({"command": command, "output": str(output)[-4000:]})
             self._event(job, "verification", check_number=number, exit_status=0)
 
-        with self._environment(job, repo, checkout) as (runtime, commands):
-            if runtime:
-                self.harness.project_checks(checkout, runtime, commands, run_check)
-            else:
-                for number, command in enumerate(commands, 1):
-                    run_check(number, command, lambda: self.harness.check(checkout, command))
+        if runtime:
+            self.harness.project_checks(checkout, runtime, commands, run_check)
+        else:
+            for number, command in enumerate(commands, 1):
+                run_check(number, command, lambda command=command: self.harness.check(checkout, command))
         job.local["verification"] = results
         job.save_local()
+        return results
+
+    def _check(self, job, repo, checkout):
+        with self._environment(job, repo, checkout) as (runtime, commands):
+            self._run_checks(job, checkout, runtime, commands)
 
     def _ask(self, job, stage, checkout, prompt, *, runtime=None, attachments=None):
         self._event(job, stage)
@@ -949,6 +993,16 @@ class Workflow(MaintenanceMixin, ReviewMixin):
             self._mark_steering_applied(job, refs, sha)
             job.save_local()
         self._open_pull(job, repo, branch, base, title)
+
+    def _run_autoresearch(self, job):
+        if job.meta.get("implementation_pr"):
+            self._monitor_autoresearch_pr(job)
+        else:
+            self._autoresearch(job)
+
+    def _monitor_autoresearch(self, job):
+        if job.meta.get("implementation_pr"):
+            self._monitor_autoresearch_pr(job)
 
     def _run_implementation(self, job):
         if not job.meta.get("implementation_pr"):

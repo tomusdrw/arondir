@@ -226,6 +226,305 @@ def test_prune_error_preserves_command_outcome(tmp_path, monkeypatch, capsys, co
         alerts.issue.assert_not_called()
 
 
+def test_autoresearch_cli_submit_status_cancel_and_now(tmp_path, monkeypatch, capsys):
+    import fcntl
+    import time
+
+    from arondir import autoresearch_store
+    from arondir.coordination import Store
+
+    cfg = configuration(tmp_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+
+    # Submitting without --now does not require worker.lock and writes to inbox/.
+    with (state_dir / "worker.lock").open("a") as held_lock:
+        fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc = cli.main([
+            "--config", str(cfg),
+            "autoresearch",
+            "--repo", "example/widget",
+            "--goal", "Reduce p95 latency",
+            "--base", "develop",
+            "--public-title", "Optimize widget latency",
+            "--max-iterations", "15",
+            "--max-minutes", "30",
+            "--no-pr",
+            "--measure-cmd", "pytest --bench",
+            "--checks-cmd", "pytest -q",
+            "--metric-name", "p95",
+            "--metric-unit", "ms",
+            "--metric-direction", "lower",
+        ])
+        assert rc == 0
+        job_id = capsys.readouterr().out.strip()
+        assert len(job_id) == 32
+        inbox_file = state_dir / "inbox" / f"job-{job_id}.json"
+        assert inbox_file.is_file()
+        assert (inbox_file.stat().st_mode & 0o777) == 0o600
+        queued = json.loads(inbox_file.read_text())
+        assert queued["repo"] == "example/widget"
+        assert queued["goal"] == "Reduce p95 latency"
+        assert queued["base_branch"] == "develop"
+        assert queued["public_title"] == "Optimize widget latency"
+        assert queued["max_iterations"] == 15
+        assert queued["max_minutes"] == 30
+        assert queued["open_pr"] is False
+        assert queued["measure_cmd"] == "pytest --bench"
+        assert queued["checks_cmd"] == "pytest -q"
+        assert queued["metric_name"] == "p95"
+        assert queued["metric_unit"] == "ms"
+        assert queued["metric_direction"] == "lower"
+
+        # Status works while lock is held and shows queued job + state snapshot.
+        assert cli.main(["--config", str(cfg), "autoresearch", "status"]) == 0
+        out = capsys.readouterr().out
+        assert job_id in out
+        assert "queued" in out
+        assert "example/widget" in out
+
+        assert cli.main(["--config", str(cfg), "autoresearch", "status", job_id]) == 0
+        detail_out = capsys.readouterr().out
+        assert job_id in detail_out
+        assert "example/widget" in detail_out
+        assert "Reduce p95 latency" in detail_out
+
+        # Cancel writes cancel marker without requiring worker.lock.
+        assert cli.main(["--config", str(cfg), "autoresearch", "cancel", job_id]) == 0
+        capsys.readouterr()
+        cancel_file = state_dir / "inbox" / f"cancel-{job_id}.json"
+        assert cancel_file.is_file()
+        assert (cancel_file.stat().st_mode & 0o777) == 0o600
+
+    # Validation failures return exit code 2 without writing inbox jobs.
+    assert cli.main([
+        "--config", str(cfg), "autoresearch", "--repo", "other/repo", "--goal", "Nope"
+    ]) == 2
+    capsys.readouterr()
+
+    # Unknown job_id on status returns non-zero; invalid job_id returns 2.
+    assert cli.main(["--config", str(cfg), "autoresearch", "status", "f" * 32]) == 1
+    assert cli.main(["--config", str(cfg), "autoresearch", "status", "not-a-job-id"]) == 2
+    capsys.readouterr()
+
+    # Pre-seed an old terminal snapshot to verify post-run prune_states runs on --now/run/monitor.
+    old_id = "a" * 32
+    old_state = autoresearch_store.write_state(
+        state_dir / "autoresearch-state", old_id,
+        {"repo": "example/widget", "status": "completed", "kept_count": 0},
+    )
+    stale_time = time.time() - 40 * 86400
+    os.utime(old_state, (stale_time, stale_time))
+
+    # --now claims and executes immediately under worker.lock, refreshes meta, and prunes stale states.
+    lock_verified = []
+    ran_jobs = []
+
+    class FakeWorker:
+        def eligible(self, job):
+            return True
+
+        def run(self, job):
+            with (state_dir / "worker.lock").open("a") as probe:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_verified.append(False)
+                except BlockingIOError:
+                    lock_verified.append(True)
+            ran_jobs.append(job.meta["job_id"])
+            autoresearch_store.write_state(
+                state_dir / "autoresearch-state",
+                job.meta["job_id"],
+                {
+                    "repo": job.meta["target_repo"],
+                    "status": "completed",
+                    "stop_reason": "completed_no_pr",
+                    "iterations_completed": 2,
+                    "max_iterations": 10,
+                    "kept_count": 1,
+                    "discarded_count": 1,
+                    "crashed_count": 0,
+                    "metric": {"name": "speed", "unit": "ms", "baseline": 100.0, "best": 80.0, "delta_pct": -20.0},
+                },
+            )
+            job.update(status="completed", implementation_status="completed", blocker=None)
+
+    monkeypatch.setattr(cli, "components", lambda config, emit: (Store(config, emit), FakeWorker()))
+    assert cli.main([
+        "--config", str(cfg),
+        "autoresearch",
+        "--repo", "example/widget",
+        "--goal", "Run right now",
+        "--max-iterations", "10",
+        "--no-pr",
+        "--now",
+    ]) == 0
+    now_out = capsys.readouterr().out
+    assert lock_verified == [True]
+    assert len(ran_jobs) == 1
+    assert ran_jobs[0] in now_out
+    assert (state_dir / "meta" / "allowed-repos.json").is_file()
+    assert not old_state.exists()
+    # Clean status reflects state snapshot from --now run.
+    assert cli.main(["--config", str(cfg), "autoresearch", "status", ran_jobs[0]]) == 0
+    assert "completed_no_pr" in capsys.readouterr().out
+
+    # Both `run` and `monitor` refresh meta/allowed-repos.json and prune stale autoresearch-state snapshots.
+    for cmd in ("run", "monitor"):
+        (state_dir / "meta" / "allowed-repos.json").unlink()
+        stale = autoresearch_store.write_state(
+            state_dir / "autoresearch-state", "b" * 32,
+            {"repo": "example/widget", "status": "completed", "kept_count": 0},
+        )
+        os.utime(stale, (stale_time, stale_time))
+        monkeypatch.setattr(cli, "supervise", lambda *a, **k: True)
+        assert cli.main(["--config", str(cfg), cmd]) == 0
+        assert (state_dir / "meta" / "allowed-repos.json").is_file()
+        assert not stale.exists()
+        capsys.readouterr()
+
+
+def test_process_job_autoresearch_completion_notification_and_terminal_failure(tmp_path, monkeypatch):
+    from arondir import autoresearch_store
+    from arondir.coordination import Store
+    from arondir.telemetry import Alerts, Trace
+
+    cfg_path = configuration(tmp_path)
+    cfg = cli.load(cfg_path)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    (state_dir / "meta").mkdir(mode=0o700)
+    meta = autoresearch_store.write_meta(state_dir, cfg)
+    assert meta.is_file()
+
+    def make_claimed_job(repo="example/widget"):
+        store = Store(cfg, lambda *a, **k: None)
+        rec = autoresearch_store.enqueue_job(
+            state_dir / "inbox",
+            {"repo": repo, "goal": "Improve throughput", "max_iterations": 5},
+            autoresearch_store.read_meta(state_dir / "meta"),
+        )
+        return store.claim_inbox_job(rec["job_id"]), rec["job_id"]
+
+    # 1. Completed / pr_open sends completion email when notify_on_complete=True.
+    job1, jid1 = make_claimed_job()
+    pr_url = "https://github.com/example/widget/pull/12"
+    trace1 = Trace(state_dir, "run")
+    alerts1 = Alerts(state_dir, {"enabled": True, "from": "w@example.org", "to": ["ops@example.org"]}, trace1)
+    sent1 = []
+    monkeypatch.setattr(alerts1, "_send", lambda msg: sent1.append(msg) or {})
+
+    def finish_pr_open(job):
+        autoresearch_store.write_state(
+            state_dir / "autoresearch-state",
+            jid1,
+            {
+                "repo": "example/widget",
+                "status": "pr_open",
+                "stop_reason": "max_iterations",
+                "iterations_completed": 5,
+                "max_iterations": 5,
+                "kept_count": 2,
+                "discarded_count": 3,
+                "crashed_count": 0,
+                "metric": {"name": "latency", "unit": "ms", "baseline": 50.0, "best": 35.0, "delta_pct": -30.0},
+                "pr_url": pr_url,
+            },
+        )
+        job.update(status="in_progress", implementation_status="pr_open", implementation_pr=pr_url, blocker=None)
+
+    assert cli.process_job(job1, finish_pr_open, trace1, alerts1, config=cfg) is True
+    assert len(sent1) == 1
+    html1 = sent1[0].get_body(("html",)).get_content()
+    assert "Autoresearch complete" in html1
+    assert "50ms → 35ms (-30.0%)" in html1
+    assert f'href="{pr_url}"' in html1
+
+    # Deduplicates if called again for same job_id; skipped when notify=False (monitor).
+    assert cli.process_job(job1, lambda j: None, trace1, alerts1, config=cfg) is True
+    assert len(sent1) == 1
+
+    # 2. Skips completion email when notify_on_complete=False.
+    job2, jid2 = make_claimed_job()
+    cfg_no_notify = {**cfg, "autoresearch": {**cfg["autoresearch"], "notify_on_complete": False}}
+    assert cli.process_job(
+        job2,
+        lambda j: j.update(status="completed", implementation_status="completed", blocker=None),
+        trace1,
+        alerts1,
+        config=cfg_no_notify,
+    ) is True
+    assert len(sent1) == 1
+
+    # 3. Clean post-launch failure (implementation_status == "failed") issues fault alert, returns False, no completion email.
+    job3, jid3 = make_claimed_job()
+    sent_alerts = []
+    alerts3 = Alerts(state_dir, {"enabled": True, "from": "w@example.org", "to": ["ops@example.org"]}, trace1)
+    monkeypatch.setattr(alerts3, "_send", lambda msg: sent_alerts.append(msg) or {})
+
+    def fail_cleanly(job):
+        job.local["pi_started"] = True
+        job.save_local()
+        job.update(status="failed", implementation_status="failed", blocker="Verification check 1 failed")
+
+    assert cli.process_job(job3, fail_cleanly, trace1, alerts3, config=cfg) is False
+    assert len(sent_alerts) == 1
+    assert sent_alerts[0]["Subject"] == "Arondir failed in example/widget"
+    assert "Autoresearch complete" not in sent_alerts[0].get_body(("html",)).get_content()
+
+    # 4. Raised exception after pi_started marks terminal failed without retryable technical_failure.
+    job4, jid4 = make_claimed_job()
+
+    def fail_with_exception(job):
+        job.local["pi_started"] = True
+        job.save_local()
+        raise RuntimeError("pi harness crashed")
+
+    assert cli.process_job(job4, fail_with_exception, trace1, alerts3, config=cfg) is False
+    assert job4.meta["status"] == "failed"
+    assert job4.meta["implementation_status"] == "failed"
+    assert not job4.local.get("technical_failure")
+    assert len(sent_alerts) == 2
+    assert sent_alerts[1]["Subject"] == "Arondir failed in example/widget"
+
+    # 5. Cancelled job and monitor notifications (notify=False) do not send completion emails.
+    job5, jid5 = make_claimed_job()
+    assert cli.process_job(
+        job5,
+        lambda j: j.update(status="cancelled", implementation_status="cancelled", blocker=None),
+        trace1,
+        alerts1,
+        config=cfg,
+    ) is True
+    job6, jid6 = make_claimed_job()
+    assert cli.process_job(
+        job6,
+        lambda j: j.update(status="in_progress", implementation_status="pr_open", implementation_pr=pr_url, blocker=None),
+        trace1,
+        alerts1,
+        config=cfg,
+        notify=False,
+    ) is True
+    assert len(sent1) == 1
+
+
+def test_autoresearch_status_list_shows_cancelling_for_active_state(tmp_path, capsys):
+    from arondir.autoresearch_store import request_cancel, write_state
+
+    data_dir = tmp_path / "state"
+    data_dir.mkdir(mode=0o700)
+    jid = "a" * 32
+    write_state(
+        data_dir / "autoresearch-state",
+        jid,
+        {"repo": "example/widget", "status": "researching", "iterations_completed": 2, "max_iterations": 10},
+    )
+    request_cancel(data_dir / "inbox", jid)
+    assert cli.show_autoresearch_status(data_dir, None) == 0
+    out = capsys.readouterr().out
+    assert f"{jid} researching [cancelling] example/widget" in out
+
+
 def test_cli_mcp_token_create_list_revoke(tmp_path, capsys):
     import fcntl
     from arondir.inbox import is_session_revoked
@@ -349,7 +648,7 @@ def test_cli_serve_writes_capabilities_and_wakes_on_inbox(tmp_path, monkeypatch)
 
     caps = json.loads((state / "public-state/capabilities.json").read_text())
     assert caps["allowed_repos"] == ["example/*"]
-    assert set(caps["supported_job_types"]) == {"implementation", "pr_maintenance", "pr_review"}
+    assert set(caps["supported_job_types"]) == {"autoresearch", "implementation", "pr_maintenance", "pr_review"}
 
     final_status = json.loads((state / "public-state/worker-status.json").read_text())
     assert final_status["worker_busy"] is False
@@ -788,4 +1087,117 @@ def test_cli_serve_deferred_pending_does_not_starve_full_pass_or_spin(tmp_path, 
     assert len(waits) == 3
 
 
+def test_cli_serve_wakes_promptly_on_autoresearch_inbox_job(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    from arondir.autoresearch_store import enqueue_job
+
+    cfg = configuration(tmp_path)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    enqueued = enqueue_job(state / "inbox", {"repo": "example/app", "goal": "Reduce parse latency"}, meta)
+    job_file = state / "inbox" / f"job-{enqueued['job_id']}.json"
+    assert job_file.is_file()
+
+    calls = []
+
+    def fake_supervise(args, config, trace, alerts, events):
+        calls.append((args.command, bool(getattr(args, "inbox_only", False)), bool(getattr(args, "mcp_only", False))))
+        if args.command == "run":
+            job_file.unlink(missing_ok=True)
+        if args.command == "monitor":
+            os.kill(os.getpid(), signal.SIGINT)
+        return True
+
+    monkeypatch.setattr(cli, "supervise", fake_supervise)
+    started = time.monotonic()
+    rc = cli.main(["--config", str(cfg), "serve", "--poll-seconds", "600", "--inbox-interval", "0.01"])
+    assert rc == 0
+    assert time.monotonic() - started < 5.0
+    assert calls == [("run", True, False), ("monitor", False, True)]
+
+
+def test_cli_serve_backs_off_on_unclaimable_autoresearch_inbox_job(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from arondir.autoresearch_store import enqueue_job
+    from arondir.config import load as load_config
+
+    cfg_path = configuration(tmp_path)
+    config = load_config(cfg_path)
+    root = Path(config["data_dir"])
+    root.mkdir(mode=0o700, exist_ok=True)
+    meta = {
+        "allowed_repos": ["example/*"],
+        "enabled": True,
+        "default_max_iterations": 25,
+        "max_iterations_limit": 100,
+        "default_max_minutes": 60,
+        "max_minutes_limit": 480,
+        "default_open_pr": True,
+    }
+    enqueued = enqueue_job(root / "inbox", {"repo": "example/app", "goal": "Unclaimable"}, meta)
+    assert (root / "inbox" / f"job-{enqueued['job_id']}.json").is_file()
+
+    mono = [100.0]
+    monkeypatch.setattr(cli.time, "monotonic", lambda: mono[0])
+
+    passes = []
+
+    def fake_run_pass(command, cfg, data_root, *, inbox_only=False, mcp_only=False, inbox=None):
+        passes.append((command, inbox_only, mcp_only))
+        # Simulate an unclaimable job that stays untouched in inbox/job-*.json.
+        return 0
+
+    waits = []
+
+    class FakeStop:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def set(self):
+            self.stopped = True
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            # Advance 2s per tick: 100 -> 102 (full pass) -> 104 (backed off, still < 105) -> stop.
+            mono[0] += 2.0
+            if len(waits) == 3:
+                # Dropping a brand-new job must wake immediately without waiting for backoff.
+                enqueue_job(root / "inbox", {"repo": "example/app", "goal": "Brand new"}, meta)
+            if len(waits) >= 4:
+                self.stopped = True
+            return self.stopped
+
+    monkeypatch.setattr(cli, "_run_pass", fake_run_pass)
+    assert cli.serve(config, root, poll_seconds=300, inbox_interval=2.0, stop_event=FakeStop()) == 0
+    # Tick 1 (t=100): inbox attempt fails to make progress -> backs off to t=105.
+    # Tick 2 (t=102): backed off for inbox, so runs scheduled full pass once (no hot loop).
+    # Tick 3 (t=104): still backed off for inbox -> zero passes.
+    # Tick 4 (t=106, new job dropped): wakes immediately for the new job.
+    assert passes == [
+        ("run", True, False),
+        ("monitor", False, True),
+        ("run", False, False),
+        ("monitor", False, False),
+        ("run", True, False),
+        ("monitor", False, True),
+    ]
+
+    with pytest.raises(ValueError, match="inbox_interval"):
+        cli.serve(config, root, poll_seconds=60, inbox_interval=float("nan"))
 

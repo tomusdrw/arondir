@@ -18,14 +18,25 @@ from time import time
 
 import yaml
 
+from .autoresearch_store import (
+    JOB_ID_RE,
+    _atomic_write_json,
+    _check_not_symlink,
+    _read_json_file,
+    _require_positive_int,
+    _valid_branch,
+    consume_inbox_job,
+    list_inbox_jobs,
+)
 from arondir.inbox import InboxWorker
 from arondir.mcp_store import McpStoreMixin
 
 READY = "ready_for_implementation"
 ACTIVE = "in_progress"
 REVIEW = "pr_review"
+AUTORESEARCH = "autoresearch"
 PR_MAINTENANCE = "pr_maintenance"
-WORK_TYPES = {"implementation", REVIEW, PR_MAINTENANCE}
+WORK_TYPES = {"implementation", REVIEW, PR_MAINTENANCE, AUTORESEARCH}
 UNSUPPORTED = "unsupported work type"
 TECHNICAL_BLOCKER = "Technical failure. See the private run log."
 RETRY_DELAY = 900
@@ -41,6 +52,39 @@ CONTROL = (
     "review_history", "review_round", "reviewed_at", "merged_at", "last_checked_at", "blocker",
 )
 TERMINAL = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn"}
+_INBOX_META_FIELDS = (
+    "created_at",
+    "base_branch",
+    "public_title",
+    "max_iterations",
+    "max_minutes",
+    "open_pr",
+    "measure_cmd",
+    "checks_cmd",
+    "metric_name",
+    "metric_unit",
+    "metric_direction",
+)
+
+
+def _initial_stage(work_type):
+    if work_type == REVIEW:
+        return "reviewing"
+    if work_type == AUTORESEARCH:
+        return "researching"
+    return "planning"
+
+
+def _validate_text(value, field, *, max_bytes, allow_newlines=False):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"invalid {field}")
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL bytes")
+    if not allow_newlines and any(ord(c) < 32 for c in value):
+        raise ValueError(f"{field} must not contain control characters")
+    if len(value.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{field} exceeds {max_bytes} bytes")
+    return value.strip()
 
 
 def _now():
@@ -224,7 +268,7 @@ class _Git:
 class Job:
     """One authoritative assignment and its private recovery ledger."""
 
-    def __init__(self, store, key, meta, body, path=None, record=None):
+    def __init__(self, store, key, meta, body, path=None, record=None, source=None):
         self.store = store
         self.key = key
         self.meta = meta
@@ -232,6 +276,14 @@ class Job:
         self.path = path
         self.record = record if record is not None else store._record(key)
         self.local = self.record.setdefault("local", {})
+        if source is not None:
+            self.source = source
+        elif path is not None:
+            self.source = "queue"
+        elif self.record.get("inbox"):
+            self.source = "inbox"
+        else:
+            self.source = "manual"
 
     @property
     def is_mcp(self) -> bool:
@@ -246,10 +298,11 @@ class Job:
     def is_manual(self):
         return self.path is None and not self.is_mcp
 
-    def save_local(self):
-        self.store._save(self.key, self.record)
-        if self.is_mcp:
+    def save_local(self, *, exclusive=False):
+        saved = self.store._save(self.key, self.record, exclusive=exclusive)
+        if saved and self.is_mcp:
             self.store.project_job(self)
+        return saved
 
     def update(self, **fields):
         self.store._update(self, fields)
@@ -273,6 +326,16 @@ class Job:
         ):
             return
         self.assert_current()
+        if (
+            self.meta.get("work_type") == AUTORESEARCH
+            and self.local.get("pi_started")
+            and not self.meta.get("implementation_pr")
+            and not self.local.get("head")
+        ):
+            if self.local.pop("technical_failure", None) is not None:
+                self.save_local()
+            self.update(status="failed", implementation_status="failed", blocker=blocker)
+            return
         stage = self.technical_failure["stage"] if self.technical_failure else self.meta.get("implementation_status")
         self.local["technical_failure"] = {"stage": stage, "retry_at": time() + RETRY_DELAY, "blocker": blocker}
         self.save_local()
@@ -298,11 +361,16 @@ class Store(McpStoreMixin):
         self.url = config.get("specs_url", "")
         if self.url and not (self.url.startswith("https://") or Path(self.url).is_absolute()):
             raise ValueError("specs_url must be an HTTPS URL or an absolute Git repository path")
-        self.records = Path(config["data_dir"]) / "assignments"
+        data_dir = Path(config["data_dir"])
+        _check_not_symlink(data_dir)
+        self.records = data_dir / "assignments"
         self.records.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_not_symlink(self.records)
         self.records.mkdir(mode=0o700, exist_ok=True)
-        self.attachments_dir = Path(config["data_dir"]) / "attachments"
-        self.inbox = InboxWorker(Path(config["data_dir"]))
+        os.chmod(self.records, 0o700)
+        self.attachments_dir = data_dir / "attachments"
+        self.inbox = InboxWorker(data_dir)
+        self.inbox_dir = self.inbox.inbox_dir
         self.registered_work_types: set[str] = set(WORK_TYPES)
         self.allowed = {pattern.lower() for pattern in config["allowed_repos"]}
         self.emit = emit
@@ -315,31 +383,76 @@ class Store(McpStoreMixin):
                        self.config.get("git_timeout", 60))
 
     def _record(self, key):
-        try:
-            raw = (self.records / f"{key}.json").read_text(encoding="utf-8")
-        except FileNotFoundError:
+        _check_not_symlink(self.records)
+        record = _read_json_file(self.records / f"{key}.json", missing_ok=True)
+        if record is None:
             return {}
-        record = json.loads(raw)
-        if not isinstance(record, dict) or not isinstance(record.get("local", {}), dict):
+        if not isinstance(record.get("local", {}), dict):
             raise ValueError("invalid recovery record")
         return record
 
-    def _save(self, key, record):
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=self.records, delete=False,
-        ) as temporary:
-            try:
-                json.dump(record, temporary, sort_keys=True, default=str)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-                os.replace(temporary.name, self.records / f"{key}.json")
-                fd = os.open(self.records, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            finally:
-                Path(temporary.name).unlink(missing_ok=True)
+    def _save(self, key, record, *, exclusive=False):
+        try:
+            _atomic_write_json(self.records, f"{key}.json", record, exclusive=exclusive)
+        except FileExistsError:
+            if exclusive:
+                return False
+            raise
+        self._note_record_saved(key, record)
+        return True
+
+    def _validate_autoresearch_meta(self, meta, work_type):
+        """Validate optional autoresearch fields and apply operator config defaults/ceilings."""
+        base_branch = meta.get("base_branch")
+        if base_branch is not None and (
+            not isinstance(base_branch, str) or not _valid_branch(base_branch) or base_branch == "@"
+        ):
+            raise ValueError("invalid base_branch")
+        for field, max_bytes, allow_newlines in (
+            ("public_title", 256, False),
+            ("measure_cmd", 4096, True),
+            ("checks_cmd", 4096, True),
+            ("metric_name", 128, False),
+            ("metric_unit", 64, False),
+        ):
+            value = meta.get(field)
+            if value is not None:
+                meta[field] = _validate_text(value, field, max_bytes=max_bytes, allow_newlines=allow_newlines)
+        direction = meta.get("metric_direction")
+        if direction is not None and direction not in {"lower", "higher"}:
+            raise ValueError("metric_direction must be 'lower' or 'higher'")
+        job_id = meta.get("job_id")
+        if job_id is not None and (not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id)):
+            raise ValueError("invalid job_id")
+        for field in ("max_iterations", "max_minutes"):
+            value = meta.get(field)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f"{field} must be a positive integer")
+        open_pr = meta.get("open_pr")
+        if open_pr is not None and type(open_pr) is not bool:
+            raise ValueError("open_pr must be a boolean")
+        if work_type != AUTORESEARCH:
+            return
+        ar = self.config.get("autoresearch") or {}
+        iter_limit = _require_positive_int(ar.get("max_iterations_limit", 100), "max_iterations_limit")
+        iter_default = min(
+            _require_positive_int(ar.get("default_max_iterations", 25), "default_max_iterations"),
+            iter_limit,
+        )
+        min_limit = _require_positive_int(ar.get("max_minutes_limit", 480), "max_minutes_limit")
+        min_default = min(
+            _require_positive_int(ar.get("default_max_minutes", 60), "default_max_minutes"),
+            min_limit,
+        )
+        open_pr_default = bool(ar.get("default_open_pr", True))
+        meta["max_iterations"] = (
+            iter_default if meta.get("max_iterations") is None else min(meta["max_iterations"], iter_limit)
+        )
+        meta["max_minutes"] = (
+            min_default if meta.get("max_minutes") is None else min(meta["max_minutes"], min_limit)
+        )
+        if meta.get("open_pr") is None:
+            meta["open_pr"] = open_pr_default
 
     def _meta(self, raw):
         meta = dict(raw)
@@ -420,6 +533,7 @@ class Store(McpStoreMixin):
             f"https://github.com/{repo}/pull/"
         ):
             raise ValueError("implementation PR is outside the target repository")
+        self._validate_autoresearch_meta(meta, work_type)
         meta["target_repo"] = repo
         meta["work_type"] = work_type
         return meta
@@ -495,6 +609,8 @@ class Store(McpStoreMixin):
         stage = job.meta.get("implementation_status")
         if cls._is_followup(job) and (status in {"reviewed", "blocked"} or stage in {"reviewed", "blocked"}):
             return False
+        if job.meta.get("work_type") == AUTORESEARCH and (status == "failed" or stage == "failed"):
+            return True
         return status in TERMINAL or stage in TERMINAL or stage == "review_not_needed"
 
     @staticmethod
@@ -533,8 +649,7 @@ class Store(McpStoreMixin):
         )
 
     def _claim(self, git, job):
-        review = job.meta["work_type"] == REVIEW
-        stage = "reviewing" if review else "planning"
+        stage = _initial_stage(job.meta["work_type"])
         fields = dict(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(), implementation_status=stage)
         if job.meta["work_type"] not in self.registered_work_types:
             fields.update(status="blocked", implementation_status="blocked", blocker=UNSUPPORTED)
@@ -564,14 +679,141 @@ class Store(McpStoreMixin):
             self.emit("assignment_deferred", assignment=candidate.key, reason=str(error))
             return False
 
+    def _prepare_inbox_job(self, payload, *, claiming=False):
+        """Build a validated inbox-backed Job without modifying disk state."""
+        if not isinstance(payload, dict):
+            raise ValueError("inbox payload must be a JSON object")
+        job_id = payload.get("job_id")
+        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+            raise ValueError("invalid job_id")
+        goal = payload.get("goal")
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("assignment body is empty")
+        if "\x00" in goal:
+            raise ValueError("goal must not contain NUL bytes")
+        work_type = payload.get("work_type")
+        if work_type is not None and work_type != AUTORESEARCH:
+            raise ValueError("inbox jobs must have work_type autoresearch")
+        raw_meta = {
+            "target_repo": payload.get("target_repo") or payload.get("repository") or payload.get("repo"),
+            "work_type": AUTORESEARCH,
+            "job_id": job_id,
+        }
+        for field in _INBOX_META_FIELDS:
+            if field in payload:
+                raw_meta[field] = payload[field]
+        meta = self._meta(raw_meta)
+        if claiming:
+            meta.update(
+                status=ACTIVE,
+                claimed_by=self.owner,
+                claimed_at=_now(),
+                implementation_status="researching",
+                last_checked_at=_now(),
+            )
+        else:
+            meta.setdefault("status", READY)
+            meta.setdefault("implementation_status", "researching")
+        key = _sha(f"inbox:{job_id}")
+        body = goal.strip()
+        record = {
+            "inbox": {
+                "job_id": job_id,
+                "created_at": payload.get("created_at"),
+                "meta": meta,
+                "body": body,
+            },
+            "local": {},
+        }
+        return Job(self, key, meta, body, record=record, source="inbox")
+
+    def _claim_inbox_entry(self, job_id, eligible):
+        """Validate eligibility, persist assignments/<key>.json durably, then remove inbox/job-<id>.json."""
+        _check_not_symlink(self.inbox_dir)
+        fresh = _read_json_file(self.inbox_dir / f"job-{job_id}.json", missing_ok=True)
+        if fresh is None:
+            return None
+        normalized = dict(fresh)
+        normalized.setdefault("job_id", job_id)
+        if normalized["job_id"] != job_id:
+            raise ValueError("inbox job_id mismatch")
+        candidate = self._prepare_inbox_job(normalized)
+        if not eligible(candidate):
+            return None
+        job = self._prepare_inbox_job(normalized, claiming=True)
+        if not job.save_local(exclusive=True):
+            return None
+        consume_inbox_job(self.inbox_dir, job_id)
+        self.emit("assignment_claimed", path=None, assignment=job.key, stage=job.meta["implementation_status"])
+        return job
+
+    def _next_inbox_job(self, eligible):
+        """Return an already-claimed runnable inbox job or claim the oldest eligible pending one."""
+        local = sorted(self._inbox_jobs(), key=self._sort)
+        for job in local:
+            if self._runnable(job) and not job.technical_failure and eligible(job):
+                return job
+        for payload in list_inbox_jobs(self.inbox_dir):
+            job_id = payload.get("job_id")
+            if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+                self.emit("invalid_spec", path=str(self.inbox_dir), reason="invalid job_id")
+                continue
+            inbox_path = self.inbox_dir / f"job-{job_id}.json"
+            if not inbox_path.is_file():
+                self.emit("invalid_spec", path=str(self.inbox_dir), reason="inbox job_id mismatch")
+                continue
+            key = _sha(f"inbox:{job_id}")
+            try:
+                existing = self._record(key)
+                if existing:
+                    if existing.get("inbox", {}).get("job_id") == job_id:
+                        # Recover from a crash after save_local() and before inbox file removal.
+                        consume_inbox_job(self.inbox_dir, job_id)
+                        continue
+                    self.emit("identity_conflict", path=str(inbox_path),
+                              reason="inbox job already has an assignment record")
+                    continue
+                claimed = self._claim_inbox_entry(job_id, eligible)
+            except ValueError as error:
+                self.emit("invalid_spec", path=str(inbox_path), reason=_reason(error))
+                continue
+            if claimed is not None:
+                return claimed
+        retries = sorted(
+            (job for job in local if self._runnable(job) and job.technical_failure and self._retry_due(job)),
+            key=lambda job: job.technical_failure["retry_at"],
+        )
+        return next((job for job in retries if eligible(job)), None)
+
+    def claim_inbox_job(self, job_id: str, eligible: Callable = lambda job: True):
+        """Claim and return a specific inbox job by job_id (or resume if already claimed)."""
+        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+            raise ValueError("invalid job_id: expected 32 lowercase hex characters")
+        key = _sha(f"inbox:{job_id}")
+        existing = self._record(key)
+        if existing.get("inbox"):
+            inbox = existing["inbox"]
+            if inbox.get("job_id") == job_id:
+                _check_not_symlink(self.inbox_dir)
+                if (self.inbox_dir / f"job-{job_id}.json").exists():
+                    consume_inbox_job(self.inbox_dir, job_id)
+            job = Job(self, key, inbox["meta"], inbox["body"], record=existing, source="inbox")
+            if self._runnable(job) and (not job.technical_failure or self._retry_due(job)) and eligible(job):
+                return job
+            return None
+        return self._claim_inbox_entry(job_id, eligible)
+
     def next_job(self, manual: Path | None = None, eligible=lambda job: True, *, inbox_only: bool = False):
         if manual is not None:
             return self._manual(Path(manual), eligible)
         self.ingest_inbox()
-        mcp_jobs = sorted(self._mcp_jobs(), key=self._sort)
+        mcp_jobs = sorted(self._mcp_jobs(active_only=True), key=self._sort)
         for job in mcp_jobs:
             if self._mcp_actionable(job) and not job.technical_failure and eligible(job):
                 return job
+        inbox_job = self._next_inbox_job(eligible)
+        if inbox_job is not None:
+            return inbox_job
         mcp_retries = sorted(
             (job for job in mcp_jobs if self._mcp_actionable(job) and job.technical_failure and self._retry_due(job)),
             key=lambda job: job.technical_failure["retry_at"],
@@ -622,7 +864,10 @@ class Store(McpStoreMixin):
             fields = {**fields, "claimed_by": self.owner, "last_checked_at": _now()}
             updated = {**job.meta, **fields}
             job.meta = {key: value for key, value in updated.items() if key not in fields or value is not None}
-            job.record["manual"]["meta"] = job.meta
+            if job.record.get("inbox") is not None:
+                job.record["inbox"]["meta"] = job.meta
+            else:
+                job.record["manual"]["meta"] = job.meta
             job.save_local()
             return
         with self._git() as git:
@@ -693,6 +938,11 @@ class Store(McpStoreMixin):
                     for other in self._queued_for_identity(git, job.key)
                 ):
                     raise RuntimeError(f"assignment identity conflict for {job.path}")
+            return
+        if job.record.get("inbox") is not None:
+            if not self._owned(job):
+                raise RuntimeError("inbox assignment owner changed")
+            self._meta(job.meta)
             return
         manual = job.record["manual"]
         if not self._owned(job):
@@ -767,7 +1017,7 @@ class Store(McpStoreMixin):
                 if previous.record["manual"]["path"] == str(path) and not self._is_terminal(previous):
                     raise RuntimeError(f"active manual assignment changed: {path}")
             meta.update(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(),
-                        implementation_status="reviewing" if meta["work_type"] == REVIEW else "planning",
+                        implementation_status=_initial_stage(meta["work_type"]),
                         last_checked_at=_now())
             digest = _sha(contents)
             record["manual"] = {"path": str(path), "digest": digest, "original": contents,
@@ -834,14 +1084,24 @@ class Store(McpStoreMixin):
         self.emit("assignment_clarified", assignment=job.key)
         return True
 
-    def _manual_jobs(self):
+    def _local_records(self):
+        _check_not_symlink(self.records)
         for path in sorted(self.records.glob("*.json")):
             if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
                 continue
-            record = self._record(path.stem)
+            yield path.stem, self._record(path.stem)
+
+    def _manual_jobs(self):
+        for key, record in self._local_records():
             manual = record.get("manual")
             if manual:
-                yield Job(self, path.stem, manual["meta"], manual["body"], record=record)
+                yield Job(self, key, manual["meta"], manual["body"], record=record, source="manual")
+
+    def _inbox_jobs(self):
+        for key, record in self._local_records():
+            inbox = record.get("inbox")
+            if inbox:
+                yield Job(self, key, inbox["meta"], inbox["body"], record=record, source="inbox")
 
     @staticmethod
     def _retry_due(job):
@@ -851,7 +1111,7 @@ class Store(McpStoreMixin):
         self.ingest_inbox()
         urgent_mcp: list[Job] = []
         regular_mcp: list[Job] = []
-        for job in sorted(self._mcp_jobs(), key=self._sort):
+        for job in sorted(self._mcp_jobs(active_only=True), key=self._sort):
             if not self._monitorable(job) or not self._owned(job):
                 continue
             if self._mcp_has_urgent_update(job):
@@ -864,6 +1124,7 @@ class Store(McpStoreMixin):
             return
         queued_keys = set()
         manuals = list(self._manual_jobs())
+        inboxes = list(self._inbox_jobs())
         if self.url:
             try:
                 with self._git() as git:
@@ -904,3 +1165,7 @@ class Store(McpStoreMixin):
                     yield job
             except (RuntimeError, ValueError) as error:
                 self.emit("assignment_deferred", assignment=job.key, reason=str(error))
+        for job in inboxes:
+            if job.key in queued_keys or not self._monitorable(job) or not self._owned(job) or not self._retry_due(job):
+                continue
+            yield job

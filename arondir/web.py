@@ -6,12 +6,15 @@ import argparse
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import secrets
 import time
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
+from email.message import Message
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -25,6 +28,8 @@ from starlette.routing import BaseRoute, Route
 
 from arondir import dashboard
 from arondir.config import MCP_SCOPES
+from arondir.dashboard import DashboardApp
+from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError
 from arondir.inbox import InboxClient
 from arondir.mcp_auth import ArondirOAuthProvider, ConsentError
 from arondir.mcp_server import create_mcp_server
@@ -132,12 +137,15 @@ def _html_page(
     title: str,
     body_html: str,
     mcp_enabled: bool,
+    autoresearch_enabled: bool = False,
     admin_enabled: bool = False,
     authenticated: bool = False,
     status_code: int = 200,
     form_page: bool = True,
 ) -> HTMLResponse:
     nav_parts: list[str] = ['<a href="/">Activity</a>']
+    if autoresearch_enabled:
+        nav_parts.append('<a href="/autoresearch">Autoresearch</a>')
     if mcp_enabled:
         nav_parts.append('<a href="/mcp/sessions">MCP Sessions</a>')
     if admin_enabled and authenticated:
@@ -215,14 +223,18 @@ def create_app(
     *,
     logs_dir: Path,
     public_state_dir: Path | None = None,
+    state_dir: Path | None = None,
+    meta_dir: Path | None = None,
     inbox_dir: Path | None = None,
     mcp_auth_dir: Path | None = None,
     mcp_enabled: bool = False,
     public_url: str | None = None,
     admin_password: str | None = None,
+    allowed_hosts: Iterable[str] | None = None,
 ) -> Starlette:
-    """Create the unified credential-free ASGI app for dashboard, OAuth consent/sessions, and MCP."""
+    """Create the unified credential-free ASGI app for dashboard, autoresearch UI/API, OAuth consent/sessions, and MCP."""
     logs_path = Path(logs_dir)
+    autoresearch_ui_enabled = state_dir is not None or meta_dir is not None
     admin_secret = admin_password if isinstance(admin_password, str) and admin_password != "" else None
     admin_key = (
         hmac.new(b"arondir-admin-session-v1", admin_secret.encode("utf-8"), hashlib.sha256).digest()
@@ -236,6 +248,20 @@ def create_app(
     auth_provider: ArondirOAuthProvider | None = None
     mcp = None
     mcp_app: Starlette | None = None
+    ar_app: DashboardApp | None = None
+
+    if autoresearch_ui_enabled:
+        ar_nav: list[tuple[str, str]] = [("Activity", "/"), ("Autoresearch", "/autoresearch")]
+        if mcp_enabled:
+            ar_nav.append(("MCP Sessions", "/mcp/sessions"))
+        ar_app = DashboardApp(
+            logs_path,
+            state=state_dir,
+            meta=meta_dir,
+            inbox=inbox_dir,
+            allowed_hosts=allowed_hosts,
+            nav_links=ar_nav,
+        )
 
     if mcp_enabled:
         if public_state_dir is None or inbox_dir is None or mcp_auth_dir is None:
@@ -356,9 +382,79 @@ def create_app(
         return Response(logo_bytes, media_type="image/png")
 
     def _dashboard_nav() -> list[tuple[str, str]] | None:
+        if autoresearch_ui_enabled:
+            links = [("Activity", "/"), ("Autoresearch", "/autoresearch")]
+            if mcp_enabled:
+                links.append(("MCP Sessions", "/mcp/sessions"))
+            return links
         if not mcp_enabled:
             return None
         return [("MCP Sessions", "/mcp/sessions")]
+
+    def _to_header_message(request: Request) -> Message:
+        msg = Message()
+        for raw_name, raw_value in request.headers.raw:
+            msg.add_header(raw_name.decode("latin-1"), raw_value.decode("latin-1"))
+        return msg
+
+    def _build_ar_response(status: int, content_type: str, body: bytes, extra_headers: list[tuple[str, str]]) -> Response:
+        resp = Response(content=body, status_code=status, media_type=content_type)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        if content_type != "image/png":
+            resp.headers["Cache-Control"] = "no-store"
+        if content_type.startswith("text/html"):
+            resp.headers["Content-Security-Policy"] = dashboard.STRICT_CSP
+        for name, value in extra_headers:
+            resp.headers.append(name, value)
+        return resp
+
+    def _ar_error_response(route: str, status: int, message: str) -> Response:
+        assert ar_app is not None
+        if route.startswith("/api/"):
+            body = json.dumps({"error": message}).encode("utf-8")
+            return _build_ar_response(status, "application/json; charset=utf-8", body, [])
+        if status in {400, 403, 404, 409, 411, 413, 415} and route.startswith("/autoresearch"):
+            page = ar_app._render_error_page(status, message)
+            return _build_ar_response(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
+        return PlainTextResponse(message, status_code=status, headers={"Cache-Control": "no-store"})
+
+    async def autoresearch_endpoint(request: Request) -> Response:
+        assert ar_app is not None
+        route = request.url.path
+        if route.startswith("/api/"):
+            if admin_key is not None and not _is_admin_authenticated(request):
+                return _build_ar_response(
+                    401,
+                    "application/json; charset=utf-8",
+                    json.dumps({"error": "Authentication required"}).encode("utf-8"),
+                    [],
+                )
+        else:
+            redirect = _require_admin(request)
+            if redirect is not None:
+                return redirect
+
+        headers_msg = _to_header_message(request)
+        try:
+            if request.method == "GET":
+                status, content_type, body, extra = ar_app.handle_get(route, headers_msg)
+            else:
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > MAX_BODY_BYTES:
+                        raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
+                if not headers_msg.get_all("Content-Length") and not headers_msg.get_all("Transfer-Encoding"):
+                    headers_msg.add_header("Content-Length", str(len(raw_body)))
+                status, content_type, body, extra = ar_app.handle_post(route, headers_msg, io.BytesIO(raw_body))
+        except _HttpError as exc:
+            return _ar_error_response(route, exc.status, exc.message)
+        except OSError:
+            return PlainTextResponse("Internal Server Error", status_code=500)
+        return _build_ar_response(status, content_type, body, extra)
 
     async def dashboard_index(request: Request) -> Response:
         redirect = _require_admin(request)
@@ -671,6 +767,7 @@ def create_app(
             title="MCP Sessions",
             body_html=body,
             mcp_enabled=True,
+            autoresearch_enabled=autoresearch_ui_enabled,
             admin_enabled=admin_secret is not None,
             authenticated=True,
             status_code=status_code,
@@ -738,6 +835,21 @@ def create_app(
         Route("/runs/{run_id:str}", dashboard_run, methods=["GET"]),
     ]
 
+    if ar_app is not None:
+        routes.extend(
+            [
+                Route("/autoresearch", autoresearch_endpoint, methods=["GET"]),
+                Route("/autoresearch/new", autoresearch_endpoint, methods=["POST"]),
+                Route("/autoresearch/{job_id:str}", autoresearch_endpoint, methods=["GET"]),
+                Route("/autoresearch/{job_id:str}/cancel", autoresearch_endpoint, methods=["POST"]),
+                Route("/autoresearch/{job_id:str}/retry", autoresearch_endpoint, methods=["POST"]),
+                Route("/api/autoresearch/jobs", autoresearch_endpoint, methods=["GET", "POST"]),
+                Route("/api/autoresearch/jobs/{job_id:str}", autoresearch_endpoint, methods=["GET"]),
+                Route("/api/autoresearch/jobs/{job_id:str}/cancel", autoresearch_endpoint, methods=["POST"]),
+                Route("/api/autoresearch/jobs/{job_id:str}/retry", autoresearch_endpoint, methods=["POST"]),
+            ]
+        )
+
     if admin_secret is not None:
         routes.extend(
             [
@@ -789,13 +901,28 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--logs", type=Path, required=True)
     parser.add_argument("--public-state", type=Path, default=None)
+    parser.add_argument("--state", type=Path, default=None)
+    parser.add_argument("--meta", type=Path, default=None)
     parser.add_argument("--inbox", type=Path, default=None)
     parser.add_argument("--mcp-auth", type=Path, default=None)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--mcp-enabled", action="store_true", default=None)
     parser.add_argument("--public-url", default=None)
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Allowed Host header hostname for mutating autoresearch routes (repeatable; defaults to loopback when --bind is loopback)",
+    )
     args = parser.parse_args()
+
+    if args.allowed_host:
+        allowed_hosts = args.allowed_host
+    elif args.bind.strip().lower().strip("[]") in LOOPBACK_HOSTS:
+        allowed_hosts = LOOPBACK_HOSTS
+    else:
+        allowed_hosts = None
 
     mcp_enabled = (
         args.mcp_enabled
@@ -807,15 +934,21 @@ def main() -> None:
     raw_admin_pw = os.environ.get("ARONDIR_ADMIN_PASSWORD")
     admin_password = raw_admin_pw if raw_admin_pw else None
 
-    app = create_app(
-        logs_dir=args.logs,
-        public_state_dir=args.public_state,
-        inbox_dir=args.inbox,
-        mcp_auth_dir=args.mcp_auth,
-        mcp_enabled=mcp_enabled,
-        public_url=public_url,
-        admin_password=admin_password,
-    )
+    try:
+        app = create_app(
+            logs_dir=args.logs,
+            public_state_dir=args.public_state,
+            state_dir=args.state,
+            meta_dir=args.meta,
+            inbox_dir=args.inbox,
+            mcp_auth_dir=args.mcp_auth,
+            mcp_enabled=mcp_enabled,
+            public_url=public_url,
+            admin_password=admin_password,
+            allowed_hosts=allowed_hosts,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     uvicorn.run(
         app,
         host=args.bind,

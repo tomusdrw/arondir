@@ -2,7 +2,7 @@
 
 # Arondir
 
-Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests and follow up on CI failures and review feedback.
+Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests, follow up on CI failures and review feedback, and run autonomous [`pi-autoresearch` optimization loops](#autoresearch-optimization-loops).
 
 Start with a [manual assignment](#feed-an-assignment) in a disposable repository, use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
 
@@ -15,11 +15,12 @@ Arondir implements externally written specs. Two companion tools cover dependenc
 
 ## Install
 
-The container image includes OpenCode, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, a GitHub worker account and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
+The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, a GitHub worker account and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
 
 | Source install requirement | How Arondir uses it |
 | --- | --- |
-| **OpenCode v2.2.5** | Required for every model stage. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
+| **OpenCode v2.2.5** | Required for `implementation` and `pr_review` model stages. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
+| **Pi 1.9.1 (`@earendil-works/pi-coding-agent`) + `pi-autoresearch` v2.4.0** | Required for `autoresearch` optimization jobs. The container image bundles Node.js v26.15.0, `pi`, and `davebcn87/pi-autoresearch` offline under `/opt/pi/`. For source installs, install them separately and set `autoresearch.pi_bin` (if not on `PATH`) and `autoresearch.extension_path` in `config.toml`. |
 | **GitHub CLI (`gh`) and Git** | The controller calls `gh api` for GitHub REST and GraphQL operations and `gh search issues` for assignment reconciliation. Git fetches and pushes over HTTPS using `gh auth git-credential` for target repositories. |
 | **Linux, Python 3.11+, bubblewrap (`bwrap`)** | The controller runs OpenCode and repository checks in separate sandboxes. The host must permit unprivileged user namespaces. |
 
@@ -72,6 +73,36 @@ Verify the round trip with a fixture from the previous file format.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
 
+## Autoresearch optimization loops
+
+Arondir supports `work_type: autoresearch` assignments powered by [`davebcn87/pi-autoresearch`](https://github.com/davebcn87/pi-autoresearch) running via `pi --mode rpc` inside a networkless `bwrap` sandbox. Each run uses a disposable remote-free local `.git` repository in `work/` (with no credentials or hooks), streams experiment metrics to `data_dir/autoresearch-state/<job_id>.json` (and live MCP `public-state/jobs/<job_id>.json` projections when submitted over MCP), resets cleanly to the best kept commit when finished, and strips `.auto/` and `.pi*` runtime files before running verification and opening a PR.
+
+Submit, inspect, or cancel jobs from the CLI (or via MCP `submit_autoresearch` / `submit_job` and the dashboard `/autoresearch` tab):
+
+```sh
+arondir autoresearch --repo example-org/widget --goal "Reduce parser latency" \
+  [--base main] [--public-title "Speed up parser"] \
+  [--max-iterations 25] [--max-minutes 60] [--no-pr] \
+  [--measure-cmd "./bench.sh"] [--checks-cmd "pytest -q"] \
+  [--metric-name latency] [--metric-unit ms] [--metric-direction lower] [--now]
+arondir autoresearch status [JOB_ID]
+arondir autoresearch cancel JOB_ID
+```
+
+Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/inbox/` for the worker to claim; with `--now`, it runs immediately under `worker.lock`. You can also queue or run Markdown specs like [the example autoresearch spec](examples/autoresearch.md) with `work_type: autoresearch` and the same optional frontmatter fields (`base_branch`, `public_title`, `max_iterations`, `max_minutes`, `open_pr`, `measure_cmd`, `checks_cmd`, `metric_name`, `metric_unit`, `metric_direction`).
+
+When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting `pi`, and opens a PR only if an improvement is kept and passes verification. By default (`resume_on_restart = false`), interrupted runs finalize already-kept commits on the next `arondir run`, and post-launch harness or verification failures end in terminal `failed` rather than auto-retrying; setting `resume_on_restart = true` resumes mid-run from the last kept or baseline commit within remaining iteration and time budgets. Inbox-submitted terminal jobs can also be retried from the dashboard or JSON API.
+
+Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml):
+
+- `enabled`: enable or disable UI/API/CLI/MCP autoresearch submissions (`true`).
+- `pi_bin`, `extension_path`: optional overrides for source installs (container defaults to `/opt/pi/bin/pi` and `/opt/pi/pi-autoresearch`).
+- `default_max_iterations` / `max_iterations_limit`: default and ceiling for experiment count (`25` / `100`).
+- `default_max_minutes` / `max_minutes_limit`: default and ceiling for wall-clock budget in minutes (`60` / `480`).
+- `default_open_pr`: whether improvements open a PR by default (`true`).
+- `notify_on_complete`: send a completion email report when `[email]` is enabled (`true`).
+- `resume_on_restart`: resume interrupted runs from the last kept or baseline commit within remaining budgets instead of finalizing immediately on restart (`false`).
+
 ## MCP server for external coding agents
 
 External coding agents (Claude Code, Codex, OpenCode) can delegate long-running tasks directly to Arondir over MCP without round-tripping through GitHub issues or the specs repository.
@@ -111,8 +142,8 @@ Run the worker with `arondir serve` (default in the container image) so inbox co
 
 ### Tools
 
-- **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope for future runners).
-- **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job`, `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job`.
+- **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `submit_autoresearch` (`pi-autoresearch` optimization loop with goal, benchmark/check commands, iteration/minute budgets, metric direction, `open_pr`, and optional `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope).
+- **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job` (including live autoresearch experiment metrics and sanitized diagnostics), `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job` (also aborts active `pi-autoresearch` loops cleanly).
 
 Auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
 
@@ -140,7 +171,17 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-The [activity dashboard](deploy/README.md#activity-dashboard) shows the 30 most recent runs and the latest events in each. It refreshes every 15 seconds. To view local traces, run `python -m arondir.dashboard --logs /path/to/data_dir/logs` and open `http://127.0.0.1:8765/`.
+The [activity dashboard](deploy/README.md#activity-dashboard) shows the 30 most recent runs and the latest events in each, and includes an **Autoresearch** tab when state or inbox directories are configured. It refreshes every 15 seconds (or every 5 seconds on active autoresearch jobs). To view local traces and autoresearch jobs, run:
+
+```sh
+python -m arondir.dashboard \
+  --logs /path/to/data_dir/logs \
+  --state /path/to/data_dir/autoresearch-state \
+  --meta /path/to/data_dir/meta \
+  --inbox /path/to/data_dir/inbox
+```
+
+Then open `http://127.0.0.1:8765/` (or `/autoresearch`). Autoresearch job detail pages also display sanitized diagnostic tails, `.auto/prompt.md` research playbooks, per-experiment diagnostics, and a **Retry job** action for inbox-submitted terminal jobs. Omit `--inbox` to run the dashboard read-only.
 
 Every invocation that acquires the worker lock writes a private JSON Lines trace under `data_dir/logs/`. The run ID printed to stderr correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace:
 
@@ -181,13 +222,13 @@ uv run pytest
 uv build
 ```
 
-To require the live sandbox and OpenCode integration tests, run:
+To require the live sandbox, OpenCode, and packaged `pi-autoresearch` integration tests, run:
 
 ```sh
-ARONDIR_REQUIRE_SANDBOX_TESTS=1 ARONDIR_REQUIRE_OPENCODE_TESTS=1 uv run pytest -q
+ARONDIR_REQUIRE_SANDBOX_TESTS=1 ARONDIR_REQUIRE_OPENCODE_TESTS=1 ARONDIR_REQUIRE_PI_TESTS=1 uv run pytest -q
 ```
 
-Those tests run the installed OpenCode binary against a temporary loopback server that produces a tool call. The delivery test uses a temporary Git remote and a simulated GitHub response lost immediately after PR creation. A production trial still needs the operator's model and a disposable GitHub target.
+On a host where `pi` and `pi-autoresearch` live outside `/opt/pi`, pass `ARONDIR_PI_BIN=/path/to/pi` and `ARONDIR_EXTENSION_PATH=/path/to/pi-autoresearch`. Those tests run the installed OpenCode and `pi` binaries against temporary loopback servers that produce tool calls. The delivery test uses a temporary Git remote and a simulated GitHub response lost immediately after PR creation. A production trial still needs the operator's model and a disposable GitHub target.
 
 For a recovery bug, start with the action's boundary:
 
@@ -196,14 +237,15 @@ For a recovery bug, start with the action's boundary:
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
 | GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
-| A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) | [Sandbox integration](tests/test_harness.py) |
+| A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) and [Pi harness](arondir/pi_harness.py) | [Sandbox integration](tests/test_harness.py), [Pi harness and disposable git](tests/test_pi_harness.py) |
+| An autoresearch job, inbox claim, or dashboard route misbehaved | [Autoresearch store](arondir/autoresearch_store.py) and [Dashboard](arondir/dashboard.py) | [Store tests](tests/test_autoresearch_store.py), [Autoresearch workflow](tests/test_autoresearch_workflow.py), [Dashboard UI and API](tests/test_dashboard.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
 | An MCP tool call, OAuth consent, or token revocation behaved unexpectedly | [Web ASGI server](arondir/web.py), [OAuth provider](arondir/mcp_auth.py), [FastMCP server](arondir/mcp_server.py), and [Inbox bridge](arondir/inbox.py) | [Web/OAuth E2E](tests/test_web.py), [OAuth/revocation](tests/test_mcp_auth.py), [MCP tools](tests/test_mcp_server.py), [Inbox protocol](tests/test_inbox.py) |
 | An MCP job, `pr_maintenance`, steering, or `auto_merge` gate stalled or misfired | [MCP store](arondir/mcp_store.py), [PR maintenance](arondir/maintenance.py), [Coordination store](arondir/coordination.py), and [Workflow](arondir/workflow.py) (`Workflow.register_handler`) | [MCP coordination](tests/test_mcp_coordination.py), [MCP workflow & auto-merge](tests/test_mcp_workflow.py) |
 
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
-The [core design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary; the [MCP server design](docs/superpowers/specs/2026-12-11-arondir-mcp-server-design.md) covers OAuth 2.1 scoping, the volume-subpath inbox/state boundary, `pr_maintenance`, steering, guarded `auto_merge`, and extensible job types.
+The [core design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary; the [pi-autoresearch design](docs/superpowers/specs/2026-12-11-pi-autoresearch-design.md) describes the disposable `.git` sandbox, volume-isolated `inbox/` / `autoresearch-state/` / `meta/` contract, dashboard routes, and PR privacy rules; and the [MCP server design](docs/superpowers/specs/2026-12-11-arondir-mcp-server-design.md) covers OAuth 2.1 scoping, the volume-subpath inbox/state boundary, `pr_maintenance`, steering, guarded `auto_merge`, and extensible job types.
 
 ## Container deployment
 

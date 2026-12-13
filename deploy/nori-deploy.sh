@@ -120,7 +120,7 @@ if [[ -n "${NORI_PUBLISH_NETWORK:-}" ]]; then
   "${engine[@]}" run --rm "${flags[@]}" --network none --cap-drop ALL \
     --mount "type=volume,source=${SERVICE}-state,target=/state" --entrypoint python "$TARGET_IMAGE" \
     -c 'from pathlib import Path
-for name in ("logs", "inbox", "public-state", "mcp-auth"):
+for name in ("logs", "inbox", "public-state", "mcp-auth", "autoresearch-state", "meta"):
     p = Path("/state") / name
     p.mkdir(mode=0o700, exist_ok=True)
     p.chmod(0o700)'
@@ -140,10 +140,13 @@ for name in ("logs", "inbox", "public-state", "mcp-auth"):
     ${dashboard_env[@]+"${dashboard_env[@]}"} \
     --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/logs,volume-subpath=logs,readonly" \
     --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/public-state,volume-subpath=public-state,readonly" \
+    --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/autoresearch-state,volume-subpath=autoresearch-state,readonly" \
+    --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/meta,volume-subpath=meta,readonly" \
     --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/inbox,volume-subpath=inbox" \
     --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/mcp-auth,volume-subpath=mcp-auth" \
     --entrypoint python "$TARGET_IMAGE" -m arondir.web \
     --logs /var/lib/arondir-web/logs --public-state /var/lib/arondir-web/public-state \
+    --state /var/lib/arondir-web/autoresearch-state --meta /var/lib/arondir-web/meta \
     --inbox /var/lib/arondir-web/inbox --mcp-auth /var/lib/arondir-web/mcp-auth \
     --bind 0.0.0.0 --port "$port")
   docker exec "$new_dashboard" python -c '

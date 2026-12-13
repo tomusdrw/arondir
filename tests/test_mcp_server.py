@@ -18,6 +18,7 @@ from arondir.mcp_server import create_mcp_server, run_stdio
 EXPECTED_TOOLS = {
     "arondir_capabilities",
     "submit_implementation",
+    "submit_autoresearch",
     "handoff_pr",
     "submit_review",
     "submit_job",
@@ -317,7 +318,7 @@ def test_submit_handoff_review_generic_and_lifecycle_roundtrip(tmp_path: Path):
         {
             "job_type": "autoresearch",
             "target_repo": "example/app",
-            "payload": {"metric": "latency_ms", "budget_minutes": 10},
+            "payload": {"goal": "Reduce latency", "metric_name": "latency_ms", "max_minutes": 10},
         },
     )
     assert generic["status"] == "queued"
@@ -326,8 +327,13 @@ def test_submit_handoff_review_generic_and_lifecycle_roundtrip(tmp_path: Path):
     assert generic_queued["job_type"] == "autoresearch"
     assert generic_queued["target_repo"] == "example/app"
 
-    # Worker ingests implementation, handoff, review (autoresearch is rejected by Store without custom handler)
-    assert store.ingest_inbox() == 3
+    # Worker ingests all 4 jobs (implementation, handoff, review, and autoresearch)
+    assert store.ingest_inbox() == 4
+    ar_job = store._find_mcp_job(generic["job_id"])
+    assert ar_job is not None
+    assert ar_job.meta["work_type"] == "autoresearch"
+    assert ar_job.meta["implementation_status"] == "researching"
+    assert len(ar_job.meta["job_id"]) == 32
 
     # Write a log line for impl["job_id"] and verify get_job_logs
     run_id = "0123456789abcdef0123456789abcdef"
@@ -620,5 +626,95 @@ def test_run_stdio_cold_start_writes_capabilities_when_missing(tmp_path: Path, m
     assert caps["worker_ready"] is True
     assert caps["enabled"] is True
     assert caps["allowed_repos"] == ["example/app"]
-    assert set(caps["supported_job_types"]) == {"implementation", "pr_maintenance", "pr_review"}
+    assert set(caps["supported_job_types"]) == {"autoresearch", "implementation", "pr_maintenance", "pr_review"}
+
+
+def test_submit_autoresearch_tool_validation_and_policy(tmp_path: Path):
+    data_dir, _, _, inbox, store = _make_env(
+        tmp_path,
+        allowed_repos=["example/*"],
+        supported_job_types=["implementation", "pr_review", "pr_maintenance", "autoresearch"],
+        allow_auto_merge=True,
+    )
+    mcp = create_mcp_server(
+        inbox=inbox,
+        fixed_session={
+            "session_id": "sess-ar-1",
+            "scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+            "repos": None,
+        },
+    )
+
+    caps = _call_tool(mcp, "arondir_capabilities")
+    assert caps["autoresearch"]["enabled"] is True
+    assert caps["autoresearch"]["max_iterations_limit"] == 100
+
+    # auto_merge=True with open_pr=False is rejected
+    with pytest.raises(ToolError, match="open_pr=true"):
+        _call_tool(
+            mcp,
+            "submit_autoresearch",
+            {
+                "target_repo": "example/app",
+                "goal": "Speed up sort",
+                "open_pr": False,
+                "auto_merge": True,
+            },
+        )
+
+    # Exceeding max_iterations_limit is rejected
+    with pytest.raises(ToolError, match="max_iterations"):
+        _call_tool(
+            mcp,
+            "submit_autoresearch",
+            {
+                "target_repo": "example/app",
+                "goal": "Speed up sort",
+                "max_iterations": 101,
+            },
+        )
+
+    # Valid submission succeeds and ingests cleanly
+    submitted = _call_tool(
+        mcp,
+        "submit_autoresearch",
+        {
+            "target_repo": "example/app",
+            "goal": "Reduce JSON decode latency",
+            "public_title": "Optimize JSON decoder",
+            "max_iterations": 12,
+            "max_minutes": 20,
+            "measure_cmd": "./bench.sh",
+            "checks_cmd": "pytest -q",
+            "metric_name": "decode_ms",
+            "metric_unit": "ms",
+            "metric_direction": "lower",
+            "auto_merge": True,
+            "merge_method": "squash",
+        },
+    )
+    assert submitted["status"] == "queued"
+    assert store.ingest_inbox() == 1
+
+    proj = _call_tool(mcp, "get_job", {"job_id": submitted["job_id"]})
+    assert proj["job_type"] == "autoresearch"
+    assert proj["stage"] == "researching"
+    assert proj["title"] == "Optimize JSON decoder"
+    assert proj["auto_merge"] is True
+    assert len(proj["progress"]["autoresearch_job_id"]) == 32
+
+    # steer_job with instruction is rejected for autoresearch, while disarming auto_merge succeeds
+    _call_tool(mcp, "steer_job", {"job_id": submitted["job_id"], "instruction": "Try SIMD"})
+    assert store.ingest_inbox() == 0
+    _call_tool(mcp, "steer_job", {"job_id": submitted["job_id"], "auto_merge": False})
+    assert store.ingest_inbox() == 1
+    assert _call_tool(mcp, "get_job", {"job_id": submitted["job_id"]})["auto_merge"] is False
+
+    # cancel_job marks MCP job cancelled and drops inbox/cancel-<32hex>.json for PiHarness
+    _call_tool(mcp, "cancel_job", {"job_id": submitted["job_id"], "reason": "No longer needed"})
+    assert store.ingest_inbox() == 1
+    cancelled_proj = _call_tool(mcp, "get_job", {"job_id": submitted["job_id"]})
+    assert cancelled_proj["status"] == "cancelled"
+    ar_id = cancelled_proj["progress"]["autoresearch_job_id"]
+    assert (data_dir / "inbox" / f"cancel-{ar_id}.json").is_file()
 

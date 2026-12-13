@@ -987,3 +987,86 @@ def test_cookies_mark_secure_when_public_url_is_https_even_over_http_transport(t
         )
         assert login_resp.status_code == 303
         assert "secure" not in login_resp.headers.get("set-cookie", "").lower()
+
+
+def test_unified_web_serves_autoresearch_ui_api_with_mcp_and_admin_auth(tmp_path):
+    from arondir.autoresearch_store import write_meta
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    state_dir = tmp_path / "autoresearch-state"
+    state_dir.mkdir()
+    inbox_dir = tmp_path / "inbox"
+    inbox_dir.mkdir()
+    write_meta(tmp_path, {"allowed_repos": ["acme/app"], "autoresearch": {"enabled": True}})
+    _write_capabilities(tmp_path / "public-state")
+
+    app = create_app(
+        logs_dir=logs_dir,
+        public_state_dir=tmp_path / "public-state",
+        state_dir=state_dir,
+        meta_dir=tmp_path / "meta",
+        inbox_dir=inbox_dir,
+        mcp_auth_dir=tmp_path / "mcp-auth",
+        mcp_enabled=True,
+        public_url="http://127.0.0.1:8765",
+        admin_password="secret",
+        allowed_hosts={"testserver"},
+    )
+
+    with TestClient(app, base_url="http://testserver") as client:
+        # Public health/OAuth endpoints work without admin login; autoresearch HTML/API require admin login.
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/.well-known/oauth-authorization-server").status_code == 200
+        unauth_html = client.get("/autoresearch", follow_redirects=False)
+        assert unauth_html.status_code == 303
+        assert unauth_html.headers["location"] == "/login?next=%2Fautoresearch"
+        assert client.get("/api/autoresearch/jobs").status_code == 401
+
+        # Log in as admin.
+        login = client.post("/login", data={"password": "secret", "next": "/autoresearch"}, follow_redirects=False)
+        assert login.status_code == 303
+
+        # Dashboard navigation links all three sections.
+        root_page = client.get("/")
+        assert root_page.status_code == 200
+        assert 'href="/autoresearch"' in root_page.text
+        assert 'href="/mcp/sessions"' in root_page.text
+
+        ar_page = client.get("/autoresearch")
+        assert ar_page.status_code == 200
+        assert 'href="/mcp/sessions"' in ar_page.text
+        assert ar_page.headers["content-security-policy"] == (
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+        )
+
+        # JSON API creates, inspects, and cancels an autoresearch job through the unified web app.
+        created = client.post(
+            "/api/autoresearch/jobs",
+            json={"repo": "acme/app", "goal": "Reduce memory footprint"},
+            headers={"Origin": "http://testserver"},
+        )
+        assert created.status_code == 201
+        job_id = created.json()["job_id"]
+        assert (inbox_dir / f"job-{job_id}.json").is_file()
+
+        listed = client.get("/api/autoresearch/jobs")
+        assert listed.status_code == 200
+        assert any(item["job_id"] == job_id for item in listed.json()["jobs"])
+
+        cancelled = client.post(
+            f"/api/autoresearch/jobs/{job_id}/cancel",
+            json={},
+            headers={"Origin": "http://testserver"},
+        )
+        assert cancelled.status_code == 202
+        assert (inbox_dir / f"cancel-{job_id}.json").is_file()
+
+        # DNS rebinding Host rejected by unified app's Host allowlist.
+        rebind = client.post(
+            "/api/autoresearch/jobs",
+            json={"repo": "acme/app", "goal": "Rebind attempt"},
+            headers={"Host": "evil.example", "Origin": "http://evil.example"},
+        )
+        assert rebind.status_code == 403
