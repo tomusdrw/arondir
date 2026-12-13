@@ -1565,8 +1565,8 @@ def test_mcp_autoresearch_end_to_end_live_projection_cancel_and_auto_merge(tmp_p
     from arondir.mcp_server import create_mcp_server
 
     def call_tool(mcp_server, name, args=None):
-        _, structured = asyncio.run(mcp_server.call_tool(name, args or {}))
-        return structured
+        result = asyncio.run(mcp_server.call_tool(name, args or {}))
+        return result.structured_content
 
     remote = _setup_remote(tmp_path)
     data_dir = tmp_path / "data"

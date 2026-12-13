@@ -6,7 +6,7 @@ import pytest
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from arondir.config import MCP_SCOPES, MERGE_METHODS
 from arondir.coordination import Store
@@ -74,8 +74,8 @@ def _make_env(
 
 
 def _call_tool(mcp, name: str, arguments: dict | None = None) -> dict:
-    _, structured = asyncio.run(mcp.call_tool(name, arguments or {}))
-    return structured
+    result = asyncio.run(mcp.call_tool(name, arguments or {}))
+    return result.structured_content
 
 
 def test_all_eleven_tools_registered_and_capabilities_intersected(tmp_path: Path):
@@ -452,7 +452,7 @@ def test_run_stdio_wires_fixed_session_and_runs_stdio(tmp_path: Path, monkeypatc
         captured["transport"] = transport
         captured["server"] = self
 
-    monkeypatch.setattr("mcp.server.fastmcp.FastMCP.run", fake_run)
+    monkeypatch.setattr("mcp.server.mcpserver.MCPServer.run", fake_run)
 
     run_stdio(config, scopes=["jobs:read", "jobs:submit", "jobs:merge"], repos=["example/allowed"])
     assert captured["transport"] == "stdio"
@@ -616,7 +616,7 @@ def test_run_stdio_cold_start_writes_capabilities_when_missing(tmp_path: Path, m
         captured["transport"] = transport
         captured["server"] = self
 
-    monkeypatch.setattr("mcp.server.fastmcp.FastMCP.run", fake_run)
+    monkeypatch.setattr("mcp.server.mcpserver.MCPServer.run", fake_run)
 
     caps_file = data_dir / "public-state" / "capabilities.json"
     assert not caps_file.exists()

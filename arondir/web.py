@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import uvicorn
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
@@ -274,7 +275,10 @@ def create_app(
             auth_provider=auth_provider,
             public_url=public_url.strip(),
         )
-        mcp_app = mcp.streamable_http_app()
+        mcp_app = mcp.streamable_http_app(
+            streamable_http_path="/mcp",
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
 
     # ---- Admin session helpers ----
 
