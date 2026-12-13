@@ -2,7 +2,9 @@
 
 # Arondir
 
-A self-hosted developer for GitHub repositories. Give Arondir a Markdown specification and it can plan the change, implement it with OpenCode against a local model, run the project's checks, and open a pull request. It also takes explicit review assignments, follows up on CI and review feedback, and runs autonomous `pi-autoresearch` optimization loops. A person or a separate tool supplies the requirements.
+Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests, follow up on CI failures and review feedback, and run autonomous [`pi-autoresearch` optimization loops](#autoresearch-optimization-loops).
+
+Start with a [manual assignment](#feed-an-assignment) in a disposable repository, use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
 
 ## Companion projects
 
@@ -26,7 +28,7 @@ The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub C
 
 Set `owner` to the dedicated worker's GitHub login. Give the account read/write access to the private specs repository when using a queue, and access to the allowed targets to push branches, open PRs, post reviews, read checks and rerun eligible Actions jobs. The controller holds the credentials. The model and repository checks run with a separate environment.
 
-For a container, set `GH_TOKEN` to the worker account's token in the service environment. The image configures the GitHub Git credential helper. For an interactive source install, authenticate and configure the helper under the account running Arondir:
+For a container, set `GH_TOKEN` to the worker account's token in the service environment. The image configures the GitHub Git credential helper. To install from source, use [uv](https://docs.astral.sh/uv/). Run these commands from the repository root as the account that will run Arondir.
 
 ```sh
 uv tool install .
