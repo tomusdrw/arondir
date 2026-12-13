@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python >=3.11 (local tests via `uv run pytest`), official Python `mcp` SDK (`FastMCP`, `OAuthAuthorizationServerProvider`, `AuthSettings`, `streamable_http_app`), Starlette, Uvicorn, PyYAML, Git/GitHub CLI (`gh`), Bubblewrap (`bwrap`), Docker/Podman Nori deployment.
 
-**Spec:** [docs/superpowers/specs/2026-12-11-arondir-mcp-server-design.md](/home/tomusdrw/.t3/worktrees/arondir/t3-arondir-mcp-server-b9b3c9fc4d68ef19/docs/superpowers/specs/2026-12-11-arondir-mcp-server-design.md)
+**Spec:** [Arondir MCP server design](../specs/2026-12-11-arondir-mcp-server-design.md)
 
 ## Global Constraints
 
