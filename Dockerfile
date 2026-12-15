@@ -43,7 +43,7 @@ RUN set -eu; \
       /opt/pi/bin/npm /opt/pi/bin/npx /opt/pi/bin/corepack /root/.npm; \
     chmod 0755 /opt/pi/bin/node /opt/pi/bin/pi /opt/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js; \
     chmod -R a+rX /opt/pi; \
-    PATH="/opt/pi/bin:$PATH" test "$(/opt/pi/bin/pi --version)" = "1.9.1"
+    PATH="/opt/pi/bin:$PATH" test "$(/opt/pi/bin/pi --version)" = "1.10.0"
 COPY README.md LICENSE pyproject.toml ./
 COPY arondir ./arondir
 RUN pip wheel --no-cache-dir --wheel-dir /wheels .
