@@ -20,7 +20,7 @@ The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub C
 | Source install requirement | How Arondir uses it |
 | --- | --- |
 | **OpenCode v2.2.5** | Required for `implementation` and `pr_review` model stages. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
-| **Pi 1.9.1 (`@earendil-works/pi-coding-agent`) + `pi-autoresearch` v2.4.0** | Required for `autoresearch` optimization jobs. The container image bundles Node.js v26.15.0, `pi`, and `davebcn87/pi-autoresearch` offline under `/opt/pi/`. For source installs, install them separately and set `autoresearch.pi_bin` (if not on `PATH`) and `autoresearch.extension_path` in `config.toml`. |
+| **Pi 1.10.0 (`@earendil-works/pi-coding-agent`) + `pi-autoresearch` v2.4.0** | Required for `autoresearch` optimization jobs. The container image bundles Node.js v26.15.0, `pi`, and `davebcn87/pi-autoresearch` offline under `/opt/pi/`. For source installs, install them separately and set `autoresearch.pi_bin` (if not on `PATH`) and `autoresearch.extension_path` in `config.toml`. |
 | **GitHub CLI (`gh`) and Git** | The controller calls `gh api` for GitHub REST and GraphQL operations and `gh search issues` for assignment reconciliation. Git fetches and pushes over HTTPS using `gh auth git-credential` for target repositories. |
 | **Linux, Python 3.11+, bubblewrap (`bwrap`)** | The controller runs OpenCode and repository checks in separate sandboxes. The host must permit unprivileged user namespaces. |
 
