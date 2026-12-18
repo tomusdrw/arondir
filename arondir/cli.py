@@ -295,7 +295,21 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
 
 
 def supervise(args, config, trace, alerts, events):
+    if args.command == "propose-config":
+        from .github import GitHub
+        from .review_config import propose_reviews
+
+        print(propose_reviews(config, GitHub(config.get("git_timeout", 90), emit=events), args.file))
+        return True
     store, worker = components(config, events)
+    if args.command in {"reviews", "review-events"}:
+        from .review_watch import poll_reviews
+
+        return poll_reviews(
+            config, worker, lambda job: process_job(job, worker.monitor, trace, alerts, config=config, notify=False),
+            wake_only=args.command == "review-events",
+            force_scan=args.command == "reviews" and not getattr(args, "scheduled_review", False),
+        )
     if args.command == "autoresearch":
         record = enqueue_job(Path(config["data_dir"]) / "inbox", _autoresearch_payload(args), _autoresearch_meta(config))
         print(record["job_id"])
@@ -523,7 +537,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print("Another Arondir invocation holds the worker lock.")
-            return 0
+            return 1 if command == "propose-config" else 0
         write_meta(root, config)
         if inbox is not None:
             inbox.set_worker_busy(True)
@@ -532,11 +546,14 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                           [config["email"].get("password_env"), config["email"].get("resend_api_key_env")])
             alerts = Alerts(root, config["email"], trace)
             trace.emit("run.started")
-            print(f"Arondir run {trace.run_id}", file=sys.stderr)
+            scheduled_review = inbox is not None and command in {"reviews", "review-events"}
+            if not scheduled_review:
+                print(f"Arondir run {trace.run_id}", file=sys.stderr)
             try:
                 events = QueueEvents(trace, alerts)
                 run_args = pass_args if pass_args is not None else SimpleNamespace(
                     command=command,
+                    scheduled_review=scheduled_review,
                     file=file,
                     inbox_only=inbox_only,
                     mcp_only=mcp_only,
@@ -553,6 +570,13 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                 alerts.issue("command:" + command, "failed", detail)
                 print(f"{detail} (run {trace.run_id})", file=sys.stderr)
                 success = False
+            if scheduled_review:
+                # Keep the activity feed useful with frequent polling. Full passes handle cache pruning.
+                if success and not trace.last_stage:
+                    trace.path.unlink(missing_ok=True)
+                else:
+                    trace.emit("run.finished", success=success)
+                return 0 if success else 1
             try:
                 prune(root / "project-cache", config["project_cache_limit_mib"] * 1024**2, trace.emit)
             except OSError as exc:
@@ -604,6 +628,11 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     now = time.monotonic()
     next_full = now
     next_mcp = now + mcp_interval
+    reviews = config.get("reviews", {})
+    next_review = now if reviews.get("enabled") else math.inf
+    if not reviews.get("enabled") and (root / "public-state/reviews.json").exists():
+        _run_pass("reviews", config, root, inbox=inbox)
+    previous_review_messages = set()
     ar_backoff = DEFER_BASE_SECONDS
     next_ar_attempt = 0.0
     last_unclaimed_ar_sig: frozenset[tuple[str, int, int]] = frozenset()
@@ -612,6 +641,21 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
             now = time.monotonic()
             force_backoff = False
             try:
+                if reviews.get("enabled"):
+                    if now >= next_review:
+                        _run_pass("reviews", config, root, inbox=inbox)
+                        next_review = time.monotonic() + reviews["poll_seconds"]
+                        # A full scan can hit its limit without consuming any queued wakeups.
+                        previous_review_messages = set()
+                    else:
+                        messages = {(p, p.lstat().st_mtime_ns) for name in ("reviews", "review-events")
+                                    for p in (root / "inbox" / name).glob("*.json")}
+                        if messages and messages != previous_review_messages:
+                            _run_pass("review-events", config, root, inbox=inbox)
+                        # Drain additional batches only on progress or new deliveries.
+                        previous_review_messages = messages
+                    if stop.is_set():
+                        break
                 did_inbox = False
                 pending_mcp = bool(inbox.due_pending_files())
                 ar_sig = _autoresearch_inbox_signature(root)
@@ -677,7 +721,7 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
             if force_backoff:
                 delay = inbox_interval
             else:
-                wake_at = min(now_sleep + inbox_interval, next_full, next_mcp)
+                wake_at = min(now_sleep + inbox_interval, next_full, next_mcp, next_review)
                 delay = max(0.0, wake_at - now_sleep)
             stop.wait(timeout=delay)
     finally:
@@ -777,6 +821,9 @@ def _build_parser():
     run = cmds.add_parser("run", help="claim one assignment or resume a manual spec")
     run.add_argument("file", type=Path, nargs="?")
     cmds.add_parser("monitor", help="maintain assigned pull requests")
+    cmds.add_parser("reviews", help="scan GitHub for review requests and revisit watched PRs once")
+    proposal = cmds.add_parser("propose-config", help="open a PR proposing a shared review policy")
+    proposal.add_argument("file", type=Path)
     serve_cmd = cmds.add_parser("serve", help="supervise inbox, active MCP jobs, and full polling loop")
     serve_cmd.add_argument("--poll-seconds", type=int, default=None)
     serve_cmd.add_argument("--inbox-interval", type=float, default=2.0)

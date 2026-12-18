@@ -1,0 +1,8 @@
+# Shared review policy for the branch selected in the worker's local config.
+# Reviewers with merge access can change these four settings.
+[reviews]
+enabled = true
+delay_seconds = 1800  # Wait 30 minutes after the latest push.
+# List exact owner/repo names within the worker's allowed_repos for automatic consent.
+trusted_repos = []
+instructions = "Trace changed behavior through callers and check compatibility with existing data."

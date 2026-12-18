@@ -27,13 +27,14 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from arondir import dashboard
+from arondir import dashboard, dashboard_reviews
 from arondir.config import MCP_SCOPES
 from arondir.dashboard import DashboardApp
 from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError
 from arondir.inbox import InboxClient
 from arondir.mcp_auth import ArondirOAuthProvider, ConsentError
 from arondir.mcp_server import create_mcp_server
+from arondir.review_hook import review_webhook
 
 ADMIN_COOKIE_NAME = "arondir_admin_session"
 CSRF_COOKIE_NAME = "arondir_csrf"
@@ -85,7 +86,8 @@ button.danger{background:#9b3b24;border-color:#9b3b24;color:#fffefa;padding:6px 
 .sess-row+.sess-row{border-top:1px solid #dde2d8}
 .sess-info{min-width:0;flex:1}
 .sess-meta{font-size:12px;color:#53685e;margin-top:4px;display:flex;flex-wrap:wrap;gap:6px 14px}
-.nav form{display:inline;margin:0}
+.nav form{display:inline;margin:0 0 0 auto}
+@media(max-width:700px){.nav form{position:absolute;top:14px;right:clamp(16px,4vw,36px)}}
 .nav button.nav-logout{background:transparent;border:1px solid rgba(251,246,223,.4);color:#fbf6df;padding:3px 9px;font-size:12px;border-radius:6px;font-weight:600}
 """
 
@@ -144,24 +146,29 @@ def _html_page(
     body_html: str,
     mcp_enabled: bool,
     autoresearch_enabled: bool = False,
+    reviews_enabled: bool = False,
     admin_enabled: bool = False,
     authenticated: bool = False,
     status_code: int = 200,
     form_page: bool = True,
 ) -> HTMLResponse:
     nav_parts: list[str] = ['<a href="/">Activity</a>']
+    if reviews_enabled:
+        active = ' class="active" aria-current="page"' if title == "Reviews" else ""
+        nav_parts.append(f'<a href="/reviews"{active}>Reviews</a>')
     if autoresearch_enabled:
         nav_parts.append('<a href="/autoresearch">Autoresearch</a>')
     if mcp_enabled:
         nav_parts.append('<a href="/mcp/sessions">MCP Sessions</a>')
     if admin_enabled and authenticated:
         nav_parts.append('<form method="post" action="/logout"><button class="nav-logout" type="submit">Log out</button></form>')
-    nav_html = f'<nav class="nav">{"".join(nav_parts)}</nav>'
+    nav_html = f'<nav class="nav" aria-label="Primary">{"".join(nav_parts)}</nav>'
+    page_style = dashboard_reviews.STYLE if title == "Reviews" else ""
     doc = (
         f'<!doctype html><html lang="en"><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width, initial-scale=1">'
         f'<title>{dashboard.escape(title)} · Arondir</title>'
-        f'<style>{dashboard.STYLE}{_EXTRA_STYLE}</style>'
+        f'<style>{dashboard.STYLE}{_EXTRA_STYLE}{page_style}</style>'
         f'<header><div class="wrap"><img src="/logo.png" alt=""><span class="brand">Arondir</span>'
         f'{nav_html}</div></header>'
         f'<main>{body_html}</main></html>'
@@ -254,11 +261,13 @@ def create_app(
     mcp_enabled: bool = False,
     public_url: str | None = None,
     admin_password: str | None = None,
+    webhook_secret: str | None = None,
     allowed_hosts: Iterable[str] | None = None,
 ) -> Starlette:
     """Create the unified credential-free ASGI app for dashboard, autoresearch UI/API, OAuth consent/sessions, and MCP."""
     logs_path = Path(logs_dir)
     autoresearch_ui_enabled = state_dir is not None or meta_dir is not None
+    reviews_ui_enabled = public_state_dir is not None and inbox_dir is not None
     admin_secret = admin_password if isinstance(admin_password, str) and admin_password != "" else None
     admin_key = (
         hmac.new(b"arondir-admin-session-v1", admin_secret.encode("utf-8"), hashlib.sha256).digest()
@@ -272,20 +281,22 @@ def create_app(
     auth_provider: ArondirOAuthProvider | None = None
     mcp = None
     mcp_app: Starlette | None = None
-    ar_app: DashboardApp | None = None
-
+    nav = [("Activity", "/")]
+    if reviews_ui_enabled:
+        nav.append(("Reviews", "/reviews"))
     if autoresearch_ui_enabled:
-        ar_nav: list[tuple[str, str]] = [("Activity", "/"), ("Autoresearch", "/autoresearch")]
-        if mcp_enabled:
-            ar_nav.append(("MCP Sessions", "/mcp/sessions"))
-        ar_app = DashboardApp(
-            logs_path,
-            state=state_dir,
-            meta=meta_dir,
-            inbox=inbox_dir,
-            allowed_hosts=allowed_hosts,
-            nav_links=ar_nav,
-        )
+        nav.append(("Autoresearch", "/autoresearch"))
+    if mcp_enabled:
+        nav.append(("MCP Sessions", "/mcp/sessions"))
+    nav_links = nav if len(nav) > 1 else None
+    dashboard_app = DashboardApp(
+        logs_path,
+        state=state_dir,
+        meta=meta_dir,
+        inbox=inbox_dir,
+        allowed_hosts=allowed_hosts,
+        nav_links=nav_links,
+    )
 
     if mcp_enabled:
         if public_state_dir is None or inbox_dir is None or mcp_auth_dir is None:
@@ -405,21 +416,50 @@ def create_app(
     async def logo(_request: Request) -> Response:
         return Response(logo_bytes, media_type="image/png")
 
-    def _dashboard_nav() -> list[tuple[str, str]] | None:
-        if autoresearch_ui_enabled:
-            links = [("Activity", "/"), ("Autoresearch", "/autoresearch")]
-            if mcp_enabled:
-                links.append(("MCP Sessions", "/mcp/sessions"))
-            return links
-        if not mcp_enabled:
-            return None
-        return [("MCP Sessions", "/mcp/sessions")]
-
     def _to_header_message(request: Request) -> Message:
         msg = Message()
         for raw_name, raw_value in request.headers.raw:
             msg.add_header(raw_name.decode("latin-1"), raw_value.decode("latin-1"))
         return msg
+
+    async def _dashboard_post_body(request: Request, headers_msg: Message) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
+        if not headers_msg.get_all("Content-Length") and not headers_msg.get_all("Transfer-Encoding"):
+            headers_msg.add_header("Content-Length", str(len(raw_body)))
+        return raw_body
+
+    async def reviews_endpoint(request: Request) -> Response:
+        assert public_state_dir is not None and inbox_dir is not None
+        redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
+        headers = _to_header_message(request)
+        try:
+            if request.method == "POST":
+                raw = await _dashboard_post_body(request, headers)
+                form = dashboard_app._parse_html_form_post(headers, io.BytesIO(raw))
+                dashboard_reviews.enqueue(public_state_dir, inbox_dir, form)
+                return RedirectResponse("/reviews?queued=1", status_code=303, headers={"Cache-Control": "no-store"})
+
+            token, cookie = dashboard_app._resolve_page_csrf(headers)
+            body = dashboard_reviews.render(public_state_dir, token, queued=request.query_params.get("queued") == "1")
+            response = _html_page(
+                title="Reviews", body_html=body, reviews_enabled=True, autoresearch_enabled=autoresearch_ui_enabled,
+                mcp_enabled=mcp_enabled, admin_enabled=admin_secret is not None, authenticated=True,
+            )
+            response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
+            return response
+        except _HttpError as exc:
+            return PlainTextResponse(exc.message, status_code=exc.status, headers={"Cache-Control": "no-store"})
+        except (OSError, ValueError):
+            return PlainTextResponse("Review state unavailable", status_code=503, headers={"Cache-Control": "no-store"})
 
     def _build_ar_response(status: int, content_type: str, body: bytes, extra_headers: list[tuple[str, str]]) -> Response:
         resp = Response(content=body, status_code=status, media_type=content_type)
@@ -433,17 +473,15 @@ def create_app(
         return resp
 
     def _ar_error_response(route: str, status: int, message: str) -> Response:
-        assert ar_app is not None
         if route.startswith("/api/"):
             body = json.dumps({"error": message}).encode("utf-8")
             return _build_ar_response(status, "application/json; charset=utf-8", body, [])
         if status in {400, 403, 404, 409, 411, 413, 415} and route.startswith("/autoresearch"):
-            page = ar_app._render_error_page(status, message)
+            page = dashboard_app._render_error_page(status, message)
             return _build_ar_response(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
         return PlainTextResponse(message, status_code=status, headers={"Cache-Control": "no-store"})
 
     async def autoresearch_endpoint(request: Request) -> Response:
-        assert ar_app is not None
         route = request.url.path
         if route.startswith("/api/"):
             if admin_key is not None and not _is_admin_authenticated(request):
@@ -461,19 +499,10 @@ def create_app(
         headers_msg = _to_header_message(request)
         try:
             if request.method == "GET":
-                status, content_type, body, extra = ar_app.handle_get(route, headers_msg)
+                status, content_type, body, extra = dashboard_app.handle_get(route, headers_msg)
             else:
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in request.stream():
-                    total += len(chunk)
-                    if total > MAX_BODY_BYTES:
-                        raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
-                    chunks.append(chunk)
-                raw_body = b"".join(chunks)
-                if not headers_msg.get_all("Content-Length") and not headers_msg.get_all("Transfer-Encoding"):
-                    headers_msg.add_header("Content-Length", str(len(raw_body)))
-                status, content_type, body, extra = ar_app.handle_post(route, headers_msg, io.BytesIO(raw_body))
+                raw_body = await _dashboard_post_body(request, headers_msg)
+                status, content_type, body, extra = dashboard_app.handle_post(route, headers_msg, io.BytesIO(raw_body))
         except _HttpError as exc:
             return _ar_error_response(route, exc.status, exc.message)
         except OSError:
@@ -485,7 +514,7 @@ def create_app(
         if redirect is not None:
             return redirect
         try:
-            page = dashboard.render(logs_path, "/", nav_links=_dashboard_nav())
+            page = dashboard.render(logs_path, "/", nav_links=nav_links)
         except OSError:
             return PlainTextResponse("Internal Server Error", status_code=500)
         if page is None:
@@ -504,7 +533,7 @@ def create_app(
             return redirect
         run_id = request.path_params.get("run_id", "")
         try:
-            page = dashboard.render(logs_path, f"/runs/{run_id}", nav_links=_dashboard_nav())
+            page = dashboard.render(logs_path, f"/runs/{run_id}", nav_links=nav_links)
         except OSError:
             return PlainTextResponse("Internal Server Error", status_code=500)
         if page is None:
@@ -798,6 +827,7 @@ def create_app(
             body_html=body,
             mcp_enabled=True,
             autoresearch_enabled=autoresearch_ui_enabled,
+            reviews_enabled=reviews_ui_enabled,
             admin_enabled=admin_secret is not None,
             authenticated=True,
             status_code=status_code,
@@ -865,7 +895,13 @@ def create_app(
         Route("/runs/{run_id:str}", dashboard_run, methods=["GET"]),
     ]
 
-    if ar_app is not None:
+    if reviews_ui_enabled:
+        routes.append(Route("/reviews", reviews_endpoint, methods=["GET", "POST"]))
+
+    if webhook_secret and inbox_dir is not None:
+        routes.append(Route("/hooks/github", review_webhook(Path(inbox_dir), webhook_secret), methods=["POST"]))
+
+    if autoresearch_ui_enabled:
         routes.extend(
             [
                 Route("/autoresearch", autoresearch_endpoint, methods=["GET"]),
@@ -943,7 +979,7 @@ def main() -> None:
         "--allowed-host",
         action="append",
         default=None,
-        help="Allowed Host header hostname for mutating autoresearch routes (repeatable; defaults to loopback when --bind is loopback)",
+        help="Allowed Host header hostname for mutating autoresearch and review routes (repeatable; defaults to loopback when --bind is loopback)",
     )
     args = parser.parse_args()
 
@@ -975,6 +1011,7 @@ def main() -> None:
             mcp_enabled=mcp_enabled,
             public_url=public_url,
             admin_password=admin_password,
+            webhook_secret=os.environ.get("ARONDIR_REVIEW_WEBHOOK_SECRET"),
             allowed_hosts=allowed_hosts,
         )
     except ValueError as exc:

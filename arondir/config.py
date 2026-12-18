@@ -64,6 +64,8 @@ def _validate_mcp(mcp: object) -> dict:
 
 
 def load(path: Path) -> dict:
+    from .review_config import validate_reviews
+
     with path.expanduser().open("rb") as stream:
         config = tomllib.load(stream)
     for name in ("owner", "model", "endpoint"):
@@ -153,4 +155,5 @@ def load(path: Path) -> dict:
     if autoresearch["default_max_minutes"] > autoresearch["max_minutes_limit"]:
         raise ValueError("autoresearch.default_max_minutes must not exceed autoresearch.max_minutes_limit")
     config["mcp"] = _validate_mcp(config.setdefault("mcp", {}))
+    config["reviews"] = validate_reviews(config)
     return config

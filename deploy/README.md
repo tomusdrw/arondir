@@ -17,6 +17,20 @@ For a local build use `docker build -t arondir:local .`. The Dockerfile selects 
 
 Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
+### Review approvals and webhooks
+
+Enable [automatic PR reviews](../README.md#automatic-pr-reviews) in the worker TOML. Protect the dashboard with Nori authentication or set `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can authorize public reviews within the worker's `allowed_repos`. The **Reviews** tab at `/reviews` reads `public-state/reviews.json` and sends decisions through `inbox/reviews/`. Consent, delayed reviews and pending GitHub writes persist in the worker's private `review-watch.json`.
+
+Polling works without exposing a webhook. To wake the worker promptly for review requests and discussion, follow these steps.
+
+1. Generate a dedicated secret and configure `ARONDIR_REVIEW_WEBHOOK_SECRET` on the service. Redeploy with the updated [deployment script](nori-deploy.sh) to pass that secret to the web container. Leave the variable unset to disable the endpoint.
+2. Route only `POST /hooks/github` to the web container through a GitHub-reachable HTTPS endpoint. Exempt that path from browser login while protecting all dashboard pages. Preserve the raw body and the `X-GitHub-Event` and `X-Hub-Signature-256` headers. A private tailnet address alone cannot receive public GitHub deliveries.
+3. Configure the GitHub repository or organization webhook with the same secret and `application/json`. Select **Pull requests**, **Issue comments**, **Pull request reviews** and **Pull request review comments**. Check that the signed ping succeeds.
+
+The web endpoint [verifies GitHub's signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) and writes only the repository and PR number to `inbox/review-events/`. It rejects bodies over 2 MiB (HTTP 413) or taking longer than 30 seconds to read (HTTP 408).
+
+Repeated deliveries for an already queued PR coalesce. Each web process admits up to 60 new wakeups per rolling minute. The endpoint returns HTTP 429 with `Retry-After: 60` when this limit is reached, when 256 hints are pending across repositories or when the queue lock is busy. Dashboard decisions bypass webhook limits. The worker fetches live data and verifies permission. Periodic scans remain active for missed or rejected deliveries.
+
 ### Autoresearch UI and JSON API
 
 The **Activity** tab (`/` and `/runs/<run_id>`) shows recent runs and trace timelines. The **Autoresearch** tab provides zero-JS HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. For automation behind Nori's authentication proxy (or authenticated admin sessions), the web container also exposes a secret-free JSON API:
