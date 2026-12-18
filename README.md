@@ -41,6 +41,28 @@ gh api --hostname github.com user --jq .login  # must match owner
 
 Edit the [example configuration](config.example.toml) for your login, repository allowlist, private specs remote, model endpoint and verification commands. The default config path is `~/.config/arondir/config.toml`. Override it with `ARONDIR_CONFIG` or `arondir --config FILE …`. Use a dedicated private data directory and one active controller per worker identity. Stop earlier schedules that implement or maintain assignments for that identity before enabling Arondir. An external spec writer can keep running.
 
+### Globalne reguły zadań OpenCode
+
+Zapisz reguły w `~/.config/agents/AGENTS.md` na koncie, które uruchamia Arondira.
+Sadoc domyślnie czyta ten sam plik. W kontenerze ścieżka musi być dostępna
+dla procesu Arondira. **Model otrzyma treść pliku**, więc pomiń hasła i klucze.
+
+Aby zmienić ścieżkę, ustaw `rules_file` na początku [konfiguracji](config.example.toml),
+przed pierwszą sekcją TOML. Ścieżki względne zaczynają się w katalogu konfiguracji.
+
+```toml
+rules_file = "~/.config/agents/AGENTS.md"  # Ustaw "", aby wyłączyć reguły.
+```
+
+Arondir czyta plik przed każdym wywołaniem OpenCode, także podczas recenzji.
+Zmiany działają bez restartu. Do piaskownicy trafia treść reguł w `assignment.md`.
+Reguły uzupełniają [wytyczne projektu](#project-rules-and-review-depth).
+Nie dotyczą poleceń weryfikacji ani zadań `autoresearch` wykonywanych przez Pi.
+
+Użyj zwykłego pliku UTF-8 do 16 KiB. Brak pliku, błąd odczytu lub przekroczenie
+limitu powoduje wpis `rules_file_warning` w [dzienniku](#diagnostics-and-email)
+i wykonanie zadania bez reguł. Pusty plik jest pomijany bez ostrzeżenia.
+
 ## Feed an assignment
 
 For a manual trial, copy [the example implementation](examples/implementation.md), set its target to a **disposable repository you control**, replace its requirements, and run:
@@ -298,6 +320,7 @@ For a recovery bug, start with the action's boundary:
 | An automatic review did not start or repeated unexpectedly | [Review watcher](arondir/review_watch.py), [shared policy](arondir/review_config.py) and [approval panel](arondir/dashboard_reviews.py) | [Triggers and recovery](tests/test_review_watch.py), [webhook](tests/test_review_intake.py), [policy](tests/test_review_config.py), [project guidance](tests/test_review_rules.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) and [Pi harness](arondir/pi_harness.py) | [Sandbox integration](tests/test_harness.py), [Pi harness and disposable git](tests/test_pi_harness.py) |
+| W zadaniu brakuje globalnych reguł | [Ścieżka `rules_file`](arondir/config.py) i [zapis `assignment.md` na hoście w `Harness.ask()`](arondir/harness.py) | [Zawartość zadania](tests/test_agent_rules.py) i [wiadomość odebrana przez model](tests/test_harness.py) |
 | An autoresearch job, inbox claim, or dashboard route misbehaved | [Autoresearch store](arondir/autoresearch_store.py) and [Dashboard](arondir/dashboard.py) | [Store tests](tests/test_autoresearch_store.py), [Autoresearch workflow](tests/test_autoresearch_workflow.py), [Dashboard UI and API](tests/test_dashboard.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
 | An MCP tool call, OAuth consent, or token revocation behaved unexpectedly | [Web ASGI server](arondir/web.py), [OAuth provider](arondir/mcp_auth.py), [FastMCP server](arondir/mcp_server.py), and [Inbox bridge](arondir/inbox.py) | [Web/OAuth E2E](tests/test_web.py), [OAuth/revocation](tests/test_mcp_auth.py), [MCP tools](tests/test_mcp_server.py), [Inbox protocol](tests/test_inbox.py) |
