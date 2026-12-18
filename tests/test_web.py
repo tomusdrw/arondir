@@ -182,7 +182,12 @@ def test_dashboard_routes_and_healthz_preserved(tmp_path):
         assert logo.headers["content-type"].startswith("image/png")
         assert logo.content.startswith(b"\x89PNG\r\n\x1a\n")
 
-    # When MCP is enabled, dashboard header links to /mcp/sessions.
+
+def test_dashboard_links_to_mcp_connection_guide_with_public_endpoint(tmp_path):
+    from arondir.web import create_app
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
     _write_capabilities(tmp_path / "public-state")
     mcp_app = create_app(
         logs_dir=logs_dir,
@@ -190,12 +195,24 @@ def test_dashboard_routes_and_healthz_preserved(tmp_path):
         inbox_dir=tmp_path / "inbox",
         mcp_auth_dir=tmp_path / "mcp-auth",
         mcp_enabled=True,
-        public_url="https://arondir.example.ts.net",
+        public_url="https://arondir.example.ts.net/",
     )
     with TestClient(mcp_app) as client:
         index = client.get("/")
         assert index.status_code == 200
         assert 'href="/mcp/sessions"' in index.text
+
+        # A proxy can serve the dashboard under a different host than the MCP endpoint.
+        endpoint = client.get("/.well-known/oauth-protected-resource/mcp").json()["resource"]
+        assert endpoint == "https://arondir.example.ts.net/mcp"
+        sessions = client.get("/mcp/sessions")
+        assert sessions.status_code == 200
+        assert "Streamable HTTP" in sessions.text
+        assert f">{endpoint}</code>" in sessions.text
+        assert f"codex mcp add arondir --url {endpoint}" in sessions.text
+        assert "OAuth" in sessions.text
+        assert "arondir_capabilities" in sessions.text
+        assert "Authorization: Bearer" in sessions.text
 
 
 def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_path):

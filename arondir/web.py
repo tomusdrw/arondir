@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import time
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
@@ -53,14 +54,19 @@ _SCOPE_DESCRIPTIONS: dict[str, str] = {
 _EXTRA_STYLE = """
 .card{background:#fffefa;border:1px solid #ccd4c9;border-radius:12px;padding:22px 24px;margin-bottom:20px}
 .card h2{margin-top:0}
+.connect ol{margin:0;padding-left:1.4em}
+.connect li+li{margin-top:12px}
+.connect li::marker{font-weight:600;color:#295c49}
+.connect summary{cursor:pointer;color:#295c49;font-weight:600;font-size:14px;margin-top:8px}
+.card code.diag{display:block;font-size:14px;user-select:all}
 .field{margin:14px 0}
 .field label.lbl{display:block;font-weight:600;margin-bottom:6px;font-size:14px}
 input[type=text],input[type=password],textarea{width:100%;padding:9px 11px;border:1px solid #b9c5b6;border-radius:8px;font:inherit;background:#fff;color:#172e27}
 .scope-list,.repo-list{display:flex;flex-direction:column;gap:8px;margin:8px 0}
-.scope-opt{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid #dde2d8;border-radius:8px;background:#fafbf7}
+label.scope-opt{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid #dde2d8;border-radius:8px;background:#fafbf7}
 .scope-opt.high-privilege{border-color:#c97a4b;background:#fff5ee}
 .scope-opt.disabled{opacity:.6}
-.scope-opt input{margin-top:3px}
+.scope-opt input{width:auto;margin-top:3px}
 .scope-meta{display:flex;flex-direction:column;gap:2px}
 .scope-name{font-family:monospace;font-weight:600}
 .scope-desc{font-size:13px;color:#53685e}
@@ -167,6 +173,24 @@ def _html_page(
             "Cache-Control": "no-store",
             "Content-Security-Policy": FORM_CSP_HEADER if form_page else dashboard.CSP_HEADER,
         },
+    )
+
+
+def _render_connection_guide(endpoint: str) -> str:
+    command = shlex.join(["codex", "mcp", "add", "arondir", "--url", endpoint])
+    return (
+        '<section class="card connect">'
+        '<h2>Connect an MCP client</h2>'
+        '<ol><li>In your client, add a <strong>Streamable HTTP</strong> server named '
+        '<code>arondir</code> with this URL.'
+        f'<code class="diag">{dashboard.escape(endpoint)}</code>'
+        '<details><summary>Use the Codex CLI</summary>'
+        f'<code class="diag">{dashboard.escape(command)}</code>'
+        '<p>If the browser doesn’t open, run <code>codex mcp login arondir</code>.</p></details></li>'
+        '<li>Connect with <strong>OAuth</strong>. In the browser, keep <code>jobs:read</code> selected, '
+        'choose any additional scopes and repositories, then select <strong>Approve access</strong>.</li>'
+        '<li>Ask your client to run <code>arondir_capabilities</code> to check your permissions and worker status.</li>'
+        '</ol></section>'
     )
 
 
@@ -681,6 +705,7 @@ def create_app(
         status_code: int = 200,
     ) -> HTMLResponse:
         assert auth_provider is not None and inbox is not None
+        assert mcp is not None and mcp.settings.auth is not None
         caps = inbox.capabilities()
         max_scopes = list(caps.get("max_scopes", list(MCP_SCOPES)))
         allow_auto_merge = bool(caps.get("allow_auto_merge", False))
@@ -747,8 +772,13 @@ def create_app(
         body = (
             '<h1>MCP Sessions</h1>'
             f'{"".join(banners)}'
+            f'{_render_connection_guide(str(mcp.settings.auth.resource_server_url))}'
             '<div class="card">'
-            '<h2>Create static scoped token</h2>'
+            '<h2>Static token for clients without OAuth</h2>'
+            '<p>Keep <code>jobs:read</code> selected and create a token below. Copy it immediately. '
+            'For the server URL above, set this header in your client and replace <code>&lt;token&gt;</code> '
+            'with the value you copied.</p>'
+            '<code class="diag">Authorization: Bearer &lt;token&gt;</code>'
             '<form method="post" action="/mcp/sessions">'
             f'<input type="hidden" name="csrf_token" value="{dashboard.escape(csrf_token)}">'
             '<input type="hidden" name="action" value="create">'
