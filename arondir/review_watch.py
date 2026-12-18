@@ -13,6 +13,8 @@ from .review_hook import queue_review_refresh
 from .workflow import digest
 
 _RETRY_SECONDS = 300
+_DISCOVERY_SECONDS = 120
+_REFRESH_SECONDS = 300
 
 
 def _requested(pull, owner):
@@ -129,6 +131,8 @@ class ReviewWatch:
             self.state = {"owner": self.owner, "requests": {}, "trusted_repos": {}}
         self.rows = self.state["requests"]
         self.trusted = self.state["trusted_repos"]
+        if self.state.get("discovery", {}).get("scope") != digest(config["allowed_repos"]):
+            self.state.pop("discovery", None)
         for key, row in list(self.rows.items()):
             if not self.allowed(row["repo"]):
                 self.remove(key)
@@ -214,8 +218,50 @@ class ReviewWatch:
             self.save()
             path.unlink(missing_ok=True)
 
+    def discover(self, *, force):
+        """Keep the entire allowed search page so later rotations can reach the remaining PRs."""
+        cache = self.state.get("discovery")
+        if force or not cache or not 0 <= self.now - cache["at"] < _DISCOVERY_SECONDS:
+            urls = self.github.review_requests(self.config["owner"])
+            found = {}
+            for url in urls:
+                match = SOURCE.fullmatch(url)
+                if match and match["kind"] == "pull" and self.allowed(match["repo"]):
+                    repo, number = match["repo"].lower(), int(match["number"])
+                    found[f"{repo}#{number}"] = [repo, number]
+            cache = self.state["discovery"] = {
+                "at": self.now, "scope": digest(self.config["allowed_repos"]), "pulls": found,
+            }
+        return cache["pulls"]
+
+    def idle(self, key):
+        row = self.rows.get(key)
+        if not row or not (idle := row.get("idle")):
+            return None
+        if not 0 < idle["until"] - self.now <= _REFRESH_SECONDS or idle["authorized"] != bool(self.authorized(row)):
+            return None
+        if row.get("status") == "delayed" and self.now >= self._review_after(row):
+            return None
+        return idle
+
+    def unchanged(self, keys, hints):
+        """Skip only idle rows whose live GitHub metadata still matches the last full read."""
+        probes = {}
+        for key in keys:
+            if key not in hints and (idle := self.idle(key)):
+                probes[key] = idle
+        if not probes:
+            return set()
+        try:
+            activity = self.github.review_activity([entry["id"] for entry in probes.values()], self.owner)
+        except GitHubError:
+            return set()
+        return {key for key, entry in probes.items() if activity.get(entry["id"]) == entry["signal"]}
+
     def inspect(self, repo, number, *, force):
         key = f"{repo}#{number}"
+        if key in self.rows:
+            self.rows[key].pop("idle", None)
         try:
             pull = self.github.pull(repo, number)
         except GitHubError as exc:
@@ -231,6 +277,23 @@ class ReviewWatch:
         if not _valid_pull(pull, repo, number, self.owner):
             self.remove(key)
             return
+        job = self._inspect_pull(key, repo, number, pull, force)
+        row = self.rows.get(key)
+        if not job and row and pull.get("node_id") and not row.get("local", {}).get("pending"):
+            # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
+            until = self.now + _REFRESH_SECONDS
+            if self.authorized(row) and not pull.get("draft"):
+                until = min(until, row.get("refresh_at", until), row.get("retry_at", until),
+                            row.get("ci_retry_at", until))
+            row["idle"] = {
+                "id": pull["node_id"], "until": until, "authorized": bool(self.authorized(row)),
+                "signal": [f"https://github.com/{repo}/pull/{number}", pull.get("updated_at"),
+                           pull["head"]["sha"], pull["base"]["ref"], bool(pull.get("draft")),
+                           _requested(pull, self.owner)],
+            }
+        return job
+
+    def _inspect_pull(self, key, repo, number, pull, force):
         row = self.rows.get(key)
         requested = _requested(pull, self.owner)
         repo_id = pull["base"]["repo"]["id"]
@@ -279,7 +342,7 @@ class ReviewWatch:
             row["requested"] = requested
             row["event_id"] = event.get("id")
             row["change"] = change
-            row["refresh_at"] = self.now + 300
+            row["refresh_at"] = self.now + _REFRESH_SECONDS
 
         snapshot = {"head": head, "ref": pull["base"]["ref"],
                     "request": row["request"], "discussion": row["discussion"]}
@@ -330,7 +393,7 @@ def _messages(root, name):
                   key=lambda p: p.lstat().st_mtime_ns)
 
 
-def poll_reviews(config, worker, process, *, now=None, wake_only=False):
+def poll_reviews(config, worker, process, *, now=None, wake_only=False, force_scan=False):
     """A webhook only requests a live refresh. It cannot grant consent or supply review data."""
     root = Path(config["data_dir"])
     try:
@@ -363,29 +426,28 @@ def poll_reviews(config, worker, process, *, now=None, wake_only=False):
     success = True
     if not wake_only:
         try:
-            urls = worker.github.review_requests(config["owner"])
+            candidates.update(watch.discover(force=force_scan))
         except GitHubError as exc:
             worker.emit("review_discovery_failed", reason=str(exc))
-            urls, success = [], False
-        for url in urls:
-            match = SOURCE.fullmatch(url)
-            if match and match["kind"] == "pull" and watch.allowed(match["repo"]):
-                repo, number = match["repo"].lower(), int(match["number"])
-                candidates[f"{repo}#{number}"] = (repo, number)
+            success = False
     # Frequent deliveries for one PR must not displace quiet PRs from the regular rotation.
     cursor_key = "wake_cursor" if wake_only else "cursor"
     cursor = watch.state.get(cursor_key, "")
     keys = sorted(candidates, key=lambda key: (key <= cursor, key))[:config["monitor_limit"]]
+    unchanged = set() if force_scan else watch.unchanged(keys, hints)
     try:
         for key in keys:
             if now is None:
                 watch.now = time.time()
             watch.state[cursor_key] = key
+            # An earlier review in this batch may have taken us past a deadline.
+            if key in unchanged and watch.idle(key):
+                continue
             # Consume before fetching. A newer delivery during the fetch must wake us again.
             if key in hints:
                 hints[key].unlink(missing_ok=True)
             try:
-                job = watch.inspect(*candidates[key], force=key in hints)
+                job = watch.inspect(*candidates[key], force=force_scan or key in hints)
             except GitHubError as exc:
                 worker.emit("review_scan_failed", pull=key, reason=str(exc))
                 success = False

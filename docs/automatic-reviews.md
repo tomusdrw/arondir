@@ -5,9 +5,13 @@ See [setup and troubleshooting](../README.md#automatic-pr-reviews) for operator 
 ## From a request to a review
 
 1. [The service loop](../arondir/cli.py) runs discovery and inbox passes under `worker.lock`. [The webhook](../arondir/review_hook.py) verifies the signature and queues a repository and PR number in `inbox/review-events/`. These hints can only prompt a live GitHub read. Periodic discovery and wakeups have separate cursors so a busy PR cannot monopolize the scan limit.
-2. [The dashboard](../arondir/dashboard_reviews.py) reads `public-state/reviews.json` and queues operator decisions in `inbox/reviews/`. [The watcher](../arondir/review_watch.py) matches decisions to opaque request IDs, saves private state in `review-watch.json` before acknowledging them and queues a refresh for a new grant. Dashboard trust is bound to the repository ID. The local allowlist applies to every grant.
+2. [The dashboard](../arondir/dashboard_reviews.py) reads `public-state/reviews.json` and queues operator decisions in `inbox/reviews/`. The filename hashes the action and target so repeated submissions preserve the original queue position. [The watcher](../arondir/review_watch.py) matches decisions to opaque request IDs, saves private state in `review-watch.json` before acknowledging them and queues a refresh for a new grant. Dashboard trust is bound to the repository ID. The local allowlist applies to every grant.
 3. `ReviewWatch.inspect` checks the live PR and samples the timeline and discussion. `row["change"]` controls when to refresh those inputs. `_schedule` compares the latest head, target branch, request generation and discussion with `local["review_event"]`, the last attempt. `row["handled"]` advances only after a confirmed submission. Keep these records separate so a failed attempt remains retryable.
 4. `ReviewJob` adapts the watcher state to [the shared review workflow](../arondir/review.py). [Project guidance](../arondir/review_rules.py) comes from the verified base commit. A second session verifies proposed blockers. Recheck the live diff and consent before spending that second session and again before publication. Automatic reviews continue watching after every verdict.
+
+## Polling and freshness
+
+The private state caches allowed search results for two minutes across restarts. A change to the worker account or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.
 
 ## Recovering a GitHub write
 

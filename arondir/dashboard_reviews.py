@@ -1,7 +1,7 @@
 """Review approvals use the worker's read-only summary and a separate decision inbox."""
+import hashlib
 import math
 import re
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from time import time
@@ -9,6 +9,7 @@ from time import time
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .dashboard_autoresearch import _HttpError, escape
 from .github import REPO
+from .inbox import _read_json
 
 STYLE = Path(__file__).with_name("reviews.css").read_text(encoding="utf-8")
 _LANDSCAPE = Path(__file__).with_name("review-landscape.svg").read_text(encoding="utf-8")
@@ -90,7 +91,15 @@ def enqueue(public_state: Path, inbox: Path, form: dict[str, list[str]]) -> None
     if not valid:
         raise _HttpError(409, "This request has changed. Reload Reviews to see the latest state.")
     _check_not_symlink(inbox)
-    _atomic_write_json(inbox / "reviews", f"{uuid.uuid4().hex}.json", {"action": action, key: value}, exclusive=True)
+    decision = {"action": action, key: value}
+    digest = hashlib.sha256(f"{action}:{value}".encode()).hexdigest()[:32]
+    target = inbox / "reviews" / f"{digest}.json"
+    try:
+        _atomic_write_json(target.parent, target.name, decision, exclusive=True)
+    except FileExistsError:
+        # Preserve the original queue position. The worker may have consumed it since the collision.
+        if _read_json(target, max_bytes=1024) != decision and (target.exists() or not target.parent.is_dir()):
+            raise
 
 
 def _form(token, key, value, controls, label):

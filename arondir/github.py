@@ -74,6 +74,34 @@ class GitHub:
             raise GitHubError("GitHub review request discovery failed")
         return [item["url"] for item in json.loads(result.stdout)]
 
+    def review_activity(self, ids, login):
+        """Return freshness signals only. Missing or partial nodes require a regular PR read."""
+        query = """query($ids: [ID!]!) {
+          nodes(ids: $ids) { ... on PullRequest {
+            id url state updatedAt headRefOid baseRefName isDraft
+            reviewRequests(first: 100) {
+              pageInfo { hasNextPage }
+              nodes { requestedReviewer { ... on User { login } } }
+            }
+          } }
+        }"""
+        activity = {}
+        for start in range(0, len(ids), 50):
+            result = self.api("graphql", {"query": query, "variables": {"ids": ids[start:start + 50]}})
+            if not result or result.get("errors"):
+                continue
+            for node in (result.get("data") or {}).get("nodes") or []:
+                if not node or node.get("state") != "OPEN" or not node.get("id"):
+                    continue
+                requests = node.get("reviewRequests") or {}
+                if (requests.get("pageInfo") or {}).get("hasNextPage") is not False or requests.get("nodes") is None:
+                    continue
+                direct = any(((entry or {}).get("requestedReviewer") or {}).get("login", "").lower() == login
+                             for entry in requests["nodes"])
+                activity[node["id"]] = [(node.get("url") or "").lower(), node.get("updatedAt"),
+                                        node.get("headRefOid"), node.get("baseRefName"), node.get("isDraft"), direct]
+        return activity
+
     def issue(self, repo, number):
         return self.api(f"repos/{repo}/issues/{number}")
 

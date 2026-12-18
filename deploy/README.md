@@ -27,7 +27,9 @@ Polling works without exposing a webhook. To wake the worker promptly for review
 2. Route only `POST /hooks/github` to the web container through a GitHub-reachable HTTPS endpoint. Exempt that path from browser login while protecting all dashboard pages. Preserve the raw body and the `X-GitHub-Event` and `X-Hub-Signature-256` headers. A private tailnet address alone cannot receive public GitHub deliveries.
 3. Configure the GitHub repository or organization webhook with the same secret and `application/json`. Select **Pull requests**, **Issue comments**, **Pull request reviews** and **Pull request review comments**. Check that the signed ping succeeds.
 
-The web endpoint [verifies GitHub's signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries), limits payloads to 2 MiB and writes only the repository and PR number to `inbox/review-events/`. Repeated deliveries for a PR coalesce. The worker fetches live data and verifies permission. Periodic scans remain active for missed events and oversized deliveries.
+The web endpoint [verifies GitHub's signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) and writes only the repository and PR number to `inbox/review-events/`. It rejects bodies over 2 MiB (HTTP 413) or taking longer than 30 seconds to read (HTTP 408).
+
+Repeated deliveries for an already queued PR coalesce. Each web process admits up to 60 new wakeups per rolling minute. The endpoint returns HTTP 429 with `Retry-After: 60` when this limit is reached, when 256 hints are pending across repositories or when the queue lock is busy. Dashboard decisions bypass webhook limits. The worker fetches live data and verifies permission. Periodic scans remain active for missed or rejected deliveries.
 
 ### Autoresearch UI and JSON API
 

@@ -429,7 +429,7 @@ def test_search_failure_does_not_stop_watching_existing_pr(case):
         raise GitHubError("search unavailable")
     case.github.review_requests = unavailable
     case.github.request()
-    assert case.poll(1) is False
+    assert case.poll(120) is False
     assert len(case.github.submissions) == 2
 
 
@@ -457,9 +457,9 @@ def test_approval_beyond_scan_limit_still_wakes_worker(case):
     live = case.github.pull
     case.github.pull = lambda repo, number: live(repo, number) if number == 7 else {"state": "closed"}
     case.github.review_requests = lambda login: ["https://github.com/acme/lib/pull/8"]
-    case.poll(1)
+    case.poll(120)
     assert not case.prompts
-    case.poll(2, wake_only=True)
+    case.poll(121, wake_only=True)
     assert len(case.github.submissions) == 1
 
 
@@ -783,6 +783,6 @@ def test_wakeups_do_not_reset_the_periodic_cursor(case):
     folder.mkdir(parents=True)
     for i in range(1, 5):
         (folder / f"{8:032x}.json").write_text(json.dumps({"repo": "acme/lib", "number": 8}))
-        case.poll(i, wake_only=True)
-        case.poll(i)
+        case.poll(120 + i, wake_only=True)
+        case.poll(120 + i)
     assert [r["commit_id"] for r in case.github.submissions] == ["b" * 40, "c" * 40]

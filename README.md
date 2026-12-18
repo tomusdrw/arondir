@@ -96,13 +96,15 @@ Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended
 
 Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, even on the same commit, or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing, merging or explicitly withdrawing a request stops follow-up.
 
-The worker checks up to `monitor_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first. Periodic discovery uses [GitHub CLI review-request search](https://cli.github.com/manual/gh_search_prs) for up to 1,000 open requests and checks known PRs directly. The worker rechecks GitHub identity, current PR and authorization before publication. It saves pending reviews privately so a restart can reconcile an accepted review.
+The worker checks up to `monitor_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first.
+
+Without a webhook, the worker checks known PRs every `poll_seconds` using batched GitHub queries. It reuses [GitHub CLI review-request search](https://cli.github.com/manual/gh_search_prs) results for two minutes between searches for up to 1,000 open requests. Running `arondir reviews` bypasses both optimizations. The worker rechecks GitHub identity, current PR and authorization before publication. It saves pending reviews privately so a restart can reconcile an accepted review.
 
 ### If a review appears stuck
 
 | What you see in Reviews | What to check |
 | --- | --- |
-| A request is missing | Check the worker's GitHub login, the direct reviewer assignment and `allowed_repos`. Allow a full scan for discovery. A busy installation may need several scans. |
+| A request is missing | Check the worker's GitHub login, the direct reviewer assignment and `allowed_repos`. Allow two minutes for the next search at default settings. A busy installation may need several scans. |
 | Paused by the shared policy | Check `enabled` on the configured GitHub branch. If the panel reports an error instead, check the worker logs, file contents and read access. |
 | Waiting for required checks | Arondir retries after 30 seconds, doubling the interval up to five minutes. A new review request or eligible comment skips this wait. |
 | Blocked after a submission failure | Check the worker logs. Arondir looks for an accepted review before retrying an uncertain submission after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |

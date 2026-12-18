@@ -1,13 +1,17 @@
 """Public webhook, GitHub discovery and controller wakeups for automatic reviews."""
+import asyncio
+import fcntl
 import hashlib
 import hmac
 import json
 from types import SimpleNamespace
 
 import pytest
+from starlette.requests import Request
 from starlette.testclient import TestClient
 
-from arondir import cli
+from arondir import cli, review_hook
+from arondir.cache import cache_lock
 from arondir.github import GitHub
 from arondir.web import create_app
 
@@ -39,6 +43,71 @@ def test_webhook_is_opt_in_and_authenticates_the_raw_body(tmp_path):
         assert send(client, "ping", {}).status_code == 200
 
 
+def test_webhook_rejects_non_post_before_reading_any_body(tmp_path, monkeypatch):
+    def forbidden_read(self):
+        pytest.fail("A non-POST webhook must not read the body")
+
+    monkeypatch.setattr(Request, "stream", forbidden_read)
+    with hook_client(tmp_path, "hook-secret") as client:
+        for method in ("GET", "PUT", "HEAD"):
+            response = client.request(method, "/hooks/github")
+            assert response.status_code == 405
+            assert response.headers["allow"] == "POST"
+
+
+def test_webhook_body_deadline_interrupts_a_stalled_stream(tmp_path, monkeypatch):
+    async def stalled(self):
+        yield b"{"
+        await asyncio.sleep(0.2)
+        pytest.fail("The deadline should interrupt the wait for the next chunk")
+
+    monkeypatch.setattr(Request, "stream", stalled)
+    monkeypatch.setattr(review_hook, "_BODY_TIMEOUT_SECONDS", 0.01)
+    with hook_client(tmp_path, "hook-secret") as client:
+        assert client.post("/hooks/github").status_code == 408
+    assert not list((tmp_path / "inbox").rglob("*.json"))
+
+
+def test_webhook_backlog_is_bounded_across_repositories_and_restarts(tmp_path, monkeypatch):
+    monkeypatch.setattr(review_hook, "_MAX_PENDING_HINTS", 1)
+    inbox = tmp_path / "inbox"
+    folder = inbox / "review-events"
+    first = {"repository": {"full_name": "Acme/Lib"}, "number": 7}
+    second = {"repository": {"full_name": "Acme/Other"}, "number": 8}
+    with hook_client(tmp_path, "hook-secret") as client:
+        with cache_lock(folder, fcntl.LOCK_EX):
+            assert send(client, "pull_request", first).status_code == 429
+        assert send(client, "pull_request", first).status_code == 202
+    with hook_client(tmp_path, "hook-secret") as client:
+        assert send(client, "pull_request", second).status_code == 429
+        assert send(client, "pull_request", first).status_code == 202
+        queued, = folder.glob("*.json")
+        queued.unlink()
+        assert send(client, "pull_request", second).status_code == 202
+        review_hook.queue_review_refresh(inbox, "acme/lib", 7)
+        assert len(list(folder.glob("*.json"))) == 2
+
+
+def test_webhook_rate_limit_counts_only_new_authenticated_hints(tmp_path, monkeypatch):
+    now = 100
+    monkeypatch.setattr(review_hook, "_HINTS_PER_MINUTE", 1)
+    monkeypatch.setattr(review_hook, "monotonic", lambda: now)
+    payload = {"repository": {"full_name": "Acme/Lib"}, "number": 7}
+    with hook_client(tmp_path, "hook-secret") as client:
+        assert send(client, "pull_request", payload, "wrong").status_code == 403
+        assert send(client, "pull_request", payload).status_code == 202
+        assert send(client, "pull_request", payload).status_code == 202
+        queued, = (tmp_path / "inbox/review-events").glob("*.json")
+        queued.unlink()
+        now += 59
+        denied = send(client, "pull_request", payload)
+        assert denied.status_code == 429
+        assert denied.headers["retry-after"] == "60"
+        assert not queued.exists()
+        now += 1
+        assert send(client, "pull_request", payload).status_code == 202
+
+
 @pytest.mark.parametrize(("event", "fields"), [
     ("pull_request", {"number": 7, "action": "review_requested"}),
     ("pull_request", {"number": 7, "action": "synchronize"}),
@@ -60,6 +129,9 @@ def test_issue_or_bad_webhook_cannot_enqueue_work(tmp_path):
     with hook_client(tmp_path, "hook-secret") as client:
         for repo, issue in [("acme/lib", {"number": 7}), ("acme/..", {"number": 7, "pull_request": {}})]:
             send(client, "issue_comment", {"repository": {"full_name": repo}, "issue": issue, "action": "created"})
+        for repo, number in [("acme/" + "a" * 2048, 7), ("acme/lib", 10 ** 1500)]:
+            data = {"repository": {"full_name": repo}, "number": number}
+            assert send(client, "pull_request", data).status_code == 400
     assert not list((tmp_path / "inbox").rglob("*.json"))
 
 
@@ -149,8 +221,12 @@ def test_idle_review_scans_do_not_bury_worker_activity(tmp_path, monkeypatch):
     inbox = cli.InboxWorker(root)
     inbox.ensure_dirs()
     monkeypatch.setattr(GitHub, "login", lambda self: "worker")
-    monkeypatch.setattr(GitHub, "review_requests", lambda self, owner: [])
+    searches = []
+    monkeypatch.setattr(GitHub, "review_requests", lambda self, owner: searches.append(owner) or [])
     assert cli._run_pass("reviews", cfg, root, inbox=inbox) == 0
+    assert cli._run_pass("reviews", cfg, root, inbox=inbox) == 0
+    assert searches == ["worker"]
     assert not list((root / "logs").glob("run-*.jsonl"))
     assert cli._run_pass("reviews", cfg, root) == 0
+    assert searches == ["worker", "worker"]
     assert len(list((root / "logs").glob("run-*.jsonl"))) == 1

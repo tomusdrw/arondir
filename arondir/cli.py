@@ -308,6 +308,7 @@ def supervise(args, config, trace, alerts, events):
         return poll_reviews(
             config, worker, lambda job: process_job(job, worker.monitor, trace, alerts, config=config, notify=False),
             wake_only=args.command == "review-events",
+            force_scan=args.command == "reviews" and not getattr(args, "scheduled_review", False),
         )
     if args.command == "autoresearch":
         record = enqueue_job(Path(config["data_dir"]) / "inbox", _autoresearch_payload(args), _autoresearch_meta(config))
@@ -552,6 +553,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                 events = QueueEvents(trace, alerts)
                 run_args = pass_args if pass_args is not None else SimpleNamespace(
                     command=command,
+                    scheduled_review=scheduled_review,
                     file=file,
                     inbox_only=inbox_only,
                     mcp_only=mcp_only,

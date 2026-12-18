@@ -1,10 +1,12 @@
 """Approval forms require operator access and can only decide real requests."""
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from starlette.testclient import TestClient
 
+from arondir.dashboard_reviews import enqueue
 from arondir.web import create_app
 
 PENDING = "a" * 32
@@ -130,12 +132,39 @@ def test_old_snapshots_and_unknown_timing_are_not_shown_as_live_estimates(client
     {"action": "revoke", "repo": "acme/docs"},
 ])
 def test_review_form_queues_only_selected_decision(client, tmp_path, command):
-    response = client.post("/reviews", data={"_csrf": _token(client), **command}, headers=ORIGIN)
+    form = {"_csrf": _token(client), **command}
+    response = client.post("/reviews", data=form, headers=ORIGIN)
     assert response.status_code == 303
     assert response.headers["location"].startswith("/reviews")
     path, = (tmp_path / "inbox" / "reviews").iterdir()
     assert re.fullmatch(r"[a-f0-9]{32}\.json", path.name)
     assert json.loads(path.read_text()) == command
+    original = path.stat()
+    assert client.post("/reviews", data=form, headers=ORIGIN).status_code == 303
+    assert list(path.parent.iterdir()) == [path]
+    assert path.stat().st_ino == original.st_ino
+    assert path.stat().st_mtime_ns == original.st_mtime_ns
+
+
+def test_concurrent_retries_preserve_distinct_review_commands(controller, tmp_path):
+    inbox = tmp_path / "inbox"
+
+    def submit(action):
+        enqueue(tmp_path / "public-state", inbox, {"_csrf": ["token"], "action": [action], "id": [PENDING]})
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(submit, ["approve", "ignore"] * 4))
+    commands = [json.loads(path.read_text()) for path in (inbox / "reviews").iterdir()]
+    assert sorted(command["action"] for command in commands) == ["approve", "ignore"]
+
+
+def test_conflicting_decision_file_is_not_acknowledged_as_a_retry(client, tmp_path):
+    form = {"_csrf": _token(client), "action": "approve", "id": PENDING}
+    assert client.post("/reviews", data=form, headers=ORIGIN).status_code == 303
+    path, = (tmp_path / "inbox" / "reviews").iterdir()
+    path.write_text("{}")
+    assert client.post("/reviews", data=form, headers=ORIGIN).status_code == 503
+    assert path.read_text() == "{}"
 
 
 def test_rejects_stale_requests_scope_changes_and_config_revocation(client, tmp_path):
