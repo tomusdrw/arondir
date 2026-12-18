@@ -1,3 +1,5 @@
+import os
+import signal
 from pathlib import Path
 
 import pytest
@@ -96,6 +98,32 @@ def test_unusable_rules_warn_and_preserve_assignment(tmp_path, worker, data):
     assert ask("reviewing") == b"Zadanie.\n"
     assert any(event == "rules_file_warning" and fields["stage"] == "reviewing"
                for event, fields in events)
+
+
+def test_rules_skip_fifo_and_follow_replaced_symlink(tmp_path, worker):
+    rules = tmp_path / "rules.md"
+    pipe = tmp_path / "pipe"
+    os.mkfifo(pipe)
+    rules.symlink_to(pipe)
+    ask, events = worker('rules_file = "rules.md"')
+
+    def blocked(*_):
+        pytest.fail("Reading rules blocked on a FIFO")
+
+    previous = signal.signal(signal.SIGALRM, blocked)
+    try:
+        signal.alarm(3)
+        assert ask() == b"Zadanie.\n"
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert any(event == "rules_file_warning" for event, _ in events)
+
+    target = tmp_path / "new.md"
+    target.write_text("Nowe reguły.", encoding="utf-8")
+    rules.unlink()
+    rules.symlink_to(target)
+    assert ask("review") == "# Reguły agentów (globalne)\n\nNowe reguły.\n\n---\n\nZadanie.\n".encode()
 
 
 def test_rules_file_must_be_a_string(worker):
