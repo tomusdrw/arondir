@@ -11,6 +11,7 @@ REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
+DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
 
 
 def _mailbox(value):
@@ -81,6 +82,8 @@ def load(path: Path) -> dict:
         raise ValueError("allowed_repos must list owner/repository or owner/* entries")
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())
+    if not isinstance(config.setdefault("rules_file", DEFAULT_RULES_FILE), str):
+        raise ValueError("rules_file must be a string")
     config.setdefault("specs_url", "")
     config.setdefault("specs_branch", "main")
     if config["specs_url"] and "://" in config["specs_url"]:

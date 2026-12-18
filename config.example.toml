@@ -10,6 +10,10 @@ data_dir = "~/.local/state/arondir"
 # OpenAI-compatible local model server listening on loopback.
 endpoint = "http://127.0.0.1:8080/v1"
 model = "local-coder"
+# Arondir czyta plik UTF-8 na hoście przed każdym zadaniem OpenCode, także recenzją.
+# Ustaw "", aby wyłączyć reguły. Jeśli pliku brakuje lub przekracza 16 KiB,
+# Arondir zapisze ostrzeżenie i przekaże zadanie bez reguł.
+rules_file = "~/.config/agents/AGENTS.md"
 timeout = 900
 monitor_limit = 20
 retention_days = 30
