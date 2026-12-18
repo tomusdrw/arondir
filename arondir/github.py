@@ -65,6 +65,15 @@ class GitHub:
     def login(self):
         return self.api("user")["login"]
 
+    def review_requests(self, login):
+        result = self._run([
+            "gh", "search", "prs", "--review-requested", login, "--state", "open",
+            "--limit", "1000", "--sort", "updated", "--json", "url",
+        ], "review requests")
+        if result.returncode:
+            raise GitHubError("GitHub review request discovery failed")
+        return [item["url"] for item in json.loads(result.stdout)]
+
     def issue(self, repo, number):
         return self.api(f"repos/{repo}/issues/{number}")
 

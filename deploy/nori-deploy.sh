@@ -125,6 +125,9 @@ for name in ("logs", "inbox", "public-state", "mcp-auth", "autoresearch-state", 
     p.mkdir(mode=0o700, exist_ok=True)
     p.chmod(0o700)'
   dashboard_env=()
+  if [[ -n "${ARONDIR_REVIEW_WEBHOOK_SECRET:-}" ]]; then
+    dashboard_env+=(-e ARONDIR_REVIEW_WEBHOOK_SECRET)
+  fi
   if [[ -n "${ARONDIR_MCP_ENABLED:-}" ]]; then
     dashboard_env+=(-e "ARONDIR_MCP_ENABLED=$ARONDIR_MCP_ENABLED")
   fi

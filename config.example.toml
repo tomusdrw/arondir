@@ -26,6 +26,20 @@ toolchains = []
 "example-org/widget" = ["python3 -m unittest discover -s tests"]
 # "*" = ["make test"]
 
+# Opt in to direct GitHub review requests. Keep trusted_repos empty to
+# approve individual PRs or trust a repository in the Reviews dashboard.
+[reviews]
+enabled = false
+poll_seconds = 30
+delay_seconds = 1800  # Wait 30 minutes after the latest push.
+trusted_repos = []
+# trusted_repos = ["example-org/widget"]  # Exact names inside allowed_repos
+# instructions = "Pay particular attention to migrations and backward compatibility."
+# Optional shared policy, read from a trusted GitHub branch on each poll.
+# config_repo = "example-org/arondir-policy"
+# config_branch = "main"
+# config_path = "arondir.toml"
+
 [email]
 enabled = false
 backend = "resend"

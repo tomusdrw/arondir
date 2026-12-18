@@ -4,7 +4,7 @@
 
 Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests, follow up on CI failures and review feedback, and run autonomous [`pi-autoresearch` optimization loops](#autoresearch-optimization-loops).
 
-Start with a [manual assignment](#feed-an-assignment) in a disposable repository, use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
+Start with a [manual assignment](#feed-an-assignment) in a disposable repository, [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
 
 ## Companion projects
 
@@ -72,6 +72,63 @@ Verify the round trip with a fixture from the previous file format.
 `arondir run` resumes or claims one assignment. The claim must reach the remote branch before development begins. A missing work type means implementation. `arondir monitor` revisits owned PRs and active reviews, with a configurable batch size. Repeated invocations retain job state. Merge-ready PRs await the operator.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
+
+## Automatic PR reviews
+
+1. Set `allowed_repos` in the [worker configuration](config.example.toml). Use exact names or an organization such as `example-org/*`. This is the outer limit for review targets.
+2. Enable the following section and restart `arondir serve`. The worker account needs access to read code, PRs, discussions, checks and rules, and to submit reviews. Running `arondir reviews` performs one scan and **can publish to GitHub**.
+
+   ```toml
+   [reviews]
+   enabled = true
+   poll_seconds = 30
+   delay_seconds = 1800
+   trusted_repos = []
+   ```
+
+3. Request a review from the worker's GitHub account on an open PR. Open **Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews until that PR closes. For all current and future direct requests in that repository, select **Trust repository** and confirm with **Trust & review**.
+
+Use **Ignore** for a pending request. Expand an **In progress** row to open the latest review, check the earliest follow-up time in UTC or **Stop watching**. Ignoring or stopping a PR lasts until closure. Expand **Trusted repositories** to revoke a dashboard grant. Explicit single-PR grants and configuration grants remain independent. **Refresh** reloads the worker's latest status and remaining wait time.
+
+Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments, mentions on untracked PRs and self-reviews do not start a review. Drafts wait until ready. The opt-in mode runs independently of manual, queue and MCP assignments.
+
+### What triggers another review
+
+Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, even on the same commit, or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing, merging or explicitly withdrawing a request stops follow-up.
+
+The worker checks up to `monitor_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first. Periodic discovery uses [GitHub CLI review-request search](https://cli.github.com/manual/gh_search_prs) for up to 1,000 open requests and checks known PRs directly. The worker rechecks GitHub identity, current PR and authorization before publication. It saves pending reviews privately so a restart can reconcile an accepted review.
+
+### If a review appears stuck
+
+| What you see in Reviews | What to check |
+| --- | --- |
+| A request is missing | Check the worker's GitHub login, the direct reviewer assignment and `allowed_repos`. Allow a full scan for discovery. A busy installation may need several scans. |
+| Paused by the shared policy | Check `enabled` on the configured GitHub branch. If the panel reports an error instead, check the worker logs, file contents and read access. |
+| Waiting for required checks | Arondir retries after 30 seconds, doubling the interval up to five minutes. A new review request or eligible comment skips this wait. |
+| Blocked after a submission failure | Check the worker logs. Arondir looks for an accepted review before retrying an uncertain submission after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |
+| PR unavailable | Check that the account still has access. A temporary GitHub 404 preserves the watch and any decision to ignore the PR. |
+
+### Project rules and review depth
+
+Use [AGENTS.md](https://agents.md/) for portable guidance. Arondir reads the root file and those in directories containing changed code, plus root `CLAUDE.md` and `.github/copilot-instructions.md`. It understands [CodeRabbit path instructions](https://docs.coderabbit.ai/pr-reviews/review-instructions) in root `.coderabbit.yaml` or `.coderabbit.yml` and [instruction documents](https://docs.coderabbit.ai/configuration/documents) under root `.coderabbit/instructions/`. Supported patterns include `*`, `**`, `?`, bracket classes and a single brace list. Custom checks, nested package configurations and full Minimatch syntax are outside this subset.
+
+All review modes take advisory rules from regular files at the verified **base commit**. Proposed changes to those rules remain visible in the diff. Guidance is bounded to 1,024 changed paths, 64 files (64 KiB each, 128 KiB combined) and 24 KiB of prompt text. Malformed or oversized rules can be skipped. The read-only reviewer inspects the diff, surrounding code, callers, tests, prior threads and CI. In automatic mode a separate model session challenges proposed blocking findings. The controller checks inline locations against the diff and requires passing required checks for approval. Reviews never authorize branch edits or merging.
+
+### Shared review policy on GitHub
+
+Keep the worker's credentials and local access limits on the host. To share the review policy, set these additional keys inside the local `[reviews]` table and put [this example](examples/arondir.toml) in the selected repository. Choose a trusted branch and restrict who can merge into it.
+
+```toml
+config_repo = "example-org/arondir-policy"
+config_branch = "main"
+config_path = "arondir.toml"
+```
+
+The shared file accepts only `[reviews]` with optional `enabled`, `delay_seconds`, `trusted_repos` and `instructions`. Each supplied value replaces its local counterpart. Omitted values inherit local settings. Dashboard grants remain separate. The remote policy can pause locally enabled reviews. It cannot turn on a locally disabled worker, extend `allowed_repos`, set commands or change the policy source. Keep secrets out of the file and instructions. The worker reloads it each scan and checks it before publication. Invalid or unavailable policy pauses automatic reviews until it recovers.
+
+Anyone with access can propose changes in GitHub. To have Arondir open a proposal, give its account branch and PR write access to the policy repository and run `arondir propose-config ./examples/arondir.toml` with the desired shared file. This validates the policy, commits on a separate branch and prints the PR URL. The new settings take effect after merge.
+
+Retry with the same file contents to recover an interrupted proposal. Arondir verifies the branch, commit and author before returning an existing open PR. If the previous PR closed, retrying opens a fresh proposal against the current base. If the file already matches the configured branch, the command reports that the policy is already in effect and makes no writes.
 
 ## Autoresearch optimization loops
 
@@ -183,7 +240,7 @@ python -m arondir.dashboard \
 
 Then open `http://127.0.0.1:8765/` (or `/autoresearch`). Autoresearch job detail pages also display sanitized diagnostic tails, `.auto/prompt.md` research playbooks, per-experiment diagnostics, and a **Retry job** action for inbox-submitted terminal jobs. Omit `--inbox` to run the dashboard read-only.
 
-Every invocation that acquires the worker lock writes a private JSON Lines trace under `data_dir/logs/`. The run ID printed to stderr correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace:
+Worker runs write private JSON Lines traces under `data_dir/logs/`. The worker discards successful idle automatic review polls to keep the activity feed useful. The run ID correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace.
 
 ```sh
 arondir logs
@@ -236,6 +293,7 @@ For a recovery bug, start with the action's boundary:
 |---|---|---|
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
 | GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
+| An automatic review did not start or repeated unexpectedly | [Review watcher](arondir/review_watch.py), [shared policy](arondir/review_config.py) and [approval panel](arondir/dashboard_reviews.py) | [Triggers and recovery](tests/test_review_watch.py), [webhook](tests/test_review_intake.py), [policy](tests/test_review_config.py), [project guidance](tests/test_review_rules.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) and [Pi harness](arondir/pi_harness.py) | [Sandbox integration](tests/test_harness.py), [Pi harness and disposable git](tests/test_pi_harness.py) |
 | An autoresearch job, inbox claim, or dashboard route misbehaved | [Autoresearch store](arondir/autoresearch_store.py) and [Dashboard](arondir/dashboard.py) | [Store tests](tests/test_autoresearch_store.py), [Autoresearch workflow](tests/test_autoresearch_workflow.py), [Dashboard UI and API](tests/test_dashboard.py) |
