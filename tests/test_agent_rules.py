@@ -53,10 +53,24 @@ def test_default_rules_are_reread_for_each_stage(tmp_path, worker):
         ).encode()
 
 
+def test_relative_rules_follow_config_directory_across_working_directories(tmp_path, monkeypatch, worker):
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    (launch / "team.md").write_text("Reguły z katalogu startowego.", encoding="utf-8")
+    (tmp_path / "team.md").write_text("Reguły obok pliku TOML.", encoding="utf-8")
+    monkeypatch.chdir(launch)
+    ask, _ = worker('rules_file = "team.md"')
+    expected = "# Reguły agentów (globalne)\n\nReguły obok pliku TOML.\n\n---\n\nZadanie.\n".encode()
+    assert ask() == expected
+    monkeypatch.chdir(tmp_path / "work")
+    assert ask("reviewing") == expected
+
+
 @pytest.mark.parametrize(("setting", "contents"), [
     ('rules_file = ""', "Pomiń mnie."),
+    ('rules_file = "  \\t  "', "Pomiń mnie."),
     ("", " \n\t"),
-], ids=["disabled", "blank-file"])
+], ids=["disabled", "whitespace-setting", "blank-file"])
 def test_no_rules_preserve_assignment_without_warning(tmp_path, worker, setting, contents):
     rules = tmp_path / ".config/agents/AGENTS.md"
     rules.parent.mkdir(parents=True)

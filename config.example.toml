@@ -11,7 +11,9 @@ data_dir = "~/.local/state/arondir"
 endpoint = "http://127.0.0.1:8080/v1"
 model = "local-coder"
 # Arondir czyta plik UTF-8 na hoście przed każdym zadaniem OpenCode, także recenzją.
-# Ustaw "", aby wyłączyć reguły. Jeśli pliku brakuje lub przekracza 16 KiB,
+# Ścieżki względne liczy od katalogu tego pliku TOML.
+# Pusty ciąg "" lub same białe znaki wyłączają reguły.
+# Jeśli pliku brakuje lub przekracza 16 KiB,
 # Arondir zapisze ostrzeżenie i przekaże zadanie bez reguł.
 rules_file = "~/.config/agents/AGENTS.md"
 timeout = 900
