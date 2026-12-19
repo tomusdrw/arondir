@@ -23,24 +23,28 @@ class ReviewMixin:
             raise _wf().WorkflowError("GitHub did not report a full pull request head SHA")
         return sha
 
-    def _review_permission(self, job, repo, number, pull):
+    def _review_permission(self, job, repo, number, pull, *, allow_private=False):
         if pull.get("state") != "open" or pull.get("merged"):
             return "pull request is closed or merged"
         if self._is_mcp(job) and not self._mcp_authorized(job):
             return "MCP session is no longer authorized"
-        if self._is_private_mcp_review(job):
-            if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
-                return "review assignment explicitly withdrawn"
-            return None
-        if (pull.get("user") or {}).get("login", "").casefold() == self.owner.casefold():
-            return "self-review is blocked"
         if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
             return "review assignment explicitly withdrawn"
-        if _automatic(job):
-            return job.permission(pull)
-        manual = getattr(job, "source", None) == "manual" or getattr(job, "is_manual", False)
+        if self._is_private_mcp_review(job):
+            # A private analysis may start, but cannot authorize a saved public write.
+            return None if allow_private else "public review permission was not granted"
+        # A distinct app may review the owner's PR only with explicit publication consent.
+        author = (pull.get("user") or {}).get("login", "").casefold()
+        if author == self.actor.casefold():
+            return "self-review is blocked"
+        source = getattr(job, "source", None)
+        manual = source == "manual" or (source is None and getattr(job, "is_manual", False))
         if (manual or self._is_mcp(job)) and job.meta.get("publish_review") is True:
             return None
+        if author == self.owner.casefold():
+            return "self-review is blocked"
+        if _automatic(job):
+            return job.permission(pull)
         request = job.meta.get("review_request_url")
         if job.meta.get("review_request_kind") == "comment" or (request or "").find("#issuecomment-") >= 0:
             request_repo, request_number, anchor = _wf().public_source(request or job.meta.get("source_pr_url"), "pull")
@@ -103,7 +107,7 @@ class ReviewMixin:
 
     def _own_review(self, reviews, pending):
         return next((item for item in reviews
-                     if (item.get("user") or {}).get("login", "").casefold() == self.owner.casefold()
+                     if (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
                      and item.get("commit_id") == pending["sha"]
                      and pending["marker"] in (item.get("body") or "")), None)
 
@@ -162,7 +166,8 @@ class ReviewMixin:
                     self._clear(job)
                 raise
         outcome = submitted.get("state", "").casefold()
-        if outcome != pending["outcome"] or submitted.get("commit_id") != pending["sha"]:
+        if (outcome != pending["outcome"] or submitted.get("commit_id") != pending["sha"]
+                or (submitted.get("user") or {}).get("login", "").casefold() != self.actor.casefold()):
             raise _wf().WorkflowError("GitHub did not return the expected review result")
         job.local["review_evidence"] = pending["evidence"]
         job.save_local()
@@ -219,7 +224,7 @@ class ReviewMixin:
             self._submit_review(job, repo, number, reviews)
             return
         self._resume_question(job)
-        if problem := self._review_permission(job, repo, number, pull):
+        if problem := self._review_permission(job, repo, number, pull, allow_private=True):
             self._review_problem(job, problem)
             return
 
@@ -342,7 +347,7 @@ class ReviewMixin:
             self._event(job, "review_waiting", head=sha, next_condition="passing required checks")
             return
         equivalent = next((item for item in reversed(reviews)
-                           if (item.get("user") or {}).get("login", "").casefold() == self.owner.casefold()
+                           if (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
                            and item.get("commit_id") == sha and item.get("state") in
                            {"APPROVED", "DISMISSED", "CHANGES_REQUESTED", "COMMENTED"}), None)
         if (equivalent and not automatic
@@ -365,7 +370,7 @@ class ReviewMixin:
         own_marker = re.compile(r"<!-- arondir-(?:question|review):")
 
         def own(item):
-            return (item.get("user") or {}).get("login", "").casefold() == self.owner.casefold()
+            return (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
 
         own_review_ids = {item["id"] for item in evidence["prior_reviews"]
                           if own(item) and own_marker.search(item.get("body") or "")}

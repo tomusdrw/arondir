@@ -16,6 +16,7 @@ from .autoresearch_store import _ensure_dir, _fsync_dir, contains_credentials
 from .config_schema import SCHEMA
 from .coordination import specs_git
 from .github import REPO, GitHub
+from .github_auth import APP_KEY_ENV, app_for
 from .local_model import ModelHTTPError, request_json
 
 CONFIG_PATH = "arondir/config.toml"
@@ -29,7 +30,7 @@ Return only a JSON object with "reply" (brief explanation) and "text" (the entir
 proposed TOML, or null for a question). The latest draft is authoritative.
 Preserve unrelated settings, formatting and comments. Make the smallest requested
 change. Ask for missing information. Never put credentials into TOML. For repair,
-fix the reported error. Preserve owner, data_dir, specs_url and specs_branch,
+fix the reported error. Preserve owner, data_dir, specs_url, specs_branch and [github.app],
 which are set on the host. The operator reviews and saves separately. You cannot
 save, run tools, or change the deployment. The schema describes available fields:
 """ + json.dumps(SCHEMA)
@@ -120,7 +121,7 @@ class ConfigEditor:
         self.secrets = {
             value for name, value in os.environ.items()
             if value and (re.search("password|secret|token|api[_-]?key", name, re.IGNORECASE)
-                          or name in (email.get("password_env"), email.get("resend_api_key_env")))
+                          or name in (APP_KEY_ENV, email.get("password_env"), email.get("resend_api_key_env")))
         }
 
     def _check_text(self, text):
@@ -145,6 +146,8 @@ class ConfigEditor:
                 if draft["autoresearch"][key] != self.bootstrap["autoresearch"][key]:
                     raise ValueError(f"autoresearch.{key} must match the deployment")
             # A change in the repository must never redirect an existing host secret.
+            if "app" in draft["github"] and draft["github"]["app"] != self.bootstrap["github"].get("app"):
+                raise ValueError("github.app must match the deployment")
             email = draft["email"]
             original = self.bootstrap["email"]
             for key, default in (("password_env", None), ("resend_api_key_env", "RESEND_API_KEY")):
@@ -168,7 +171,7 @@ class ConfigEditor:
     def _repository(self):
         try:
             if self.github_repo:
-                repo = GitHub(timeout=8).repository(self.github_repo)
+                repo = GitHub(timeout=8, app=app_for(self.bootstrap, "specs")).repository(self.github_repo)
                 if (not isinstance(repo, dict) or repo.get("private") is not True
                         or str(repo.get("full_name")).lower() != self.github_repo.lower()):
                     raise EditorError(403, "Use a private GitHub specifications repository.")

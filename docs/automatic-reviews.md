@@ -9,15 +9,21 @@ See [setup and troubleshooting](../README.md#automatic-pr-reviews) for operator 
 3. `ReviewWatch.inspect` checks the live PR and samples the timeline and discussion. `row["change"]` controls when to refresh those inputs. `_schedule` compares the latest head, target branch, request generation and discussion with `local["review_event"]`, the last attempt. `row["handled"]` advances only after a confirmed submission. Keep these records separate so a failed attempt remains retryable.
 4. `ReviewJob` adapts the watcher state to [the shared review workflow](../arondir/review.py). [Project guidance](../arondir/review_rules.py) comes from the verified base commit. A second session verifies proposed blockers. Recheck the live diff and consent before spending that second session and again before publication. Automatic reviews continue watching after every verdict.
 
+## Review identity
+
+The `pr_review` setting in the [local GitHub configuration](../README.md#choose-an-identity-per-task) selects the credentials for discovery, policy reads, checkouts, reviews and follow-up. Direct requests and withdrawals always target the `owner` user. A bot review can leave that request open. The same request, head and discussion must remain idle after a confirmed submission. Check the publishing actor when reconciling a pending review or filtering earlier comments. A change of publishing identity must never cause a pending write to be sent again under the new login.
+
+Automatic discovery skips PRs authored by `owner` or the reviewing account, even in trusted repositories. A GitHub App can review an owner-authored PR through a manual or MCP assignment with explicit publication consent.
+
 ## Polling and freshness
 
-The private state caches allowed search results for two minutes across restarts. A change to the worker account or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.
+The private state caches allowed search results for two minutes across restarts. A change to the owner, reviewing account, app installation or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.
 
 ## Recovering a GitHub write
 
 Save the exact review payload, marker, head and base in `local["pending"]` before submitting. If the response is lost, look for the worker's review with that marker and head before retrying. The marker must survive a restart and distinguish a later return to the same commit. A confirmed rejection can discard the payload. An uncertain result must retain it for reconciliation.
 
-[Shared configuration](../arondir/review_config.py) is read on each scan and checked again before submission. A failed read pauses automatic reviews. Policy proposals use a separate record in `config-proposals/` containing the original base and generated branch. Verify the proposed commit and open PR before reusing them. Keep credentials, proposal records and review payloads out of the dashboard projection.
+[Shared configuration](../arondir/review_config.py) is read on each scan and checked again before submission. A failed read pauses automatic reviews. Policy proposals use a separate record in `config-proposals/` containing the original base, generated branch and publishing actor. Look up this record by the stable owner, destination and proposal content. Restore the original actor to resume an interrupted proposal. A closed PR allows a new proposal under another identity. Keep credentials, proposal records and review payloads out of the dashboard projection.
 
 ## Testing locally
 

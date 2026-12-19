@@ -29,7 +29,7 @@ class GitHub:
         return self.response
 
     def create_pull(self, repo, payload):
-        self.response = {"html_url": "https://github.com/example/project/pull/1"}
+        self.response = {"html_url": "https://github.com/example/project/pull/1", "user": {"login": "worker"}}
         raise ConnectionError("response lost")
 
 
@@ -376,7 +376,7 @@ class PublicationPrivacyTests(unittest.TestCase):
 
             def create_pull(self, repo, payload):
                 self.payload = payload
-                return {"html_url": "https://github.com/example/project/pull/1"}
+                return {"html_url": "https://github.com/example/project/pull/1", "user": {"login": "worker"}}
 
         with tempfile.TemporaryDirectory() as root:
             github = Forge()

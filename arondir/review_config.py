@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .autoresearch_store import _atomic_write_json, _read_json_file, _valid_branch
 from .github import GitHubError, REPO, SHA
+from .github_auth import app_for
 from .inbox import _repo_allowed
 
 _MAX_CONFIG_BYTES = 64 * 1024
@@ -135,10 +136,10 @@ def _commit_policy(github, settings, branch, expected, raw):
     return oid
 
 
-def _proposal_url(pull, repo, owner, base, branch):
+def _proposal_url(pull, repo, actor, base, branch):
     url = pull.get("html_url", "")
     if (not re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", url, re.IGNORECASE)
-            or pull["user"]["login"].lower() != owner or pull["base"]["ref"] != base
+            or pull["user"]["login"].lower() != actor or pull["base"]["ref"] != base
             or pull["head"]["ref"] != branch or pull["head"]["repo"]["full_name"].lower() != repo.lower()
             or pull.get("state") not in {"open", "closed"}):
         raise GitHubError("GitHub returned an unexpected configuration pull request")
@@ -155,17 +156,19 @@ def propose_reviews(config: dict, github, path: Path) -> str:
         raw = stream.read(_MAX_CONFIG_BYTES + 1)
     text = raw.decode("utf-8")
     _apply_shared(config, settings, text)
+    app = app_for(config, "propose_config")
     owner = config["owner"].lower()
-    if github.login().lower() != owner:
-        raise GitHubError("GitHub login differs from configured owner")
+    actor = app.login().lower() if app else owner
+    if github.login().lower() != actor:
+        raise GitHubError("GitHub login differs from the configured proposal identity")
     current, previous = _read_branch(github, settings, base)
     if not current:
         raise GitHubError("Configured review policy branch is missing")
     if previous == text:
         raise ValueError("Proposed configuration is already in effect")
 
-    # Save the entire operation's identity before the first write. The original
-    # base and private random branch stay stable if the base advances on retry.
+    # Keep the lookup stable across account switches. The saved actor owns this
+    # operation until the PR closes. Records predating app support belong to owner.
     scope = "\0".join([owner, repo.lower(), base, settings["config_path"], ""])
     key = hashlib.sha256(scope.encode() + raw).hexdigest()
     ledger = Path(config["data_dir"]) / "config-proposals" / f"{key}.json"
@@ -173,18 +176,23 @@ def propose_reviews(config: dict, github, path: Path) -> str:
     pull = None
     if intent is not None:
         branch, expected = intent.get("branch"), intent.get("base")
-        if (not isinstance(branch, str) or not re.fullmatch(r"arondir/config-[a-f0-9]{32}", branch)
+        previous_actor = intent.get("actor", owner)
+        if (not isinstance(previous_actor, str) or not isinstance(branch, str)
+                or not re.fullmatch(r"arondir/config-[a-f0-9]{32}", branch)
                 or branch == base or not isinstance(expected, str) or not SHA.fullmatch(expected)):
             raise ValueError("Invalid configuration proposal record")
         # open_pull searches all states so a lost response can be reconciled after closure.
         pull = github.open_pull(repo, branch, base)
         if pull and pull.get("state") == "closed":
-            _proposal_url(pull, repo, owner, base, branch)
+            _proposal_url(pull, repo, previous_actor, base, branch)
+        elif previous_actor != actor:
+            raise GitHubError("Restore the previous GitHub identity to reconcile the policy proposal")
     if intent is None or (pull and pull.get("state") == "closed"):
         branch, expected = f"arondir/config-{uuid.uuid4().hex}", current["oid"]
         if branch == base:
             raise ValueError("Proposal branch matches the configured policy branch")
-        _atomic_write_json(ledger.parent, ledger.name, {"base": expected, "branch": branch}, exclusive=intent is None)
+        _atomic_write_json(ledger.parent, ledger.name, {"base": expected, "branch": branch, "actor": actor},
+                           exclusive=intent is None)
         pull = None
 
     head, previous = _read_branch(github, settings, branch)
@@ -194,8 +202,14 @@ def propose_reviews(config: dict, github, path: Path) -> str:
         proposed_sha = _commit_policy(github, settings, branch, expected, raw)
     else:
         if (not head or previous != text or head["parents"]["nodes"] != [{"oid": expected}]
-                or head["changedFilesIfAvailable"] != 1
-                or ((head.get("author") or {}).get("user") or {}).get("login", "").lower() != owner):
+                or head["changedFilesIfAvailable"] != 1):
+            raise GitHubError("Proposal branch was changed outside Arondir")
+        # GitActor.user is a User, so look up the bot author on the exact commit via REST.
+        if app:
+            author = github.api(f'repos/{repo}/commits/{head["oid"]}').get("author")
+        else:
+            author = (head.get("author") or {}).get("user")
+        if (author or {}).get("login", "").lower() != actor:
             raise GitHubError("Proposal branch was changed outside Arondir")
         proposed_sha = head["oid"]
     if not pull:
@@ -203,7 +217,7 @@ def propose_reviews(config: dict, github, path: Path) -> str:
             "title": "Update Arondir review policy", "head": branch, "base": base,
             "body": "Review the policy change before merging. Arondir reads the configured branch on each poll.",
         })
-    url = _proposal_url(pull, repo, owner, base, branch)
+    url = _proposal_url(pull, repo, actor, base, branch)
     if pull["state"] != "open" or pull["head"]["sha"] != proposed_sha:
         raise GitHubError("Configuration pull request no longer matches the proposal")
     return url

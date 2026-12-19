@@ -1,4 +1,5 @@
-# GitHub login used by the controller and written into assignment claims.
+# GitHub user login for claims, issue assignments and direct review requests.
+# In user mode, the authenticated gh account must match this login.
 owner = "example-worker"
 allowed_repos = ["example-org/widget"]
 specs_url = "https://github.com/example-org/private-assignments.git"
@@ -28,6 +29,24 @@ project_cache_limit_mib = 10240
 
 # Optional directory names beneath data_dir/toolchains, in sandbox PATH order.
 toolchains = []
+
+# Optional GitHub identity per task. Omit this section for user-only operation.
+# Uncomment both tables to publish reviews as the app and implement as owner.
+# Set default = "app" and omit overrides to use only the app.
+# [github]
+# default = "user"
+# pr_review = "app"
+# implementation = "user"
+# pr_maintenance = "user"  # Standalone maintenance jobs
+# autoresearch = "user"
+# specs = "user"           # Private GitHub assignment queue
+# propose_config = "user"  # Shared policy proposals
+#
+# [github.app]
+# id = 123456
+# installation_id = 789012
+# Supply the PEM via ARONDIR_GITHUB_APP_PRIVATE_KEY or set a worker-only file.
+# private_key_file = "github-app.pem"  # Relative to this TOML file
 
 # Optional overrides for discovered checks. Other projects can specify their own checks here.
 [checks]

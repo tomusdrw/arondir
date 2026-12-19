@@ -39,6 +39,7 @@ def _review(tmp_path, base_files, changes):
     for method in ("reviews", "comments", "review_comments", "checks", "review_threads", "required_checks"):
         getattr(github, method).return_value = []
     github.review.return_value = {
+        "user": {"login": "worker"},
         "state": "COMMENTED", "commit_id": head, "html_url": f"https://github.com/{repo}/pull/7#pullrequestreview-1",
     }
     job = Mock(key="a" * 64, is_mcp=False, body="Inspect authentication", source="queue", record={},

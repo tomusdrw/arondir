@@ -27,6 +27,7 @@ from .autoresearch_store import (
     consume_inbox_job,
     list_inbox_jobs,
 )
+from arondir.github_auth import app_for, github_env
 from arondir.inbox import InboxWorker
 from arondir.mcp_store import McpStoreMixin
 
@@ -187,16 +188,19 @@ def _reason(error):
 def specs_git(config, *, timeout=None):
     """Isolate each assignment or configuration operation in a fresh bare repository."""
     with tempfile.TemporaryDirectory(prefix="coordination-", dir=config["data_dir"]) as directory:
-        yield _Git(directory, config["specs_url"], config.get("specs_branch", "main"),
-                   timeout or config.get("git_timeout", 60))
+        url = config["specs_url"]
+        yield _Git(directory, url, config.get("specs_branch", "main"),
+                   timeout or config.get("git_timeout", 60),
+                   app=app_for(config, "specs") if url.startswith("https://") else None)
 
 
 class _Git:
-    def __init__(self, directory, url, branch, timeout):
+    def __init__(self, directory, url, branch, timeout, *, app=None):
         self.directory = directory
         self.url = url
         self.ref = f"refs/heads/{branch}"
         self.timeout = timeout
+        self.app = app
         self.head = None
         self.run("check-ref-format", self.ref)
         self.run("init", "--bare", "--template=")
@@ -206,16 +210,28 @@ class _Git:
         # Use a bare repository with no checkout, template, hooks or repo-controlled config.
         command = ["git", "-C", str(self.directory), "-c", "core.hooksPath=/dev/null",
                    "-c", "protocol.ext.allow=never", "-c", "protocol.https.allow=always",
-                   "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=never", *args]
+                   "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=never"]
+        remote = self.url.startswith("https://") and args[0] in {"fetch", "push"}
+        env = github_env(self.app, remote=remote)
+        name, email = "Arondir", "arondir@example.invalid"
+        if self.app:
+            env = {key: value for key, value in env.items() if not key.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+            command.extend(["-c", "http.followRedirects=false", "-c", "credential.helper=",
+                            "-c", "credential.https://github.com.helper=!gh auth git-credential"])
+            if args[0] == "commit-tree":
+                name, email = self.app.login(), self.app.commit_email
         try:
             completed = subprocess.run(
-                command, input=data, capture_output=True, timeout=self.timeout, check=False,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
-                     "GIT_AUTHOR_NAME": "Arondir", "GIT_AUTHOR_EMAIL": "arondir@example.invalid",
-                     "GIT_COMMITTER_NAME": "Arondir", "GIT_COMMITTER_EMAIL": "arondir@example.invalid"},
+                [*command, *args], input=data, capture_output=True, timeout=self.timeout, check=False,
+                env={**env, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
+                     "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                     "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email},
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f"coordination git {args[0]} failed") from error
+        if remote and self.app and completed.returncode and b"authentication failed" in completed.stderr.lower():
+            self.app.invalidate(env["GH_TOKEN"])
         if required and completed.returncode:
             raise self.error(args[0], completed)
         return completed

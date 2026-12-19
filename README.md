@@ -15,7 +15,7 @@ Arondir implements externally written specs. Two companion tools cover dependenc
 
 ## Install
 
-The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, a GitHub worker account and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
+The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, GitHub credentials and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
 
 | Source install requirement | How Arondir uses it |
 | --- | --- |
@@ -26,9 +26,9 @@ The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub C
 
 ### GitHub authentication
 
-Set `owner` to the dedicated worker's GitHub login. Give the account read/write access to the private specs repository when using a queue, and access to the allowed targets to push branches, open PRs, post reviews, read checks and rerun eligible Actions jobs. The controller holds the credentials. The model and repository checks run with a separate environment.
+Set `owner` to the GitHub user who receives issue assignments and direct review requests. Arondir also uses this login for `claimed_by` in the queue. By default, all work runs as this user. You can [select a GitHub App for some or all tasks](#choose-an-identity-per-task). The controller holds the credentials. The model and repository checks run with a separate environment.
 
-For a container, set `GH_TOKEN` to the worker account's token in the service environment. The image configures the GitHub Git credential helper. To install from source, use [uv](https://docs.astral.sh/uv/). Run these commands from the repository root as the account that will run Arondir.
+For user mode in a container, set `GH_TOKEN` to the worker account's token in the service environment. The image configures the GitHub Git credential helper. To install from source, use [uv](https://docs.astral.sh/uv/). Run these commands from the repository root as the account that will run Arondir. Skip the three `gh` commands for app-only operation.
 
 ```sh
 uv tool install .
@@ -40,6 +40,41 @@ gh api --hostname github.com user --jq .login  # must match owner
 ```
 
 Edit the [example configuration](config.example.toml) for your login, repository allowlist, private specs remote, model endpoint and verification commands. The default config path is `~/.config/arondir/config.toml`. Override it with `ARONDIR_CONFIG` or `arondir --config FILE …`. Use a dedicated private data directory and one active controller per worker identity. Stop earlier schedules that implement or maintain assignments for that identity before enabling Arondir. An external spec writer can keep running.
+
+#### Choose an identity per task
+
+To publish reviews as a GitHub App and implement changes as `owner`, add these tables to the local worker configuration. Replace both example IDs and restart the worker.
+
+```toml
+[github]
+default = "user"
+implementation = "user"
+pr_review = "app"
+
+[github.app]
+id = 123456
+installation_id = 789012
+private_key_file = "github-app.pem"
+```
+
+1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) and install it on the repositories it needs. Use the numeric App ID from the app settings and the installation ID from the installation settings URL. One worker configuration uses one installation.
+2. Store the app's private PEM file outside repositories, shared volumes and sandbox mounts. Keep it readable only by the worker. Relative paths start at the TOML directory. To use a secret store, omit `private_key_file` and supply the PEM in `ARONDIR_GITHUB_APP_PRIVATE_KEY`. Actual line breaks and literal `\n` separators both work.
+3. Grant each identity access to its repositories and operations. For reviews, allow reading contents, issues, checks and commit statuses, and writing pull requests. Add contents write access for pushes and Actions access for reading logs or rerunning jobs. Give the queue identity read/write access to the specs repository. Check the [GitHub App permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) for the endpoints you use.
+
+Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitted. For **app-only** operation, set `default = "app"`, remove all overrides and keep `[github.app]`. This requires no user token. Keep `owner` as the user login for incoming assignments in either mode.
+
+**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and [explicit publication consent for that PR](#review-a-pr-opened-by-owner). Automatic reviews and queued assignments cannot authorize this exception. The publishing account can never review its own PR publicly.
+
+| Key under `[github]` | Operations |
+| --- | --- |
+| `pr_review` | Manual, queued, MCP and automatic reviews, including discovery, shared policy reads and follow-up |
+| `implementation` | Issue reconciliation, implementation, PR creation and maintenance of those PRs |
+| `pr_maintenance` | Standalone maintenance jobs for an existing PR |
+| `autoresearch` | Experiment checkout, publication and monitoring |
+| `specs` | Fetches and pushes to the private assignment queue. App mode supports GitHub.com HTTPS remotes. Local paths need no credentials. |
+| `propose_config` | Branch, commit and PR creation for `arondir propose-config` |
+
+Arondir uses the selected identity for GitHub API calls, Git fetches, commits and pushes. The controller verifies the app, obtains a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) and refreshes it in memory. An authentication failure stops that operation. Arondir never falls back to another account. Finish pending writes and open implementation PRs before switching their identity. If the worker reports a pending write from another identity, restore the previous setting and rerun to reconcile it.
 
 ### Editing configuration in the dashboard
 
@@ -128,6 +163,13 @@ Verify the round trip with a fixture from the previous file format.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
 
+### Review a PR opened by owner
+
+Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The following options authorize a public verdict, including approval when required checks pass. Neither requires a GitHub review request.
+
+- **Manual file.** Copy [manual-review.md](examples/manual-review.md) to `review.md`. Update `target_repo`, `source_pr_url` and the review instructions. Keep `publish_review: true` and run `arondir run ./review.md`.
+- **MCP.** Call `submit_review` with the PR URL, the review scope and `publish_review` set to `true`. Omit that flag for private findings.
+
 ## Automatic PR reviews
 
 1. Set `allowed_repos` in the [worker configuration](config.example.toml). Use exact names or an organization such as `example-org/*`. This is the outer limit for review targets.
@@ -141,7 +183,7 @@ A [queued review](examples/queued-review.md) identifies a PR, the intended head 
    trusted_repos = []
    ```
 
-3. Request a review from the worker's GitHub account on an open PR. Open **Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews until that PR closes. For all current and future direct requests in that repository, select **Trust repository** and confirm with **Trust & review**.
+3. Request a review from the `owner` user on an open PR, even when `github.pr_review = "app"`. The app publishes as `<app-slug>[bot]`. Its review can leave the user's request pending on GitHub. Arondir tracks the submitted review to avoid repeating it. Open **Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews until that PR closes. For all current and future direct requests in that repository, select **Trust repository** and confirm with **Trust & review**.
 
 Use **Ignore** for a pending request. Expand an **In progress** row to open the latest review, check the earliest follow-up time in UTC or **Stop watching**. Ignoring or stopping a PR lasts until closure. Expand **Trusted repositories** to revoke a dashboard grant. Explicit single-PR grants and configuration grants remain independent. **Refresh** reloads the worker's latest status and remaining wait time.
 
@@ -368,6 +410,7 @@ For a recovery bug, start with the action's boundary:
 | What happened | Where to look | Regression test |
 |---|---|---|
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
+| The wrong GitHub account was selected or an installation token stopped working | [Identity and recovery rules](plan/github-auth.md), [credentials](arondir/github_auth.py), [task dispatch](arondir/workflow.py) | [Mixed identities and token refresh](tests/test_github_auth.py), [polling after an account switch](tests/test_review_polling.py) |
 | GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
 | An automatic review did not start or repeated unexpectedly | [Review watcher](arondir/review_watch.py), [shared policy](arondir/review_config.py) and [approval panel](arondir/dashboard_reviews.py) | [Triggers and recovery](tests/test_review_watch.py), [webhook](tests/test_review_intake.py), [policy](tests/test_review_config.py), [project guidance](tests/test_review_rules.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |

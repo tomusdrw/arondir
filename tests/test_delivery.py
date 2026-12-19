@@ -129,6 +129,7 @@ endpoint = "http://127.0.0.1:8000/v1"
             return self.published[0] if self.published else None
         def create_pull(self, repo, payload):
             self.published.append({"html_url": "https://github.com/example/project/pull/3",
+                                   "user": {"login": "example-bot"},
                                    "number": 3, "head": {"ref": payload["head"], "repo": {"full_name": repo},
                                                          "sha": git(remote, "rev-parse", payload["head"])},
                                    "base": {"ref": payload["base"]}, "state": "open"})
