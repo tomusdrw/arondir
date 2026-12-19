@@ -120,7 +120,7 @@ if [[ -n "${NORI_PUBLISH_NETWORK:-}" ]]; then
   "${engine[@]}" run --rm "${flags[@]}" --network none --cap-drop ALL \
     --mount "type=volume,source=${SERVICE}-state,target=/state" --entrypoint python "$TARGET_IMAGE" \
     -c 'from pathlib import Path
-for name in ("logs", "inbox", "public-state", "mcp-auth", "autoresearch-state", "meta"):
+for name in ("logs", "inbox", "public-state", "mcp-auth", "autoresearch-state", "meta", "config-editor"):
     p = Path("/state") / name
     p.mkdir(mode=0o700, exist_ok=True)
     p.chmod(0o700)'
@@ -136,6 +136,19 @@ for name in ("logs", "inbox", "public-state", "mcp-auth", "autoresearch-state", 
   fi
   if [[ -n "${ARONDIR_ADMIN_PASSWORD:-}" ]]; then
     dashboard_env+=(-e ARONDIR_ADMIN_PASSWORD)
+  fi
+  if [[ "${ARONDIR_CONFIG_SYNC:-}" == 1 ]]; then
+    if [[ -z "${ARONDIR_ADMIN_PASSWORD:-}" ]]; then
+      [[ "${ARONDIR_CONFIG_TRUST_PROXY:-}" == 1 ]] || {
+        echo "Config requires ARONDIR_ADMIN_PASSWORD or an authenticated proxy with ARONDIR_CONFIG_TRUST_PROXY=1." >&2
+        exit 1
+      }
+      dashboard_env+=(-e ARONDIR_CONFIG_TRUST_PROXY=1)
+    fi
+    dashboard_env+=(
+      -e ARONDIR_CONFIG_SOCKET=/var/lib/arondir-web/config-editor/worker.sock
+      --mount "type=volume,source=${SERVICE}-state,target=/var/lib/arondir-web/config-editor,volume-subpath=config-editor,readonly"
+    )
   fi
   new_dashboard=$("${engine[@]}" run -d "${flags[@]}" --name "${dashboard_name}-candidate" \
     --label "nori.service=$SERVICE" --label nori.role=app --restart unless-stopped \

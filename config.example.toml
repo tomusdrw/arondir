@@ -3,6 +3,8 @@ owner = "example-worker"
 allowed_repos = ["example-org/widget"]
 specs_url = "https://github.com/example-org/private-assignments.git"
 specs_branch = "main"
+# Set ARONDIR_CONFIG_SYNC=1 on the worker to edit arondir/config.toml
+# in the same private repository and branch as assignments.
 # An empty specs_url enables standalone manual assignments.
 # legacy_owner = "<stable-owner-id>"
 data_dir = "~/.local/state/arondir"

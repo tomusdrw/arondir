@@ -1,0 +1,687 @@
+"""The editor uses the real specs Git transport, including failures immediately after push."""
+
+import json
+import re
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+from starlette.testclient import TestClient
+
+from arondir import cli, config_editor, coordination
+from arondir.config import load, parse
+from arondir.config_editor import CONFIG_PATH, ConfigEditor, EditorError
+from arondir.config_socket import serve_editor
+from arondir.web import FORM_CSP_HEADER, create_app
+
+SPEC = "app/requirements/example.md"
+
+
+def git(path, *args):
+    return subprocess.check_output([
+        "git", "-C", str(path), "-c", "user.name=Tests", "-c", "user.email=tests@example.invalid",
+        "-c", "core.hooksPath=/dev/null", *args,
+    ], text=True).strip()
+
+
+def publish(writer, file, text):
+    git(writer, "pull", "--ff-only", "origin", "live/eu")
+    target = writer / file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text)
+    git(writer, "add", file)
+    git(writer, "commit", "-m", "External edit")
+    git(writer, "push", "origin", "live/eu")
+
+
+@pytest.fixture
+def initial(tmp_path):
+    remote = tmp_path / "specs.git"
+    writer = tmp_path / "writer"
+    git(tmp_path, "init", "--bare", "--initial-branch=live/eu", str(remote))
+    git(tmp_path, "init", "--initial-branch=live/eu", str(writer))
+    git(writer, "remote", "add", "origin", str(remote))
+    (writer / "README.md").write_text("Private assignments\n")
+    git(writer, "add", "README.md")
+    git(writer, "commit", "-m", "Initial queue")
+    git(writer, "push", "origin", "live/eu")
+    path = tmp_path / "host.toml"
+    path.write_text(
+        f'owner = "bot"\nallowed_repos = ["ops/*"]\ndata_dir = "{tmp_path / "state"}"\n'
+        f'specs_url = "{remote}"\nspecs_branch = "live/eu"\n'
+        'model = "local"\nendpoint = "http://127.0.0.1:8080/v1"\nrules_file = "rules.md"\n'
+        '# zażółć\ntimeout = 90\n'
+    )
+    path.chmod(0o400)
+    (tmp_path / "state").mkdir(mode=0o700)
+    instance = ConfigEditor(path, load(path))
+    instance.start()
+    return instance
+
+
+@pytest.fixture
+def editor(initial):
+    text = initial.path.read_text().replace("timeout = 90", "timeout = 110")
+    publish(initial.path.parent / "writer", CONFIG_PATH, text)
+    initial.start()
+    return initial
+
+
+def head(editor):
+    return git(editor.bootstrap["specs_url"], "rev-parse", "live/eu")
+
+
+def test_save_apply_reload_and_conflict(editor, tmp_path):
+    assert editor.active["timeout"] == 110
+    assert editor.active["rules_file"] == str(editor.path.parent / "rules.md")
+    snapshot = editor.read()
+    draft = snapshot["text"].replace("timeout = 110", "timeout = 120").replace("\n", "\r\n")
+    result = editor.save({"text": draft, "revision": snapshot["revision"]})
+    assert result["revision"] != snapshot["revision"]
+    assert head(editor) == result["head"]
+    assert editor.read()["text"] == draft
+    assert editor.mirror.read_bytes() == draft.encode()
+    assert editor.mirror.stat().st_mode & 0o777 == 0o600
+    assert load(editor.path)["timeout"] == 90
+    assert editor.active["timeout"] == 110
+    with pytest.raises(EditorError, match="changed"):
+        editor.save(snapshot)
+    with pytest.raises(EditorError, match="changed"):
+        editor.apply(snapshot)
+    assert editor.apply(result)["pending"]
+    assert editor.active["timeout"] == 110
+    assert editor.activate()["timeout"] == 120
+    assert not editor.status()["pending"]
+    assert editor.status()["active"] == result["digest"]
+    publish(tmp_path / "writer", CONFIG_PATH, draft + "# external edit\r\n")
+    assert editor.read()["text"].endswith("# external edit\r\n")
+
+
+def test_first_click_creates_file_but_deletion_is_not_recreated(initial, tmp_path):
+    snapshot = initial.read()
+    assert snapshot["initial"]
+    assert git(tmp_path / "specs.git", "rev-list", "--count", "HEAD") == "1"
+    initial.save(snapshot)
+    assert initial.read()["text"] == initial.path.read_text()
+    writer = tmp_path / "writer"
+    git(writer, "pull", "--ff-only", "origin", "live/eu")
+    git(writer, "rm", CONFIG_PATH)
+    git(writer, "commit", "-m", "Remove configuration")
+    git(writer, "push", "origin", "live/eu")
+    with pytest.raises(EditorError, match="removed"):
+        initial.start()
+
+
+@pytest.mark.parametrize("failure", ["crash", "lost"])
+def test_restart_after_commit_and_retry_do_not_duplicate_writes(editor, failure, monkeypatch):
+    snapshot = editor.read()
+    snapshot["text"] += "# proposed\n"
+    write = coordination._Git.write
+
+    def interrupt(*args, **kwargs):
+        assert write(*args, **kwargs)
+        if failure == "crash":
+            raise SystemExit
+        raise RuntimeError("lost response")
+
+    monkeypatch.setattr(coordination._Git, "write", interrupt)
+    if failure == "crash":
+        with pytest.raises(SystemExit):
+            editor.save(snapshot)
+    else:
+        editor.save(snapshot)
+    accepted = head(editor)
+    restored = ConfigEditor(editor.path, load(editor.path))
+    restored.start()
+    assert restored.mirror.read_text() == snapshot["text"]
+    assert restored.save(snapshot)["revision"] == restored.read()["revision"]
+    assert head(editor) == accepted
+
+
+@pytest.mark.parametrize("file", [CONFIG_PATH, SPEC])
+def test_concurrent_push_only_conflicts_for_same_file(editor, tmp_path, file, monkeypatch):
+    snapshot = editor.read()
+    draft = snapshot | {"text": snapshot["text"] + "# my edit\n"}
+    write = coordination._Git.write
+    calls = []
+
+    def competing(*args, **kwargs):
+        if not calls:
+            publish(tmp_path / "writer", file, "# Concurrent update\n")
+        calls.append(True)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(coordination._Git, "write", competing)
+    if file == SPEC:
+        editor.save(draft)
+        assert editor.read()["text"] == draft["text"]
+        assert git(tmp_path / "specs.git", "diff", "--name-only", "HEAD~1", "HEAD") == CONFIG_PATH
+    else:
+        with pytest.raises(EditorError) as error:
+            editor.save(draft)
+        assert error.value.status == 409
+        assert editor.mirror.read_text() == snapshot["text"]
+    assert git(tmp_path / "specs.git", "show", f"HEAD:{file}") == "# Concurrent update"
+
+
+def test_rejected_push_preserves_local_copy(editor, monkeypatch):
+    snapshot = editor.read()
+
+    def deny(*args, **kwargs):
+        raise RuntimeError("Access denied")
+
+    monkeypatch.setattr(coordination._Git, "write", deny)
+    with pytest.raises(EditorError) as error:
+        editor.save(snapshot | {"text": snapshot["text"] + "# change\n"})
+    assert error.value.status == 502
+    assert editor.mirror.read_text() == snapshot["text"]
+    assert head(editor) == snapshot["head"]
+
+
+def test_private_github_specs_and_fixed_source(editor, monkeypatch):
+    cfg = editor.bootstrap | {"specs_url": "https://github.com/ops/private.git"}
+    instance = ConfigEditor(editor.path, cfg)
+    assert instance.source["config_repo"] == "ops/private"
+    assert instance.source["config_branch"] == "live/eu"
+    assert instance.source["config_path"] == "arondir/config.toml"
+    monkeypatch.setattr(config_editor.GitHub, "repository", lambda self, repo: {"full_name": repo, "private": False})
+    with pytest.raises(EditorError, match="private GitHub"):
+        instance.start()
+    with pytest.raises(EditorError, match="specs_url"):
+        ConfigEditor(editor.path, cfg | {"specs_url": ""})
+    for key in ("specs_branch", "specs_url"):
+        with pytest.raises(EditorError, match=key):
+            editor.validate(editor.active_text.replace(editor.bootstrap[key], "other"))
+
+
+@pytest.mark.parametrize("extra", [
+    "mystery = 1", "broken = [", "[reviews]\ndelay_seconds = -1", "[mcp]\nenabled = 1",
+    "[email]\npassword_env = 'GH_TOKEN'", "[autoresearch]\nmax_iterations_limit = 5",
+    "[checks]\n'ops/app' = []", "monitor_limit = false", "toolchains = ['../home']",
+])
+def test_bad_manual_drafts_have_a_location_and_never_reach_git(editor, extra):
+    snapshot = editor.read()
+    with pytest.raises(EditorError) as error:
+        editor.save(snapshot | {"text": snapshot["text"] + extra})
+    assert error.value.status == 422
+    if extra.startswith(("mystery", "broken", "monitor_limit", "[reviews]", "[mcp]")):
+        assert error.value.line
+    assert head(editor) == snapshot["head"]
+
+
+def test_invalid_proposal_and_credentials_do_not_get_saved_or_sent(editor, monkeypatch):
+    snapshot = editor.read()
+    draft = snapshot["text"]
+    calls = []
+
+    def invalid(active, messages):
+        calls.append(messages)
+        return "Updated", draft + "broken = ["
+
+    monkeypatch.setattr(config_editor, "_complete", invalid)
+    for secret in ("ghp_" + "X" * 30, "password = 'secret'", "https://user:pass@example.com"):
+        with pytest.raises(EditorError, match="credentials"):
+            editor.chat.submit(editor, {"message": secret, "text": draft})
+        with pytest.raises(EditorError, match="credentials"):
+            editor.save({"text": draft + "# " + secret})
+    assert calls == []
+    assert editor.chat.read()["turns"] == []
+    with pytest.raises(EditorError):
+        editor.prepare_chat({"messages": [{"role": "user", "content": "change"}], "text": draft})()
+    assert len(calls) == 1
+    assert head(editor) == snapshot["head"]
+
+
+def test_assistant_uses_active_endpoint_and_receives_current_draft(editor):
+    received = []
+    snapshot = editor.read()
+    draft = snapshot["text"] + "monitor_limit = 0\n"
+    proposal = draft.replace("limit = 0", "limit = 5")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions"
+            assert not self.headers.get("Authorization")
+            received.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.end_headers()
+            answer = json.dumps({"reply": "Poprawiłem limit.", "text": proposal})
+            self.wfile.write(json.dumps({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]}).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        editor.active["endpoint"] = f"http://127.0.0.1:{server.server_port}/v1"
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        result = editor.prepare_chat({"messages": [{"role": "user", "content": "Napraw"}],
+                                      "text": draft, "repair": True})()
+        thread.join(timeout=3)
+    assert result["text"] == proposal
+    assert received[0]["model"] == "local"
+    assert "tools" not in received[0]
+    assert "monitor_limit" in received[0]["messages"][0]["content"]
+    last = json.loads(received[0]["messages"][-1]["content"])
+    assert last["draft"] == draft
+    assert "monitor_limit" in last["validation_error"]
+    assert head(editor) == snapshot["head"]
+
+
+def test_active_worker_reloads_between_passes(editor, monkeypatch):
+    calls = []
+    stop = threading.Event()
+    new = editor.read()
+    new["text"] = new["text"].replace("timeout = 110\n", "timeout = 300\n")
+
+    def record(command, config, *args, **kwargs):
+        calls.append((command, config["timeout"]))
+        if len(calls) == 1:
+            editor.apply(editor.save(new))
+        if len(calls) == 3:
+            stop.set()
+
+    monkeypatch.setattr(cli, "_run_pass", record)
+    cli.serve(editor.active, Path(editor.active["data_dir"]), inbox_interval=0.01, stop_event=stop, editor=editor)
+    assert calls == [("run", 110), ("monitor", 110), ("run", 300)]
+
+
+def test_shipped_example_is_editable():
+    path = Path(__file__).parent.parent / "config.example.toml"
+    assert parse(path.read_text(), path, strict=True) == load(path)
+
+
+def test_editor_hidden_without_configured_channel_or_auth(tmp_path):
+    with TestClient(create_app(logs_dir=tmp_path, admin_password="admin")) as client:
+        for path in ("/config", "/api/config", "/api/config/conversation", "/config.js"):
+            assert client.get(path).status_code == 404
+    with pytest.raises(ValueError, match="admin password"):
+        create_app(logs_dir=tmp_path, config_socket=tmp_path / "worker.sock")
+
+
+def test_web_editor_channel_access_and_save(editor, tmp_path):
+    socket = tmp_path / "config-editor/worker.sock"
+    app = create_app(logs_dir=tmp_path, admin_password="admin", config_socket=socket)
+    with TestClient(app) as client:
+        assert client.get("/config", follow_redirects=False).status_code == 303
+        assert client.get("/api/config").status_code == 401
+        assert client.post("/api/config/save", json={}).status_code == 401
+        client.post("/login", data={"password": "admin", "next": "/"})
+        assert 'href="/config"' in client.get("/").text
+        assert client.get("/api/config").status_code == 503
+        with serve_editor(tmp_path, editor):
+            page = client.get("/config")
+            assert 'id="config-text"' in page.text and "Configuration agent" in page.text
+            assert page.headers["Content-Security-Policy"] == FORM_CSP_HEADER
+            assert "script-src" not in client.get("/").headers["Content-Security-Policy"]
+            assert client.get("/config.js").status_code == 404
+            assert client.get("/config_chat.js").status_code == 404
+            schema = client.get("/api/config/schema").json()
+            assert schema["properties"]["reviews"]["properties"]["delay_seconds"]["default"] == 1800
+            saved = client.get("/api/config")
+            assert saved.headers["cache-control"] == "no-store"
+            draft = saved.json()
+            assert draft["text"] == editor.active_text
+            csrf = re.search('name="_csrf" value="([^"]+)"', page.text)[1]
+            headers = {"origin": "http://testserver", "x-arondir-csrf": csrf}
+            for path in ("/api/config/save", "/api/config/apply", "/api/config/conversation"):
+                assert client.post(path, json={}, headers={"origin": "http://testserver"}).status_code == 403
+                assert client.post(path, json={}, headers=headers | {"origin": "http://elsewhere"}).status_code == 403
+                assert client.post(path, content="x", headers=headers).status_code == 415
+            assert client.post("/api/config/save", headers=headers, json={"text": "x" * 525000}).status_code == 413
+            invalid = client.post("/api/config/save", headers=headers, json=draft | {"text": "x = ["})
+            assert invalid.status_code == 422 and invalid.json()["line"] == 1
+            draft["text"] += "# approved\n"
+            result = client.post("/api/config/save", headers=headers, json=draft)
+            assert result.status_code == 200 and result.json()["head"] == head(editor)
+            assert editor.read()["text"] == draft["text"]
+            assert client.post("/api/config/apply", headers=headers, json=result.json()).json()["pending"]
+            editor.activate()
+            assert client.get("/api/config/status").json()["active"] == result.json()["digest"]
+
+
+def test_conversation_survives_reload_and_proposals_remain_drafts(editor, tmp_path, monkeypatch):
+    snapshot = editor.read()
+    new = snapshot["text"] + "monitor_limit = 10\n"
+    replies = []
+
+    def respond(config, messages):
+        replies.append(messages)
+        return ("Test", new) if len(replies) == 1 else ("Explanation", None)
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    with serve_editor(tmp_path, editor), TestClient(app) as client:
+        csrf = re.search('name="_csrf" value="([^"]+)"', client.get("/config").text)[1]
+        headers = {"origin": "http://testserver", "x-arondir-csrf": csrf}
+        path = "/api/config/conversation"
+        data = {"message": "Set the monitor limit", "text": snapshot["text"]}
+        assert client.post(path, json=data, headers=headers).status_code == 200
+
+        def finished():
+            for _ in range(100):
+                turn = client.get(path).json()["turns"][-1]
+                if turn.get("result") or turn.get("error"):
+                    return turn
+                time.sleep(0.01)
+            pytest.fail("Conversation did not finish")
+
+        first = finished()
+        assert first["result"]["text"] == new and first["changes"]
+        assert client.post(path, json=data, headers=headers).status_code == 409
+        assert client.post(path, json=data | {"after": first["id"]}, headers=headers).status_code == 200
+        second = finished()
+        assert second["result"]["text"] is None
+        assert replies[1][1:3] == [{"role": "user", "content": data["message"]}, {"role": "assistant", "content": "Test"}]
+        assert head(editor) == snapshot["head"]
+        assert client.get(path + "?before=" + str(second["id"])).json()["turns"] == [first]
+        assert client.post(path, json={"clear": True, "after": second["id"]}, headers=headers).json()["turns"] == []
+
+
+def test_deployment_paths_cannot_be_redirected_by_a_draft(editor):
+    draft = editor.active_text
+    with pytest.raises(EditorError, match="rules_file"):
+        editor.validate(draft.replace("rules.md", "/proc/self/environ"))
+    assert editor.validate(draft.replace("rules.md", ""))["rules_file"] == ""
+    with pytest.raises(EditorError, match="pi_bin"):
+        editor.validate(draft + '[autoresearch]\npi_bin = "/tmp/other"\n')
+
+
+def test_mirror_failure_after_push_is_recoverable(editor, monkeypatch):
+    draft = editor.read()
+    draft["text"] += "# approved\n"
+
+    def fail(_text):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(editor, "_store", fail)
+        with pytest.raises(EditorError, match="Local copy failed"):
+            editor.save(draft)
+    accepted = head(editor)
+    assert editor.save(draft)["head"] == accepted
+    assert editor.mirror.read_text() == draft["text"]
+
+
+def test_serve_starts_from_the_specs_branch_only_when_enabled(editor, monkeypatch):
+    seen = []
+
+    def spy(config, root, **kwargs):
+        seen.append((config["timeout"], (root / "config-editor/worker.sock").is_socket()))
+        return 0
+
+    monkeypatch.setattr(cli, "serve", spy)
+    monkeypatch.delenv("ARONDIR_CONFIG_SYNC", raising=False)
+    assert cli.main(["--config", str(editor.path), "serve"]) == 0
+    monkeypatch.setenv("ARONDIR_CONFIG_SYNC", "1")
+    assert cli.main(["--config", str(editor.path), "serve"]) == 0
+    assert seen == [(90, False), (110, True)]
+
+
+@pytest.mark.parametrize("kind", ["oversized", "symlink"])
+def test_remote_file_must_be_small_and_regular(initial, tmp_path, kind):
+    writer = tmp_path / "writer"
+    path = writer / CONFIG_PATH
+    path.parent.mkdir()
+    if kind == "symlink":
+        path.symlink_to("../README.md")
+    else:
+        path.write_text("#" * 65537)
+    git(writer, "add", CONFIG_PATH)
+    git(writer, "commit", "-m", "Bad file")
+    git(writer, "push", "origin", "live/eu")
+    with pytest.raises(EditorError, match="regular UTF-8"):
+        initial.start()
+
+
+def _fields(response):
+    return dict(re.findall('type="hidden" name="([^"]+)" value="([^"]*)"', response.text))
+
+
+def test_config_forms_preserve_drafts_and_require_explicit_save(editor, tmp_path, monkeypatch):
+    draft = editor.active_text + '# <unsafe> & "quotes"\n'
+    proposed = draft.replace("timeout = 110", "timeout = 120")
+    release = threading.Event()
+    ready = threading.Event()
+
+    def reply(config, messages):
+        assert json.loads(messages[-1]["content"])["draft"] == draft
+        assert release.wait(5)
+        return "<script>reply</script>", proposed
+
+    original_finish = editor.chat._finish
+
+    def finish(*args):
+        original_finish(*args)
+        ready.set()
+
+    monkeypatch.setattr(editor.chat, "_finish", finish)
+    monkeypatch.setattr(config_editor, "_complete", reply)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        base = head(editor)
+        page = client.get("/config")
+        data = _fields(page) | {"text": draft.replace("\n", "\r\n"), "message": "Change timeout", "action": "ask"}
+        headers = {"origin": "http://testserver"}
+        assert client.post("/config", data=data).status_code == 403
+        assert client.post("/config", data=data | {"_csrf": ""}, headers=headers).status_code == 403
+        assert client.post("/config", data=data, headers={"origin": "https://other.invalid"}).status_code == 403
+        sent = client.post("/config", data=data, headers=headers)
+        assert sent.status_code == 303
+        url = sent.headers["location"]
+        try:
+            assert re.fullmatch(r"/config\?turn=\d+&until=\d+", url)
+            progress = client.get(url)
+            assert 'http-equiv="refresh"' in progress.text and "<textarea" not in progress.text
+            assert 'http-equiv="refresh"' not in client.get(url.split("&")[0]).text
+        finally:
+            release.set()
+        assert ready.wait(5)
+        result = client.get(url)
+        assert result.status_code == 200 and 'http-equiv="refresh"' not in result.text
+        assert "&lt;script&gt;reply&lt;/script&gt;" in result.text and "<unsafe>" not in result.text
+        assert '<ins>+timeout = 120</ins>' in result.text and '<del>-timeout = 110</del>' in result.text
+        accept = _fields(result) | {"text": draft, "action": "use-1"}
+        stale = client.post("/config", data=accept | {"text": draft + "# newer"}, headers=headers)
+        assert stale.status_code == 409 and "# newer" in stale.text
+        chosen = client.post("/config", data=accept, headers=headers)
+        assert "Proposal copied" in chosen.text
+        assert head(editor) == base
+        saving = _fields(chosen) | {"text": proposed, "action": "save"}
+        valid = client.post("/config", data=saving | {"action": "check"}, headers=headers)
+        assert valid.status_code == 200 and '<pre class="config-preview"' in valid.text
+        assert "<b>timeout </b>= 120" in valid.text and "<unsafe>" not in valid.text
+        invalid = client.post("/config", data=saving | {"text": "broken = ["}, headers=headers)
+        assert invalid.status_code == 422 and "Line 1" in invalid.text and "Ask agent to repair" in invalid.text
+        assert "<mark><b>broken </b>= [</mark>" in invalid.text
+        assert head(editor) == base
+        saved = client.post("/config", data=saving, headers=headers)
+        assert saved.status_code == 200 and editor.read()["text"] == proposed
+        apply = _fields(saved) | {"text": proposed, "action": "apply"}
+        assert client.post("/config", data=apply | {"text": draft}, headers=headers).status_code == 409
+        applying = client.post("/config", data=apply, headers=headers)
+        assert applying.status_code == 303 and editor.pending
+        assert "Applying configuration" in client.get(applying.headers["location"]).text
+        editor.activate()
+        assert 'http-equiv="refresh"' not in client.get(applying.headers["location"]).text
+        assert editor.active["timeout"] == 120
+        publish(tmp_path / "writer", CONFIG_PATH, proposed + "# external\n")
+        old_draft = client.get(url)
+        assert _fields(old_draft)["revision"] == data["revision"]
+        assert client.post("/config", data=_fields(old_draft) | saving, headers=headers).status_code == 409
+
+
+def test_config_form_accepts_urlencoded_64k_toml_and_preserves_line_endings(editor, tmp_path):
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    snapshot = editor.read()
+    snapshot["text"] = snapshot["text"].replace("\n", "\r\n")
+    editor.save(snapshot)
+    with serve_editor(tmp_path, editor), TestClient(app) as client:
+        form = _fields(client.get("/config"))
+        assert form["eol"] == "crlf"
+        text = snapshot["text"] + "#"
+        text += "+" * (65536 - len(text.encode()))
+        data = form | {"action": "save", "text": text}
+        headers = {"origin": "http://testserver"}
+        assert client.post("/config", data=data, headers=headers).status_code == 200
+        assert editor.read()["text"] == text
+        assert client.post("/config", data=data | {"text": "x" * 525000}, headers=headers).status_code == 413
+
+
+def test_editor_socket_is_private_at_bind_and_restores_umask(tmp_path, monkeypatch):
+    import os
+    import socketserver
+
+    path = tmp_path / "config-editor/worker.sock"
+    bind = socketserver.UnixStreamServer.server_bind
+    modes = []
+
+    def observe(server):
+        bind(server)
+        modes.append(path.stat().st_mode & 0o777)
+
+    monkeypatch.setattr(socketserver.UnixStreamServer, "server_bind", observe)
+    previous = os.umask(0)
+    try:
+        with serve_editor(tmp_path, None):
+            assert modes == [0o600]
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            assert os.umask(0) == 0
+        assert not path.exists()
+
+        def fail(server):
+            raise OSError("bind failed")
+
+        monkeypatch.setattr(socketserver.UnixStreamServer, "server_bind", fail)
+        with pytest.raises(OSError, match="bind failed"), serve_editor(tmp_path, None):
+            pytest.fail("unexpectedly bound")
+        assert os.umask(0) == 0
+    finally:
+        os.umask(previous)
+
+
+def test_git_save_does_not_block_status_or_chat(editor, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    release = threading.Event()
+    commit = editor._commit
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(5)
+        return commit(*args)
+
+    monkeypatch.setattr(editor, "_commit", slow)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    with serve_editor(tmp_path, editor), TestClient(app) as client, ThreadPoolExecutor(3) as pool:
+        csrf = _fields(client.get("/config"))["_csrf"]
+        headers = {"origin": "http://testserver", "x-arondir-csrf": csrf}
+        draft = editor.read()
+        draft["text"] += "# slow save\n"
+        saving = pool.submit(client.post, "/api/config/save", json=draft, headers=headers)
+        try:
+            assert entered.wait(3)
+            status = pool.submit(client.get, "/api/config/status")
+            chat = pool.submit(client.get, "/api/config/conversation")
+            assert status.result(timeout=2).json()["pending"] is False
+            assert chat.result(timeout=2).json()["turns"] == []
+            assert not saving.done()
+        finally:
+            release.set()
+        assert saving.result(timeout=5).status_code == 200
+        assert editor.mirror.read_text() == draft["text"]
+
+
+def test_authenticated_email_and_secret_names_cannot_be_removed_or_redirected(editor):
+    email = '''
+[email]
+enabled = true
+from = "worker@example.org"
+to = ["ops@example.org"]
+host = "mail.example.org"
+username = "worker"
+password_env = "CUSTOM_SMTP"
+resend_api_key_env = "CUSTOM_RESEND"
+'''
+    text = editor.active_text + email
+    deployed = ConfigEditor(editor.path, parse(text, editor.path))
+    deployed.validate(text + 'security = "starttls"\nport = 587\n')
+    for key in ("username", "password_env", "resend_api_key_env"):
+        stripped = re.sub(rf"^{key} = .*\n", "", text, flags=re.M)
+        with pytest.raises(EditorError, match=key):
+            deployed.validate(stripped)
+    for changed in (
+        text.replace('username = "worker"', 'username = ""').replace("mail.example.org", "other.example.org"),
+        text.replace("mail.example.org", "other.example.org"),
+        text + 'security = "tls"\n',
+        text + "port = 465\n",
+        editor.active_text,
+    ):
+        with pytest.raises(EditorError, match="email"):
+            deployed.validate(changed)
+    with pytest.raises(EditorError, match="email"):
+        editor.validate(text.replace("CUSTOM_SMTP", "ARONDIR_SMTP_PASSWORD").replace("CUSTOM_RESEND", "RESEND_API_KEY"))
+
+
+def test_chat_rejects_malformed_or_oversized_context_before_calling_model(editor):
+    turn = {"role": "user", "content": "question"}
+    for messages in [None, "hello", [], [{}], [None], [turn] * 12,
+                     [turn | {"content": 1}], [turn | {"content": "x" * 4001}],
+                     [turn | {"role": "system"}], [turn | {"content": "   "}]]:
+        with pytest.raises(EditorError) as error:
+            editor.prepare_chat({"text": editor.active_text, "messages": messages})
+        assert error.value.status == 400
+    with pytest.raises(EditorError) as error:
+        editor.prepare_chat({"text": editor.active_text})
+    assert error.value.status == 400
+
+
+@pytest.mark.parametrize("failure", ["initial", "metadata", "capabilities", "cleanup", "activate"])
+def test_worker_retries_initialization_and_activation_with_backoff(editor, monkeypatch, capsys, failure):
+    root = Path(editor.active["data_dir"])
+    (root / "public-state").mkdir(exist_ok=True)
+    (root / "public-state/reviews.json").write_text("{}")
+    snapshot = editor.read()
+    new = snapshot | {"text": snapshot["text"].replace("timeout = 110", "timeout = 230")}
+    saved = editor.save(new)
+    runs, waits, errors = [], [], []
+
+    class Stop:
+        def is_set(self):
+            return 230 in runs or len(waits) > 5
+
+        def wait(self, timeout):
+            waits.append(timeout)
+
+    def maybe_fail(stage):
+        if failure == stage and not errors:
+            errors.append(stage)
+            raise OSError("transient initialization error")
+
+    def record(command, config, *args, **kwargs):
+        if command == "reviews" and config["timeout"] == 230:
+            maybe_fail("cleanup")
+        if command == "run":
+            runs.append(config["timeout"])
+            if len(runs) == 1:
+                editor.apply(saved)
+
+    def activate():
+        maybe_fail("activate")
+        return original_activate()
+
+    def write_caps(self, config, *args, **kwargs):
+        if config["timeout"] == 230:
+            maybe_fail("capabilities")
+
+    original_activate = editor.activate
+    monkeypatch.setattr(cli, "_run_pass", record)
+    monkeypatch.setattr(editor, "activate", activate)
+    monkeypatch.setattr(cli, "write_meta", lambda root, cfg: maybe_fail("initial" if cfg["timeout"] == 110 else "metadata"))
+    monkeypatch.setattr(cli.InboxWorker, "write_capabilities", write_caps)
+    assert cli.serve(editor.active, root, stop_event=Stop(), editor=editor, inbox_interval=0.25) == 0
+    assert errors == [failure]
+    assert runs == [110, 230] and not editor.pending
+    assert waits == [0.25, 0.25]
+    assert "transient initialization error" in capsys.readouterr().err

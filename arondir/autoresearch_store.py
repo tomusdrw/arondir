@@ -46,6 +46,14 @@ _LOCAL_PATH_RE = re.compile(r"(?i)(?:/home/|/Users/|/tmp/arondir-|/run/user/)[^\
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
+def contains_credentials(text: str) -> bool:
+    """Reuse the diagnostic redaction patterns without treating paths as credentials."""
+    return any(pattern.search(text) for pattern in (
+        _PRIVATE_KEY_HEADER_RE, _CREDENTIAL_URL_RE, _BEARER_RE, _TOKEN_PREFIX_RE,
+        _SK_TOKEN_RE, _AWS_KEY_RE, _SECRET_ASSIGN_RE,
+    ))
+
+
 def sanitize_diagnostic_text(text: str | None, *, max_chars: int = 2000, keep_tail: bool = True) -> str:
     """Strip ANSI/control chars, redact secrets and local paths, and bound length."""
     if text is None:
