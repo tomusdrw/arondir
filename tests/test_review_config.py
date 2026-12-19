@@ -226,6 +226,31 @@ def test_config_proposal_recovers_bot_commit_without_graphql_user(tmp_path, monk
     assert source.writes == ["branch", "commit", "pull"]
 
 
+@pytest.mark.parametrize("stage", ["branch", "commit", "pull"])
+@pytest.mark.parametrize("original, replacement", [("worker", "elf[bot]"), ("elf[bot]", "worker")])
+def test_switching_accounts_does_not_duplicate_a_policy_proposal(tmp_path, monkeypatch, stage, original, replacement):
+    source = ProposalRemote(stage, login=original)
+    monkeypatch.setattr(review_config, "app_for", lambda *_: source if source.actor.endswith("[bot]") else None)
+    config = shared_config(tmp_path)
+    file = tmp_path / "proposed.toml"
+    file.write_text("[reviews]\nenabled = false\n")
+    with pytest.raises(TimeoutError):
+        review_config.propose_reviews(config, source, file)
+    writes = source.writes.copy()
+    source.fail_after = None
+    source.actor = replacement
+    with pytest.raises(GitHubError, match="previous GitHub identity"):
+        review_config.propose_reviews(config, source, file)
+    assert source.writes == writes
+
+    source.actor = original
+    assert review_config.propose_reviews(config, source, file).endswith("/pull/3")
+    assert source.writes == ["branch", "commit", "pull"]
+    source.pr["state"] = "closed"
+    source.actor = replacement
+    assert review_config.propose_reviews(config, source, file).endswith("/pull/4")
+
+
 def test_config_proposal_refuses_unrelated_commit_on_resume(tmp_path):
     source = ProposalRemote("commit")
     file = tmp_path / "proposed.toml"
