@@ -1110,7 +1110,24 @@ thead th:last-child { border-radius: 0 13px 0 0; }
 .config-diff del { color: var(--danger-fg); background: var(--danger-bg); text-decoration: none; }
 .config-diff ins { color: var(--ok-fg); background: var(--ok-bg); text-decoration: none; }
 .config-proposal summary { display: flex; align-items: center; gap: 6px; color: var(--pine); font-weight: 600; }
-.config-proposal details { margin-bottom: 10px; }
+.config-proposal details { margin: 10px 0; }
+.config-validation { margin: 0 0 18px; }
+.config-preview {
+  max-height: 240px;
+  margin: 10px 0 0;
+  padding: 12px;
+  overflow: auto;
+  background: var(--surface-subtle);
+  border-radius: 10px;
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink);
+}
+.config-preview span, .config-preview i { color: var(--quiet); }
+.config-preview span { user-select: none; }
+.config-preview b { color: var(--pine); }
+.config-preview strong { color: var(--info-fg); }
+.config-preview mark { color: var(--danger-fg); background: var(--danger-bg); }
+#config-editor .banner { overflow-wrap: anywhere; }
 .config-guide { padding: 10px 20px 16px; color: var(--quiet); font-size: 13px; }
 #config-reference-sections details { border-top: 1px solid var(--rule); }
 #config-reference-sections summary { font: 600 14px ui-monospace, monospace; }

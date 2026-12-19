@@ -48,6 +48,27 @@ _REPAIR = "Propose a repair for the validation error in my draft."
 _CHEVRON = icon("down", cls="ui-icon ui-chevron")
 
 
+def _preview(text, error_line=None):
+    """Render a numbered snapshot of the validation input, with context around an error."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    start = max(0, error_line - 3) if error_line else 0
+    end = error_line + 2 if error_line else len(lines)
+    rows = []
+    for number, line in enumerate(lines[start:end], start + 1):
+        source = escape(line)
+        if line.lstrip().startswith("#"):
+            source = f"<i>{source}</i>"
+        elif line.lstrip().startswith("["):
+            source = f"<strong>{source}</strong>"
+        elif "=" in line:
+            key, _, value = line.partition("=")
+            source = f"<b>{escape(key)}</b>={escape(value)}"
+        if number == error_line:
+            source = f"<mark>{source or ' '}</mark>"
+        rows.append(f'<span aria-hidden="true">{number:4}  </span>{source}')
+    return '<pre class="config-preview" tabindex="0">' + "\n".join(rows) + '</pre>'
+
+
 def _proposal(turn, text):
     proposed = turn["result"]["text"]
     if not proposed:
@@ -72,8 +93,7 @@ def _proposal(turn, text):
         control = '<p class="help">Draft changed. Ask the agent for an updated proposal.</p>'
     return (
         '<div class="config-proposal"><pre class="config-diff">' + "\n".join(diff) + '</pre>'
-        f'<details><summary>Full proposal{_CHEVRON}</summary><pre>{escape(proposed)}</pre></details>'
-        f'{control}</div>'
+        f'{control}<details><summary>Full proposal{_CHEVRON}</summary><pre>{escape(proposed)}</pre></details></div>'
     )
 
 
@@ -122,7 +142,7 @@ def _heading(info):
     )
 
 
-def _render(csrf, draft, info, history, *, message="", notice="", error=None):
+def _render(csrf, draft, info, history, *, message="", notice="", error=None, validated=False):
     text = draft["text"]
     if info["initial"]:
         help_text = "First save creates this file in the specs repository."
@@ -133,12 +153,16 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None):
     else:
         help_text = "Save to the specs repository, then apply to the worker."
     banner = f'<div class="banner token" role="status">{escape(notice)}</div>' if notice else ""
+    if validated:
+        banner = (f'<div class="ui-card ui-settings config-validation"><details open>'
+                  f'<summary>{icon("check")}Valid draft · Preview{_CHEVRON}</summary>{_preview(text)}</details></div>')
     if error:
         line = error.get("line")
         location = f'Line {int(line)} · ' if line else ""
         repair = ('<button name="action" value="repair" class="ui-btn-secondary btn-sm">Ask agent to repair</button>'
                   if error.get("status") == 422 else "")
-        banner = f'<div class="banner error" role="alert">{location}{escape(error["error"])} {repair}</div>'
+        preview = _preview(text, line) if line else ""
+        banner = f'<div class="banner error" role="alert">{location}{escape(error["error"])} {repair}{preview}</div>'
     disabled = " disabled" if info["pending"] else ""
     apply_disabled = " disabled" if disabled or not info["saved"] or info["active"] == info["digest"] else ""
     clear = ('<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text">Clear</button>'
@@ -223,6 +247,7 @@ async def page(socket, csrf, form, query, render):
 
     draft = None
     history = None
+    validated = False
     message = notice = ""
     error = None
     try:
@@ -261,7 +286,7 @@ async def page(socket, csrf, form, query, render):
                 return _wait_for("applying=1")
             elif action == "check":
                 await call("inspect", **draft, validate=True)
-                notice = "Valid configuration. No changes were saved."
+                validated = True
             elif action == "clear":
                 history = await call("message", clear=True, after=int(form["after"]))
             elif action in {"ask", "repair", "starter-0", "starter-1"}:
@@ -298,5 +323,5 @@ async def page(socket, csrf, form, query, render):
         return render(page_heading("Configuration", back=("/config", "Reload file"))
                       + f'<div class="banner error" role="alert">{escape(exc)}</div>'
                       + f'<pre class="diag">{escape(draft["text"])}</pre>', status_code=exc.status)
-    return render(_render(csrf, draft, info, history, message=message, notice=notice, error=error),
+    return render(_render(csrf, draft, info, history, message=message, notice=notice, error=error, validated=validated),
                   status_code=error["status"] if error else 200)

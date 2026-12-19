@@ -28,9 +28,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from arondir import dashboard, dashboard_config, dashboard_reviews, ui
-from arondir.config_socket import MAX_REQUEST_BYTES, request_editor
+from arondir import dashboard, dashboard_config, dashboard_reviews
 from arondir.config import MCP_SCOPES
+from arondir.config_socket import MAX_REQUEST_BYTES, request_editor
 from arondir.dashboard import DashboardApp
 from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError, request_body_length
 from arondir.inbox import InboxClient
@@ -789,7 +789,6 @@ def create_app(
         allow_auto_merge = bool(caps.get("allow_auto_merge", False))
         allowed_repos = list(caps.get("allowed_repos", []))
         sessions = auth_provider.list_sessions()
-        active_sessions = sum(1 for sess in sessions if sess.get("active"))
 
         banners: list[str] = []
         if error:

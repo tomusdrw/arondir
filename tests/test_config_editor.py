@@ -488,8 +488,12 @@ def test_config_forms_preserve_drafts_and_require_explicit_save(editor, tmp_path
         assert "Proposal copied" in chosen.text
         assert head(editor) == base
         saving = _fields(chosen) | {"text": proposed, "action": "save"}
+        valid = client.post("/config", data=saving | {"action": "check"}, headers=headers)
+        assert valid.status_code == 200 and '<pre class="config-preview"' in valid.text
+        assert "<b>timeout </b>= 120" in valid.text and "<unsafe>" not in valid.text
         invalid = client.post("/config", data=saving | {"text": "broken = ["}, headers=headers)
         assert invalid.status_code == 422 and "Line 1" in invalid.text and "Ask agent to repair" in invalid.text
+        assert "<mark><b>broken </b>= [</mark>" in invalid.text
         assert head(editor) == base
         saved = client.post("/config", data=saving, headers=headers)
         assert saved.status_code == 200 and editor.read()["text"] == proposed
