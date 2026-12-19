@@ -220,6 +220,11 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
 
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
+    run_id = "a" * 32
+    (logs_dir / f"run-{run_id}.jsonl").write_text(
+        json.dumps({"command": "run", "event": "run.finished", "repo": "acme/private"}) + "\n",
+        encoding="utf-8",
+    )
     _write_capabilities(tmp_path / "public-state")
 
     app = create_app(
@@ -234,9 +239,14 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
 
     with TestClient(app, base_url="https://arondir.example.ts.net") as client:
         # Browser routes redirect to /login.
-        r_root = client.get("/", follow_redirects=False)
-        assert r_root.status_code in (302, 303)
-        assert r_root.headers["location"].startswith("/login")
+        for path in ("/", f"/runs/{run_id}"):
+            for method in ("GET", "HEAD"):
+                response = client.request(method, path, follow_redirects=False)
+                assert response.status_code == 303
+                location = urlsplit(response.headers["location"])
+                assert location.path == "/login"
+                assert parse_qs(location.query) == {"next": [path]}
+                assert "acme/private" not in response.text
 
         r_sessions = client.get("/mcp/sessions", follow_redirects=False)
         assert r_sessions.status_code in (302, 303)
@@ -288,7 +298,10 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
         assert "secure" in set_cookie
 
         # Authenticated session can access protected browser routes without redirect.
-        assert client.get("/", follow_redirects=False).status_code == 200
+        for path in ("/", f"/runs/{run_id}"):
+            response = client.get(path, follow_redirects=False)
+            assert response.status_code == 200
+            assert "acme/private" in response.text
         assert client.get("/mcp/sessions", follow_redirects=False).status_code == 200
 
         # Logout clears session cookie.
@@ -1098,7 +1111,10 @@ def test_unified_web_serves_autoresearch_ui_api_with_mcp_and_admin_auth(tmp_path
         unauth_html = client.get("/autoresearch", follow_redirects=False)
         assert unauth_html.status_code == 303
         assert unauth_html.headers["location"] == "/login?next=%2Fautoresearch"
-        assert client.get("/api/autoresearch/jobs").status_code == 401
+        unauth_api = client.get("/api/autoresearch/jobs", follow_redirects=False)
+        assert unauth_api.status_code == 401
+        assert unauth_api.json() == {"error": "Authentication required"}
+        assert "location" not in unauth_api.headers
 
         # Log in as admin.
         login = client.post("/login", data={"password": "secret", "next": "/autoresearch"}, follow_redirects=False)

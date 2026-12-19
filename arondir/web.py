@@ -347,9 +347,11 @@ def create_app(
         exp = data.get("exp")
         return isinstance(exp, (int, float)) and exp > time.time()
 
-    def _require_admin(request: Request) -> RedirectResponse | None:
-        if admin_key is None or _is_admin_authenticated(request):
+    def _require_admin(request: Request) -> Response | None:
+        if _is_admin_authenticated(request):
             return None
+        if request.url.path.startswith("/api/"):
+            return _dashboard_error(request.url.path, 401, "Authentication required")
         target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
         next_param = quote(_safe_next_url(target), safe="")
         return RedirectResponse(
@@ -481,20 +483,11 @@ def create_app(
         return PlainTextResponse(message, status_code=status, headers={"Cache-Control": "no-store"})
 
     async def dashboard_endpoint(request: Request) -> Response:
-        route = request.url.path
-        if route.startswith("/api/"):
-            if admin_key is not None and not _is_admin_authenticated(request):
-                return _dashboard_response(
-                    401,
-                    "application/json; charset=utf-8",
-                    json.dumps({"error": "Authentication required"}).encode("utf-8"),
-                    [],
-                )
-        else:
-            redirect = _require_admin(request)
-            if redirect is not None:
-                return redirect
+        auth_error = _require_admin(request)
+        if auth_error is not None:
+            return auth_error
 
+        route = request.url.path
         headers_msg = _to_header_message(request)
         try:
             if request.method in {"GET", "HEAD"}:
