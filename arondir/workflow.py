@@ -138,10 +138,15 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         return self._app_github.get() or self._user_github
 
     @property
+    def github_app(self):
+        client = self._app_github.get()
+        return client.app if client else None
+
+    @property
     def actor(self):
         """The author of GitHub writes. Assignments and requests still target owner."""
-        app_client = self._app_github.get()
-        return app_client.login() if app_client else self.owner
+        app = self.github_app
+        return app.login() if app else self.owner
 
     def register_handler(self, job_type, *, run_fn, monitor_fn=None, eligible_fn=None):
         if not isinstance(job_type, str) or not job_type:
@@ -325,8 +330,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         timeout = self.config.get("git_timeout", 90)
         if self.git_factory:
             return self.git_factory(root, repo, self.actor, timeout)
-        client = self._app_github.get()
-        return TargetGit(root, repo, self.actor, timeout, emit=self.emit, app=client.app if client else None)
+        return TargetGit(root, repo, self.actor, timeout, emit=self.emit, app=self.github_app)
 
     def _review(self, job):
         return job.meta.get("work_type") in {"review", "pr_review"}
@@ -336,7 +340,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
 
     def _login(self):
         login = self.github.login()
-        if not self._app_github.get() and login.casefold() != self.owner.casefold():
+        if not self.github_app and login.casefold() != self.owner.casefold():
             raise WorkflowError("Authenticated GitHub account does not match the configured owner")
 
     def _assert_current(self, job):
@@ -543,6 +547,10 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
     def _intent(self, job, kind, **fields):
         job.local["pending"] = {"kind": kind, "actor": self.actor, **fields}
         job.save_local()
+
+    def _owns_intent(self, pending):
+        # Legacy pending writes were always issued by the configured user.
+        return pending.get("actor", self.owner).casefold() == self.actor.casefold()
 
     def _clear(self, job):
         job.local.pop("pending", None)
@@ -1047,10 +1055,9 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             raise WorkflowError(f"Unsupported job type: {job_type}")
         if fn := handler.get(action):
             with self.github_task(job_type):
-                # Legacy pending writes were always issued by the configured user.
                 for key in ("pending", "maintenance_actions"):
                     pending = job.local.get(key)
-                    if pending and pending.get("actor", self.owner).casefold() != self.actor.casefold():
+                    if pending and not self._owns_intent(pending):
                         raise WorkflowError("Restore the previous GitHub identity to reconcile pending writes")
                 return fn(job)
 
