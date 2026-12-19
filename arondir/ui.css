@@ -169,12 +169,14 @@ main code:not(.diag) {
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  padding: 30px 0 22px;
+  padding: 34px 0 22px;
+  min-height: 128px;
   border-bottom: 1px solid var(--rule-strong);
   margin-bottom: 22px;
 }
 .ui-heading.ui-heading-plain {
   padding-top: 26px;
+  min-height: 0;
 }
 .ui-landscape {
   position: absolute;
@@ -211,7 +213,7 @@ main code:not(.diag) {
   color: var(--quiet);
   font-size: 13px;
 }
-.ui-meta-strip > span + span::before,
+.ui-meta-strip > span + span:not(.pill)::before,
 .ui-meta > span + span::before {
   content: "·";
   margin-right: 8px;
@@ -295,15 +297,23 @@ main h2,
   margin-bottom: 24px;
 }
 .ui-stat {
+  position: relative;
+  overflow: hidden;
   background: var(--paper);
   border: 1px solid var(--rule);
-  border-top: 3px solid var(--pine);
   border-radius: 14px;
-  padding: 15px 18px;
+  padding: 18px 18px 15px;
   box-shadow: 0 2px 4px #16392f05, 0 1px 1px #16392f04;
 }
-.ui-stat.ui-stat-warn { border-top-color: var(--focus); }
-.ui-stat.ui-stat-danger { border-top-color: var(--danger-fg); }
+.ui-stat::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 3px;
+  background: var(--pine);
+}
+.ui-stat.ui-stat-warn::before { background: var(--focus); }
+.ui-stat.ui-stat-danger::before { background: var(--danger-fg); }
 .ui-stat strong {
   display: block;
   font: 500 32px/1.2 Georgia, serif;
@@ -711,7 +721,7 @@ button.ui-btn-text:hover {
 .field { margin: 0 0 14px; }
 .form-grid .field { margin: 0; }
 .field-full { grid-column: 1 / -1; }
-.field label,
+.field > label,
 .field .field-label {
   display: block;
   font-size: 13px;
@@ -796,7 +806,18 @@ button.ui-btn-text:hover {
   font-size: 13px;
   margin-top: 8px;
   padding: 4px 0;
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.connect summary:hover {
+  background: transparent;
+  text-decoration: underline;
+}
+.connect summary .ui-chevron {
+  width: 15px;
+  height: 15px;
+  color: var(--pine);
 }
 .ui-choice-grid + .field { margin-top: 12px; }
 .ui-card-pad > p:first-child { margin-top: 0; }
@@ -931,12 +952,14 @@ thead th:last-child { border-radius: 0 13px 0 0; }
   .ui-meta-strip { max-width: 58%; display: block; font-size: 12px; }
   .ui-meta-strip .ui-icon { display: none; }
   .ui-meta-strip > span { display: block; text-wrap: balance; }
-  .ui-meta-strip > span + span::before { content: none; }
+  .ui-meta-strip > span + span:not(.pill)::before { content: none; }
   .ui-heading-plain .ui-meta-strip { max-width: 100%; display: flex; }
-  .ui-heading-plain .ui-meta-strip > span + span::before { content: "·"; }
+  .ui-heading-plain .ui-meta-strip > span + span:not(.pill)::before { content: "·"; }
   .ui-landscape { width: 48%; }
-  .ui-heading { padding-bottom: 16px; margin-bottom: 16px; }
-  .ui-stats { grid-template-columns: 1fr; gap: 10px; }
+  .ui-heading { min-height: 0; padding-bottom: 16px; margin-bottom: 16px; }
+  .ui-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 20px; }
+  .ui-stat { padding: 14px 12px 12px; }
+  .ui-stat strong { font-size: 24px; }
   .form-grid { grid-template-columns: 1fr; }
   .ui-card-pad { padding: 16px; }
   .ui-pending { padding: 15px; }
@@ -945,7 +968,17 @@ thead th:last-child { border-radius: 0 13px 0 0; }
   .ui-pending input[type=radio] { width: 15px; height: 15px; margin-top: 1px; }
   .rv-accept { grid-column: 1 / -1; }
   .ui-row { gap: 10px; }
-  .ui-list-row { padding: 14px 15px; }
+  .ui-list-row { grid-template-columns: auto minmax(0, 1fr); gap: 8px 10px; padding: 14px 15px; }
+  .ui-list-row .ui-side {
+    grid-column: 2;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    text-align: left;
+    gap: 6px 10px;
+    margin-top: 2px;
+  }
   .ui-mark { width: 32px; height: 32px; border-radius: 9px; align-self: start; }
   .ui-mark .ui-icon { width: 17px; height: 17px; }
   .ui-item .ui-row { grid-template-columns: auto 1fr auto; gap: 9px 10px; padding: 15px; }
@@ -953,8 +986,8 @@ thead th:last-child { border-radius: 0 13px 0 0; }
   .ui-item .pill { grid-column: 2; justify-self: start; padding: 3px 8px; }
   .ui-meta { font-size: 12px; gap: 2px 6px; }
   .ui-meta > span + span::before { margin-right: 6px; }
-  .ui-meta > span:nth-child(3) { flex-basis: 100%; }
-  .ui-meta > span:nth-child(3)::before { content: none; }
+  .ui-item .ui-meta > span:nth-child(3) { flex-basis: 100%; }
+  .ui-item .ui-meta > span:nth-child(3)::before { content: none; }
   .ui-detail { margin-top: 0; }
   .ui-controls { padding-left: 15px; padding-right: 15px; }
   .ui-settings summary { padding: 14px 15px; }

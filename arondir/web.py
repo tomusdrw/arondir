@@ -139,7 +139,7 @@ def _render_connection_guide(endpoint: str) -> str:
         '<ol><li>In your client, add a <strong>Streamable HTTP</strong> server named '
         '<code>arondir</code> with this URL.'
         f'<code class="diag">{escape(endpoint)}</code>'
-        '<details><summary>Use the Codex CLI</summary>'
+        f'<details><summary>Use the Codex CLI {icon("down", cls="ui-icon ui-chevron")}</summary>'
         f'<code class="diag">{escape(command)}</code>'
         '<p class="help">If the browser doesn’t open, run <code>codex mcp login arondir</code>.</p></details></li>'
         '<li>Connect with <strong>OAuth</strong>. In the browser, keep <code>jobs:read</code> selected, '

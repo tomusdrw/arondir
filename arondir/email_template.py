@@ -6,7 +6,7 @@ from .github import SOURCE
 from .ui import PALETTE
 
 LOGO_CID = "arondir-logo"
-_SANS = '-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif'
+_SANS = '-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"Liberation Sans",Arial,sans-serif'
 
 
 def render_alert(kind, detail, source, repo, url, run_id, log_name):
@@ -65,6 +65,6 @@ def render_alert(kind, detail, source, repo, url, run_id, log_name):
 <tr><td style="padding:24px">
 <p style="margin:0 0 10px"><span style="display:inline-block;padding:4px 10px;border-radius:20px;background:{tint_bg};color:{accent};font:600 12px/1.2 {_SANS}">{badge}</span></p>
 <h1 style="margin:0 0 16px;font:500 28px/1.2 Georgia,serif;letter-spacing:-0.8px;color:{accent}">{heading}</h1>
-<p style="margin:0 0 18px;padding:12px 14px;border-radius:8px;background:{tint_bg};border-left:3px solid {accent};color:{PALETTE["ink"]};overflow-wrap:anywhere">{note}</p>
+<p style="margin:0 0 18px;padding:12px 14px;border-radius:0 8px 8px 0;background:{tint_bg};border-left:3px solid {accent};color:{PALETTE["ink"]};overflow-wrap:anywhere">{note}</p>
 {link}{meta_table}
 </td></tr></table></td></tr></table></body></html>"""
