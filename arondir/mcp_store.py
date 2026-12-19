@@ -14,7 +14,7 @@ from arondir.autoresearch_store import (
     request_cancel as request_autoresearch_cancel,
 )
 from arondir.config import MCP_SCOPES, MERGE_METHODS
-from arondir.inbox import SCHEMA_VERSION, InboxError, _is_valid_id, _repo_allowed, is_session_revoked
+from arondir.inbox import SCHEMA_VERSION, InboxError, _is_valid_id, _read_json, _repo_allowed, is_session_revoked
 
 _RECORD_FILE_RE = re.compile(r"^([0-9a-f]{64})\.json\Z")
 _MCP_INDEX_FILENAME = "mcp-keys.json"
@@ -299,6 +299,48 @@ class McpStoreMixin:
             return self._apply_inbox_cancel(cmd, effective_scopes)
         return False, f"unsupported command_type: {command_type}"
 
+    def _resolve_plan(self, cmd: dict, payload: dict) -> dict | None:
+        """Return None while any predecessor is still running. No model-supplied job IDs."""
+        c = _coord()
+        plan = cmd["plan"]
+        if not isinstance(plan, dict) or not _is_valid_id(plan.get("id")):
+            raise ValueError("Invalid task group")
+        deps, source = plan.get("depends_on"), plan.get("pr_from")
+        if (not isinstance(deps, list) or not all(_is_valid_id(dep) for dep in deps)
+                or cmd["job_id"] in deps or (source is not None and source not in deps)):
+            raise ValueError("Invalid task dependency")
+        waiting = False
+        for dep in deps:
+            parent = self._find_mcp_job(dep)
+            if parent is None:
+                projection = _read_json(self.inbox.jobs_dir / f"{dep}.json") or {}
+                if projection.get("status") == "cancelled":
+                    raise ValueError("An earlier task was cancelled")
+                if (self.inbox.submissions_dir / f"{dep}.json").is_file():
+                    raise ValueError("An earlier task was rejected")
+                waiting = True
+                continue
+            origin = parent.record["mcp"]
+            if origin["session_id"] != cmd["session_id"] or origin.get("plan", {}).get("id") != plan["id"]:
+                raise ValueError("Dependency belongs to a different task group")
+            self._check_mcp_repo(parent.meta["target_repo"], cmd.get("session_repos"), "dependency")
+            states = {parent.meta.get("status"), parent.meta.get("implementation_status")}
+            if states & {"cancelled", "canceled", "withdrawn", "failed", "rejected"}:
+                raise ValueError("An earlier task did not succeed")
+            if dep == source:
+                if (payload.get("job_type") != c.REVIEW or parent.meta["work_type"] not in ("implementation", c.AUTORESEARCH)
+                        or parent.meta["target_repo"] != payload.get("target_repo")):
+                    raise ValueError("Invalid source for pull request review")
+                if url := parent.meta.get("implementation_pr"):
+                    payload = dict(payload, pr_url=c._source(url, "pull"))
+                elif self._is_terminal(parent):
+                    raise ValueError("An earlier task finished without opening a pull request")
+                else:
+                    waiting = True
+            elif not states & {"pr_open", "completed", "reviewed", "merged", "review_not_needed"}:
+                waiting = True
+        return None if waiting else payload
+
     def _apply_inbox_submit(
         self,
         cmd: dict,
@@ -334,6 +376,14 @@ class McpStoreMixin:
             if idempotency_key and existing.record.get("mcp", {}).get("idempotency_key") == idempotency_key:
                 if session_repos is None or _repo_allowed(existing.meta.get("target_repo"), session_repos):
                     return True, None
+
+        if "plan" in cmd:
+            projection = _read_json(self.inbox.jobs_dir / f"{job_id}.json") or {}
+            if projection.get("status") == "cancelled":
+                return True, None
+            payload = self._resolve_plan(cmd, payload)
+            if payload is None:
+                return None, "Waiting for earlier tasks"
 
         raw_auto_merge = payload.get("auto_merge", False)
         if type(raw_auto_merge) is not bool:
@@ -537,6 +587,7 @@ class McpStoreMixin:
                 "merge_method": merge_method,
             },
             "mcp": {
+                **({"plan": cmd["plan"]} if "plan" in cmd else {}),
                 "job_id": job_id,
                 "command_id": cmd.get("command_id"),
                 "session_id": cmd["session_id"],
@@ -714,6 +765,10 @@ class McpStoreMixin:
             return False, "missing required scope: jobs:steer"
         job = self._find_mcp_job(cmd["job_id"])
         if job is None:
+            if self.inbox.cancel_waiting_task(
+                cmd["job_id"], lambda repo: self._check_mcp_repo(repo, cmd.get("session_repos")),
+            ):
+                return True, None
             return False, f"unknown job_id: {cmd['job_id']}"
         self._check_mcp_repo(job.meta["target_repo"], cmd.get("session_repos"), "target")
         if self._is_terminal(job):

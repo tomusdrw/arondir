@@ -23,6 +23,39 @@ OPTIONS = {
 }
 
 
+def _pattern_within(pattern: str, allowed_patterns: list[str]) -> bool:
+    if not isinstance(pattern, str) or "/" not in pattern:
+        return False
+    pat_low = pattern.lower()
+    if pat_low.endswith("/*"):
+        owner = pat_low[:-2]
+        return any(
+            isinstance(allowed, str) and allowed.lower() == f"{owner}/*"
+            for allowed in allowed_patterns
+        )
+    return _repo_allowed(pat_low, allowed_patterns)
+
+
+def _intersect_repo_patterns(
+    server_repos: list[str],
+    session_repos: list[str] | None,
+) -> list[str]:
+    if session_repos is None:
+        return list(server_repos)
+    effective: list[str] = []
+    seen: set[str] = set()
+    for pat in (*session_repos, *server_repos):
+        if not isinstance(pat, str):
+            continue
+        low = pat.lower()
+        if low in seen:
+            continue
+        if _pattern_within(pat, server_repos) and _pattern_within(pat, session_repos):
+            seen.add(low)
+            effective.append(pat)
+    return effective
+
+
 def checked_job_type(job_type: str, caps: dict) -> str:
     if not isinstance(job_type, str) or not job_type.strip():
         raise ValueError("job_type must be a non-empty string")
@@ -63,6 +96,13 @@ def _parse_spec(spec: str) -> tuple[dict, str]:
     except (yaml.YAMLError, ValueError, RecursionError, OverflowError) as exc:
         raise ValueError("Invalid YAML frontmatter. Check the fields and closing --- line.") from exc
     return parsed.raw, parsed.body
+
+
+def target_hint(target: str, repos: list[str] | None, caps: dict) -> tuple[str, str | None]:
+    if len(target) > 2048:
+        raise ValueError("Task target is too long.")
+    url = _source(target, "pull") if target.startswith("https://") else None
+    return checked_repo(SOURCE.fullmatch(url)[1] if url else target, repos, caps), url
 
 
 def prepare_task(job_type: str | None, target: str, spec: str, caps: dict, repos: list[str] | None) -> dict:

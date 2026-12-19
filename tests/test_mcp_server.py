@@ -112,6 +112,7 @@ def test_all_tools_registered_and_capabilities_intersected(tmp_path: Path):
     assert caps["auto_merge_available"] is False
     assert caps["supported_job_types"] == ["implementation", "pr_review", "pr_maintenance", "autoresearch"]
     assert caps["conversation_limits"] == {
+        "max_plan_tasks": 8, "max_plan_bytes": 65536, "max_submitted_tasks": 32,
         "max_spec_bytes": 32768, "max_message_bytes": 8192, "max_history_bytes": 65536,
         "max_messages": 100, "max_conversations_per_session": 200, "max_pending_turns": 256, "recent_limit": 30,
     }
@@ -752,7 +753,7 @@ def test_conversation_tools_session_scopes_and_submission(tmp_path, monkeypatch)
         })
 
     result = _call_tool(writer, "start_conversation", {
-        "spec": "---\ntarget_repo: example/app\n---\n# Original", "message": "Refine this",
+        "job_type": "implementation", "spec": "---\ntarget_repo: example/app\n---\n# Original", "message": "Refine this",
     })
     ref = {"conversation_id": result["conversation_id"]}
     assert result["status"] == "waiting"
@@ -783,3 +784,77 @@ def test_conversation_tools_session_scopes_and_submission(tmp_path, monkeypatch)
     assert _call_tool(writer, "get_job", {"job_id": submitted["job_id"]})["status"] == "queued"
     assert store.ingest_inbox() == 1
     assert store._find_mcp_job(submitted["job_id"]).body == "# Revised"
+
+
+def test_mcp_agent_plans_multiple_jobs_and_continues(tmp_path, monkeypatch):
+    from arondir import draft_agent
+
+    _, config, worker, inbox, store = _make_env(tmp_path)
+    writer = create_mcp_server(
+        inbox=inbox, fixed_session={"session_id": "planner", "scopes": ["jobs:read", "jobs:submit"],
+                                    "repos": ["example/app"]},
+    )
+    asked = _call_tool(writer, "start_conversation", {"message": "Improve export and review it."})
+    ref = {"conversation_id": asked["conversation_id"]}
+    assert asked["status"] == "waiting" and not asked["tasks"]
+    replies = iter([
+        {"reply": "Which format?", "tasks": []},
+        {"reply": "I can build this and review the PR.", "tasks": [
+            {"title": "Export", "draft": "Build CSV", "job_type": "implementation", "target_repo": "example/app"},
+            {"title": "Inspect CSV", "draft": "Check access", "job_type": "pr_review", "pr_from": 1},
+        ]},
+        {"reply": "I can also look into speed.", "tasks": [
+            {"title": "Benchmark", "job_type": "autoresearch", "target_repo": "example/app", "draft": "Reduce time"},
+        ]},
+    ])
+    monkeypatch.setattr(draft_agent, "request_json", lambda *_a, **_kw: next(replies))
+
+    def next_response():
+        assert draft_agent.process_turn(config)
+        return _call_tool(writer, "get_conversation", ref)
+
+    def reply(chat, message):
+        _call_tool(writer, "reply_to_conversation", {**ref, "revision": chat["revision"], "message": message})
+
+    question = next_response()
+    assert not question["tasks"]
+    reply(question, "CSV")
+    chat = next_response()
+    assert not worker.pending_files()
+    assert [t["job_type"] for t in chat["tasks"]] == ["implementation", "pr_review"]
+    args = dict(ref, revision=chat["revision"])
+    result = _call_tool(writer, "submit_conversation", args)
+    assert result == _call_tool(writer, "submit_conversation", args)
+    assert len(result["job_ids"]) == 2 and store.ingest_inbox() == 1
+
+    reply(result, "Can you make it faster?")
+    chat = next_response()
+    assert chat["batches"][0]["tasks"][1]["stage"] == "waiting_for_dependency"
+    assert chat["tasks"][0]["job_type"] == "autoresearch"
+    result = _call_tool(writer, "submit_conversation", {**ref, "revision": chat["revision"]})
+    assert len(result["job_ids"]) == 3 and store.ingest_inbox() == 1
+    assert len(result["batches"]) == 2
+
+
+def test_file_and_target_without_type_ask_agent_for_the_work(tmp_path, monkeypatch):
+    from arondir import draft_agent
+
+    _, config, worker, inbox, _ = _make_env(tmp_path)
+    writer = create_mcp_server(
+        inbox=inbox, fixed_session={"session_id": "planner", "scopes": ["jobs:read", "jobs:submit"]},
+    )
+    target = "https://github.com/example/app/pull/42"
+    chat = _call_tool(writer, "start_conversation", {"target": target, "spec": "Follow this PR and check CI."})
+    assert chat["status"] == "waiting" and not chat["tasks"]
+
+    def propose(config, messages, **kwargs):
+        assert target in messages[-1]["content"] and "Follow this PR" in messages[-1]["content"]
+        return {"reply": "I can follow this PR.", "tasks": [
+            {"title": "Watch CI", "draft": "Check CI", "job_type": "pr_maintenance", "pr_url": target},
+        ]}
+
+    monkeypatch.setattr(draft_agent, "request_json", propose)
+    assert draft_agent.process_turn(config)
+    result = _call_tool(writer, "get_conversation", {"conversation_id": chat["conversation_id"]})
+    assert result["tasks"][0]["job_type"] == "pr_maintenance"
+    assert not worker.pending_files()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import json
 import os
 import re
 import uuid
@@ -12,8 +13,11 @@ from pathlib import Path
 
 from .cache import cache_lock
 from .config import MCP_SCOPES
-from .inbox import InboxClient, _atomic_write_json, _atomic_write_text, _fsync_dir, _now, _read_json
-from .task_specs import BODY_KEYS, MAX_SPEC_BYTES, checked_job_type, checked_repo, draft_text, normalize_options, prepare_task
+from .inbox import MAX_COMMAND_BYTES, InboxClient, _atomic_write_json, _atomic_write_text, _fsync_dir, _now, _read_json
+from .task_plans import MAX_PLAN_BYTES, MAX_PLAN_TASKS, MAX_SUBMITTED_TASKS, task_payload, validate_plan
+from .task_specs import (
+    MAX_SPEC_BYTES, _parse_spec, checked_job_type, checked_repo, draft_text, normalize_options, prepare_task, target_hint,
+)
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _REQUEST = re.compile(r"([0-9a-f]{64})\.([0-9a-f]{32})\.request")
@@ -28,6 +32,9 @@ RECENT_LIMIT = 30
 def conversation_limits() -> dict[str, int]:
     return {
         "max_spec_bytes": MAX_SPEC_BYTES,
+        "max_plan_tasks": MAX_PLAN_TASKS,
+        "max_plan_bytes": MAX_PLAN_BYTES,
+        "max_submitted_tasks": MAX_SUBMITTED_TASKS,
         "max_message_bytes": MAX_MESSAGE_BYTES,
         "max_history_bytes": MAX_HISTORY_BYTES,
         "max_messages": MAX_MESSAGES,
@@ -102,7 +109,35 @@ def read_chat(root: Path, cid: str) -> dict:
                    and isinstance(m.get("content"), str) for m in chat["messages"])
     ):
         raise UnknownConversation()
+    if "tasks" in chat:
+        if (not chat["messages"] or not isinstance(chat.get("job_ids"), list) or "session_repos" not in chat
+                or not isinstance(chat["tasks"], list) or not isinstance(chat.get("batches"), list)
+                or not all(isinstance(b, dict) and isinstance(b.get("tasks"), list) for b in chat["batches"])
+                or not all(isinstance(t, dict) and isinstance(t.get("target_repo"), str)
+                           for t in [*chat["tasks"], *submitted_tasks(chat)])):
+            raise UnknownConversation()
     return chat
+
+
+def submitted_tasks(chat: dict):
+    for batch in chat.get("batches", []):
+        yield from batch["tasks"]
+
+
+def check_repositories(chat: dict, repos: list[str] | None, caps: dict) -> None:
+    if chat["target_repo"]:
+        checked_repo(chat["target_repo"], repos, caps)
+    for task in [*chat.get("tasks", []), *submitted_tasks(chat)]:
+        checked_repo(task["target_repo"], repos, caps)
+
+
+def _record_batch(chat: dict) -> None:
+    batch = chat.pop("pending_batch")
+    for task, job_id in zip(chat["tasks"], batch.pop("job_ids"), strict=True):
+        task["job_id"] = job_id
+        chat["job_ids"].append(job_id)
+    chat["batches"].append(dict(batch, tasks=chat["tasks"]))
+    chat.update(status="submitted", tasks=[])
 
 
 def _wakeup(root: Path, cid: str) -> Path:
@@ -146,8 +181,12 @@ def save_chat(root: Path, chat: dict) -> None:
     chat["updated_at"] = _now()
     chat["revision"] += 1
     if chat["status"] == "waiting":
+        # Reserve enough space for a full reply, escaped control characters and a receipt.
+        remaining = MAX_COMMAND_BYTES - len(json.dumps(chat, ensure_ascii=False).encode())
+        if remaining < MAX_PLAN_BYTES + 6 * MAX_MESSAGE_BYTES + 8192:
+            raise ValueError("Conversation full. Start another conversation.")
         if len(_files(wakeup.parent, ".request", MAX_PENDING_TURNS)) >= MAX_PENDING_TURNS:
-            raise ValueError("The agent queue is full. Try again later or save the draft without a message.")
+            raise ValueError("The agent queue is full. Try again later.")
         _atomic_write_text(wakeup, "")
     _atomic_write_json(root / f"{cid}.json", chat)
     if chat["status"] != "waiting":
@@ -184,20 +223,32 @@ class Conversations:
         chat = read_chat(self.root, cid)
         if chat.get("session_id") != self.session_id:
             raise UnknownConversation()
-        checked_repo(chat["target_repo"], self.repos, caps)
+        check_repositories(chat, self.repos, caps)
         if chat["status"] == "submitting":
             # The web process may have stopped on either side of the inbox write.
             # Only expose an editable draft if the worker has no record of the job.
             if self.inbox.get_job(chat["job_id"], include_events=False):
-                chat["status"] = "submitted"
+                if "pending_batch" in chat:
+                    _record_batch(chat)
+                else:
+                    chat["status"] = "submitted"
             else:
+                chat.pop("pending_batch", None)
                 chat.update(status="draft", job_id=None)
         return chat
 
-    def get(self, cid: str) -> dict:
+    def get(self, cid: str, *, include_jobs: bool = False) -> dict:
         caps = self.inbox.capabilities()
         check_access(caps, write=False)
-        return self._load(cid, caps)
+        chat = self._load(cid, caps)
+        for task in submitted_tasks(chat):
+            job = self.inbox.get_job(task["job_id"], include_events=False) or {}
+            if include_jobs:
+                task["job"] = job
+            task["stage"] = job.get("stage") or job.get("status") or "unavailable"
+            if job.get("pr_url"):
+                task["pr_url"] = job["pr_url"]
+        return chat
 
     def recent(self) -> list[dict]:
         caps = self.inbox.capabilities()
@@ -210,9 +261,11 @@ class Conversations:
             except ValueError:
                 continue
             summary = chat["draft"].strip() or (chat["messages"][0]["content"] if chat["messages"] else "")
+            if "tasks" in chat and chat["messages"] and chat["messages"][0]["content"] != "Attached specification":
+                summary = chat["messages"][0]["content"]
             recent.append({key: chat[key] for key in (
                 "conversation_id", "job_type", "target_repo", "pr_url", "updated_at", "status", "job_id",
-            )} | {"summary": summary[:100]})
+            )} | {"summary": summary[:100], "task_count": len(chat.get("job_ids", []))})
             if len(recent) == RECENT_LIMIT:
                 break
         return recent
@@ -222,7 +275,21 @@ class Conversations:
     ) -> dict:
         caps = self.inbox.capabilities()
         check_access(caps, write=True)
-        chat = prepare_task(job_type, target, spec, caps, self.repos)
+        if job_type is None:
+            # An upload is context for the conversation. Only the worker proposes tasks.
+            meta, _ = _parse_spec(spec)
+            if "target_repo" in meta:
+                checked_repo(meta["target_repo"], self.repos, caps)
+            chat = {
+                "job_type": "", "target_repo": "", "pr_url": None, "draft": draft_text(spec), "options": {},
+                "session_repos": self.repos, "tasks": [], "batches": [], "job_ids": [],
+            }
+            if target:
+                chat["target_repo"], chat["pr_url"] = target_hint(target, self.repos, caps)
+            if not message.strip() and spec.strip():
+                message = "Attached specification"
+        else:
+            chat = prepare_task(job_type, target, spec, caps, self.repos)
         chat.update(
             conversation_id=uuid.uuid4().hex, session_id=self.session_id, messages=[],
             status="draft", job_id=None, revision=0,
@@ -257,13 +324,7 @@ class Conversations:
 
     def _enqueue(self, chat: dict) -> None:
         """Save the user's confirmation before enqueue, then let the caller persist the receipt."""
-        kind = chat["job_type"]
-        payload = {
-            "job_type": kind, "target_repo": chat["target_repo"],
-            BODY_KEYS.get(kind, "spec"): chat["draft"], **chat["options"],
-        }
-        if chat["pr_url"]:
-            payload["pr_url"] = chat["pr_url"]
+        payload = task_payload(chat)
         job_id = f"chat-{uuid.uuid4().hex}"
         chat.update(status="submitting", job_id=job_id)
         save_chat(self.root, chat)
@@ -273,11 +334,58 @@ class Conversations:
         )
         chat.update(job_id=receipt["job_id"], status="submitted")
 
+    def _enqueue_plan(self, chat: dict, caps: dict) -> None:
+        tasks = validate_plan(chat["tasks"], self.repos, caps)
+        if not tasks or chat["status"] != "draft":
+            raise ValueError("Ask Arondir for a proposal before starting work.")
+        if len(chat["job_ids"]) + len(tasks) > MAX_SUBMITTED_TASKS:
+            raise ValueError("Task limit reached. Start another conversation.")
+        plan_id = uuid.uuid4().hex
+        ids = [f"chat-{uuid.uuid4().hex}" for _ in tasks]
+        jobs = []
+        for job_id, task in zip(ids, tasks, strict=True):
+            jobs.append({
+                "job_id": job_id, "payload": task_payload(task),
+                "dependencies": {
+                    "depends_on": [ids[i - 1] for i in task["depends_on"]],
+                    "pr_from": ids[task["pr_from"] - 1] if task["pr_from"] else None,
+                },
+            })
+        chat["pending_batch"] = {"plan_id": plan_id, "job_ids": ids, "revision": chat["revision"]}
+        chat.update(status="submitting", job_id=ids[0])
+        save_chat(self.root, chat)
+        self.inbox.enqueue_plan(plan_id, jobs, self.session_id, self.repos)
+        _record_batch(chat)
+
+    def _change_plan(self, chat, revision, action, message, draft, options, caps):
+        if draft is not None or options:
+            raise ValueError("Describe changes to the proposed tasks in a message.")
+        if action == "submit" and chat["status"] == "submitted" and revision == chat["batches"][-1]["revision"]:
+            return chat
+        if chat["revision"] != revision:
+            raise Conflict("The conversation changed. Reload it before continuing.")
+        if action == "stop":
+            if chat["status"] != "waiting":
+                raise Conflict("The agent is no longer waiting to reply.")
+            chat["status"] = "draft"
+        elif chat["status"] == "waiting":
+            raise Conflict("Still waiting for the agent.")
+        elif action == "reply":
+            append_message(chat, "user", message)
+            chat.update(status="waiting", session_repos=self.repos, job_id=None)
+            chat.pop("model_http_status", None)
+        elif action == "submit":
+            self._enqueue_plan(chat, caps)
+        save_chat(self.root, chat)
+        return chat
+
     def _change(self, cid, revision, action, *, message="", draft=None, options=None):
         with cache_lock(self.root.parent, fcntl.LOCK_EX):
             caps = self.inbox.capabilities()
             check_access(caps, write=True)
             chat = self._load(cid, caps)
+            if "tasks" in chat:
+                return self._change_plan(chat, revision, action, message, draft, options, caps)
             if chat["status"] == "submitted":
                 # A retry may repeat the confirmed input. Another tab may submit a different edit.
                 if (action == "submit"

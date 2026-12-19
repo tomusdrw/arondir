@@ -15,29 +15,28 @@ from .conversations import Conflict, Conversations, UnknownConversation, check_a
 from .coordination import AUTORESEARCH, PR_MAINTENANCE, REVIEW
 from .dashboard_autoresearch import _HttpError
 from .inbox import InboxClient, _repo_from_pr_url
-from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, checked_job_type
+from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES
 from .ui import escape, format_time, humanize_label, icon, page_heading, section_heading, status_pill
 
 
 class Task(NamedTuple):
     label: str
     glyph: str
-    description: str
     draft_label: str
     submit_label: str
 
 
 _TASKS = {
-    "implementation": Task("Implementation", "file", "Build a change", "Specification", "Start implementation"),
-    AUTORESEARCH: Task("Autoresearch", "flask", "Optimize a metric", "Research goal", "Start research"),
-    REVIEW: Task("PR review", "reviewing", "Check a pull request", "Review scope", "Start review"),
-    PR_MAINTENANCE: Task("PR handoff", "pull", "Follow CI and feedback", "Handoff context", "Hand off PR"),
+    "implementation": Task("Implementation", "file", "Specification", "Start implementation"),
+    AUTORESEARCH: Task("Autoresearch", "flask", "Research goal", "Start research"),
+    REVIEW: Task("PR review", "reviewing", "Review scope", "Start review"),
+    PR_MAINTENANCE: Task("PR handoff", "pull", "Handoff context", "Hand off PR"),
 }
 _OPTION_FIELDS = set().union(*OPTIONS.values())
 
 
 def _task(kind: str) -> Task:
-    return _TASKS.get(kind) or Task(humanize_label(kind), "file", "Custom task", "Specification", "Start task")
+    return _TASKS.get(kind) or Task(humanize_label(kind), "file", "Specification", "Start task")
 
 
 async def parse_form(request: Request, raw: bytes) -> dict[str, str]:
@@ -168,6 +167,8 @@ def correction_form(inbox, cid, fields, token):
         hint = '<p>Choose the specification file again before continuing.</p>' if fields.get("spec_file") else ""
         return hint + _new_task(caps, token, fields)
     chat = Conversations(inbox, "dashboard").get(cid)
+    if "tasks" in chat:
+        return _conversation(chat, token, message=fields.get("message", ""))
     if str(chat["revision"]) != fields.get("revision") or chat["status"] not in {"draft", "failed"}:
         return ""
     chat["draft"] = fields.get("draft", chat["draft"])
@@ -182,48 +183,19 @@ def _new_task(caps, token, fields=None):
         check_access(caps, write=True)
     except ValueError as exc:
         return f'<div class="banner notice" role="status">{escape(exc)}</div>'
-    cards = []
-    supported = caps.get("supported_job_types", [])
-    for kind in dict.fromkeys([*_TASKS, *supported]):
-        try:
-            checked_job_type(kind, caps)
-        except ValueError:
-            continue
-        task = _task(kind)
-        pr = ' class="chat-kind-pr"' if kind in PR_TYPES else ""
-        checked = " checked" if kind == fields.get("job_type") or (not cards and not fields.get("job_type")) else ""
-        cards.append(
-            f'<label class="ui-choice">{icon(task.glyph)}'
-            f'<span class="choice-meta"><span class="choice-name">{escape(task.label)}</span>'
-            f'<span class="choice-desc">{escape(task.description)}</span></span>'
-            f'<input{pr} type="radio" name="job_type" value="{escape(kind)}" required{checked}></label>'
-        )
-    if not cards:
-        return '<div class="banner notice" role="status">No task types are enabled on this worker.</div>'
-    repos = caps.get("allowed_repos", [])
-    choices = "".join(f'<option value="{escape(repo)}"></option>' for repo in repos if "*" not in repo)
-    default = repos[0] if len(repos) == 1 and "*" not in repos[0] else ""
     return (
-        '<section>' + section_heading("New task")
+        '<section>' + section_heading("What would you like to do?")
         + '<form class="ui-card ui-card-pad chat-new" method="post" action="/chat" enctype="multipart/form-data">'
         + _hidden(token)
-        + f'<div class="chat-kinds" role="radiogroup" aria-label="Task type">{"".join(cards)}</div>'
-        '<div class="field chat-repo"><label for="target_repo">Repository</label>'
-        f'<input type="text" list="chat-repos" id="target_repo" name="target_repo" value="{escape(fields.get("target_repo", default))}" '
-        f'placeholder="owner/repo"><datalist id="chat-repos">{choices}</datalist></div>'
-        '<div class="field chat-pr"><label for="pr_url">GitHub pull request URL</label>'
-        f'<input type="text" id="pr_url" name="pr_url" value="{escape(fields.get("pr_url", ""))}" '
-        'placeholder="https://github.com/owner/repo/pull/42"></div>'
-        '<div class="field"><label for="message">Message to Arondir</label>'
+        + '<div class="field"><label for="message">Message to Arondir</label>'
         '<textarea id="message" name="message" rows="4" '
-        'placeholder="Describe your goal or ask Arondir to help refine the attached spec.">'
+        'placeholder="Add CSV export to the order history in acme/shop and review the resulting PR.">'
         f'{escape(fields.get("message", ""))}</textarea></div>'
-        '<div class="chat-upload"><label for="spec_file">Specification file</label>'
+        '<div class="chat-actions"><div class="chat-upload">'
+        '<label for="spec_file">Attach a spec</label>'
         '<input id="spec_file" type="file" name="spec_file" accept=".md,.markdown,.txt" aria-describedby="file-help">'
-        '<span class="help" id="file-help">UTF-8 Markdown or text · 32 KiB max</span></div>'
-        '<div class="actions chat-actions"><span class="help">A file alone opens the editor. '
-        'Add a message to ask the agent for help.</span>'
-        f'<button type="submit">Prepare draft {icon("arrow")}</button></div></form></section>'
+        '<span class="help" id="file-help">Markdown or text · up to 32 KiB</span></div>'
+        f'<button type="submit">{icon("send")}Send</button></div></form></section>'
     )
 
 
@@ -236,12 +208,17 @@ def _recent(chats):
         task = _task(row["job_type"])
         status = row["status"]
         variant = {"waiting": "open", "draft": "muted", "failed": "attention"}.get(status, "")
+        meta = f'<span>{escape(row["target_repo"])}</span><span>{escape(task.label)}</span>'
+        if not row["job_type"]:
+            count = row["task_count"]
+            meta = f'<span>{count} task{"s" if count != 1 else ""} started</span>' if count else ""
+            status = {"waiting": "Waiting for Arondir", "draft": "In conversation", "submitted": "Started"}.get(status, status)
         title = row["summary"].partition("\n")[0].lstrip("# ") or task.label
         rows.append(
             f'<a class="ui-row ui-list-row ui-row-nav" href="/chat/{escape(row["conversation_id"])}">'
-            f'<span class="ui-mark">{icon(task.glyph)}</span><span class="ui-info">'
+            f'<span class="ui-mark">{icon(task.glyph if row["job_type"] else "chat")}</span><span class="ui-info">'
             f'<span class="ui-title">{escape(title)}</span>'
-            f'<span class="ui-meta"><span>{escape(row["target_repo"])}</span><span>{escape(task.label)}</span></span></span>'
+            f'<span class="ui-meta">{meta}</span></span>'
             f'<span class="ui-side">{status_pill(humanize_label(status), variant)}{format_time(row["updated_at"])}</span>'
             f'{icon("chevron-right", cls="ui-row-chevron")}</a>'
         )
@@ -325,6 +302,12 @@ def _transcript(chat):
             f'<strong>{"Arondir" if agent else "You"}</strong>'
             f'<div class="chat-text">{escape(msg["content"])}</div></article>'
         )
+    if "tasks" in chat and chat["draft"]:
+        rows[0] = rows[0].removesuffix("</article>") + (
+            '<details class="chat-attachment"><summary>Specification '
+            f'{icon("down", cls="ui-icon ui-chevron")}</summary><pre class="diag">{escape(chat["draft"])}</pre>'
+            '</details></article>'
+        )
     if not rows:
         return '<p class="ui-empty">Your draft is ready to edit. Ask Arondir to refine it or start the task.</p>'
     if len(rows) > 4:
@@ -335,19 +318,17 @@ def _transcript(chat):
     return "".join(rows)
 
 
-def _editor(chat, caps, token, *, message=""):
-    task = _task(chat["job_type"])
-    waiting = chat["status"] == "waiting"
-    if waiting:
-        return (
-            '<section>' + section_heading("Conversation")
-            + f'<div class="ui-card">{_transcript(chat)}'
-            '<form method="post" class="ui-card-pad chat-actions">'
-            + _hidden(token, chat["revision"])
-            + f'<span role="status">{status_pill("Waiting for Arondir", "open", icon_name="delayed")}</span>'
-            '<button class="ui-btn-secondary" name="action" value="stop">Stop waiting</button></form></div></section>'
-        )
-    notice = ""
+def _waiting(chat, token):
+    return (
+        f'<div class="ui-card">{_transcript(chat)}'
+        '<form method="post" class="ui-card-pad chat-actions">'
+        + _hidden(token, chat["revision"])
+        + f'<span role="status">{status_pill("Waiting for Arondir", "open", icon_name="delayed")}</span>'
+        '<button class="ui-btn-secondary" name="action" value="stop">Stop waiting</button></form></div>'
+    )
+
+
+def _notice(chat):
     if chat["status"] == "failed":
         code = chat.get("model_http_status")
         problem = "The agent could not finish this reply."
@@ -355,10 +336,18 @@ def _editor(chat, caps, token, *, message=""):
             problem = f"The local model returned HTTP {code}."
             if code == 429:
                 problem += " Wait before retrying."
-        notice = (
+        return (
             f'<div class="banner error" role="alert">{problem} '
-            'Send another message or edit the draft directly.</div>'
+            'Your conversation is saved. Send another message to try again.</div>'
         )
+    return ""
+
+
+def _editor(chat, caps, token, *, message=""):
+    task = _task(chat["job_type"])
+    if chat["status"] == "waiting":
+        return section_heading("Conversation") + _waiting(chat, token)
+    notice = _notice(chat)
     note = {
         "implementation": "Arondir can open a pull request for this change.",
         PR_MAINTENANCE: "Arondir can push fixes to this PR. Auto-merge is off.",
@@ -388,9 +377,7 @@ def _editor(chat, caps, token, *, message=""):
     )
 
 
-def _job(chats, chat, show_research):
-    job_id = chat["job_id"]
-    job = chats.inbox.get_job(job_id, include_events=False) or {}
+def _stage_pill(job):
     stage = job.get("stage") or job.get("status") or "unavailable"
     variant = "open"
     if stage in {"completed", "reviewed", "merged", "finished", "done"}:
@@ -399,12 +386,12 @@ def _job(chats, chat, show_research):
         variant = "attention"
     elif stage in {"cancelled", "canceled", "withdrawn"}:
         variant = "muted"
-    refresh = f'<a class="ui-refresh" href="/chat/{escape(chat["conversation_id"])}">{icon("refresh")}Refresh</a>'
-    parts = [
-        section_heading("Task status", action_html=refresh),
-        '<div class="ui-card ui-card-pad">',
-        f'<div class="chat-job">{status_pill(humanize_label(stage), variant)}<code>{escape(job_id)}</code></div>',
-    ]
+    label = "Waiting for earlier tasks" if stage == "waiting_for_dependency" else humanize_label(stage)
+    return status_pill(label, variant)
+
+
+def _job_details(job_id, job, show_research):
+    parts = [f'<div class="chat-job"><code>{escape(job_id)}</code></div>']
     if job.get("blocker"):
         parts.append(f'<p role="alert">{escape(job["blocker"])}</p>')
     if job.get("progress_summary"):
@@ -427,6 +414,20 @@ def _job(chats, chat, show_research):
         links.append(f'<a href="/runs/{runs[-1]}">View latest run</a>')
     if links:
         parts.append('<div class="actions">' + "".join(links) + '</div>')
+    return "".join(parts)
+
+
+def _refresh(chat):
+    return f'<a class="ui-refresh" href="/chat/{escape(chat["conversation_id"])}">{icon("refresh")}Refresh</a>'
+
+
+def _job(chats, chat, show_research):
+    job_id = chat["job_id"]
+    job = chats.inbox.get_job(job_id, include_events=False) or {}
+    parts = [
+        section_heading("Task status", action_html=_refresh(chat)),
+        '<div class="ui-card ui-card-pad">', _stage_pill(job), _job_details(job_id, job, show_research),
+    ]
     parts.append("</div>")
     parts.append(f'<details class="diag-box"><summary>Submitted draft</summary><pre class="diag">{escape(chat["draft"])}</pre></details>')
     if chat["messages"]:
@@ -434,16 +435,107 @@ def _job(chats, chat, show_research):
     return "".join(parts)
 
 
+def _task_row(task, index, *, show_research=False):
+    kind = task["job_type"]
+    display = _task(kind)
+    opts = task["options"]
+    target = task["target_repo"]
+    if _repo_from_pr_url(task["pr_url"]):
+        target += " #" + task["pr_url"].split("/")[-1]
+    elif task["pr_from"]:
+        target += f' · PR from task {task["pr_from"]}'
+    info = [display.label, target]
+    after = [str(n) for n in task["depends_on"] if n != task["pr_from"]]
+    if after:
+        info.append("After " + ("task " if len(after) == 1 else "tasks ") + ", ".join(after))
+    if kind == AUTORESEARCH:
+        info.append(f'Up to {opts["max_iterations"]} iterations or {opts["max_minutes"]} min')
+        info.append("Can open a PR" if opts["open_pr"] else "No PR")
+    elif kind == PR_MAINTENANCE:
+        info.append("Can push fixes")
+    elif kind == REVIEW:
+        info.append("Private")
+    elif kind == "implementation":
+        info.append("Can open a PR")
+    details = ""
+    if "job" in task:
+        details = _job_details(task["job_id"], task["job"], show_research)
+    settings = "".join(
+        f'<dt>{escape(humanize_label(k))}</dt><dd>{escape(str(v))}</dd>' for k, v in opts.items()
+        if k not in {"max_iterations", "max_minutes", "open_pr", "publish_review"}
+    )
+    if settings:
+        details += f'<dl class="meta-grid">{settings}</dl>'
+    stage = _stage_pill(task["job"]) if "job" in task else ""
+    return (
+        '<details class="chat-task"><summary class="ui-row ui-list-row">'
+        f'<span class="ui-mark">{icon(display.glyph)}</span><span class="ui-info">'
+        f'<span class="ui-title">{index}. {escape(task["title"])}</span>'
+        '<span class="ui-meta">' + "".join(f'<span>{escape(label)}</span>' for label in info) + '</span>'
+        f'{stage}</span>{icon("down", cls="ui-icon ui-chevron")}</summary>'
+        f'<div class="chat-brief">{details}<pre class="diag">{escape(task["draft"])}</pre></div></details>'
+    )
+
+
+def _conversation(chat, token, *, message=""):
+    if chat["status"] == "waiting":
+        return _waiting(chat, token)
+    tasks = chat["tasks"] if chat["status"] == "draft" else []
+    proposal = ""
+    if tasks:
+        label = "Start task" if len(tasks) == 1 else f"Start {len(tasks)} tasks"
+        proposal = (
+            '<div class="chat-proposal">' + section_heading("Proposed tasks", count=len(tasks))
+            + "".join(_task_row(t, i) for i, t in enumerate(tasks, 1))
+            + '<div class="chat-actions"><span class="help">You can ask for changes below. Auto-merge is off.</span>'
+            f'<button type="submit" name="action" value="submit">{label}{icon("arrow")}</button></div></div>'
+        )
+    if chat["status"] == "submitted":
+        count = len(chat["batches"][-1]["tasks"])
+        label = "1 task queued" if count == 1 else f"{count} tasks queued"
+        proposal = (
+            f'<div class="chat-receipt" role="status">{icon("check")}{label}'
+            f'<a href="#started">View progress {icon("down")}</a></div>'
+        )
+    secondary = ' class="ui-btn-secondary"' if tasks else ""
+    return (
+        _notice(chat) + '<form class="ui-card chat-thread" method="post" enctype="multipart/form-data">'
+        + _hidden(token, chat["revision"]) + _transcript(chat) + proposal
+        + '<div class="ui-card-pad chat-compose"><div class="field"><label for="message">Message to Arondir</label>'
+        '<textarea id="message" name="message" rows="2" placeholder="Reply or ask for a change.">'
+        f'{escape(message)}</textarea></div>'
+        f'<button name="action" value="reply"{secondary}>{icon("send")}Send</button></div></form>'
+    )
+
+
+def _started(chat, show_research):
+    sections = []
+    for batch in reversed(chat["batches"]):
+        tasks = batch["tasks"]
+        heading = "Started tasks" if not sections else "Earlier tasks"
+        sections.append(
+            '<section>' + section_heading(heading, count=len(tasks), action_html="" if sections else _refresh(chat))
+            + '<div class="ui-card">' + "".join(
+                _task_row(t, i, show_research=show_research) for i, t in enumerate(tasks, 1)
+            ) + '</div></section>'
+        )
+    return '<div class="chat-history" id="started">' + "".join(sections) + '</div>' if sections else ""
+
+
 def render(inbox: InboxClient, cid: str | None, token: str, *, show_research: bool) -> tuple[str, int]:
     chats = Conversations(inbox, "dashboard")
     caps = inbox.capabilities()
     if cid is None:
-        meta = f'{icon("chat")}<span>Prepare a task with the agent or upload a spec.</span>'
+        meta = f'{icon("chat")}<span>Describe your goal or attach a spec. Arondir will suggest the tasks.</span>'
         body = page_heading("Chat", landscape="chat", meta_html=meta) + _new_task(caps, token)
         if caps.get("worker_ready") and caps.get("enabled", True) and "jobs:read" in caps.get("max_scopes", ["jobs:read"]):
             body += _recent(chats)
         return body, 0
-    chat = chats.get(cid)
+    chat = chats.get(cid, include_jobs=True)
+    if "tasks" in chat:
+        heading = page_heading("Conversation", back=("/chat", "All conversations"))
+        body = heading + '<section>' + _conversation(chat, token) + '</section>' + _started(chat, show_research)
+        return body, 3 if chat["status"] == "waiting" else 0
     task = _task(chat["job_type"])
     target = chat["target_repo"]
     if chat["pr_url"]:

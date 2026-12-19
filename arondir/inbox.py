@@ -266,12 +266,14 @@ def _pending_submit_projection(cmd: dict) -> dict:
     payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
     target_repo = payload.get("target_repo") or _repo_from_pr_url(payload.get("pr_url"))
     created_at = cmd.get("created_at")
+    plan = cmd.get("plan") if isinstance(cmd.get("plan"), dict) else {}
+    waiting = bool(plan.get("depends_on"))
     return {
         "schema_version": SCHEMA_VERSION,
         "job_id": cmd.get("job_id"),
         "job_type": payload.get("job_type", "implementation"),
         "status": "queued",
-        "stage": "queued",
+        "stage": "waiting_for_dependency" if waiting else "queued",
         "target_repo": target_repo,
         "title": payload.get("title"),
         "pr_url": payload.get("pr_url"),
@@ -279,7 +281,7 @@ def _pending_submit_projection(cmd: dict) -> dict:
         "auto_merge": bool(payload.get("auto_merge", False)),
         "merge_method": payload.get("merge_method"),
         "blocker": None,
-        "progress_summary": "Queued in inbox",
+        "progress_summary": "Waiting for earlier tasks" if waiting else "Queued in inbox",
         "progress": {},
         "artifacts": [],
         "events": [],
@@ -298,6 +300,18 @@ def _sorted_json_files(directory: Path) -> list[Path]:
         p for p in directory.iterdir()
         if p.is_file() and not p.is_symlink() and p.name.endswith(".json") and not p.name.startswith(".")
     )
+
+
+def _pending_files(directory: Path) -> list[Path]:
+    """Ordinary commands and atomically published plans share the same ordering."""
+    files = _sorted_json_files(directory)
+    for group in directory.glob("plan-*"):
+        if not group.is_symlink() and re.fullmatch(r"plan-[a-f0-9]{32}", group.name):
+            try:
+                files.extend(_sorted_json_files(group))
+            except FileNotFoundError:
+                pass  # The worker just drained the group.
+    return sorted(files, key=lambda p: p.name)
 
 
 class InboxClient:
@@ -370,7 +384,7 @@ class InboxClient:
         job_data = _read_json(self.jobs_dir / f"{job_id}.json")
         if isinstance(job_data, dict) and isinstance(job_data.get("target_repo"), str):
             return job_data["target_repo"]
-        for other_path in _sorted_json_files(self.pending_dir):
+        for other_path in _pending_files(self.pending_dir):
             other = _read_json(other_path)
             if isinstance(other, dict) and other.get("command_type") == "submit" and other.get("job_id") == job_id:
                 other_payload = other.get("payload") if isinstance(other.get("payload"), dict) else {}
@@ -405,7 +419,7 @@ class InboxClient:
                                 "status": data.get("status", "queued"),
                                 "deduplicated": True,
                             }
-        for path in _sorted_json_files(self.pending_dir):
+        for path in _pending_files(self.pending_dir):
             cmd = _read_json(path)
             if (
                 isinstance(cmd, dict)
@@ -492,6 +506,37 @@ class InboxClient:
                 shutil.rmtree(job_att_dir, ignore_errors=True)
                 raise
 
+        try:
+            return self._write_command(
+                self.pending_dir, command_type, clean_job_id, session_id, granted_scopes,
+                session_repos, payload, idempotency_key, attachments_manifest,
+            )
+        except Exception:
+            if created_att_dir:
+                shutil.rmtree(job_att_dir, ignore_errors=True)
+            raise
+
+    def enqueue_plan(self, plan_id: str, jobs: list[dict], session_id: str, session_repos: list[str] | None) -> None:
+        """Publish all confirmed commands with a single rename. Job IDs are allocated by Chat."""
+        if not re.fullmatch(r"[a-f0-9]{32}", plan_id):
+            raise InboxError("invalid plan_id")
+        _mkdir_private(self.pending_dir)
+        with tempfile.TemporaryDirectory(dir=self.pending_dir, prefix=".plan-") as tmp:
+            for job in jobs:
+                job_id = _validate_id(job["job_id"])
+                self._write_command(
+                    Path(tmp), "submit", job_id, session_id, ["jobs:submit"], session_repos,
+                    job["payload"], job_id, [], plan={"id": plan_id, **job["dependencies"]},
+                )
+            os.rename(tmp, self.pending_dir / f"plan-{plan_id}")
+            _fsync_dir(self.pending_dir)
+
+    @staticmethod
+    def _write_command(
+        directory: Path, command_type: str, job_id: str, session_id: str, granted_scopes: list[str],
+        session_repos: list[str] | None, payload: dict, idempotency_key: str | None,
+        attachments_manifest: list[dict], *, plan: dict | None = None,
+    ) -> dict:
         command_id = f"cmd-{uuid.uuid4().hex[:24]}"
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         envelope = {
@@ -499,7 +544,7 @@ class InboxClient:
             "command_id": command_id,
             "command_type": command_type,
             "created_at": _now(),
-            "job_id": clean_job_id,
+            "job_id": job_id,
             "session_id": session_id,
             "granted_scopes": list(granted_scopes),
             "session_repos": list(session_repos) if session_repos is not None else None,
@@ -507,16 +552,12 @@ class InboxClient:
             "payload": payload,
             "attachments_manifest": attachments_manifest,
         }
-        try:
-            _atomic_write_json(self.pending_dir / f"{stamp}-{uuid.uuid4().hex[:12]}.json", envelope)
-        except Exception:
-            if created_att_dir:
-                shutil.rmtree(job_att_dir, ignore_errors=True)
-            raise
-
+        if plan is not None:
+            envelope["plan"] = plan
+        _atomic_write_json(directory / f"{stamp}-{uuid.uuid4().hex[:12]}.json", envelope)
         return {
             "command_id": command_id,
-            "job_id": clean_job_id,
+            "job_id": job_id,
             "status": "queued",
             "deduplicated": False,
         }
@@ -540,7 +581,7 @@ class InboxClient:
             if data.get("command_type") in (None, "submit") and _is_valid_id(job_id) and job_id not in jobs:
                 jobs[job_id] = dict(data)
 
-        for path in _sorted_json_files(self.pending_dir):
+        for path in _pending_files(self.pending_dir):
             cmd = _read_json(path)
             if not isinstance(cmd, dict):
                 continue
@@ -602,7 +643,7 @@ class InboxClient:
             return None
         pending_cmds: list[dict] = []
         pending_submit: dict | None = None
-        for path in _sorted_json_files(self.pending_dir):
+        for path in _pending_files(self.pending_dir):
             cmd = _read_json(path)
             if isinstance(cmd, dict) and cmd.get("job_id") == job_id:
                 pending_cmds.append({
@@ -823,7 +864,7 @@ class InboxWorker:
 
     def pending_files(self) -> list[Path]:
         """Return sorted pending command file paths."""
-        return _sorted_json_files(self.pending_dir)
+        return _pending_files(self.pending_dir)
 
     @staticmethod
     def _is_deferred(cmd: dict, now_ts: float) -> bool:
@@ -849,10 +890,27 @@ class InboxWorker:
     def _quarantine(self, path: Path, rejection: dict, sub_key: str) -> None:
         _mkdir_private(self.rejected_dir)
         _mkdir_private(self.submissions_dir)
-        os.replace(path, self.rejected_dir / path.name)
-        _fsync_dir(self.rejected_dir)
         safe_key = sub_key if _is_valid_id(sub_key) else f"rej-{uuid.uuid4().hex[:24]}"
         _atomic_write_json(self.submissions_dir / f"{safe_key}.json", rejection)
+        os.replace(path, self.rejected_dir / path.name)
+        _fsync_dir(self.rejected_dir)
+
+    def cancel_waiting_task(self, job_id: str, check_target: Callable[[str], None]) -> bool:
+        """A deferred plan member has a job ID but no runnable assignment yet."""
+        for path in self.pending_files():
+            cmd = _read_json(path)
+            if (not isinstance(cmd, dict) or cmd.get("command_type") != "submit" or cmd.get("job_id") != job_id
+                    or not isinstance(cmd.get("plan"), dict) or not cmd["plan"].get("depends_on")):
+                continue
+            entry = _pending_submit_projection(cmd)
+            check_target(entry["target_repo"])
+            summary = "Cancelled while waiting for earlier tasks"
+            entry.update(status="cancelled", stage="cancelled", progress_summary=summary, updated_at=_now())
+            self.write_job_projection(entry)
+            os.replace(path, self.processed_dir / path.name)
+            _fsync_dir(self.processed_dir)
+            return True
+        return False
 
     def drain_pending(self, handler: Callable[[dict], tuple[bool | None, str | None]]) -> int:
         """Drain pending commands, quarantining malformed JSON or rejected commands."""
@@ -861,7 +919,8 @@ class InboxWorker:
         _mkdir_private(self.submissions_dir)
         accepted_count = 0
 
-        for path in self.pending_files():
+        pending = self.pending_files()
+        for path in pending:
             try:
                 if path.lstat().st_size > MAX_COMMAND_BYTES:
                     self._quarantine(
@@ -880,6 +939,8 @@ class InboxWorker:
                     continue
                 raw = path.read_text(encoding="utf-8")
                 cmd = json.loads(raw)
+            except FileNotFoundError:
+                continue  # A cancellation may have consumed a later command.
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 self._quarantine(
                     path,
@@ -976,6 +1037,11 @@ class InboxWorker:
                     sub_key,
                 )
 
+        for group in {path.parent for path in pending if path.parent != self.pending_dir}:
+            try:
+                group.rmdir()
+            except OSError:
+                pass  # Deferred commands still live here.
         return accepted_count
 
     def has_pending_control(self, job_id: str) -> dict[str, bool]:

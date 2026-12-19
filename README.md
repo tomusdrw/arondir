@@ -80,21 +80,21 @@ Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations)
 
 With the optional **Config** tab, choose **Apply to worker** after saving a configuration change. Chat uses the newly active model and worker policy on subsequent turns.
 
-1. Choose a task and enter a repository or a GitHub pull request URL.
-2. Upload a UTF-8 `.md`, `.markdown` or `.txt` file up to 32 KiB, write a message, or do both. **Prepare draft** opens a file directly in the editor. A message asks the worker's local model to help write the draft.
-3. Edit the draft, answer questions or save it for later. The agent sees the conversation and current draft. It has no tools or repository checkout. **Stop waiting** lets you continue manually and discards a late reply.
-4. Check the settings and use the start button to queue the task. The conversation page shows the job ID, status, blockers and available result links. Repeating the same submission returns the same job. If another tab changed the draft, copy your unsaved changes from the conflict page before reopening the conversation.
+1. Describe what you want, attach a UTF-8 Markdown or text file up to 32 KiB, or do both. A message such as “Add CSV export to acme/shop and review the resulting PR” is enough to start. Choose **Send**.
+2. Answer any questions. Arondir works out which tasks are needed, their targets and the order in which to run them. Ask for changes in the same conversation. **Stop waiting** discards a late reply.
+3. Expand any proposed task to inspect its brief and settings. Choose **Start tasks** to approve the whole proposal. Arondir queues nothing before confirmation. If the conversation has changed in another tab, reopen it to see the latest proposal.
+4. Use **View progress** for job status, results and available PR links. Keep the conversation open for follow-up work. Each new confirmation starts only the tasks in the new proposal.
 
-| Task | Target | What the worker receives |
-| --- | --- | --- |
-| Implementation | `owner/repo` | Markdown requirements, optional branch, title and issue URL |
-| Autoresearch | `owner/repo` | Goal, iteration and time limits, PR choice and optional measurement settings |
-| PR review | GitHub pull URL | Review scope. Findings stay private unless you choose to publish on GitHub |
-| PR handoff | GitHub pull URL | Context for ongoing maintenance. Use **First action** to request an immediate change |
+| Task | What the agent prepares |
+| --- | --- |
+| Implementation | Repository, requirements, acceptance criteria and optional branch or issue link |
+| Autoresearch | Goal, measurement settings, iteration and time limits and whether to open a PR |
+| PR review | Inspection scope for an existing PR or one opened by an earlier task. Findings stay private |
+| PR handoff | Monitoring and repair context for an existing PR. The worker can push fixes |
 
-The [example files](examples/) use optional YAML frontmatter. Select the matching `work_type` in Chat. You can leave the target empty when the file supplies `target_repo` or `source_pr_url`. Check the imported settings before starting. Files cannot opt into publishing reviews or supplying an active handoff instruction. Chat always starts jobs with auto-merge off.
+A proposal can contain up to eight tasks. Independent tasks may run separately. A review of a new PR waits for its URL. If the earlier task fails, is cancelled or finishes without a PR, the review does not run. Auto-merge is off.
 
-The dashboard shares its conversation history among operators. MCP conversations are private to the creating authorization session (one process for stdio). The task receives only the confirmed draft, target and task settings. Messages are limited to 8 KiB each and 64 KiB or 100 messages per conversation. Each session can store 200 conversations. See [limits, recovery and private storage](docs/task-conversations.md).
+The [example files](examples/) use optional YAML frontmatter. The local model sees the attachment, your messages, the current proposal and summaries of earlier work in this thread. It has no tools or repository checkout. Jobs receive the confirmed briefs and settings. Operators share dashboard history. MCP conversations are private to the creating authorization session. See [limits, recovery and private storage](docs/task-conversations.md).
 
 ## Feed an assignment
 
@@ -256,21 +256,20 @@ Run the worker with `arondir serve` (default in the container image) so inbox co
 
 ### Draft through MCP
 
-With `jobs:read` and `jobs:submit`, check `allowed_repos`, `supported_job_types` and `conversation_limits` in `arondir_capabilities`. Call `start_conversation` with the following arguments. To start from a file, send its UTF-8 contents in `spec`. The client can omit `message` to skip model drafting.
+With `jobs:read` and `jobs:submit`, call `start_conversation` with a message, the UTF-8 contents of a file in `spec`, or both. The agent can infer multiple task types in one turn.
 
 ```json
 {
-  "job_type": "implementation",
-  "target": "example-org/widget",
-  "message": "Help me define acceptance criteria for a CSV export of filtered orders."
+  "message": "Add CSV export to acme/shop and review the resulting PR."
 }
 ```
 
-- Use `get_conversation(conversation_id)` while the status is `waiting`. On `failed`, check `model_http_status` if present and retry or edit manually. `list_conversations` returns the 30 most recent conversations visible to the session.
-- Call `reply_to_conversation(conversation_id, revision, message)` for another turn. Pass an edited `draft` or `options` without a message to save manual changes. `stop_conversation_turn(conversation_id, revision)` stops waiting for a reply.
-- After confirmation, call `submit_conversation(conversation_id, revision)` and track the returned `job_id` with `get_job`. Always use the latest revision. An outdated edit fails instead of replacing newer work.
+1. Call `get_conversation(conversation_id)` while the status is `waiting`. Read the assistant's reply and the proposed `tasks`. An empty list can indicate a question. Check `model_http_status` on failed turns.
+2. Use `reply_to_conversation(conversation_id, revision, message)` to answer or request changes. Each reply replaces the unsubmitted proposal. `stop_conversation_turn` stops a pending turn.
+3. Show the user the tasks and effects. After approval, call `submit_conversation(conversation_id, revision)` with the reviewed revision. Repeating the same request after a timeout does not duplicate work.
+4. Read `batches` for submitted tasks with individual job IDs and stages. `job_ids` lists all jobs from the thread. Use `get_job` for details. Send another message to request follow-up work. `list_conversations` lists up to 30 recent threads.
 
-`target` accepts a repository for `implementation` and `autoresearch`, or a pull request URL for `pr_review` and `pr_maintenance`. Options use the direct tools' field names, including `publish_review`, `initial_instruction`, and the autoresearch budgets and measurement commands. The agent can revise only the Markdown draft. The existing direct submission tools remain available for prepared tasks.
+A file or message can include an optional `target` hint. For a fixed single-task draft, pass `job_type` and a target in the arguments or file metadata. Those drafts support manual `draft` and `options` edits. The direct submission tools remain available.
 
 ### Tools
 

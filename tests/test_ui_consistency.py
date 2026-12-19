@@ -229,11 +229,19 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
 
         token = re.search(r'name="_csrf" value="([^"]+)"', client.get("/chat").text)[1]
         created = client.post(
-            "/chat", data={"_csrf": token, "target_repo": "acme/app"},
+            "/chat", data={"_csrf": token},
             files={"spec_file": ("task.md", b"# Feature")}, headers={"Origin": "https://testserver"},
         )
         assert created.status_code == 303
         chat_url = created.headers["location"]
+        waiting = client.get(chat_url)
+        _assert_unified_style(waiting.text, chat_url)
+        assert '<meta http-equiv="refresh"' in waiting.text and 'name="message"' not in waiting.text
+        stopped = client.post(
+            chat_url, data={"_csrf": token, "revision": "1", "action": "stop"},
+            headers={"Origin": "https://testserver"},
+        )
+        assert stopped.status_code == 303 and 'name="message"' in client.get(chat_url).text
 
         # Detail, form & error pages: unified shell + logout + no decorative landscape
         for route, expected_status in [

@@ -198,9 +198,12 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
     class Model(BaseHTTPRequestHandler):
         def do_POST(self):
             requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-            reply = {"reply": "Which dates?", "draft": "# Export orders", "auto_merge": True, "submit": True}
+            reply = {"reply": "Which dates?", "tasks": [], "auto_merge": True, "submit": True}
             if len(requests) == 2:
-                reply = {"reply": "Which format?"}
+                reply = {"reply": "I can do both.", "tasks": [
+                    dict(job_type="implementation", target_repo="acme/widget", title="Export", draft="Export last week"),
+                    dict(job_type="pr_review", title="Review <CSV>", draft="Check escaping", pr_from=1),
+                ]}
             data = {"choices": [{"message": {"content": json.dumps(reply)}, "finish_reason": "stop"}]}
             self.send_response(200)
             self.end_headers()
@@ -220,9 +223,12 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
         supervisor.start()
         try:
             assert busy.wait(timeout=3)
+            start = client.get("/chat").text
+            for name in ("job_type", "target_repo", "pr_url", "draft"):
+                assert f'name="{name}"' not in start
             response = client.post(
                 "/chat", headers=ORIGIN,
-                data={"_csrf": token, "target_repo": "acme/widget", "message": "Export my orders"},
+                data={"_csrf": token, "message": "Export my orders in acme/widget and review the PR"},
             )
             path = response.headers["location"]
 
@@ -235,7 +241,7 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
                 return page
 
             page = wait_for_reply()
-            assert "Which dates?" in page and "# Export orders" in page
+            assert "Which dates?" in page and 'value="submit"' not in page
             assert not worker.pending_files()
             assert len(requests) == 1
             url, body = requests[0]
@@ -244,15 +250,42 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
             assert "acme/widget" in str(body) and "auto_merge" not in page
             response = client.post(path, headers=ORIGIN, data={
                 "_csrf": token, "revision": "2", "action": "reply",
-                "message": "Last week", "draft": "# Export last week's orders",
+                "message": "Last week",
             })
             assert response.status_code == 303
             page = wait_for_reply()
-            assert "Which format?" in page and "# Export last week" in page
+            assert "Start 2 tasks" in page and "Export last week" in page
+            assert "Review &lt;CSV&gt;" in page and "PR from task 1" in page
+            assert 'name="draft"' not in page
             assert "Last week" in requests[1][1]["messages"][-1]["content"]
             assert not worker.pending_files()
+            data = {"_csrf": token, "revision": "4", "action": "submit"}
+            assert client.post(path, headers=ORIGIN, data=data | {"message": "Unsaved"}).status_code == 400
+            assert not worker.pending_files()
+            assert client.post(path, headers=ORIGIN, data=data).status_code == 303
+            assert client.post(path, headers=ORIGIN, data=data).status_code == 303
+            assert len(worker.pending_files()) == 2
+            page = client.get(path).text
+            assert "Started tasks" in page and "Waiting for earlier tasks" in page
+            assert 'name="message"' in page and 'value="submit"' not in page
+            assert 'http-equiv="refresh"' not in page
         finally:
             stop.set()
             supervisor.join(timeout=3)
             model.shutdown()
             server.join(timeout=3)
+
+
+
+def test_file_alone_starts_a_conversation(env, monkeypatch):
+    config, worker, client, token = env
+    response = client.post("/chat", headers=ORIGIN, data={"_csrf": token},
+                           files={"spec_file": ("task.md", b"# A <private> spec")})
+    path = response.headers["location"]
+    assert 'http-equiv="refresh"' in client.get(path).text
+    monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {"reply": "Which repository?"})
+    assert draft_agent.process_turn(config)
+    page = client.get(path).text
+    assert "Which repository?" in page and "A &lt;private&gt; spec" in page
+    assert 'name="message"' in page and 'name="job_type"' not in page
+    assert not worker.pending_files()

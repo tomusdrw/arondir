@@ -29,7 +29,7 @@ Enable **Publish HTTP port** on the worker service and select container port **8
 
 The [Chat tab](../README.md#draft-a-task-in-chat) uses the existing `public-state` and `inbox` mounts. Protect the dashboard with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can read dashboard conversations and submit work within the worker's repository policy.
 
-Enable `[mcp]` with `enabled = true` on the worker and keep `jobs:read` and `jobs:submit` in `max_scopes`. The worker handles drafting on its configured loopback model, independently of long-running jobs. The web container only handles the forms and inbox. Set `ARONDIR_MCP_ENABLED=true` only if you also want [remote MCP](#exposing-mcp-over-tailscale).
+Enable `[mcp]` with `enabled = true` on the worker and keep `jobs:read` and `jobs:submit` in `max_scopes`. The worker uses its configured loopback model to plan tasks independently of long-running jobs. Upgrade the worker before the web container so it can consume grouped submissions from `inbox/pending/plan-<id>/`. The web container only handles the forms and inbox. Set `ARONDIR_MCP_ENABLED=true` only if you also want [remote MCP](#exposing-mcp-over-tailscale).
 
 Include `inbox/conversations/` in private backups. The worker preserves existing drafts across upgrades. See [conversation storage and recovery](../docs/task-conversations.md) for capacity limits, manual archiving and model errors.
 

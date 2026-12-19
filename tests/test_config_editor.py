@@ -700,9 +700,9 @@ def test_task_chat_follows_activated_model_and_permissions(editor, monkeypatch):
     seen = Queue()
     stop = threading.Event()
 
-    def respond(config, messages):
+    def respond(config, messages, **kwargs):
         seen.put((config["model"], config["mcp"]["allow_pr_maintenance"]))
-        return "Updated", "A task"
+        return {"reply": "Updated", "tasks": []}
 
     def activate(text):
         editor.apply(editor.save({**editor.read(), "text": text}))
@@ -712,7 +712,7 @@ def test_task_chat_follows_activated_model_and_permissions(editor, monkeypatch):
             time.sleep(0.01)
 
     monkeypatch.setattr(cli, "_run_pass", lambda *_args, **_kwargs: 0)
-    monkeypatch.setattr(draft_agent, "ask_agent", respond)
+    monkeypatch.setattr(draft_agent, "request_json", respond)
     supervisor = threading.Thread(
         target=cli.serve, args=(editor.active, root),
         kwargs={"editor": editor, "stop_event": stop, "inbox_interval": 0.02},

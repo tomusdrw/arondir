@@ -30,7 +30,9 @@ def env(tmp_path):
 
 def test_upload_edit_and_submit_once_even_after_restart(env):
     config, worker, inbox, chats = env
-    chat = chats.start(spec="---\ntarget_repo: Example/App\nbase_branch: next\nauto_merge: true\n---\n# First")
+    chat = chats.start(
+        job_type="implementation", spec="---\ntarget_repo: Example/App\nbase_branch: next\nauto_merge: true\n---\n# First",
+    )
     assert chat["draft"] == "# First"
     assert chat["options"] == {"base_branch": "next"}
     assert chat["target_repo"] == "example/app"
@@ -87,7 +89,7 @@ def test_turns_retain_context_and_do_not_dispatch_or_leak_transcript(env, monkey
         return ("Which timezone?", "Show dates") if len(requests) == 1 else ("Ready.", "Show dates in UTC")
 
     monkeypatch.setattr(draft_agent, "ask_agent", answer)
-    chat = chats.start(target="example/app", message="Private discussion")
+    chat = chats.start("implementation", "example/app", message="Private discussion")
     cid = chat["conversation_id"]
     assert chat["status"] == "waiting"
     with pytest.raises(ValueError, match="waiting"):
@@ -113,7 +115,7 @@ def test_turns_retain_context_and_do_not_dispatch_or_leak_transcript(env, monkey
 
 def test_unauthorized_sessions_and_invalid_inputs(env):
     config, worker, inbox, chats = env
-    chat = chats.start(target="example/app", spec="Safe")
+    chat = chats.start("implementation", "example/app", spec="Safe")
     cid = chat["conversation_id"]
     for other in (Conversations(inbox, "other"), Conversations(inbox, "session-a", ["example/other"])):
         assert other.recent() == []
@@ -131,7 +133,7 @@ def test_unauthorized_sessions_and_invalid_inputs(env):
         {"target": "example/app", "spec": "---\ninvalid: [\n---\nbody"},
     ):
         with pytest.raises(ValueError):
-            chats.start(**({"spec": "body"} | args))
+            chats.start(**({"job_type": "implementation", "spec": "body"} | args))
     for options in ({"auto_merge": True}, {"job_type": "pr_review"}, {"base_branch": "-bad"},
                     {"source_issue_url": "https://github.com/example/other/issues/2"}):
         with pytest.raises(ValueError):
@@ -149,7 +151,7 @@ def test_failed_turn_can_be_edited_and_retry_cannot_overwrite_a_newer_draft(env,
         raise OSError("private exception body")
 
     monkeypatch.setattr(draft_agent, "ask_agent", fail)
-    chat = chats.start(target="example/app", message="Refine", spec="Keep this")
+    chat = chats.start("implementation", "example/app", message="Refine", spec="Keep this")
     cid = chat["conversation_id"]
     assert process_turn(config)
     failed = chats.get(cid)
@@ -171,7 +173,7 @@ def test_restart_after_enqueue_preserves_confirmed_edits(env, monkeypatch):
     from arondir import conversations
 
     config, worker, inbox, chats = env
-    chat = chats.start(target="example/app", spec="Old draft")
+    chat = chats.start("implementation", "example/app", spec="Old draft")
     cid = chat["conversation_id"]
     real_save = conversations.save_chat
 
@@ -193,7 +195,7 @@ def test_restart_after_enqueue_preserves_confirmed_edits(env, monkeypatch):
 
 def test_worker_checks_revocation_before_using_model(env, monkeypatch):
     config, worker, _, chats = env
-    chat = chats.start(target="example/app", message="Refine this")
+    chat = chats.start("implementation", "example/app", message="Refine this")
     (worker.mcp_auth_dir / "revoked.json").write_text(json.dumps({"revoked_sessions": ["session-a"]}))
     monkeypatch.setattr(draft_agent, "ask_agent", lambda *_: pytest.fail("revoked session reached the model"))
     assert process_turn(config)
@@ -203,9 +205,9 @@ def test_worker_checks_revocation_before_using_model(env, monkeypatch):
 
 def test_invalid_record_does_not_block_the_next_turn(env, monkeypatch):
     config, _, _, chats = env
-    broken = chats.start(target="example/app", message="First")["conversation_id"]
+    broken = chats.start("implementation", "example/app", message="First")["conversation_id"]
     (chats.root / f"{broken}.json").write_text(json.dumps({"conversation_id": broken, "session_id": "session-a"}))
-    valid = chats.start(target="example/app", message="Second")["conversation_id"]
+    valid = chats.start("implementation", "example/app", message="Second")["conversation_id"]
     monkeypatch.setattr(draft_agent, "ask_agent", lambda *_: ("Ready", "Second draft"))
     assert process_turn(config)
     assert not process_turn(config)
@@ -215,7 +217,7 @@ def test_invalid_record_does_not_block_the_next_turn(env, monkeypatch):
 
 def test_stop_allows_manual_submission_even_before_first_reply(env):
     config, worker, _, chats = env
-    chat = chats.start(target="example/app", message="Help write this")
+    chat = chats.start("implementation", "example/app", message="Help write this")
     cid = chat["conversation_id"]
     stopped = chats.stop(cid, chat["revision"])
     assert not process_turn(config)
@@ -231,16 +233,16 @@ def test_recent_uses_only_this_session_and_returns_newest_edits_first(env, monke
     from arondir import conversations
 
     _, _, inbox, chats = env
-    first = chats.start(target="example/app", spec="Early")
+    first = chats.start("implementation", "example/app", spec="Early")
     for number in range(31):
-        chats.start(target="example/app", spec=f"Task {number}")
+        chats.start("implementation", "example/app", spec=f"Task {number}")
     chats.reply(first["conversation_id"], first["revision"], draft="Revised")
     # Filesystems with coarse timestamps can give two consecutive edits the same mtime.
     edited = chats.root / f'{first["conversation_id"]}.json'
     newest = edited.stat().st_mtime + 1
     os.utime(edited, (newest, newest))
     other = Conversations(inbox, "unrelated/session")
-    other.start(target="example/app", spec="Other session")
+    other.start("implementation", "example/app", spec="Other session")
     seen = []
     real_read = conversations.read_chat
 
@@ -264,7 +266,7 @@ def test_concurrent_starts_cannot_exceed_session_capacity(env, monkeypatch):
 
     def start(_):
         try:
-            return chats.start(target="example/app", spec="First")
+            return chats.start("implementation", "example/app", spec="First")
         except ValueError as exc:
             assert "limit" in str(exc)
             return None
@@ -275,7 +277,7 @@ def test_concurrent_starts_cannot_exceed_session_capacity(env, monkeypatch):
     chat = next(r for r in results if r)
     chats.submit(chat["conversation_id"], chat["revision"])
     assert len(worker.pending_files()) == 1
-    assert Conversations(inbox, "other").start(target="example/app", spec="Unrelated")
+    assert Conversations(inbox, "other").start("implementation", "example/app", spec="Unrelated")
 
 
 def test_turn_capacity_preserves_drafts_and_recovers_after_stop(env, monkeypatch):
@@ -283,12 +285,12 @@ def test_turn_capacity_preserves_drafts_and_recovers_after_stop(env, monkeypatch
 
     config, _, inbox, chats = env
     monkeypatch.setattr(conversations, "MAX_PENDING_TURNS", 1)
-    first = chats.start(target="example/app", message="Waiting")
+    first = chats.start("implementation", "example/app", message="Waiting")
     other = Conversations(inbox, "other")
     with pytest.raises(ValueError, match="queue"):
         other.start(target="example/app", message="Too many")
     assert not other.recent()
-    created = other.start(target="example/app", spec="Still editable")
+    created = other.start("implementation", "example/app", spec="Still editable")
     cid = created["conversation_id"]
     with pytest.raises(ValueError, match="queue"):
         other.reply(cid, created["revision"], "Please help", draft="A new edit")
@@ -326,7 +328,7 @@ def test_upgrade_preserves_flat_draft_and_pending_turn_across_restarts(env, monk
 
 def test_second_worker_cannot_process_an_in_flight_turn(env, monkeypatch):
     config, _, _, chats = env
-    chat = chats.start(target="example/app", message="Refine")
+    chat = chats.start("implementation", "example/app", message="Refine")
     calls = []
 
     def answer(*_):
@@ -348,19 +350,19 @@ def test_storage_symlinks_are_never_followed(env, tmp_path):
     store.mkdir(exist_ok=True)
     chats.root.symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):
-        chats.start(target="example/app", spec="No write")
+        chats.start("implementation", "example/app", spec="No write")
     with pytest.raises(OSError):
         chats.recent()
     chats.root.unlink()
     (store / "turns").symlink_to(outside, target_is_directory=True)
     with pytest.raises(OSError):
-        chats.start(target="example/app", message="No wakeup")
+        chats.start("implementation", "example/app", message="No wakeup")
     assert not list(outside.iterdir())
 
 
 def test_interrupted_before_enqueue_recovers_the_confirmed_draft(env, monkeypatch):
     _, worker, inbox, chats = env
-    chat = chats.start(target="example/app", spec="Original")
+    chat = chats.start("implementation", "example/app", spec="Original")
     cid = chat["conversation_id"]
 
     def interrupted(*args, **kwargs):
@@ -381,7 +383,7 @@ def test_interrupted_before_enqueue_recovers_the_confirmed_draft(env, monkeypatc
 def test_browser_newlines_round_trip_a_full_size_draft(env):
     _, worker, _, chats = env
     original = "a\n" * 16384
-    chat = chats.start(target="example/app", spec=original)
+    chat = chats.start("implementation", "example/app", spec=original)
     args = (chat["conversation_id"], chat["revision"])
     sent = chats.submit(*args, draft=original.replace("\n", "\r\n"))
     assert chats.submit(*args, draft=original)["job_id"] == sent["job_id"]
@@ -393,7 +395,7 @@ def test_browser_newlines_round_trip_a_full_size_draft(env):
 ])
 def test_pr_file_cannot_choose_publication_steering_or_merge(env, work_type, expected):
     _, worker, _, chats = env
-    chat = chats.start(spec=(
+    chat = chats.start(job_type=work_type, spec=(
         f"---\nwork_type: {work_type}\nsource_pr_url: https://github.com/example/app/pull/42\n"
         "publish_review: true\ninitial_instruction: Push changes\nauto_merge: true\n---\nCheck tests"
     ))

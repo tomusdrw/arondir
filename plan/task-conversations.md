@@ -1,25 +1,25 @@
 # Task conversations
 
-Use one draft and submission service for the dashboard and MCP. A Markdown
-upload can stand on its own or seed a conversation. Each turn can update an
-editable draft. Only an explicit submission sends that draft to the existing
-job inbox. Keep conversations scoped to their creator and out of job projections.
+Use the same conversation service in the dashboard and MCP. A message, a
+specification file or both start a thread. The agent can ask for more
+information and propose several related tasks of different types. An explicit
+confirmation queues the current proposal. Follow-up requests in that thread
+can produce more tasks. Explicitly typed drafts retain their single-task editor.
 
-- [x] Map implementation, autoresearch, PR review and PR maintenance to the worker.
-- [x] Persist drafts, validate targets and options, and handle model turns on the worker.
-- [x] Expose the same operations in Chat and through scoped MCP tools.
-- [x] Verify file intake, multi-turn drafting, restart and submission safety, policy checks,
-      the full test suite, packaged assets, and desktop and mobile layouts.
+- [x] Support implementation, autoresearch, PR review and PR maintenance.
+- [x] Keep session history private and bound outstanding model turns.
+- [x] Use the active worker model and policy. Keep the model free of tools.
+- [x] Validate the full set of tasks, settings and dependencies before approval.
+- [x] Publish each approved group atomically and reuse its job IDs across retries.
+- [x] Resolve reviews against a new PR and handle failures and cancellations.
+- [x] Start with a message or file in Chat and MCP. Keep the thread open after approval.
 
-Verification covered Python 3.15 in the checkout and Python 3.11 from the
-installed wheel, including the sandbox, OpenCode and Pi harnesses. The chat
-integration test uses a loopback model fixture. Chromium exercised all four
-task types against a temporary inbox at 390 and 1280 pixels.
+Chromium checked six conversation states at five widths from 320 to 1280
+pixels. At 390 and 1280 pixels a file upload led to a question, approval of an
+implementation and dependent review, then a separate research request in the
+same thread. Tests use disposable state and simulated model responses.
+See the [maintenance notes](../docs/task-conversations.md) for private storage,
+concurrency, submission recovery and the focused test command.
 
-The follow-up review added per-session storage and queue limits, legacy draft
-recovery, safe model HTTP diagnostics and conflict recovery for stale forms.
-Chat and Config share a bounded loopback client. Task turns pick up the
-model and permissions activated between worker passes. After integrating
-Config, both Python environments passed 519 tests and 7 subtests. See the
-[maintenance notes](../docs/task-conversations.md) for storage, concurrency,
-submission recovery and the focused test command.
+Both the Python 3.15 checkout and the Python 3.11 installed wheel passed
+543 tests and 7 subtests with sandbox, OpenCode and Pi tests required.

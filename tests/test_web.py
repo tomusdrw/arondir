@@ -697,7 +697,7 @@ def test_sessions_ui_creates_and_revokes_static_token(tmp_path):
 
         # A scoped HTTP client can turn a file into a job without a dashboard login.
         draft = _mcp_call_tool(client, static_token, mcp_sid, 3, "start_conversation", {
-            "spec": "---\ntarget_repo: acme/app\n---\n# Add export",
+            "job_type": "implementation", "spec": "---\ntarget_repo: acme/app\n---\n# Add export",
         })
         ref = {"conversation_id": draft["conversation_id"], "revision": draft["revision"]}
         result = _mcp_call_tool(client, static_token, mcp_sid, 4, "submit_conversation", ref)
