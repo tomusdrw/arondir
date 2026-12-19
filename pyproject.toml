@@ -18,7 +18,7 @@ arondir = "arondir.cli:main"
 packages = ["arondir"]
 
 [tool.setuptools.package-data]
-arondir = ["logo.png", "reviews.css", "review-landscape.svg"]
+arondir = ["logo.png", "ui.css", "landscape-*.svg"]
 
 [dependency-groups]
 dev = ["pytest>=8", "httpx>=0.27"]

@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from email.message import Message
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
@@ -27,7 +27,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from arondir import dashboard, dashboard_reviews
+from arondir import dashboard, dashboard_reviews, ui
 from arondir.config import MCP_SCOPES
 from arondir.dashboard import DashboardApp
 from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError, request_body_length
@@ -35,6 +35,7 @@ from arondir.inbox import InboxClient
 from arondir.mcp_auth import ArondirOAuthProvider, ConsentError
 from arondir.mcp_server import create_mcp_server
 from arondir.review_hook import review_webhook
+from arondir.ui import count_badge, escape, format_time, icon, page_heading, render_page, section_heading, status_pill
 
 ADMIN_COOKIE_NAME = "arondir_admin_session"
 CSRF_COOKIE_NAME = "arondir_csrf"
@@ -49,47 +50,8 @@ _SCOPE_DESCRIPTIONS: dict[str, str] = {
     "jobs:read": "Read capabilities, job statuses, events, artifacts, and sanitized job logs",
     "jobs:submit": "Submit implementation, PR review, and PR maintenance jobs",
     "jobs:steer": "Answer clarifications, steer active jobs, and cancel jobs",
-    "jobs:merge": "Enable auto-merge on pull requests (HIGH PRIVILEGE)",
+    "jobs:merge": "Enable auto-merge on pull requests when checks and reviews pass",
 }
-
-_EXTRA_STYLE = """
-.card{background:#fffefa;border:1px solid #ccd4c9;border-radius:12px;padding:22px 24px;margin-bottom:20px}
-.card h2{margin-top:0}
-.connect ol{margin:0;padding-left:1.4em}
-.connect li+li{margin-top:12px}
-.connect li::marker{font-weight:600;color:#295c49}
-.connect summary{cursor:pointer;color:#295c49;font-weight:600;font-size:14px;margin-top:8px}
-.card code.diag{display:block;font-size:14px;user-select:all}
-.field{margin:14px 0}
-.field label.lbl{display:block;font-weight:600;margin-bottom:6px;font-size:14px}
-input[type=text],input[type=password],textarea{width:100%;padding:9px 11px;border:1px solid #b9c5b6;border-radius:8px;font:inherit;background:#fff;color:#172e27}
-.scope-list,.repo-list{display:flex;flex-direction:column;gap:8px;margin:8px 0}
-label.scope-opt{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid #dde2d8;border-radius:8px;background:#fafbf7}
-.scope-opt.high-privilege{border-color:#c97a4b;background:#fff5ee}
-.scope-opt.disabled{opacity:.6}
-.scope-opt input{width:auto;margin-top:3px}
-.scope-meta{display:flex;flex-direction:column;gap:2px}
-.scope-name{font-family:monospace;font-weight:600}
-.scope-desc{font-size:13px;color:#53685e}
-.badge-high{display:inline-block;background:#fbe5d6;color:#863c20;padding:1px 7px;border-radius:12px;font-size:11px;font-weight:700;margin-left:6px;text-transform:uppercase}
-.actions{display:flex;gap:10px;align-items:center;margin-top:18px;flex-wrap:wrap}
-button,.btn{appearance:none;border:1px solid #295c49;background:#295c49;color:#fffefa;padding:9px 16px;border-radius:8px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
-button.secondary,.btn.secondary{background:#fffefa;color:#172e27;border-color:#b9c5b6}
-button.danger{background:#9b3b24;border-color:#9b3b24;color:#fffefa;padding:6px 12px;font-size:13px}
-.banner{padding:14px 16px;border-radius:10px;margin-bottom:18px;border:1px solid #ccd4c9}
-.banner.token{background:#edf6ee;border-color:#496e61}
-.banner.error{background:#fbe5d6;border-color:#c97a4b;color:#732e16}
-.secret-box{font-family:monospace;background:#102e27;color:#fbf6df;padding:10px 12px;border-radius:8px;margin:8px 0;word-break:break-all;font-size:13px}
-.meta-grid{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:14px;margin:10px 0 16px}
-.meta-grid dt{font-weight:600;color:#53685e}.meta-grid dd{margin:0;word-break:break-all}
-.sess-row{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;padding:16px 20px}
-.sess-row+.sess-row{border-top:1px solid #dde2d8}
-.sess-info{min-width:0;flex:1}
-.sess-meta{font-size:12px;color:#53685e;margin-top:4px;display:flex;flex-wrap:wrap;gap:6px 14px}
-.nav form{display:inline;margin:0 0 0 auto}
-@media(max-width:700px){.nav form{position:absolute;top:14px;right:clamp(16px,4vw,36px)}}
-.nav button.nav-logout{background:transparent;border:1px solid rgba(251,246,223,.4);color:#fbf6df;padding:3px 9px;font-size:12px;border-radius:6px;font-weight:600}
-"""
 
 
 def _parse_bool_env(value: str | None) -> bool:
@@ -144,34 +106,22 @@ def _html_page(
     *,
     title: str,
     body_html: str,
-    mcp_enabled: bool,
-    autoresearch_enabled: bool = False,
-    reviews_enabled: bool = False,
-    admin_enabled: bool = False,
-    authenticated: bool = False,
+    nav_links: list[tuple[str, str]] | None = None,
+    active_href: str | None = None,
+    show_logout: bool = False,
+    logout_csrf: str = "",
     status_code: int = 200,
     form_page: bool = True,
+    main_class: str = "",
 ) -> HTMLResponse:
-    nav_parts: list[str] = ['<a href="/">Activity</a>']
-    if reviews_enabled:
-        active = ' class="active" aria-current="page"' if title == "Reviews" else ""
-        nav_parts.append(f'<a href="/reviews"{active}>Reviews</a>')
-    if autoresearch_enabled:
-        nav_parts.append('<a href="/autoresearch">Autoresearch</a>')
-    if mcp_enabled:
-        nav_parts.append('<a href="/mcp/sessions">MCP Sessions</a>')
-    if admin_enabled and authenticated:
-        nav_parts.append('<form method="post" action="/logout"><button class="nav-logout" type="submit">Log out</button></form>')
-    nav_html = f'<nav class="nav" aria-label="Primary">{"".join(nav_parts)}</nav>'
-    page_style = dashboard_reviews.STYLE if title == "Reviews" else ""
-    doc = (
-        f'<!doctype html><html lang="en"><meta charset="utf-8">'
-        f'<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f'<title>{dashboard.escape(title)} · Arondir</title>'
-        f'<style>{dashboard.STYLE}{_EXTRA_STYLE}{page_style}</style>'
-        f'<header><div class="wrap"><img src="/logo.png" alt=""><span class="brand">Arondir</span>'
-        f'{nav_html}</div></header>'
-        f'<main>{body_html}</main></html>'
+    doc = render_page(
+        title,
+        body_html,
+        nav_links=nav_links,
+        active_href=active_href,
+        show_logout=show_logout,
+        logout_csrf=logout_csrf,
+        main_class=main_class,
     )
     return HTMLResponse(
         doc,
@@ -183,21 +133,24 @@ def _html_page(
     )
 
 
-def _render_connection_guide(endpoint: str) -> str:
+def _render_connection_guide(endpoint: str, *, open_by_default: bool = False) -> str:
     command = shlex.join(["codex", "mcp", "add", "arondir", "--url", endpoint])
+    open_attr = " open" if open_by_default else ""
+    chevron = icon("down", cls="ui-icon ui-chevron")
     return (
-        '<section class="card connect">'
-        '<h2>Connect an MCP client</h2>'
+        f'<details class="connect"{open_attr}>'
+        f'<summary>{icon("link")}Connect an MCP client{chevron}</summary>'
+        '<div class="ui-card-pad">'
         '<ol><li>In your client, add a <strong>Streamable HTTP</strong> server named '
         '<code>arondir</code> with this URL.'
-        f'<code class="diag">{dashboard.escape(endpoint)}</code>'
-        '<details><summary>Use the Codex CLI</summary>'
-        f'<code class="diag">{dashboard.escape(command)}</code>'
-        '<p>If the browser doesn’t open, run <code>codex mcp login arondir</code>.</p></details></li>'
+        f'<code class="diag">{escape(endpoint)}</code>'
+        f'<details><summary>Use the Codex CLI {chevron}</summary>'
+        f'<code class="diag">{escape(command)}</code>'
+        '<p class="help">If the browser doesn’t open, run <code>codex mcp login arondir</code>.</p></details></li>'
         '<li>Connect with <strong>OAuth</strong>. In the browser, keep <code>jobs:read</code> selected, '
         'choose any additional scopes and repositories, then select <strong>Approve access</strong>.</li>'
         '<li>Ask your client to run <code>arondir_capabilities</code> to check your permissions and worker status.</li>'
-        '</ol></section>'
+        '</ol></div></details>'
     )
 
 
@@ -212,12 +165,12 @@ def _render_scope_checkboxes(
         is_merge = scope == "jobs:merge"
         permitted = scope in max_scopes and (not is_merge or allow_auto_merge)
         checked = permitted and not is_merge and scope in checked_scopes
-        classes = ["scope-opt"]
+        classes = ["ui-choice"]
         if is_merge:
             classes.append("high-privilege")
         if not permitted:
             classes.append("disabled")
-        attrs = [f'type="checkbox"', f'name="scopes"', f'value="{dashboard.escape(scope)}"']
+        attrs = ['type="checkbox"', 'name="scopes"', f'value="{escape(scope)}"']
         if checked:
             attrs.append("checked")
         if not permitted:
@@ -228,25 +181,26 @@ def _render_scope_checkboxes(
         items.append(
             f'<label class="{" ".join(classes)}">'
             f'<input {" ".join(attrs)}>'
-            f'<span class="scope-meta"><span class="scope-name">{dashboard.escape(scope)}{badge}</span>'
-            f'<span class="scope-desc">{dashboard.escape(desc)}</span></span></label>'
+            f'<span class="choice-meta"><span class="choice-name mono">{escape(scope)}{badge}</span>'
+            f'<span class="choice-desc">{escape(desc)}</span></span></label>'
         )
-    return f'<div class="scope-list">{"".join(items)}</div>'
+    return f'<div class="ui-choice-stack">{"".join(items)}</div>'
 
 
 def _render_repo_controls(allowed_repos: list[str]) -> str:
     checkboxes: list[str] = []
     for repo in allowed_repos:
         checkboxes.append(
-            f'<label class="scope-opt"><input type="checkbox" name="repos" value="{dashboard.escape(repo)}">'
-            f'<span class="scope-name">{dashboard.escape(repo)}</span></label>'
+            f'<label class="ui-choice"><input type="checkbox" name="repos" value="{escape(repo)}">'
+            f'<span class="choice-name mono">{escape(repo)}</span></label>'
         )
-    list_html = f'<div class="repo-list">{"".join(checkboxes)}</div>' if checkboxes else ""
+    list_html = f'<div class="ui-choice-grid">{"".join(checkboxes)}</div>' if checkboxes else ""
     return (
+        '<p class="help">All server-permitted repositories are allowed unless you restrict them below.</p>'
         f'{list_html}'
-        '<div class="field"><label class="lbl" for="custom_repos">Additional repo filter (optional, comma-separated)</label>'
-        '<input type="text" id="custom_repos" name="custom_repos" placeholder="owner/repo, owner/*">'
-        '<small>Leave unchecked and empty to allow all server-permitted repositories.</small></div>'
+        '<div class="field"><label for="custom_repos">'
+        'Additional repo filter (optional, comma-separated)</label>'
+        '<input type="text" id="custom_repos" name="custom_repos" placeholder="owner/repo, owner/*"></div>'
     )
 
 
@@ -291,6 +245,7 @@ def create_app(
         meta=meta_dir,
         inbox=autoresearch_inbox,
         allowed_hosts=allowed_hosts,
+        show_logout=admin_secret is not None,
     )
     nav = [("Activity", "/")]
     if reviews_ui_enabled:
@@ -413,6 +368,20 @@ def create_app(
         expected = _make_sessions_csrf(cookie_val)
         return hmac.compare_digest(submitted, expected)
 
+    def _logout_csrf(request: Request) -> str:
+        if admin_key is None:
+            return ""
+        raw = request.cookies.get(ADMIN_COOKIE_NAME, "")
+        return _csrf_sig(raw, "logout") if raw else ""
+
+    def _verify_logout_csrf(request: Request, submitted: str) -> bool:
+        expected = _logout_csrf(request)
+        return bool(
+            expected
+            and submitted
+            and hmac.compare_digest(submitted.encode("utf-8"), expected.encode("utf-8"))
+        )
+
     # ---- Always-present endpoints ----
 
     async def healthz(_request: Request) -> JSONResponse:
@@ -456,8 +425,12 @@ def create_app(
             token, cookie = dashboard_app._resolve_page_csrf(headers)
             body = dashboard_reviews.render(public_state_dir, token, queued=request.query_params.get("queued") == "1")
             response = _html_page(
-                title="Reviews", body_html=body, reviews_enabled=True, autoresearch_enabled=dashboard_app.autoresearch_enabled,
-                mcp_enabled=mcp_enabled, admin_enabled=admin_secret is not None, authenticated=True,
+                title="Reviews",
+                body_html=body,
+                nav_links=nav,
+                active_href="/reviews",
+                show_logout=admin_secret is not None,
+                logout_csrf=_logout_csrf(request),
             )
             response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
             return response
@@ -476,12 +449,12 @@ def create_app(
             resp.headers.append(name, value)
         return resp
 
-    def _dashboard_error(route: str, status: int, message: str) -> Response:
+    def _dashboard_error(route: str, status: int, message: str, *, logout_csrf: str = "") -> Response:
         if route.startswith("/api/"):
             body = json.dumps({"error": message}).encode("utf-8")
             return _dashboard_response(status, "application/json; charset=utf-8", body, [])
         if status in {400, 403, 404, 409, 411, 413, 415} and route.startswith("/autoresearch"):
-            page = dashboard_app._render_error_page(status, message)
+            page = dashboard_app._render_error_page(status, message, logout_csrf=logout_csrf)
             return _dashboard_response(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
         return PlainTextResponse(message, status_code=status, headers={"Cache-Control": "no-store"})
 
@@ -492,14 +465,17 @@ def create_app(
 
         route = request.url.path
         headers_msg = _to_header_message(request)
+        logout_csrf = _logout_csrf(request)
         try:
             if request.method in {"GET", "HEAD"}:
-                status, content_type, body, extra = dashboard_app.handle_get(route, headers_msg)
+                status, content_type, body, extra = dashboard_app.handle_get(
+                    route, headers_msg, logout_csrf=logout_csrf,
+                )
             else:
                 raw_body = await _dashboard_post_body(request, headers_msg)
                 status, content_type, body, extra = dashboard_app.handle_post(route, headers_msg, io.BytesIO(raw_body))
         except _HttpError as exc:
-            return _dashboard_error(route, exc.status, exc.message)
+            return _dashboard_error(route, exc.status, exc.message, logout_csrf=logout_csrf)
         except OSError:
             return PlainTextResponse("Internal Server Error", status_code=500)
         return _dashboard_response(status, content_type, body, extra)
@@ -507,14 +483,14 @@ def create_app(
     # ---- Admin login / logout ----
 
     def _render_login(next_url: str, *, error: str | None = None, status_code: int = 200) -> HTMLResponse:
-        err_html = f'<div class="banner error">{dashboard.escape(error)}</div>' if error else ""
+        err_html = f'<div class="banner error" role="alert">{escape(error)}</div>' if error else ""
         body = (
-            '<h1>Sign in</h1>'
-            '<div class="card">'
-            f'{err_html}'
+            page_heading("Sign in", meta_html=f'{icon("lock")}<span>Operator access required</span>')
+            + err_html
+            + '<div class="ui-card ui-card-pad">'
             '<form method="post" action="/login">'
-            f'<input type="hidden" name="next" value="{dashboard.escape(next_url)}">'
-            '<div class="field"><label class="lbl" for="password">Admin password</label>'
+            f'<input type="hidden" name="next" value="{escape(next_url)}">'
+            '<div class="field"><label for="password">Admin password</label>'
             '<input type="password" id="password" name="password" autocomplete="current-password" required autofocus></div>'
             '<div class="actions"><button type="submit">Sign in</button></div>'
             '</form></div>'
@@ -522,10 +498,10 @@ def create_app(
         return _html_page(
             title="Sign in",
             body_html=body,
-            mcp_enabled=mcp_enabled,
-            admin_enabled=True,
-            authenticated=False,
+            nav_links=None,
+            show_logout=False,
             status_code=status_code,
+            main_class="ui-main-narrow",
         )
 
     async def login_endpoint(request: Request) -> Response:
@@ -554,6 +530,30 @@ def create_app(
         return resp
 
     async def logout_endpoint(request: Request) -> Response:
+        if _is_admin_authenticated(request):
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_BODY_BYTES:
+                    return PlainTextResponse(
+                        f"Request body exceeds {MAX_BODY_BYTES} byte limit",
+                        status_code=413,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                chunks.append(chunk)
+            parsed = parse_qs(b"".join(chunks).decode("utf-8", "replace"), keep_blank_values=True)
+            vals = parsed.get("logout_csrf") or []
+            submitted = vals[0] if len(vals) == 1 else ""
+            if not _verify_logout_csrf(request, submitted):
+                return _html_page(
+                    title="Forbidden",
+                    body_html=page_heading("Forbidden") + '<div class="banner error" role="alert">Invalid or missing CSRF token.</div>',
+                    nav_links=nav,
+                    show_logout=True,
+                    logout_csrf=_logout_csrf(request),
+                    status_code=403,
+                )
         resp = RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
         resp.delete_cookie(
             ADMIN_COOKIE_NAME,
@@ -571,6 +571,7 @@ def create_app(
         redirect = _require_admin(request)
         if redirect is not None:
             return redirect
+        logout_csrf = _logout_csrf(request)
 
         if request.method == "GET":
             request_id = request.query_params.get("request", "")
@@ -578,10 +579,14 @@ def create_app(
             if pending is None:
                 return _html_page(
                     title="Invalid consent request",
-                    body_html='<h1>Authorization request unavailable</h1><div class="banner error">This authorization request is unknown, expired, or has already been used.</div>',
-                    mcp_enabled=True,
-                    admin_enabled=admin_secret is not None,
-                    authenticated=True,
+                    body_html=(
+                        page_heading("Authorization request unavailable", back=("/mcp/sessions", "MCP Sessions"))
+                        + '<div class="banner error" role="alert">This authorization request is unknown, expired, or has already been used.</div>'
+                    ),
+                    nav_links=nav,
+                    active_href="/mcp/sessions",
+                    show_logout=admin_secret is not None,
+                    logout_csrf=logout_csrf,
                     status_code=400,
                 )
             cookie_val, is_new_cookie = _get_or_create_csrf_cookie(request)
@@ -599,32 +604,33 @@ def create_app(
             )
             repos_html = _render_repo_controls(allowed_repos)
 
+            consent_meta = (
+                f'{icon("shield")}<span>{escape(pending["client_name"])}</span>'
+                f'<span class="mono">{escape(pending["client_id"])}</span>'
+            )
             body = (
-                '<h1>Authorize MCP Client</h1>'
-                '<div class="card">'
+                page_heading("Authorize MCP Client", meta_html=consent_meta)
+                + '<div class="ui-card ui-card-pad">'
                 '<dl class="meta-grid">'
-                f'<dt>Client</dt><dd>{dashboard.escape(pending["client_name"])} '
-                f'<small class="id">({dashboard.escape(pending["client_id"])})</small></dd>'
-                f'<dt>Redirect URI</dt><dd class="id">{dashboard.escape(pending["redirect_uri"])}</dd>'
+                f'<dt>Redirect URI</dt><dd class="mono">{escape(pending["redirect_uri"])}</dd>'
                 '</dl>'
                 '<form method="post" action="/oauth/consent">'
-                f'<input type="hidden" name="request_id" value="{dashboard.escape(request_id)}">'
-                f'<input type="hidden" name="csrf_token" value="{dashboard.escape(csrf_token)}">'
-                '<h2>Scopes</h2>'
-                f'{scopes_html}'
-                '<h2>Repository access (optional restriction)</h2>'
-                f'{repos_html}'
+                f'<input type="hidden" name="request_id" value="{escape(request_id)}">'
+                f'<input type="hidden" name="csrf_token" value="{escape(csrf_token)}">'
+                f'<section class="ui-section">{section_heading("Scopes")}{scopes_html}</section>'
+                f'<section class="ui-section">{section_heading("Repository access (optional restriction)")}{repos_html}</section>'
                 '<div class="actions">'
                 '<button type="submit" name="action" value="approve">Approve access</button>'
-                '<button type="submit" name="action" value="deny" class="secondary">Deny</button>'
+                '<button type="submit" name="action" value="deny" class="ui-btn-secondary">Deny</button>'
                 '</div></form></div>'
             )
             resp = _html_page(
                 title="Authorize MCP Client",
                 body_html=body,
-                mcp_enabled=True,
-                admin_enabled=admin_secret is not None,
-                authenticated=True,
+                nav_links=nav,
+                active_href="/mcp/sessions",
+                show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 form_page=False,
             )
             if is_new_cookie:
@@ -639,10 +645,11 @@ def create_app(
         if consent_csrf is None:
             return _html_page(
                 title="Forbidden",
-                body_html='<h1>Forbidden</h1><div class="banner error">Invalid or missing CSRF token.</div>',
-                mcp_enabled=True,
-                admin_enabled=admin_secret is not None,
-                authenticated=True,
+                body_html=page_heading("Forbidden") + '<div class="banner error" role="alert">Invalid or missing CSRF token.</div>',
+                nav_links=nav,
+                active_href="/mcp/sessions",
+                show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 status_code=403,
             )
 
@@ -665,20 +672,22 @@ def create_app(
             else:
                 return _html_page(
                     title="Bad Request",
-                    body_html='<h1>Bad Request</h1><div class="banner error">Unsupported consent action.</div>',
-                    mcp_enabled=True,
-                    admin_enabled=admin_secret is not None,
-                    authenticated=True,
+                    body_html=page_heading("Bad Request") + '<div class="banner error" role="alert">Unsupported consent action.</div>',
+                    nav_links=nav,
+                    active_href="/mcp/sessions",
+                    show_logout=admin_secret is not None,
+                    logout_csrf=logout_csrf,
                     status_code=400,
                 )
         except ConsentError as exc:
             status = 403 if "csrf" in str(exc).lower() else 400
             return _html_page(
                 title="Authorization error",
-                body_html=f'<h1>Authorization error</h1><div class="banner error">{dashboard.escape(exc)}</div>',
-                mcp_enabled=True,
-                admin_enabled=admin_secret is not None,
-                authenticated=True,
+                body_html=page_heading("Authorization error") + f'<div class="banner error" role="alert">{escape(exc)}</div>',
+                nav_links=nav,
+                active_href="/mcp/sessions",
+                show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 status_code=status,
             )
 
@@ -687,6 +696,7 @@ def create_app(
     def _render_sessions_page(
         *,
         csrf_token: str,
+        logout_csrf: str = "",
         created_token: dict[str, Any] | None = None,
         error: str | None = None,
         status_code: int = 200,
@@ -698,22 +708,24 @@ def create_app(
         allow_auto_merge = bool(caps.get("allow_auto_merge", False))
         allowed_repos = list(caps.get("allowed_repos", []))
         sessions = auth_provider.list_sessions()
+        active_sessions = sum(1 for sess in sessions if sess.get("active"))
 
         banners: list[str] = []
         if error:
-            banners.append(f'<div class="banner error">{dashboard.escape(error)}</div>')
+            banners.append(f'<div class="banner error" role="alert">{escape(error)}</div>')
         if created_token:
             repos_display = ", ".join(created_token["repos"]) if created_token.get("repos") else "All allowed repos"
             banners.append(
-                '<div class="banner token">'
+                '<div class="banner token" role="status">'
                 '<strong>Static token created — copy it now; it will not be shown again.</strong>'
-                f'<div class="secret-box">{dashboard.escape(created_token["token"])}</div>'
-                f'<small>Session <span class="id">{dashboard.escape(created_token["session_id"])}</span> · '
-                f'Scopes: {dashboard.escape(", ".join(created_token["scopes"]))} · '
-                f'Repos: {dashboard.escape(repos_display)}</small></div>'
+                f'<div class="secret-box">{escape(created_token["token"])}</div>'
+                f'<div class="ui-meta"><span>Session <span class="mono">{escape(created_token["session_id"])}</span></span>'
+                f'<span>Scopes: {escape(", ".join(created_token["scopes"]))}</span>'
+                f'<span>Repos: {escape(repos_display)}</span></div></div>'
             )
 
-        session_rows: list[str] = []
+        active_rows: list[str] = []
+        revoked_rows: list[str] = []
         for sess in sessions:
             sid = str(sess.get("session_id") or "")
             label = str(sess.get("label") or sess.get("client_id") or sid)
@@ -723,31 +735,41 @@ def create_app(
             active = bool(sess.get("active", False))
             pill_cls = "" if active else "attention"
             pill_label = "Active" if active else "Revoked"
+            mark_cls = "ui-mark" if active else "ui-mark ui-mark-muted"
+            row_icon = "key" if kind == "static" else "link"
             revoke_form = ""
             if active:
                 revoke_form = (
                     '<form method="post" action="/mcp/sessions">'
-                    f'<input type="hidden" name="csrf_token" value="{dashboard.escape(csrf_token)}">'
+                    f'<input type="hidden" name="csrf_token" value="{escape(csrf_token)}">'
                     '<input type="hidden" name="action" value="revoke">'
-                    f'<input type="hidden" name="session_id" value="{dashboard.escape(sid)}">'
-                    '<button type="submit" class="danger">Revoke</button></form>'
+                    f'<input type="hidden" name="session_id" value="{escape(sid)}">'
+                    '<button type="submit" class="ui-btn-text">Revoke</button></form>'
                 )
-            session_rows.append(
-                '<div class="sess-row">'
-                '<div class="sess-info">'
-                f'<strong>{dashboard.escape(label)}</strong> '
-                f'<span class="pill {pill_cls}">{pill_label}</span>'
-                '<div class="sess-meta">'
-                f'<span>ID: <span class="id">{dashboard.escape(sid)}</span></span>'
-                f'<span>Type: {dashboard.escape(kind)}</span>'
-                f'<span>Scopes: {dashboard.escape(scopes)}</span>'
-                f'<span>Repos: {dashboard.escape(repos)}</span>'
-                f'<span>Created: {dashboard.escape(sess.get("created_at") or "")}</span>'
-                f'<span>Last used: {dashboard.escape(sess.get("last_used_at") or "never")}</span>'
-                '</div></div>'
-                f'<div>{revoke_form}</div></div>'
+            created_disp = format_time(sess.get("created_at"))
+            last_used_raw = sess.get("last_used_at")
+            last_used_disp = format_time(last_used_raw) if last_used_raw else "never"
+            row_html = (
+                '<div class="ui-row ui-list-row">'
+                f'<span class="{mark_cls}">{icon(row_icon)}</span>'
+                '<span class="ui-info">'
+                f'<span class="ui-title">{escape(label)}</span>'
+                '<span class="ui-meta">'
+                f'<span>{escape(kind.upper() if kind == "oauth" else kind.capitalize())}</span>'
+                f'<span>{escape(scopes)}</span>'
+                f'<span>{escape(repos)}</span>'
+                f'<span>Last used {last_used_disp}</span>'
+                f'<span class="mono" title="{escape(sid)}">{escape(sid[:8])}</span>'
+                + (f'<span>Created {created_disp}</span>' if created_disp else "")
+                + '</span></span>'
+                f'<span class="ui-side">{status_pill(pill_label, pill_cls)}{revoke_form}</span></div>'
             )
-        sessions_html = "".join(session_rows) or '<p class="empty">No MCP sessions yet.</p>'
+            if active:
+                active_rows.append(row_html)
+            else:
+                revoked_rows.append(row_html)
+
+        active_html = "".join(active_rows) or '<p class="ui-empty">No active MCP sessions yet.</p>'
 
         scopes_html = _render_scope_checkboxes(
             max_scopes=max_scopes,
@@ -755,39 +777,54 @@ def create_app(
             checked_scopes={"jobs:read"},
         )
         repos_html = _render_repo_controls(allowed_repos)
+        chevron = icon("down", cls="ui-icon ui-chevron")
+        refresh_link = f'<a href="/mcp/sessions" class="ui-refresh">{icon("refresh")}Refresh</a>'
+        token_open = " open" if error else ""
 
+        heading_meta = (
+            f'{icon("link")}<span>OAuth 2.1 &amp; static bearer tokens</span>'
+            f'<span>{len(active_rows)} active · {len(revoked_rows)} revoked</span>'
+        )
+        revoked_block = (
+            f'<details><summary>{icon("ignored")}Revoked sessions {count_badge(len(revoked_rows))}{chevron}</summary>'
+            f'{"".join(revoked_rows)}</details>'
+            if revoked_rows
+            else ""
+        )
         body = (
-            '<h1>MCP Sessions</h1>'
-            f'{"".join(banners)}'
-            f'{_render_connection_guide(str(mcp.settings.auth.resource_server_url))}'
-            '<div class="card">'
-            '<h2>Static token for clients without OAuth</h2>'
+            page_heading("MCP Sessions", landscape="mcp", meta_html=heading_meta)
+            + "".join(banners)
+            + f'<section>{section_heading("Active sessions", count=len(active_rows), action_html=refresh_link)}'
+            f'<div class="ui-card">{active_html}</div></section>'
+            '<div class="ui-card ui-settings">'
+            f'{_render_connection_guide(str(mcp.settings.auth.resource_server_url), open_by_default=len(active_rows) == 0)}'
+            f'<details{token_open}><summary>{icon("key")}Static token for clients without OAuth{chevron}</summary>'
+            '<div class="ui-card-pad">'
             '<p>Keep <code>jobs:read</code> selected and create a token below. Copy it immediately. '
             'For the server URL above, set this header in your client and replace <code>&lt;token&gt;</code> '
             'with the value you copied.</p>'
             '<code class="diag">Authorization: Bearer &lt;token&gt;</code>'
             '<form method="post" action="/mcp/sessions">'
-            f'<input type="hidden" name="csrf_token" value="{dashboard.escape(csrf_token)}">'
+            f'<input type="hidden" name="csrf_token" value="{escape(csrf_token)}">'
             '<input type="hidden" name="action" value="create">'
-            '<div class="field"><label class="lbl" for="label">Label</label>'
+            '<div class="field"><label for="label">Label</label>'
             '<input type="text" id="label" name="label" placeholder="Claude Desktop / CI helper" required></div>'
-            '<div class="field"><label class="lbl">Scopes</label>'
+            '<div class="field"><span class="field-label">Scopes</span>'
             f'{scopes_html}</div>'
-            '<div class="field"><label class="lbl">Repository access (optional restriction)</label>'
+            '<div class="field"><span class="field-label">Repository access (optional restriction)</span>'
             f'{repos_html}</div>'
             '<div class="actions"><button type="submit">Create static token</button></div>'
-            '</form></div>'
-            '<h2>Active &amp; revoked sessions</h2>'
-            f'<div class="panel">{sessions_html}</div>'
+            '</form></div></details>'
+            f'{revoked_block}'
+            '</div>'
         )
         return _html_page(
             title="MCP Sessions",
             body_html=body,
-            mcp_enabled=True,
-            autoresearch_enabled=dashboard_app.autoresearch_enabled,
-            reviews_enabled=reviews_ui_enabled,
-            admin_enabled=admin_secret is not None,
-            authenticated=True,
+            nav_links=nav,
+            active_href="/mcp/sessions",
+            show_logout=admin_secret is not None,
+            logout_csrf=logout_csrf,
             status_code=status_code,
         )
 
@@ -796,11 +833,12 @@ def create_app(
         redirect = _require_admin(request)
         if redirect is not None:
             return redirect
+        logout_csrf = _logout_csrf(request)
 
         if request.method == "GET":
             cookie_val, is_new_cookie = _get_or_create_csrf_cookie(request)
             csrf_token = _make_sessions_csrf(cookie_val)
-            resp = _render_sessions_page(csrf_token=csrf_token)
+            resp = _render_sessions_page(csrf_token=csrf_token, logout_csrf=logout_csrf)
             if is_new_cookie:
                 _set_csrf_cookie(resp, request, cookie_val)
             return resp
@@ -811,10 +849,11 @@ def create_app(
         if not _verify_sessions_csrf(cookie_val, submitted_csrf):
             return _html_page(
                 title="Forbidden",
-                body_html='<h1>Forbidden</h1><div class="banner error">Invalid or missing CSRF token.</div>',
-                mcp_enabled=True,
-                admin_enabled=admin_secret is not None,
-                authenticated=True,
+                body_html=page_heading("Forbidden") + '<div class="banner error" role="alert">Invalid or missing CSRF token.</div>',
+                nav_links=nav,
+                active_href="/mcp/sessions",
+                show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 status_code=403,
             )
 
@@ -834,15 +873,21 @@ def create_app(
                     allow_auto_merge=bool(caps.get("allow_auto_merge", False)),
                 )
             except ValueError as exc:
-                return _render_sessions_page(csrf_token=csrf_token, error=str(exc), status_code=400)
-            return _render_sessions_page(csrf_token=csrf_token, created_token=created, status_code=200)
+                return _render_sessions_page(
+                    csrf_token=csrf_token, logout_csrf=logout_csrf, error=str(exc), status_code=400,
+                )
+            return _render_sessions_page(
+                csrf_token=csrf_token, logout_csrf=logout_csrf, created_token=created, status_code=200,
+            )
 
         if action == "revoke":
             session_id = str(form.get("session_id") or "").strip()
             auth_provider.revoke_session(session_id)
             return RedirectResponse("/mcp/sessions", status_code=303, headers={"Cache-Control": "no-store"})
 
-        return _render_sessions_page(csrf_token=csrf_token, error="Unsupported session action.", status_code=400)
+        return _render_sessions_page(
+            csrf_token=csrf_token, logout_csrf=logout_csrf, error="Unsupported session action.", status_code=400,
+        )
 
     # ---- Assemble unified Starlette application ----
 
@@ -863,7 +908,7 @@ def create_app(
         routes.extend(
             [
                 Route("/autoresearch", dashboard_endpoint, methods=["GET"]),
-                Route("/autoresearch/new", dashboard_endpoint, methods=["POST"]),
+                Route("/autoresearch/new", dashboard_endpoint, methods=["GET", "POST"]),
                 Route("/autoresearch/{job_id:str}", dashboard_endpoint, methods=["GET"]),
                 Route("/autoresearch/{job_id:str}/cancel", dashboard_endpoint, methods=["POST"]),
                 Route("/autoresearch/{job_id:str}/retry", dashboard_endpoint, methods=["POST"]),

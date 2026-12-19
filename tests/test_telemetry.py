@@ -171,7 +171,7 @@ def test_completed_autoresearch_email_renders_and_deduplicates(tmp_path, monkeyp
     assert "120ms → 84ms (-30.0%)" in plain
     assert pr_url in plain
     assert "Autoresearch complete" in html
-    assert "#25533f" in html
+    assert "#196249" in html
     assert "120ms → 84ms (-30.0%)" in html
     assert f'href="{pr_url}"' in html
     assert "Open pull request #99 on GitHub" in html

@@ -6,12 +6,12 @@ from arondir.dashboard import render
 def test_run_views(tmp_path):
     run_id = "a" * 32
     path = tmp_path / f"run-{run_id}.jsonl"
-    record = dict(command="run", event="workflow", stage="<verify>", secret="hidden")
+    record = dict(command="run", event="workflow", stage="<verify>", secret="top-secret-token")
     path.write_text(json.dumps(record) + '\n{"partial"')
     for route in ["/", f"/runs/{run_id}"]:
         page = render(tmp_path, route)
         assert "&lt;verify&gt;" in page
-        assert "hidden" not in page
+        assert "top-secret-token" not in page
         assert "partial" not in page
     assert render(tmp_path, "/runs/../../secret") is None
     path.unlink()
@@ -40,6 +40,36 @@ def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
     assert "example/service" in overview
     assert '<span class="pill attention">Attention</span>' in overview
     assert "Needs input" in render(tmp_path, f"/runs/{run_id}")
+
+
+def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running(tmp_path):
+    from datetime import UTC, datetime
+
+    recent_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    stale_ts = "2020-01-01T00:00:00Z"
+
+    active_id = "c" * 32
+    (tmp_path / f"run-{active_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh" content="15">' in render(tmp_path, f"/runs/{active_id}")
+
+    stale_id = "d" * 32
+    (tmp_path / f"run-{stale_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": stale_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{stale_id}")
+
+    finished_id = "e" * 32
+    (tmp_path / f"run-{finished_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
+        + "\n"
+        + json.dumps({"event": "run.finished", "command": "run", "success": True, "time": recent_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{finished_id}")
 
 
 def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False, extra_argv=()):
@@ -282,11 +312,19 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
         assert hdrs_list.get("Cache-Control") == "no-store"
         assert hdrs_list.get("X-Content-Type-Options") == "nosniff"
         list_html = list_body.decode()
-        _extract_csrf(cookies_list, list_html)
+        assert 'href="/autoresearch/new"' in list_html
         assert queued["job_id"] in list_html
         assert running_id in list_html
         assert "<script>" not in list_html
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in list_html
+
+        status_new, hdrs_new, cookies_new, new_body = request("GET", "/autoresearch/new")
+        assert status_new == 200
+        assert hdrs_new.get("Content-Security-Policy") == strict_csp
+        new_html = new_body.decode()
+        _extract_csrf(cookies_new, new_html)
+        assert '<meta http-equiv="refresh"' not in new_html
+        assert 'action="/autoresearch/new"' in new_html
 
         status_run, hdrs_run, _, run_body = request("GET", f"/autoresearch/{running_id}")
         assert status_run == 200
@@ -306,7 +344,7 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
         assert status_done == 200
         assert hdrs_done.get("Content-Security-Policy") == strict_csp
         done_html = done_body.decode()
-        assert '<meta http-equiv="refresh" content="15">' in done_html
+        assert '<meta http-equiv="refresh"' not in done_html
         assert "<svg" in done_html
         assert 'href="javascript:' not in done_html
 
@@ -316,7 +354,7 @@ def test_autoresearch_form_post_csrf_origin_and_redirect(tmp_path, monkeypatch):
 
     with _start_dashboard_harness(tmp_path, monkeypatch) as (_, base_url, request, (_, state, meta, inbox)):
         _seed_meta(meta, allowed_repos=["acme/app"])
-        status, _, cookies, body = request("GET", "/autoresearch")
+        status, _, cookies, body = request("GET", "/autoresearch/new")
         assert status == 200
         csrf = _extract_csrf(cookies, body.decode())
 
@@ -668,7 +706,7 @@ def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
         assert st_sym_inbox == 404
 
         # HTML POST > 64 KiB -> 413
-        _, _, cookies_html, body_html = request("GET", "/autoresearch")
+        _, _, cookies_html, body_html = request("GET", "/autoresearch/new")
         csrf_html = _extract_csrf(cookies_html, body_html.decode())
         st_html_big, _, _, _ = request(
             "POST",
@@ -775,7 +813,7 @@ def test_non_ascii_csrf_and_overlong_content_length_rejected(tmp_path, monkeypat
         assert "set-cookie: arondir_csrf=" in raw_resp.lower()
 
         # Fetch valid CSRF token for comparison
-        st, _, cookies, body = request("GET", "/autoresearch")
+        st, _, cookies, body = request("GET", "/autoresearch/new")
         assert st == 200
         csrf = _extract_csrf(cookies, body.decode())
 
@@ -1179,7 +1217,7 @@ def test_dashboard_host_allowlist_blocks_dns_rebinding_and_supports_proxied_mode
     with _start_dashboard_harness(tmp_path / "loopback", monkeypatch) as (address, _, request, (_, _, meta, inbox)):
         _seed_meta(meta, allowed_repos=["acme/app"])
         _, port = address
-        st_get, _, cookies, body_get = request("GET", "/autoresearch")
+        st_get, _, cookies, body_get = request("GET", "/autoresearch/new")
         assert st_get == 200
         csrf = _extract_csrf(cookies, body_get.decode("utf-8"))
         assert csrf

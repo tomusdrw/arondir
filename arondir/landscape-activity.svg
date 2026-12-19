@@ -1,0 +1,60 @@
+<svg class="ui-landscape" viewBox="0 0 420 133" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="act-fade">
+      <stop stop-color="#f6f8f5"/>
+      <stop offset="1" stop-color="#f6f8f5" stop-opacity="0"/>
+    </linearGradient>
+    <path id="act-pine" d="M0 0 -3 13 -1 12 -6 22 -3 21 -10 32 -6 31 -12 40 -7 39 -14 49 -6 47 -16 60 -8 58 -19 70 -8 68 -21 81 -2 78 -2 90 2 90 2 78 19 81 10 69 17 70 8 58 15 60 7 47 13 49 6 38 11 40 5 31 9 32 3 21 6 22 1 11 3 13Z"/>
+    <g id="act-grove">
+      <use href="#act-pine" transform="translate(0 11) scale(.43)"/>
+      <use href="#act-pine" transform="translate(12 22) scale(.32)"/>
+      <use href="#act-pine" transform="translate(22 3) scale(.58)"/>
+      <use href="#act-pine" transform="translate(32 17) scale(.39)"/>
+      <use href="#act-pine" transform="translate(41 9) scale(.52)"/>
+      <use href="#act-pine" transform="translate(53 23) scale(.31)"/>
+    </g>
+  </defs>
+  <circle cx="294" cy="46" r="27" fill="#f3d9a2"/>
+  <g stroke="#f6f8f5" stroke-width="2.5" stroke-linecap="round">
+    <path d="M255 39h30m26 11h24m-66 4h40m-21 5h44"/>
+  </g>
+  <path fill="#dce8df" d="M40 112 108 90 158 70 212 78 268 58 320 71 372 48 420 56V133H40Z"/>
+  <path fill="#bdd5c8" d="M18 122 92 100 148 80 198 87 244 74 294 84 354 62 420 74V133H18Z"/>
+  <path fill="#9abfaf" d="M72 118 140 97 195 94 246 86 296 93 356 76 420 84V133H72Z"/>
+  <g fill="#739e8c">
+    <use href="#act-grove" transform="translate(86 92) scale(.46)"/>
+    <use href="#act-grove" transform="translate(128 88) scale(.5)"/>
+    <use href="#act-grove" transform="translate(174 86) scale(.48)"/>
+    <use href="#act-grove" transform="translate(216 80) scale(.54)"/>
+    <use href="#act-grove" transform="translate(262 84) scale(.5)"/>
+    <use href="#act-grove" transform="translate(302 74) scale(.62)"/>
+  </g>
+  <path fill="#548773" d="M0 133 88 108 166 105 224 114 298 102 364 88 420 78V133Z"/>
+  <!-- Winding valley stream -->
+  <path fill="#dce8df" d="M236 96C222 103 246 108 228 115C210 122 174 121 154 133H196C209 124 238 122 250 115C261 108 242 102 248 96Z"/>
+  <path fill="#f3f6f3" d="M238 98C229 103 244 108 230 114C219 119 191 121 175 130H185C199 123 227 120 237 114C246 109 235 103 242 98Z"/>
+  <g fill="#376e5d">
+    <use href="#act-grove" transform="translate(96 92) scale(.82)"/>
+    <use href="#act-grove" transform="translate(142 98) scale(.68)"/>
+    <use href="#act-grove" transform="translate(264 90) scale(.76)"/>
+    <use href="#act-grove" transform="translate(314 72) scale(.92)"/>
+  </g>
+  <!-- Forest watchtower on the right ridge -->
+  <g fill="#1d5143">
+    <path d="M342 40 356 32 370 40H342Z"/>
+    <rect x="345" y="40" width="22" height="12" rx="1"/>
+    <rect x="342" y="51" width="28" height="3" rx="1"/>
+    <path d="M348 54 344 92h4l3-38zm16 0 4 38h-4l-3-38z"/>
+    <path d="M347 64h18v2.5h-18zm-1 12h20v2.5h-20z"/>
+  </g>
+  <rect x="351" y="43" width="10" height="6" rx="1" fill="#f3d9a2"/>
+  <path fill="#205444" d="M254 133 314 114 364 94 420 82V133Z"/>
+  <g fill="#1d5143">
+    <use href="#act-pine" transform="translate(292 86) scale(.65)"/>
+    <use href="#act-pine" transform="translate(322 72) scale(.82)"/>
+    <use href="#act-pine" transform="translate(378 54) scale(1.02)"/>
+    <use href="#act-pine" transform="translate(402 26) scale(1.32)"/>
+    <use href="#act-pine" transform="translate(418 52) scale(1.04)"/>
+  </g>
+  <path fill="url(#act-fade)" d="M0 0h178v133H0Z"/>
+</svg>
