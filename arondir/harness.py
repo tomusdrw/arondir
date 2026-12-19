@@ -13,6 +13,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .config import DEFAULT_RULES_FILE
 from .discovery import PreparationBlocked, ProjectMetadataError
 from .sandbox import (
     _LAUNCH,
@@ -27,6 +28,13 @@ from .sandbox import (
     check_tree,
     project_runtime_mounts,
 )
+
+_MAX_RULES_BYTES = 16 * 1024
+
+
+def _open_rules(path: str, flags: int) -> int:
+    # A FIFO can block on open, before we can check the type of the file.
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOCTTY)
 
 
 def _duration(fields, start, end):
@@ -128,6 +136,7 @@ class Harness:
         self.endpoint = _endpoint(config["endpoint"])
         self.model = config["model"]
         self.timeout = config["timeout"]
+        self.rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
         self.emit = emit
         self.toolchains = []
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", self.model):
@@ -151,6 +160,27 @@ class Harness:
     @staticmethod
     def _check_toolchain(root):
         check_tree(root, f"prepared toolchain {root.name}")
+
+    def _with_rules(self, stage, prompt):
+        if not self.rules_file:
+            return prompt
+        try:
+            path = Path(self.rules_file).expanduser()
+            with open(path, "rb", opener=_open_rules) as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    self.emit("rules_file_warning", stage=stage, reason="rules_file must be a regular file")
+                    return prompt
+                data = stream.read(_MAX_RULES_BYTES + 1)
+            if len(data) > _MAX_RULES_BYTES:
+                self.emit("rules_file_warning", stage=stage, reason="rules_file exceeds 16 KiB")
+                return prompt
+            rules = data.decode("utf-8").rstrip("\r\n")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.emit("rules_file_warning", stage=stage, reason=type(exc).__name__)
+            return prompt
+        if not rules.strip():
+            return prompt
+        return f"# Reguły agentów (globalne)\n\n{rules}\n\n---\n\n{prompt}"
 
     def ask(self, stage, checkout, prompt, *, runtime: Path | None = None, attachments: Path | None = None):
         opencode = shutil.which("opencode")
@@ -180,7 +210,7 @@ class Harness:
             config_path = private / "config.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
             prompt_path = private / "assignment.md"
-            prompt_path.write_text(prompt, encoding="utf-8")
+            prompt_path.write_text(self._with_rules(stage, prompt), encoding="utf-8")
             sock_path = private / "model.sock"
             with _model_socket(sock_path, self.endpoint, self.model, self.timeout) as broker:
                 mounts = [

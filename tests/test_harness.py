@@ -37,6 +37,9 @@ class SyntheticModel(BaseHTTPRequestHandler):
             return
         tools = {tool["function"]["name"]: tool["function"] for tool in body.get("tools", [])}
         if "write" in tools and not any(message["role"] == "tool" for message in body["messages"]):
+            self.server.task_messages.extend(
+                message["content"] for message in body["messages"] if message["role"] == "user"
+            )
             properties = tools["write"]["parameters"]["properties"]
             path_key = "path" if "path" in properties else "filePath"
             arguments = json.dumps({path_key: "/workspace/proof.txt", "content": "sandboxed edit\n"})
@@ -85,7 +88,7 @@ class HarnessTests(unittest.TestCase):
             )
             opencode.chmod(0o755)
             harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
-                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+                                   timeout=5, data_dir=directory, rules_file=""), lambda *a, **k: None)
             which = shutil.which
             with patch("arondir.harness.shutil.which",
                        side_effect=lambda name: str(opencode) if name == "opencode" else which(name)):
@@ -284,7 +287,11 @@ class HarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(
             ("127.0.0.1", 0), SyntheticModel,
         ) as model:
-            checkout = Path(directory)
+            model.task_messages = []
+            rules = Path(directory) / "rules.md"
+            rules.write_text("Zachowaj {{KEY}}.", encoding="utf-8")
+            checkout = Path(directory) / "work"
+            checkout.mkdir()
             (checkout / "opencode.json").write_text("Deliberately invalid project configuration")
             for name in ("plugin", "plugins"):
                 plugins = checkout / ".opencode" / name
@@ -298,13 +305,19 @@ class HarnessTests(unittest.TestCase):
             events = []
             try:
                 harness = Harness(dict(endpoint=f"http://127.0.0.1:{model.server_port}/v1",
-                                       model="fixture-model", timeout=20, data_dir=directory),
+                                       model="fixture-model", timeout=20, data_dir=directory,
+                                       rules_file=str(rules)),
                                   lambda event, **fields: events.append((event, fields)))
-                answer = harness.ask("planning", checkout, "Write proof.txt to demonstrate the harness.")
+                task = "Write proof.txt to demonstrate the harness."
+                answer = harness.ask("planning", checkout, task)
             finally:
                 model.shutdown()
                 worker.join()
             self.assertEqual(answer, "synthetic smoke success")
+            expected = "# Reguły agentów (globalne)\n\nZachowaj {{KEY}}.\n\n---\n\n" + task
+            received = "\n".join(model.task_messages)
+            self.assertIn(expected, received)
+            self.assertNotIn(str(rules), received)
             self.assertEqual((checkout / "proof.txt").read_text(), "sandboxed edit\n")
             self.assertFalse((checkout / "plugin-ran").exists())
             self.assertFalse((checkout / ".git").exists())
@@ -349,7 +362,7 @@ class HarnessTests(unittest.TestCase):
             att_dir.mkdir()
             (att_dir / "note.txt").write_text("hello")
             harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
-                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+                                   timeout=5, data_dir=directory, rules_file=""), lambda *a, **k: None)
             captured = []
 
             class FakeProcess:

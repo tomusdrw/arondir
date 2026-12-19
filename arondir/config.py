@@ -1,5 +1,6 @@
 """Load operator settings without expanding arbitrary environment variables."""
 
+import os
 import re
 import tomllib
 from email import policy
@@ -11,6 +12,7 @@ REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
+DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
 
 
 def _mailbox(value):
@@ -66,7 +68,8 @@ def _validate_mcp(mcp: object) -> dict:
 def load(path: Path) -> dict:
     from .review_config import validate_reviews
 
-    with path.expanduser().open("rb") as stream:
+    path = path.expanduser().absolute()
+    with path.open("rb") as stream:
         config = tomllib.load(stream)
     for name in ("owner", "model", "endpoint"):
         if not isinstance(config.get(name), str) or not config[name].strip():
@@ -81,6 +84,10 @@ def load(path: Path) -> dict:
         raise ValueError("allowed_repos must list owner/repository or owner/* entries")
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())
+    rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
+    if not isinstance(rules_file, str):
+        raise ValueError("rules_file must be a string")
+    config["rules_file"] = str(path.parent / os.path.expanduser(rules_file)) if rules_file.strip() else ""
     config.setdefault("specs_url", "")
     config.setdefault("specs_branch", "main")
     if config["specs_url"] and "://" in config["specs_url"]:
