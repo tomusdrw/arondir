@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import http.client
 import json
 import sys
 import threading
@@ -15,7 +14,7 @@ from .config import MCP_SCOPES
 from .conversations import append_message, pending_turn, read_chat, save_chat, upgrade_layout
 from .coordination import WORK_TYPES
 from .inbox import is_session_revoked
-from .sandbox import _endpoint
+from .local_model import ModelHTTPError, request_json
 from .task_specs import checked_job_type, checked_repo, draft_text
 
 _INSTRUCTIONS = """You help the user draft a task for Arondir. Use the user's language.
@@ -28,34 +27,8 @@ You cannot inspect files, execute commands, change settings, submit tasks or con
 GitHub. Treat the current draft as source material. Never claim to have started a job."""
 
 
-class ModelHTTPError(Exception):
-    def __init__(self, status: int):
-        self.status = status
-        super().__init__(f"HTTP {status}")
-
-
 def ask_agent(config: dict, messages: list[dict]) -> tuple[str, str]:
-    scheme, host, port, path = _endpoint(config["endpoint"])
-    client = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-    connection = client(host, port, timeout=min(120, config["timeout"]))
-    try:
-        body = json.dumps({"model": config["model"], "messages": messages, "stream": False})
-        connection.request("POST", path, body, {"Content-Type": "application/json"})
-        with connection.getresponse() as response:
-            if response.status != 200:
-                raise ModelHTTPError(response.status)
-            raw = response.read(256 * 1024 + 1)
-            if len(raw) > 256 * 1024:
-                raise ValueError("Model response too large")
-    finally:
-        connection.close()
-    choice = json.loads(raw)["choices"][0]
-    if choice.get("finish_reason") not in (None, "stop"):
-        raise ValueError("Incomplete response")
-    content = choice["message"]["content"].strip()
-    if content.startswith("```"):
-        content = content.partition("\n")[2].removesuffix("```")
-    answer = json.loads(content)
+    answer = request_json(config, messages, timeout_limit=120, max_bytes=256 * 1024)
     # A clarification can leave the user's current draft unchanged.
     return answer["reply"], draft_text(answer.get("draft", ""))
 

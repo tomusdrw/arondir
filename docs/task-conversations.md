@@ -26,13 +26,15 @@ Treat `inbox/conversations/` and backups as private. Each session directory is n
 - [Task parsing](../arondir/task_specs.py) checks the selected type, target, file metadata and settings. The model can suggest Markdown. Only a user action can publish a review or add a handoff instruction. Chat never grants merge authority.
 - [Conversation storage](../arondir/conversations.py) serializes mutations on the conversations directory. Every save advances the revision. The worker moves flat records from the earlier layout into their session directories at startup.
 - [Worker drafting](../arondir/draft_agent.py) holds a separate lock on `turns/` across inference. A request marker precedes the `waiting` record. The worker drops stale markers and accepts a result only when the revision still matches. Avoid holding the history lock during model I/O.
+- Chat and Config share the [loopback model client](../arondir/local_model.py). Each task turn reads the active worker configuration. The two assistants have separate prompts, reply schemas, storage and permissions. Keep configuration proposals out of the task inbox.
 - Submission persists `submitting` with the confirmed input and a job ID before the inbox write. The same ID is the idempotency key. A restart reconciles against [the inbox and job projections](../arondir/inbox.py). Only the draft and settings enter the job payload.
 - When adding a task type, update the worker handler, shared option allowlist and payload mapping, [Chat controls](../arondir/dashboard_chat.py) and [MCP tool descriptions](../arondir/mcp_server.py). Test the payload through worker ingestion and keep authorization checks in the worker.
 
 Run the focused checks from the repository root.
 
 ```sh
-uv run pytest -q tests/test_conversations.py tests/test_dashboard_chat.py tests/test_mcp_server.py tests/test_web.py tests/test_ui_consistency.py
+uv run pytest -q tests/test_conversations.py tests/test_dashboard_chat.py tests/test_mcp_server.py \
+  tests/test_web.py tests/test_ui_consistency.py tests/test_local_model.py tests/test_config_editor.py
 ```
 
 The tests use disposable state and a loopback model fixture. For view changes, follow the [UI guidelines](ui-guidelines.md) and run the complete suite.

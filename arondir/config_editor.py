@@ -7,7 +7,6 @@ import os
 import re
 import tempfile
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,7 +16,7 @@ from .autoresearch_store import _ensure_dir, _fsync_dir, contains_credentials
 from .config_schema import SCHEMA
 from .coordination import specs_git
 from .github import REPO, GitHub
-from .sandbox import _endpoint
+from .local_model import ModelHTTPError, request_json
 
 CONFIG_PATH = "arondir/config.toml"
 MAX_CONFIG_BYTES = 64 * 1024
@@ -72,46 +71,20 @@ def _smtp_settings(email):
 
 
 def _complete(active, messages):
-    # Only the active loopback endpoint can receive a draft. Never follow redirects.
-    scheme, host, port, path = _endpoint(active["endpoint"])
-    connection = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-    timeout = min(active["timeout"], 900)
-    deadline = time.monotonic() + timeout
-    client = connection(host, port=port, timeout=timeout)
-    data = {"model": active["model"], "messages": messages, "stream": False}
     try:
-        client.request("POST", path, json.dumps(data), {"Content-Type": "application/json"})
-        with client.getresponse() as response:
-            if response.status != 200:
-                raise EditorError(502, f"The local model returned HTTP {response.status}.")
-            raw = bytearray()
-            while chunk := response.read1(65536):
-                raw.extend(chunk)
-                if len(raw) > _MAX_REPLY_BYTES:
-                    raise ValueError
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
-        choice = json.loads(raw)["choices"][0]
-        if choice.get("finish_reason") not in (None, "stop"):
-            raise ValueError
-        content = choice["message"]["content"].strip()
-        if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
-            content = content.partition("\n")[2][:-3]
-        answer = json.loads(content)
+        answer = request_json(active, messages, timeout_limit=900, max_bytes=_MAX_REPLY_BYTES)
         reply, proposal = answer["reply"], answer["text"]
         if not isinstance(reply, str) or not reply.strip() or (proposal is not None and not isinstance(proposal, str)):
             raise ValueError
         return reply.strip()[:MAX_MESSAGE_CHARS], proposal
-    except EditorError:
-        raise
+    except ModelHTTPError as exc:
+        raise EditorError(502, f"The local model returned HTTP {exc.status}.") from None
     except TimeoutError:
         raise EditorError(504, "The local model timed out. Try again.") from None
     except (OSError, http.client.HTTPException):
         raise EditorError(502, "Cannot reach the active local model. Try again.") from None
     except (ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
         raise EditorError(502, "The model returned an incomplete or unreadable proposal.") from None
-    finally:
-        client.close()
 
 
 class ConfigEditor:
