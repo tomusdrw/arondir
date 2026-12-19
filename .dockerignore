@@ -6,6 +6,9 @@
 !arondir/
 !arondir/*.py
 !arondir/logo.png
+!arondir/ui.css
+!arondir/landscape-*.svg
+!arondir/sadoc-LICENSE
 !deploy/
 !deploy/container-entrypoint
 !deploy/licenses/

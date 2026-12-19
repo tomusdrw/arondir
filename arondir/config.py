@@ -91,11 +91,20 @@ def _validate_mcp(mcp: object) -> dict:
 
 
 def load(path: Path) -> dict:
+    path = path.expanduser().absolute()
+    return parse(path.read_bytes().decode("utf-8"), path)
+
+
+def parse(text: str, path: Path, *, strict: bool = False) -> dict:
+    """Validate a draft exactly where it will be used, including relative rules_file."""
     from .review_config import validate_reviews
 
     path = path.expanduser().absolute()
-    with path.open("rb") as stream:
-        config = tomllib.load(stream)
+    config = tomllib.loads(text)
+    if strict:
+        from .config_schema import validate_fields
+
+        validate_fields(config)
     for name in ("owner", "model", "endpoint"):
         if not isinstance(config.get(name), str) or not config[name].strip():
             raise ValueError(f"set {name} in the configuration file")

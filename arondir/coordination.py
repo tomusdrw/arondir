@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import subprocess
@@ -183,6 +182,16 @@ def _reason(error):
     return str(error)
 
 
+@contextmanager
+def specs_git(config, *, timeout=None):
+    """Isolate each assignment or configuration operation in a fresh bare repository."""
+    with tempfile.TemporaryDirectory(prefix="coordination-", dir=config["data_dir"]) as directory:
+        url = config["specs_url"]
+        yield _Git(directory, url, config.get("specs_branch", "main"),
+                   timeout or config.get("git_timeout", 60),
+                   app=app_for(config, "specs") if url.startswith("https://") else None)
+
+
 class _Git:
     def __init__(self, directory, url, branch, timeout, *, app=None):
         self.directory = directory
@@ -261,12 +270,24 @@ class _Git:
             raise ValueError("spec disappeared")
         return _Spec.read(result.stdout.decode("utf-8"))
 
-    def write(self, path, content):
+    def read_text(self, path, limit):
+        entry = self.run("ls-tree", "-z", self.head, "--", path).stdout
+        if not entry:
+            return None
+        record, _, name = entry.removesuffix(b"\0").partition(b"\t")
+        if not record.startswith(b"100644 blob ") or os.fsdecode(name) != path:
+            raise ValueError("Expected a regular file in the specifications repository")
+        oid = record.split()[2].decode("ascii")
+        if int(self.run("cat-file", "-s", oid).stdout) > limit:
+            raise ValueError("File in the specifications repository exceeds the size limit")
+        return self.run("cat-file", "blob", oid).stdout.decode("utf-8")
+
+    def write(self, path, content, *, message="Update assignment state", create=False):
         blob = self.run("hash-object", "-w", "--stdin", data=content.encode("utf-8")).stdout.decode().strip()
         self.run("read-tree", self.head)
-        self.run("update-index", "--cacheinfo", "100644", blob, path)
+        self.run("update-index", *(["--add"] if create else []), "--cacheinfo", "100644", blob, path)
         tree = self.run("write-tree").stdout.decode().strip()
-        commit = self.run("commit-tree", tree, "-p", self.head, "-m", "Update assignment state")
+        commit = self.run("commit-tree", tree, "-p", self.head, "-m", message)
         commit = commit.stdout.decode().strip()
         push = self.run("push", "--", self.url, f"{commit}:{self.ref}", required=False)
         if push.returncode == 0:
@@ -390,12 +411,8 @@ class Store(McpStoreMixin):
         self.emit = emit
         self.known_issue_urls = set()
 
-    @contextmanager
     def _git(self):
-        with tempfile.TemporaryDirectory(prefix="coordination-", dir=self.records.parent) as directory:
-            yield _Git(directory, self.url, self.config.get("specs_branch", "main"),
-                       self.config.get("git_timeout", 60),
-                       app=app_for(self.config, "specs") if self.url.startswith("https://") else None)
+        return specs_git(self.config)
 
     def _record(self, key):
         _check_not_symlink(self.records)

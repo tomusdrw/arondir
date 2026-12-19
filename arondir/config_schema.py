@@ -1,0 +1,154 @@
+"""One settings reference for the editor, validation, and the configuration assistant."""
+
+import re
+
+from .autoresearch_store import _valid_branch
+from .config import DEFAULT_RULES_FILE, MCP_SCOPES, MERGE_METHODS
+from .sandbox import HarnessError, _endpoint
+
+
+def _field(kind, description, default=None, **options):
+    if default is not None:
+        options["default"] = default
+    if kind == "array":
+        options["items"] = {"type": "string"}
+    if kind == "integer":
+        options.setdefault("minimum", 1)
+    return {"type": kind, "description": description, **options}
+
+
+def _table(**fields):
+    return {"type": "object", "properties": fields, "additionalProperties": False}
+
+
+def _identity(description, default=None):
+    return _field("string", description, default, enum=["user", "app"])
+
+
+SCHEMA = _table(
+    owner=_field("string", "GitHub login that claims work. Must match the deployed identity."),
+    allowed_repos=_field("array", 'Allowed targets, e.g. ["org/app", "team/*"].', minItems=1),
+    legacy_owner=_field("string", "Previous owner ID for resuming existing claims."),
+    specs_url=_field("string", "Private specifications repository for assignments and this file. Set in the deployment.", ""),
+    specs_branch=_field("string", "Shared branch for assignments and this file. Set in the deployment.", "main"),
+    data_dir=_field("string", "Private worker state. Must match the deployment.", "~/.local/state/arondir"),
+    endpoint=_field("string", "Loopback OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1."),
+    model=_field("string", "Local model ID for the worker and this assistant."),
+    rules_file=_field("string", "Host path for OpenCode instructions. Empty disables them. Limit 16 KiB.", DEFAULT_RULES_FILE),
+    timeout=_field("integer", "Time limit for a model task, in seconds.", 900),
+    git_timeout=_field("integer", "Git and GitHub timeout in seconds. Defaults to 60 for the queue and 90 for targets."),
+    monitor_limit=_field("integer", "Maximum assignments checked per monitoring pass.", 20),
+    retention_days=_field("integer", "How long to keep logs and completed experiments, in days.", 30),
+    auto_prepare=_field("boolean", "Prepare an offline environment for pnpm projects.", True),
+    project_cache_limit_mib=_field("integer", "Cache budget for completed projects, in MiB.", 10240),
+    toolchains=_field("array", "Directory names under data_dir/toolchains, in PATH order.", [], uniqueItems=True),
+    checks={"type": "object", "additionalProperties": _field(
+        "array", 'Verification commands in the sandbox. Use "owner/repo" or "*" as the key.', minItems=1,
+    )},
+    github=_table(
+        default=_identity("Account used for tasks without an override.", "user"),
+        implementation=_identity("Implement changes and maintain the resulting PRs."),
+        pr_review=_identity("Review PRs and follow up on published reviews."),
+        pr_maintenance=_identity("Maintain existing PRs in standalone assignments."),
+        autoresearch=_identity("Publish and monitor experiments."),
+        specs=_identity("Read and update the private assignment queue."),
+        propose_config=_identity("Propose shared review policy changes."),
+        app={
+            **_table(
+                id=_field("integer", "Numeric GitHub App ID."),
+                installation_id=_field("integer", "Numeric GitHub App installation ID."),
+                private_key_file=_field("string", "Worker-only PEM path relative to the host configuration."),
+            ),
+            "required": ["id", "installation_id"],
+            "description": "Use [github.app] with id, installation_id and optional private_key_file from the host.",
+        },
+    ),
+    reviews=_table(
+        enabled=_field("boolean", "Watch direct GitHub review requests.", False),
+        poll_seconds=_field("integer", "Seconds between review scans.", 30, maximum=86400),
+        delay_seconds=_field("integer", "Wait after the latest push, in seconds.", 1800, minimum=0, maximum=86400),
+        trusted_repos=_field("array", "Exact allowed repositories with automatic review consent.", []),
+        instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
+        config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
+        config_branch=_field("string", "Trusted branch for the review policy.", "main"),
+        config_path=_field("string", "Relative TOML path for the review policy.", "arondir.toml"),
+    ),
+    email=_table(
+        enabled=_field("boolean", "Send worker notifications.", False),
+        backend=_field("string", "Delivery service.", "smtp", enum=["smtp", "resend"]),
+        **{"from": _field("string", "Sender email address.")},
+        to=_field("array", "Recipient email addresses."),
+        resend_api_key_env=_field("string", "Environment variable holding the Resend key.", "RESEND_API_KEY"),
+        host=_field("string", "SMTP relay hostname."),
+        port=_field("integer", "SMTP port. Defaults to 465 with TLS, otherwise 587.", maximum=65535),
+        security=_field("string", "SMTP transport security.", "starttls", enum=["tls", "starttls"]),
+        username=_field("string", "SMTP login, if required."),
+        password_env=_field("string", "Name of the SMTP password variable, never its value."),
+    ),
+    autoresearch=_table(
+        enabled=_field("boolean", "Accept optimization experiments.", True),
+        pi_bin=_field("string", "Path to the Pi executable. Set in the deployment."),
+        extension_path=_field("string", "Directory of the pi-autoresearch extension. Set in the deployment."),
+        default_max_iterations=_field("integer", "Iteration budget for new experiments.", 25),
+        max_iterations_limit=_field("integer", "Maximum allowed iteration budget.", 100),
+        default_max_minutes=_field("integer", "Time budget for new experiments, in minutes.", 60),
+        max_minutes_limit=_field("integer", "Maximum time budget, in minutes.", 480),
+        default_open_pr=_field("boolean", "Open a pull request for accepted improvements.", True),
+        notify_on_complete=_field("boolean", "Send an email when an experiment finishes.", True),
+        resume_on_restart=_field("boolean", "Resume interrupted experiments from the last kept commit.", False),
+    ),
+    mcp=_table(
+        enabled=_field("boolean", "Enable the worker's MCP job policy.", False),
+        allow_auto_merge=_field("boolean", "Permit delegated automatic merges.", False),
+        auto_merge_require_checks=_field("boolean", "Require successful checks before merging.", True),
+        merge_check_settle_seconds=_field("integer", "Seconds to wait for checks to appear.", 60, minimum=0),
+        allow_pr_maintenance=_field("boolean", "Allow MCP clients to request PR maintenance.", True),
+        default_merge_method=_field("string", "Must be one of the allowed methods.", "squash", enum=list(MERGE_METHODS)),
+        allowed_merge_methods=_field("array", "Supported merge methods.", list(MERGE_METHODS), minItems=1),
+        max_scopes=_field("array", "Upper bound on permissions granted to MCP clients.", list(MCP_SCOPES), minItems=1),
+        monitor_interval_seconds=_field("integer", "Seconds between checks for active MCP jobs.", 60),
+    ),
+)
+SCHEMA.update(title="Arondir", required=["owner", "allowed_repos", "endpoint", "model"])
+
+
+def _check_table(values, table, prefix=""):
+    for key, value in values.items():
+        field = prefix + key
+        prop = table.get("properties", {}).get(key, table["additionalProperties"])
+        if not prop:
+            raise ValueError(f"{field} is not a recognized setting")
+        kind = prop["type"]
+        expected = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int}[kind]
+        if type(value) is not expected:
+            raise ValueError(f"{field} must have type {kind}")
+        if kind == "object":
+            _check_table(value, prop, field + ".")
+        if kind == "array" and not all(isinstance(item, str) for item in value):
+            raise ValueError(f"{field} must be a list of strings")
+        if "minimum" in prop and value < prop["minimum"]:
+            raise ValueError(f"{field} must be at least {prop['minimum']}")
+        if "maximum" in prop and value > prop["maximum"]:
+            raise ValueError(f"{field} must be at most {prop['maximum']}")
+        if "enum" in prop and value not in prop["enum"]:
+            raise ValueError(f"{field} must be one of {', '.join(prop['enum'])}")
+
+
+def validate_fields(config):
+    _check_table(config, SCHEMA)
+    if not _valid_branch(config.get("specs_branch", "main")):
+        raise ValueError("specs_branch must be a valid Git branch")
+    if "endpoint" in config:
+        try:
+            _endpoint(config["endpoint"])
+        except HarnessError as exc:
+            raise ValueError("endpoint must be a loopback HTTP or HTTPS base URL") from exc
+    if "model" in config and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", config["model"]):
+        raise ValueError("model must be a valid local model identifier")
+    names = config.get("toolchains", [])
+    if len(set(names)) != len(names) or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", n) for n in names):
+        raise ValueError("toolchains must contain distinct directory names")
+    email = config.get("email", {})
+    for key in ("password_env", "resend_api_key_env"):
+        if key in email and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", email[key]):
+            raise ValueError(f"email.{key} must name an environment variable")

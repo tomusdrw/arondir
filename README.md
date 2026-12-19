@@ -74,6 +74,17 @@ Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitte
 
 Arondir uses the selected identity for GitHub API calls, Git fetches, commits and pushes. The controller verifies the app, obtains a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) and refreshes it in memory. An authentication failure stops that operation. Arondir never falls back to another account. Finish pending writes and open implementation PRs before switching their identity. If the worker reports a pending write from another identity, restore the previous setting and rerun to reconcile it.
 
+### Editing configuration in the dashboard
+
+The **Config** tab at `/config` uses the worker's existing private specs repository and branch. Arondir reads `specs_url` and `specs_branch` from the host configuration. The file `arondir/config.toml` is separate from assignments under `<project>/requirements/*.md` and the optional review policy in `reviews.config_repo`.
+
+1. [Enable sync in Nori](deploy/README.md#configuration-editor) or set `ARONDIR_CONFIG_SYNC=1` for `arondir serve`. When running the dashboard separately, pass `--config-socket <data_dir>/config-editor/worker.sock` to `python -m arondir.web` and configure admin authentication.
+2. Open **Config**. If the file is absent in Git, the editor starts with the deployment's TOML. Check the draft before the first save. Nothing is published at startup.
+3. Edit the TOML or ask the **Configuration agent** about your draft. Review the proposed changes and choose **Apply to editor**. The agent uses the active local model, the draft, the schema and recent chat history. **Validate** checks the draft without saving and shows a numbered preview. If validation fails, **Ask agent to repair** requests a fix. **Configuration reference** lists fields, types and defaults and links to the JSON Schema.
+4. **Save** validates the file, commits it to the specs branch and writes a private copy to the state volume. **Apply to worker** loads the saved version between passes. **Reload file** discards your edits and fetches changes made in Git. The worker also reads Git on startup.
+
+Concurrent changes to assignments are preserved. An edit to the same TOML stops the save. Copy your draft before reloading. If the connection drops during a save, retry **Save** with the same draft. The worker checks whether the commit already reached Git.
+
 ### Globalne reguły zadań OpenCode
 
 Zapisz reguły w `~/.config/agents/AGENTS.md` na koncie, które uruchamia Arondira.
