@@ -6,13 +6,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from time import time
 
+from . import ui
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
-from .dashboard_autoresearch import _HttpError, escape
+from .dashboard_autoresearch import _HttpError
 from .github import REPO
 from .inbox import _read_json
+from .ui import count_badge, escape, icon, page_heading, section_heading, status_pill
 
-STYLE = Path(__file__).with_name("reviews.css").read_text(encoding="utf-8")
-_LANDSCAPE = Path(__file__).with_name("review-landscape.svg").read_text(encoding="utf-8")
+STYLE = ui.STYLE
 _STATUS = {
     "pending": "Needs approval",
     "watching": "Watching",
@@ -22,26 +23,6 @@ _STATUS = {
     "ignored": "Ignored",
 }
 _OUTCOME = {"approved": "Approved", "changes_requested": "Changes requested", "commented": "Commented"}
-_ICONS = {
-    "pull": "M6 8v8m-3-11a3 3 0 1 0 6 0 3 3 0 0 0-6 0m0 14a3 3 0 1 0 6 0 3 3 0 0 0-6 0M18 16V9a4 4 0 0 0-4-4h-1m3-3-3 3 3 3m-1 11a3 3 0 1 0 6 0 3 3 0 0 0-6 0",
-    "external": "M6 18 18 6M7 6h11v11",
-    "arrow": "M4 12h16m-7-7 7 7-7 7",
-    "down": "m6 9 6 6 6-6",
-    "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
-    "delayed": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m9-5v5l3 2",
-    "reviewing": "M3 11a8 8 0 1 0 16 0 8 8 0 0 0-16 0m14 6 5 5M8 11l2 2 4-4",
-    "watching": "M2 12Q12 -3 22 12 12 27 2 12Zm7 0a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
-    "blocked": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M12 7v6m0 3v.2",
-    "ignored": "M4 4l16 16M2 12a10 10 0 0 0 14 6M8 6q8-3 14 6l-2 3",
-    "shield": "M12 2 4 5v6q0 7 8 11 8-4 8-11V5Zm-4 10 3 3 5-6",
-    "repo": "M5 19V5q0-2 2-2h12v18H7a2 2 0 1 1 0-4h12M9 7h6",
-}
-
-
-def _icon(name):
-    return (f'<svg class="rv-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-            f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-            f'<path d="{_ICONS[name]}"/></svg>')
 
 
 def _repo(value):
@@ -119,14 +100,11 @@ def _duration(seconds):
 
 
 def _heading(delay):
-    policy = ""
+    meta_html = ""
     if type(delay) is int and 0 <= delay <= 86400:
         wait = f"{_duration(delay)} after a push" if delay else "Immediate after a push"
-        policy = (
-            f'<div class="rv-policy">{_icon("delayed")}<span>{wait}</span>'
-            '<span>Instant on comments and re‑requests</span></div>'
-        )
-    return f'<div class="rv-heading">{_LANDSCAPE}<h1>Reviews</h1>{policy}</div>'
+        meta_html = f'{icon("delayed")}<span>{wait}</span><span>Instant on comments and re‑requests</span>'
+    return page_heading("Reviews", landscape="reviews", meta_html=meta_html)
 
 
 def _status(item, now):
@@ -139,37 +117,44 @@ def _status(item, now):
         label = f"In {remaining} min" if remaining > 0 else "Next scan"
         stamp = datetime.fromtimestamp(due, UTC)
         detail = f'<time datetime="{stamp.isoformat()}">Eligible after {stamp:%H:%M:%S UTC}</time>'
-    return f'<span class="rv-status">{_icon(status)}{label}</span>', detail
+    variant = "" if status == "watching" else status
+    return status_pill(label, variant, icon_name=status), detail
 
 
-def _identity(item):
+def _identity(item, *, pending: bool = False):
     repo, number = item["repo"], item["number"]
     title = escape(item.get("title") or "Untitled pull request")
     author = escape(item.get("author") or "unknown")
     link = f"https://github.com/{repo}/pull/{number}"
     verdict = _OUTCOME.get(str(item.get("review_outcome")), "")
+    mark_cls = "ui-mark ui-mark-pending" if pending else "ui-mark"
     return (
-        f'<span class="rv-mark">{_icon("pull")}</span><span class="rv-info">'
-        f'<a class="rv-title" href="{escape(link)}">{title}&nbsp;{_icon("external")}</a>'
-        f'<span class="rv-meta"><span>{escape(repo)} <b>#{number}</b></span><span>@{author}</span>'
+        f'<span class="{mark_cls}">{icon("pull")}</span><span class="ui-info">'
+        f'<a class="ui-title" href="{escape(link)}">{title}&nbsp;{icon("external")}</a>'
+        f'<span class="ui-meta"><span>{escape(repo)} <b>#{number}</b></span><span>@{author}</span>'
         + (f'<span>{verdict}</span>' if verdict else "") + '</span></span>'
     )
 
 
 def _pending(item, token):
     label = f'{item["repo"]} #{item["number"]}'
-    skip = _form(token, "id", item["id"], '<button class="rv-text" name="action" value="ignore">Ignore</button>',
-                 f"Ignore {label}")
+    skip = _form(
+        token, "id", item["id"],
+        '<button class="ui-btn-text" name="action" value="ignore">Ignore</button>',
+        f"Ignore {label}",
+    )
     decide = _form(token, "id", item["id"], (
-        '<label><input type="radio" name="action" value="approve" checked>'
+        '<label class="ui-choice"><input type="radio" name="action" value="approve" checked>'
         '<span><strong>This PR only</strong><small>Until it closes</small></span></label>'
-        '<label class="rv-trust"><input type="radio" name="action" value="trust">'
+        '<label class="ui-choice rv-trust"><input type="radio" name="action" value="trust">'
         '<span><strong>Trust repository</strong><small>Current and future requests</small></span></label>'
         '<button class="rv-accept" type="submit"><span>Review PR</span>'
-        f'<span>Trust &amp; review</span>{_icon("arrow")}</button>'
+        f'<span>Trust &amp; review</span>{icon("arrow")}</button>'
     ), f"Allow GitHub reviews for {label}")
-    return (f'<div class="rv-card rv-pending"><div class="rv-row">{_identity(item)}{skip}</div>'
-            f'{decide}</div>')
+    return (
+        f'<div class="ui-card ui-pending"><div class="ui-row">{_identity(item, pending=True)}{skip}</div>'
+        f'{decide}</div>'
+    )
 
 
 def _active(item, token, now):
@@ -180,29 +165,28 @@ def _active(item, token, now):
     if isinstance(review, str) and re.fullmatch(re.escape(link) + r"#pullrequestreview-[1-9][0-9]*", review, re.I):
         count = item.get("review_round")
         prefix = f"Round {count} · " if type(count) is int and count > 0 else ""
-        latest = f'<span>{prefix}<a href="{escape(review)}">Latest review {_icon("external")}</a></span>'
-    stop = _form(token, "id", item["id"],
-                 '<button name="action" value="ignore" class="rv-text">Stop watching</button>',
-                 f"Stop watching {repo} #{number}")
-    status, timing = _status(item, now)
-    detail = f'<span class="rv-detail">{escape(item["detail"])}</span>' if item.get("detail") else ""
+        latest = f'<span>{prefix}<a href="{escape(review)}">Latest review {icon("external")}</a></span>'
+    stop = _form(
+        token, "id", item["id"],
+        '<button name="action" value="ignore" class="ui-btn-text">Stop watching</button>',
+        f"Stop watching {repo} #{number}",
+    )
+    status_html, timing = _status(item, now)
+    detail = f'<span class="ui-detail">{escape(item["detail"])}</span>' if item.get("detail") else ""
+    chevron = icon("down", cls="ui-icon ui-chevron")
     return (
-        f'<details class="rv-item rv-{item["status"]}"><summary class="rv-row">'
-        f'{_identity(item)}{status}{_icon("down")}{detail}</summary>'
-        f'<div class="rv-controls">{latest}{timing}{stop}</div></details>'
+        f'<details class="ui-item ui-{item["status"]}"><summary class="ui-row">'
+        f'{_identity(item)}{status_html}{chevron}{detail}</summary>'
+        f'<div class="ui-controls">{latest}{timing}{stop}</div></details>'
     )
 
 
 def _trusted(repo, token, *, configured):
-    control = '<span class="rv-origin">From configuration</span>' if configured else _form(
-        token, "repo", repo, '<button class="rv-text" name="action" value="revoke">Revoke trust</button>',
+    control = '<span class="ui-origin">From configuration</span>' if configured else _form(
+        token, "repo", repo, '<button class="ui-btn-text" name="action" value="revoke">Revoke trust</button>',
         f"Manage {repo}",
     )
-    return f'<div class="rv-repo">{_icon("repo")}<strong>{escape(repo)}</strong>{control}</div>'
-
-
-def _count(number):
-    return f'<span class="rv-count">{number}</span>'
+    return f'<div class="ui-repo">{icon("repo")}<strong>{escape(repo)}</strong>{control}</div>'
 
 
 def render(public_state: Path, token: str, *, queued: bool) -> str:
@@ -212,12 +196,12 @@ def render(public_state: Path, token: str, *, queued: bool) -> str:
         return heading + f'<div class="banner error" role="alert">{escape(state["error"])}</div>'
     if state.get("paused_by_policy"):
         return heading + (
-            '<div class="panel panel-pad">Automatic reviews are paused by the shared policy. '
+            '<div class="ui-card ui-card-pad">Automatic reviews are paused by the shared policy. '
             'Check <code>[reviews]</code> on the configured GitHub branch.</div>'
         )
     if not state:
         return heading + (
-            '<div class="panel panel-pad">Automatic reviews are off or the worker has not reported yet. '
+            '<div class="ui-card ui-card-pad">Automatic reviews are off or the worker has not reported yet. '
             'Set <code>enabled = true</code> under <code>[reviews]</code> in the worker configuration.</div>'
         )
     pending, active, ignored = [], [], []
@@ -226,25 +210,30 @@ def render(public_state: Path, token: str, *, queued: bool) -> str:
         if item["status"] == "pending":
             pending.append(_pending(item, token))
         elif item["status"] == "ignored":
-            ignored.append(f'<div class="rv-row">{_identity(item)}</div>')
+            ignored.append(f'<div class="ui-row">{_identity(item)}</div>')
         else:
             active.append(_active(item, token, now))
     trusted = [_trusted(repo, token, configured=False) for repo in state["trusted_repos"]]
     trusted.extend(_trusted(repo, token, configured=True) for repo in state["configured_repos"])
     if queued:
-        heading += ('<div class="banner token" role="status">Decision queued. '
-                    '<a href="/reviews">Refresh</a> to see the worker’s update.</div>')
+        heading += (
+            '<div class="banner token" role="status">Decision queued. '
+            '<a href="/reviews">Refresh</a> to see the worker’s update.</div>'
+        )
+    refresh_link = f'<a href="/reviews" class="ui-refresh">{icon("refresh")}Refresh</a>'
+    chevron = icon("down", cls="ui-icon ui-chevron")
     return (
-        heading + f'<section><h2>Needs approval {_count(len(pending))}'
-        f'<a href="/reviews" class="rv-refresh">{_icon("refresh")}Refresh</a></h2>'
-        + ("".join(pending) or '<div class="rv-empty">No requests waiting for approval.</div>')
-        + f'</section><section><h2>In progress {_count(len(active))}</h2>'
-        + (f'<div class="rv-card">{"".join(active)}</div>' if active else
-           '<div class="rv-empty">No pull requests under review.</div>')
-        + '</section><div class="rv-card rv-settings"><details>'
-        + f'<summary>{_icon("shield")}Trusted repositories {_count(len(trusted))}{_icon("down")}</summary>'
-        + ("".join(trusted) or '<div class="rv-empty">No repositories approved for automatic reviews.</div>')
+        heading
+        + f'<section>{section_heading("Needs approval", count=len(pending), action_html=refresh_link)}'
+        + ("".join(pending) or '<div class="ui-empty-plain">No requests waiting for approval.</div>')
+        + f'</section><section>{section_heading("In progress", count=len(active))}'
+        + (f'<div class="ui-card">{"".join(active)}</div>' if active else
+           '<div class="ui-empty-plain">No pull requests under review.</div>')
+        + '</section><div class="ui-card ui-settings"><details>'
+        + f'<summary>{icon("shield")}Trusted repositories {count_badge(len(trusted))}{chevron}</summary>'
+        + ("".join(trusted) or '<div class="ui-empty">No repositories approved for automatic reviews.</div>')
         + '</details>'
-        + (f'<details><summary>{_icon("ignored")}Ignored {_count(len(ignored))}{_icon("down")}</summary>'
-           f'{"".join(ignored)}</details>' if ignored else "") + '</div>'
+        + (f'<details><summary>{icon("ignored")}Ignored {count_badge(len(ignored))}{chevron}</summary>'
+           f'{"".join(ignored)}</details>' if ignored else "")
+        + '</div>'
     )
