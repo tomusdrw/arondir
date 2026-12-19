@@ -337,6 +337,39 @@ def test_app_credentials_are_never_sent_to_other_specs_hosts(tmp_path):
         settings(tmp_path, 'specs_url = "https://example.com/team/queue.git"\n[github]\nspecs = "app"\n' + APP)
 
 
+def test_assignment_search_advances_past_the_search_limit_without_skipping_ties(app_config, monkeypatch):
+    cfg, _ = app_config
+    boundary = "2026-12-01T10:00:00Z"
+    issues = [{"url": f"https://github.com/acme/lib/issues/{i}",
+               "createdAt": boundary if i >= 999 else "2026-11-30T09:00:00Z"} for i in range(1001)]
+    run = Mock(side_effect=[subprocess.CompletedProcess([], 0, json.dumps(batch), "")
+                            for batch in (issues[:1000], issues[999:])])
+    monkeypatch.setattr(subprocess, "run", run)
+    gh = GitHub(app=app_for(cfg, "pr_review"))
+    assert gh.assigned_issue_urls("acme/*", "worker") == [issue["url"] for issue in issues]
+    first, second = run.call_args_list
+    assert ["--sort", "created", "--order", "asc"] == first.args[0][9:13]
+    assert second.args[0][-2:] == ["--created", ">=" + boundary]
+    assert second.kwargs["env"]["GH_TOKEN"] == "installation-2"
+
+
+def test_assignment_search_stops_when_one_timestamp_fills_the_search_limit(monkeypatch):
+    result = [{"url": f"issue-{n}", "createdAt": "2026-12-01T00:00:00Z"} for n in range(1000)]
+    page = subprocess.CompletedProcess([], 0, json.dumps(result), "")
+    run = Mock(side_effect=[page, page])
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(GitHubError, match="search limit"):
+        GitHub().assigned_issue_urls("acme/*", "worker")
+
+
+def test_assignment_search_reports_status_without_echoing_credentials(monkeypatch):
+    run = Mock(return_value=subprocess.CompletedProcess([], 1, "", "HTTP 403 rate limit exceeded: secret-123"))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(GitHubError, match="HTTP 403.*rate limit") as exc:
+        GitHub().assigned_issue_urls("acme/*", "worker")
+    assert "secret-123" not in str(exc.value)
+
+
 def test_specs_refresh_after_authentication_failure_without_replaying_push(app_config, monkeypatch):
     cfg, calls = app_config
     cfg["github"]["specs"] = "app"
@@ -560,15 +593,23 @@ def test_wrong_app_identity_never_requests_an_installation_token(app_config, mon
     request.assert_called_once()
 
 
-def test_only_send_app_jwt_to_github_and_sanitize_errors(tmp_path, monkeypatch, signing_key):
+@pytest.mark.parametrize("status, headers, reason", [
+    (302, {}, "request failed"), (401, {}, "authentication failed"),
+    (403, {}, "access denied"), (403, {"X-RateLimit-Remaining": "0"}, "rate limit"),
+    (403, {"Retry-After": "30"}, "rate limit"), (429, {}, "rate limit"),
+    (404, {}, "not found"), (503, {}, "unavailable"),
+])
+def test_only_send_app_jwt_to_github_and_sanitize_errors(tmp_path, monkeypatch, signing_key, status, headers, reason):
     cfg = settings(tmp_path, '[github]\ndefault = "app"\n' + APP + 'private_key_file = "signing.pem"')
     (tmp_path / "signing.pem").write_bytes(signing_key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
     conn = Mock()
     monkeypatch.setattr("http.client.HTTPSConnection", conn)
-    conn.return_value.getresponse.return_value.status = 302
-    conn.return_value.getresponse.return_value.read.return_value = b"secret-response"
-    with pytest.raises(GitHubError, match="302") as error:
+    response = conn.return_value.getresponse.return_value
+    response.status = status
+    response.getheader.side_effect = headers.get
+    response.read.return_value = b"secret-response"
+    with pytest.raises(GitHubError, match=rf"{reason}.*{status}") as error:
         app_for(cfg, "implementation").token()
     conn.assert_called_once_with("api.github.com", timeout=90)
     call = conn.return_value.request.call_args

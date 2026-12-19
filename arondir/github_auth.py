@@ -78,8 +78,18 @@ class GitHubApp:
                                                "User-Agent": "arondir", "Accept": "application/vnd.github+json"})
             response = conn.getresponse()
             if response.status not in (200, 201):
-                # Callers distinguish missing PRs and denied writes by HTTP status.
-                raise GitHubError(f"GitHub App authentication failed (status {response.status})")
+                # Keep these distinct from HTTP errors for the actual issue or PR operation.
+                status = response.status
+                if status == 429 or (status == 403 and (
+                    response.getheader("Retry-After") or response.getheader("X-RateLimit-Remaining") == "0"
+                )):
+                    reason = "rate limit exceeded"
+                elif 500 <= status < 600:
+                    reason = "service unavailable"
+                else:
+                    reason = {401: "authentication failed", 403: "access denied",
+                              404: "resource not found or inaccessible"}.get(status, "request failed")
+                raise GitHubError(f"GitHub App {reason} (status {status})")
             data = json.loads(response.read())
             if not isinstance(data, dict):
                 raise GitHubError("Invalid GitHub App authentication response")

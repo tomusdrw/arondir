@@ -70,13 +70,29 @@ class GitHub:
 
     def assigned_issue_urls(self, scope, login):
         flag, value = ("--owner", scope[:-2]) if scope.endswith("/*") else ("--repo", scope)
-        result = self._run([
-            "gh", "search", "issues", flag, value, "--assignee", login, "--state",
-            "open", "--limit", "1000", "--json", "url",
-        ], "assigned issues")
-        if result.returncode:
-            raise GitHubError("GitHub assignment reconciliation failed")
-        return [item["url"] for item in json.loads(result.stdout)]
+        limit = 1000
+        command = ["gh", "search", "issues", flag, value, "--assignee", login, "--state", "open",
+                   "--sort", "created", "--order", "asc", "--limit", str(limit), "--json", "url,createdAt"]
+        urls = []
+        since = None
+        while True:
+            result = self._run(command + (["--created", ">=" + since] if since else []), "assigned issues")
+            if result.returncode:
+                # Only expose known diagnostics. CLI stderr can include credentials.
+                status = re.search(r"HTTP \d{3}", result.stderr)
+                detail = status[0] if status else f"gh exit {result.returncode}"
+                if "rate limit" in result.stderr.lower():
+                    detail += ", rate limit exceeded"
+                raise GitHubError(f"GitHub assignment reconciliation failed for {scope} ({detail})")
+            issues = json.loads(result.stdout)
+            urls.extend(item["url"] for item in issues)
+            if len(issues) < limit:
+                return list(dict.fromkeys(urls))
+            # Search caps each query at 1,000. Include ties at the last creation time.
+            boundary = issues[-1].get("createdAt")
+            if not boundary or (since and boundary <= since):
+                raise GitHubError(f"GitHub assignment search limit reached for {scope} at one timestamp")
+            since = boundary
 
     def review_requests(self, login):
         result = self._run([
