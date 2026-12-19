@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from email.message import Message
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
@@ -376,7 +376,11 @@ def create_app(
 
     def _verify_logout_csrf(request: Request, submitted: str) -> bool:
         expected = _logout_csrf(request)
-        return bool(expected and submitted and hmac.compare_digest(submitted, expected))
+        return bool(
+            expected
+            and submitted
+            and hmac.compare_digest(submitted.encode("utf-8"), expected.encode("utf-8"))
+        )
 
     # ---- Always-present endpoints ----
 
@@ -527,8 +531,20 @@ def create_app(
 
     async def logout_endpoint(request: Request) -> Response:
         if _is_admin_authenticated(request):
-            form = await request.form()
-            submitted = str(form.get("logout_csrf") or "")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_BODY_BYTES:
+                    return PlainTextResponse(
+                        f"Request body exceeds {MAX_BODY_BYTES} byte limit",
+                        status_code=413,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                chunks.append(chunk)
+            parsed = parse_qs(b"".join(chunks).decode("utf-8", "replace"), keep_blank_values=True)
+            vals = parsed.get("logout_csrf") or []
+            submitted = vals[0] if len(vals) == 1 else ""
             if not _verify_logout_csrf(request, submitted):
                 return _html_page(
                     title="Forbidden",
