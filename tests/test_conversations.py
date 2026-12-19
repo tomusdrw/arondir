@@ -223,3 +223,136 @@ def test_stop_allows_manual_submission_even_before_first_reply(env):
     assert result["status"] == "submitted"
     assert len(worker.pending_files()) == 1
     assert json.loads(worker.pending_files()[0].read_text())["payload"]["spec"] == "Manual task"
+
+
+def test_recent_uses_only_this_session_and_returns_newest_edits_first(env, monkeypatch):
+    import os
+
+    from arondir import conversations
+
+    _, _, inbox, chats = env
+    first = chats.start(target="example/app", spec="Early")
+    for number in range(31):
+        chats.start(target="example/app", spec=f"Task {number}")
+    chats.reply(first["conversation_id"], first["revision"], draft="Revised")
+    # Filesystems with coarse timestamps can give two consecutive edits the same mtime.
+    edited = chats.root / f'{first["conversation_id"]}.json'
+    newest = edited.stat().st_mtime + 1
+    os.utime(edited, (newest, newest))
+    other = Conversations(inbox, "unrelated/session")
+    other.start(target="example/app", spec="Other session")
+    seen = []
+    real_read = conversations.read_chat
+
+    def observe(root, cid):
+        data = real_read(root, cid)
+        seen.append(data["session_id"])
+        return data
+
+    monkeypatch.setattr(conversations, "read_chat", observe)
+    rows = chats.recent()
+    assert len(rows) == 30 and rows[0]["summary"] == "Revised"
+    assert seen == ["session-a"] * 30
+
+
+def test_concurrent_starts_cannot_exceed_session_capacity(env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from arondir import conversations
+
+    _, worker, inbox, chats = env
+    monkeypatch.setattr(conversations, "MAX_CONVERSATIONS_PER_SESSION", 1)
+
+    def start(_):
+        try:
+            return chats.start(target="example/app", spec="First")
+        except ValueError as exc:
+            assert "limit" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(start, range(2)))
+    assert results.count(None) == 1
+    chat = next(r for r in results if r)
+    chats.submit(chat["conversation_id"], chat["revision"])
+    assert len(worker.pending_files()) == 1
+    assert Conversations(inbox, "other").start(target="example/app", spec="Unrelated")
+
+
+def test_turn_capacity_preserves_drafts_and_recovers_after_stop(env, monkeypatch):
+    from arondir import conversations
+
+    config, _, inbox, chats = env
+    monkeypatch.setattr(conversations, "MAX_PENDING_TURNS", 1)
+    first = chats.start(target="example/app", message="Waiting")
+    other = Conversations(inbox, "other")
+    with pytest.raises(ValueError, match="queue"):
+        other.start(target="example/app", message="Too many")
+    assert not other.recent()
+    created = other.start(target="example/app", spec="Still editable")
+    cid = created["conversation_id"]
+    with pytest.raises(ValueError, match="queue"):
+        other.reply(cid, created["revision"], "Please help", draft="A new edit")
+    assert other.get(cid) == created
+    chats.stop(first["conversation_id"], first["revision"])
+    other.reply(cid, created["revision"], "Please help")
+    monkeypatch.setattr(draft_agent, "ask_agent", lambda *_: ("Ready", "With help"))
+    assert process_turn(config) and not process_turn(config)
+    assert other.get(cid)["draft"] == "With help"
+
+
+def test_upgrade_preserves_flat_draft_and_pending_turn_across_restarts(env, monkeypatch):
+    from arondir.conversations import upgrade_layout
+
+    config, worker, _, chats = env
+    store = worker.inbox_dir / "conversations"
+    store.mkdir(exist_ok=True)
+    records = []
+    for status in ("draft", "waiting"):
+        cid = ("1" if status == "draft" else "2") * 32
+        record = dict(conversation_id=cid, session_id="session-a", target_repo="example/app",
+                      job_type="implementation", updated_at="2026-03-01T10:00:00Z", revision=3, status=status,
+                      draft="Original", messages=[{"role": "user", "content": "Help"}],
+                      options={}, pr_url=None, job_id=None)
+        records.append(record)
+        (store / f"{cid}.json").write_text(json.dumps(record))
+    (store / f"{cid}.request").touch()
+    upgrade_layout(store)
+    assert [chats.get(row["conversation_id"]) for row in records] == records
+    monkeypatch.setattr(draft_agent, "ask_agent", lambda *_: ("Ready", "Updated"))
+    assert process_turn(config)
+    upgrade_layout(store)
+    assert not process_turn(config) and chats.get(cid)["draft"] == "Updated"
+
+
+def test_second_worker_cannot_process_an_in_flight_turn(env, monkeypatch):
+    config, _, _, chats = env
+    chat = chats.start(target="example/app", message="Refine")
+    calls = []
+
+    def answer(*_):
+        calls.append(True)
+        if len(calls) == 1:
+            assert not process_turn(config)
+        return "Done", "Final"
+
+    monkeypatch.setattr(draft_agent, "ask_agent", answer)
+    assert process_turn(config)
+    assert calls == [True] and chats.get(chat["conversation_id"])["draft"] == "Final"
+
+
+def test_storage_symlinks_are_never_followed(env, tmp_path):
+    config, worker, _, chats = env
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    store = worker.inbox_dir / "conversations"
+    store.mkdir(exist_ok=True)
+    chats.root.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        chats.start(target="example/app", spec="No write")
+    with pytest.raises(OSError):
+        chats.recent()
+    chats.root.unlink()
+    (store / "turns").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        chats.start(target="example/app", message="No wakeup")
+    assert not list(outside.iterdir())

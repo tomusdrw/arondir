@@ -143,7 +143,7 @@ def test_reject_unsafe_forms_files_and_disallowed_settings(env):
         assert f'value="{kind}"' not in page
         result = client.post("/chat", data=fields | {"job_type": kind}, headers=ORIGIN)
         assert result.status_code == 400
-    assert not worker.pending_files() and not list(worker.inbox_dir.glob("conversations/*.json"))
+    assert not worker.pending_files() and not list(worker.inbox_dir.glob("conversations/**/*.json"))
 
 
 @pytest.mark.parametrize(("kind", "options", "key"), [

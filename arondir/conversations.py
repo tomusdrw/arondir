@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import os
 import re
 import uuid
+from itertools import islice
 from pathlib import Path
 
 from .cache import cache_lock
 from .config import MCP_SCOPES
-from .inbox import InboxClient, _atomic_write_json, _atomic_write_text, _now, _read_json
+from .inbox import InboxClient, _atomic_write_json, _atomic_write_text, _fsync_dir, _now, _read_json
 from .task_specs import BODY_KEYS, checked_job_type, checked_repo, draft_text, normalize_options, prepare_task
 
 _ID = re.compile(r"[0-9a-f]{32}")
+_REQUEST = re.compile(r"([0-9a-f]{64})\.([0-9a-f]{32})\.request")
 MAX_MESSAGE_BYTES = 8192
 MAX_HISTORY_BYTES = 64 * 1024
+MAX_CONVERSATIONS_PER_SESSION = 200
+MAX_PENDING_TURNS = 256
 
 
 class UnknownConversation(ValueError):
@@ -24,6 +30,22 @@ class UnknownConversation(ValueError):
 
 class Conflict(ValueError):
     pass
+
+
+def _session_key(session_id: str) -> str:
+    # Session identifiers belong to the transport and are never filesystem paths.
+    return hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def _files(directory: Path, suffix: str, limit: int) -> list[Path]:
+    if directory.is_symlink() or directory.parent.is_symlink():
+        raise OSError("Invalid conversation storage")
+    try:
+        with os.scandir(directory) as entries:
+            files = (Path(e.path) for e in entries if e.name.endswith(suffix) and e.is_file(follow_symlinks=False))
+            return list(islice(files, limit))
+    except FileNotFoundError:
+        return []
 
 
 def check_access(caps: dict, *, write: bool) -> None:
@@ -49,7 +71,7 @@ def append_message(chat: dict, role: str, message: str) -> None:
 
 
 def read_chat(root: Path, cid: str) -> dict:
-    if not _ID.fullmatch(cid) or root.is_symlink():
+    if not _ID.fullmatch(cid) or root.is_symlink() or root.parent.is_symlink():
         raise UnknownConversation()
     chat = _read_json(root / f"{cid}.json")
     # An incomplete record must not stall the queue or break the recent list.
@@ -69,23 +91,78 @@ def read_chat(root: Path, cid: str) -> dict:
     return chat
 
 
+def _wakeup(root: Path, cid: str) -> Path:
+    queue = root.parent / "turns"
+    if root.is_symlink() or queue.is_symlink():
+        raise OSError("Invalid conversation storage")
+    return queue / f"{root.name}.{cid}.request"
+
+
+def upgrade_layout(store: Path) -> None:
+    """Move pre-release flat records into session directories once at worker startup."""
+    if store.is_symlink() or not store.is_dir():
+        return
+    with cache_lock(store, fcntl.LOCK_EX), os.scandir(store) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                continue
+            cid = entry.name.removesuffix(".json")
+            try:
+                chat = read_chat(store, cid)
+            except UnknownConversation:
+                continue
+            root = store / _session_key(chat["session_id"])
+            wakeup = _wakeup(root, cid)
+            destination = root / entry.name
+            if destination.exists() or destination.is_symlink():
+                continue
+            root.mkdir(mode=0o700, exist_ok=True)
+            if chat["status"] == "waiting":
+                _atomic_write_text(wakeup, "")
+            os.rename(entry.path, destination)
+            _fsync_dir(root)
+            (store / f"{cid}.request").unlink(missing_ok=True)
+            _fsync_dir(store)
+
+
 def save_chat(root: Path, chat: dict) -> None:
-    """Hold cache_lock(root) for updates. A crash can leave a stale wakeup, never a lost turn."""
+    """Hold cache_lock(root.parent) for updates. A crash can leave a stale wakeup, never a lost turn."""
     cid = chat["conversation_id"]
-    wakeup = root / f"{cid}.request"
+    wakeup = _wakeup(root, cid)
     chat["updated_at"] = _now()
     chat["revision"] += 1
     if chat["status"] == "waiting":
+        if len(_files(wakeup.parent, ".request", MAX_PENDING_TURNS)) >= MAX_PENDING_TURNS:
+            raise ValueError("The agent queue is full. Try again later or save the draft without a message.")
         _atomic_write_text(wakeup, "")
     _atomic_write_json(root / f"{cid}.json", chat)
     if chat["status"] != "waiting":
         wakeup.unlink(missing_ok=True)
 
 
+def pending_turn(store: Path) -> tuple[Path, dict] | None:
+    """Select the oldest live request without walking any session history."""
+    with cache_lock(store, fcntl.LOCK_EX):
+        requests = _files(store / "turns", ".request", MAX_PENDING_TURNS)
+        for request in sorted(requests, key=lambda p: p.lstat().st_mtime_ns):
+            match = _REQUEST.fullmatch(request.name)
+            if match:
+                root = store / match[1]
+                try:
+                    chat = read_chat(root, match[2])
+                except UnknownConversation:
+                    pass
+                else:
+                    if chat["status"] == "waiting" and _session_key(chat["session_id"]) == root.name:
+                        return root, chat
+            request.unlink(missing_ok=True)
+    return None
+
+
 class Conversations:
     def __init__(self, inbox: InboxClient, session_id: str, repos: list[str] | None = None):
         self.inbox = inbox
-        self.root = inbox.inbox_dir / "conversations"
+        self.root = inbox.inbox_dir / "conversations" / _session_key(session_id)
         self.session_id = session_id
         self.repos = repos
 
@@ -111,11 +188,9 @@ class Conversations:
     def recent(self) -> list[dict]:
         caps = self.inbox.capabilities()
         check_access(caps, write=False)
-        if self.root.is_symlink():
-            raise UnknownConversation()
         recent = []
-        paths = sorted(self.root.glob("*.json"), key=lambda p: p.lstat().st_mtime_ns, reverse=True)
-        for path in paths:
+        paths = _files(self.root, ".json", MAX_CONVERSATIONS_PER_SESSION)
+        for path in sorted(paths, key=lambda p: p.lstat().st_mtime_ns, reverse=True):
             try:
                 chat = self._load(path.stem, caps)
             except ValueError:
@@ -143,7 +218,9 @@ class Conversations:
             chat["status"] = "waiting"
         elif not chat["draft"].strip():
             raise ValueError("Describe the task or upload a specification.")
-        with cache_lock(self.root, fcntl.LOCK_EX):
+        with cache_lock(self.root.parent, fcntl.LOCK_EX):
+            if len(_files(self.root, ".json", MAX_CONVERSATIONS_PER_SESSION)) >= MAX_CONVERSATIONS_PER_SESSION:
+                raise ValueError("Conversation limit reached. Ask the operator to archive older conversations.")
             save_chat(self.root, chat)
         return chat
 
@@ -158,7 +235,7 @@ class Conversations:
         return self._change(cid, revision, "submit", draft=draft, options=options)
 
     def _change(self, cid, revision, action, *, message="", draft=None, options=None):
-        with cache_lock(self.root, fcntl.LOCK_EX):
+        with cache_lock(self.root.parent, fcntl.LOCK_EX):
             caps = self.inbox.capabilities()
             check_access(caps, write=True)
             chat = self._load(cid, caps)

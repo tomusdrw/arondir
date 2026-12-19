@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .cache import cache_lock
 from .config import MCP_SCOPES
-from .conversations import UnknownConversation, append_message, read_chat, save_chat
+from .conversations import append_message, pending_turn, read_chat, save_chat, upgrade_layout
 from .coordination import WORK_TYPES
 from .inbox import is_session_revoked
 from .sandbox import _endpoint
@@ -85,41 +85,42 @@ def _answer(config: dict, chat: dict) -> None:
 
 
 def process_turn(config: dict) -> bool:
-    root = Path(config["data_dir"]) / "inbox" / "conversations"
-    if root.is_symlink() or not root.is_dir():
+    store = Path(config["data_dir"]) / "inbox" / "conversations"
+    queue = store / "turns"
+    if store.is_symlink() or not queue.is_dir():
         return False
-    for request in sorted(root.glob("*.request"), key=lambda p: p.lstat().st_mtime_ns):
-        cid = request.stem
-        with cache_lock(root, fcntl.LOCK_EX):
+    try:
+        # Only workers acquire this lock. Stop and edit requests remain available
+        # while the model is busy, even if a second supervisor is running.
+        with cache_lock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            turn = pending_turn(store)
+            if turn is None:
+                return False
+            root, chat = turn
             try:
-                chat = read_chat(root, cid)
-            except UnknownConversation:
-                request.unlink(missing_ok=True)
-                continue
-            if chat["status"] != "waiting":
-                request.unlink(missing_ok=True)
-                continue
-        # Release the lock during inference. A user can stop the turn and edit
-        # the draft while the model is busy. A restart can replay a pending turn.
-        try:
-            _answer(config, chat)
-        except Exception as exc:
-            # Provider errors can contain private text or the entire prompt.
-            reason = type(exc).__name__
-            if isinstance(exc, ModelHTTPError):
-                chat["model_http_status"] = exc.status
-                reason = f"HTTP {exc.status}"
-            print(f"Draft turn failed ({reason})", file=sys.stderr)
-            chat["status"] = "failed"
-        with cache_lock(root, fcntl.LOCK_EX):
-            if read_chat(root, cid)["revision"] == chat["revision"]:
-                save_chat(root, chat)
-        return True
-    return False
+                _answer(config, chat)
+            except Exception as exc:
+                # Provider errors can contain private text or the entire prompt.
+                reason = type(exc).__name__
+                if isinstance(exc, ModelHTTPError):
+                    chat["model_http_status"] = exc.status
+                    reason = f"HTTP {exc.status}"
+                print(f"Draft turn failed ({reason})", file=sys.stderr)
+                chat["status"] = "failed"
+            with cache_lock(store, fcntl.LOCK_EX):
+                if read_chat(root, chat["conversation_id"])["revision"] == chat["revision"]:
+                    save_chat(root, chat)
+            return True
+    except BlockingIOError:
+        return False
 
 
 def serve_drafts(config: dict, stop: threading.Event) -> None:
     """Process one request at a time even during long implementation or research runs."""
+    try:
+        upgrade_layout(Path(config["data_dir"]) / "inbox" / "conversations")
+    except OSError as exc:
+        print(f"Draft storage upgrade failed ({type(exc).__name__})", file=sys.stderr)
     while not stop.is_set():
         try:
             if process_turn(config):
