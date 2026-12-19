@@ -40,9 +40,8 @@ Celem projektu jest:
 ### Non-goals
 
 - Dodawanie JavaScriptu, bundlerów (Vite/Tailwind/npm) lub silników szablonów (Jinja2).
-- Zmiana logiki biznesowej, endpointów API JSON, polityki CSRF/Origin/Host czy nazw tras.
-- Rezygnacja ze standalone CLI `python -m arondir.dashboard`.
-- Zmiana kierunku wizualnego względem obecnej strony Reviews (Reviews jest wzorcem docelowym).
+- Zmiana logiki biznesowej, endpointów API JSON, polityki CSRF/Origin/Host, walidacji ścieżek w `_web_paths` (PR #17) czy nazw tras.
+- Zmiana kierunku wizualnego względem obecnej strony Reviews (Reviews jest punktem wyjścia — dopracowanym spójnie w całym projekcie).
 
 ### Anti-goals
 
@@ -71,8 +70,9 @@ Celem projektu jest:
      - `>{endpoint}</code>` w instrukcji połączenia MCP, brak `form-action 'self'` w `/oauth/consent`, działające formularze `/login`, `/logout`, `/oauth/consent`, `/mcp/sessions`.
    - `tests/test_telemetry.py:174`:
      - obecna asercja starego koloru `#25533f` dla ukończonego alertu Autoresearch zostanie zaktualizowana na `PALETTE["pine"]` (`#196249`).
-4. **Kompatybilność wsteczna modułów**:
-   - `dashboard.render(...)`, `DashboardApp` i `dashboard.main()` muszą dalej działać samodzielnie bez `web.py`.
+4. **Kompatybilność wsteczna i integracja z PR #17**:
+   - Po PR #17 (`afdf089`) oba punkty wejścia (`arondir.dashboard` i `arondir.web`) uruchamiają jedną aplikację ASGI (`create_app`), a Activity i Autoresearch idą przez wspólny `dashboard_endpoint`.
+   - `dashboard.render(...)` oraz `DashboardApp` muszą nadal działać bezpośrednio w testach jednostkowych i przez `create_app`, przyjmując opcjonalne `show_logout: bool = False`.
    - `dashboard.STYLE` i `dashboard_reviews.STYLE` mogą pozostać cienkimi aliasami wskazującymi na `ui.STYLE` (na wypadek zewnętrznych importów), bez duplikacji zawartości.
 
 ## Rozważane podejścia
@@ -138,7 +138,8 @@ Typografia i geometria (identyczne jak na Reviews):
 - Renderuje jeden arkusz `<style>{STYLE}</style>` na każdej stronie bez żadnych per-page doklejek.
 - Aktywny element nawigacji zawsze dostaje `class="active" aria-current="page"`.
 - Gdy `show_logout=True`, pasek górny zawsze zawiera formularz `POST /logout` z przyciskiem `Log out` — spójnie na Activity, Reviews, Autoresearch i MCP Sessions.
-- `dashboard.py` przyjmuje opcjonalne `show_logout: bool = False`, przekazywane przez `web.py` na podstawie stanu sesji admina (w trybie standalone domyślnie `False`).
+- Na `/login` (gdy `authenticated=False`) pasek nawigacji nie wyświetla linków chronionych zakładek (pokazuje czysty nagłówek marki Arondir).
+- `DashboardApp` otrzymuje w `create_app` `nav_links` oraz `show_logout=admin_secret is not None`, dzięki czemu `dashboard_endpoint` (wprowadzony w PR #17) renderuje identyczną nawigację i przycisk `Log out` jak pozostałe endpointy w `web.py`.
 
 ### 3. Seria 4 spójnych krajobrazów SVG
 
