@@ -771,6 +771,11 @@ def test_conversation_tools_session_scopes_and_submission(tmp_path, monkeypatch)
     with pytest.raises(ToolError, match="Unsupported option"):
         _call_tool(writer, "submit_conversation", {**args, "options": {"auto_merge": True}})
     submitted = _call_tool(writer, "submit_conversation", args)
+    assert _call_tool(writer, "submit_conversation", args)["job_id"] == submitted["job_id"]
+    with pytest.raises(ToolError, match="already submitted"):
+        _call_tool(writer, "submit_conversation", {**args, "draft": "Different work"})
+    with pytest.raises(ToolError, match="already submitted"):
+        _call_tool(writer, "submit_conversation", {**args, "options": {"title": "Changed"}})
     assert _call_tool(writer, "get_job", {"job_id": submitted["job_id"]})["status"] == "queued"
     assert store.ingest_inbox() == 1
     assert store._find_mcp_job(submitted["job_id"]).body == "# Revised"

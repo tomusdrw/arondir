@@ -436,6 +436,8 @@ def create_app(
                     body, status = dashboard_chat.error_page(exc, cid)
                     if status == 400:
                         body += await run_in_threadpool(dashboard_chat.correction_form, inbox, cid, form, token)
+                    elif status == 409:
+                        body += dashboard_chat.unsaved_edits(form)
                 else:
                     return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
             else:

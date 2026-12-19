@@ -234,49 +234,60 @@ class Conversations:
     def submit(self, cid: str, revision: int, *, draft=None, options=None) -> dict:
         return self._change(cid, revision, "submit", draft=draft, options=options)
 
+    def _edited_options(self, chat: dict, options: dict | None, caps: dict) -> dict:
+        if options is not None and not isinstance(options, dict):
+            raise ValueError("Options must be an object.")
+        return normalize_options(
+            chat["job_type"], chat["target_repo"], chat["options"] | (options or {}), caps, self.repos,
+        )
+
+    def _enqueue(self, chat: dict) -> None:
+        """Save the user's confirmation before enqueue, then let the caller persist the receipt."""
+        kind = chat["job_type"]
+        payload = {
+            "job_type": kind, "target_repo": chat["target_repo"],
+            BODY_KEYS.get(kind, "spec"): chat["draft"], **chat["options"],
+        }
+        if chat["pr_url"]:
+            payload["pr_url"] = chat["pr_url"]
+        job_id = f"chat-{uuid.uuid4().hex}"
+        chat.update(status="submitting", job_id=job_id)
+        save_chat(self.root, chat)
+        receipt = self.inbox.enqueue_command(
+            "submit", job_id=job_id, session_id=self.session_id, granted_scopes=["jobs:submit"],
+            session_repos=self.repos, payload=payload, idempotency_key=job_id,
+        )
+        chat.update(job_id=receipt["job_id"], status="submitted")
+
     def _change(self, cid, revision, action, *, message="", draft=None, options=None):
         with cache_lock(self.root.parent, fcntl.LOCK_EX):
             caps = self.inbox.capabilities()
             check_access(caps, write=True)
             chat = self._load(cid, caps)
             if chat["status"] == "submitted":
-                if action == "submit":
+                # A retry may repeat the confirmed input. Another tab may submit a different edit.
+                if (action == "submit"
+                        and (draft is None or draft_text(draft) == chat["draft"])
+                        and (not options or self._edited_options(chat, options, caps) == chat["options"])):
                     return chat
-                raise Conflict("Task already submitted.")
+                raise Conflict("Task already submitted. The queued task is unchanged.")
             if chat["revision"] != revision:
                 raise Conflict("The conversation changed. Reload the latest draft before continuing.")
             if chat["status"] == "waiting" and action != "stop":
                 raise Conflict("Still waiting for the agent.")
             if action == "stop" and chat["status"] != "waiting":
                 raise Conflict("The agent is no longer waiting to reply.")
-            kind = checked_job_type(chat["job_type"], caps)
-            if draft is not None:
-                chat["draft"] = draft_text(draft)
-            if options is not None and not isinstance(options, dict):
-                raise ValueError("Options must be an object.")
-            chat["options"] = normalize_options(
-                kind, chat["target_repo"], chat["options"] | (options or {}), caps, self.repos,
-            )
+            if action != "stop":
+                checked_job_type(chat["job_type"], caps)
+                if draft is not None:
+                    chat["draft"] = draft_text(draft)
+                chat["options"] = self._edited_options(chat, options, caps)
             chat["status"] = "draft"
             chat.pop("model_http_status", None)
             if action == "submit":
                 if not chat["draft"].strip():
                     raise ValueError("Enter a draft before submitting the task.")
-                payload = {
-                    "job_type": kind, "target_repo": chat["target_repo"],
-                    BODY_KEYS.get(kind, "spec"): chat["draft"], **chat["options"],
-                }
-                if chat["pr_url"]:
-                    payload["pr_url"] = chat["pr_url"]
-                # Preserve the exact confirmed text before handing it to the worker.
-                job_id = f"chat-{uuid.uuid4().hex}"
-                chat.update(status="submitting", job_id=job_id)
-                save_chat(self.root, chat)
-                receipt = self.inbox.enqueue_command(
-                    "submit", job_id=job_id, session_id=self.session_id, granted_scopes=["jobs:submit"],
-                    session_repos=self.repos, payload=payload, idempotency_key=job_id,
-                )
-                chat.update(job_id=receipt["job_id"], status="submitted")
+                self._enqueue(chat)
             elif action == "reply" and message.strip():
                 append_message(chat, "user", message)
                 chat["status"] = "waiting"

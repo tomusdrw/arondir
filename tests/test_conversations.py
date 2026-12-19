@@ -356,3 +356,33 @@ def test_storage_symlinks_are_never_followed(env, tmp_path):
     with pytest.raises(OSError):
         chats.start(target="example/app", message="No wakeup")
     assert not list(outside.iterdir())
+
+
+def test_interrupted_before_enqueue_recovers_the_confirmed_draft(env, monkeypatch):
+    _, worker, inbox, chats = env
+    chat = chats.start(target="example/app", spec="Original")
+    cid = chat["conversation_id"]
+
+    def interrupted(*args, **kwargs):
+        raise OSError("Interrupted before command write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inbox, "enqueue_command", interrupted)
+        with pytest.raises(OSError):
+            chats.submit(cid, chat["revision"], draft="Confirmed")
+    assert not worker.pending_files()
+    resumed = Conversations(inbox, "session-a", ["example/app"])
+    draft = resumed.get(cid)
+    assert draft["status"] == "draft" and draft["draft"] == "Confirmed" and draft["job_id"] is None
+    resumed.submit(cid, draft["revision"])
+    assert len(worker.pending_files()) == 1
+
+
+def test_browser_newlines_round_trip_a_full_size_draft(env):
+    _, worker, _, chats = env
+    original = "a\n" * 16384
+    chat = chats.start(target="example/app", spec=original)
+    args = (chat["conversation_id"], chat["revision"])
+    sent = chats.submit(*args, draft=original.replace("\n", "\r\n"))
+    assert chats.submit(*args, draft=original)["job_id"] == sent["job_id"]
+    assert json.loads(worker.pending_files()[0].read_text())["payload"]["spec"] == original

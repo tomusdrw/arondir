@@ -33,6 +33,7 @@ _TASKS = {
     REVIEW: Task("PR review", "reviewing", "Check a pull request", "Review scope", "Start review"),
     PR_MAINTENANCE: Task("PR handoff", "pull", "Follow CI and feedback", "Handoff context", "Hand off PR"),
 }
+_OPTION_FIELDS = set().union(*OPTIONS.values())
 
 
 def _task(kind: str) -> Task:
@@ -76,7 +77,7 @@ async def parse_form(request: Request, raw: bytes) -> dict[str, str]:
 
 def _options(form: dict) -> dict:
     options = {}
-    for key in set().union(*OPTIONS.values()) & form.keys():
+    for key in _OPTION_FIELDS & form.keys():
         value = form[key].strip()
         if key in {"max_minutes", "max_iterations"}:
             if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
@@ -141,6 +142,23 @@ def _hidden(token, revision=None):
     if revision is not None:
         csrf += f'<input type="hidden" name="revision" value="{int(revision)}">'
     return csrf
+
+
+def unsaved_edits(form: dict) -> str:
+    """Keep edits available for copying without offering a stale submit button."""
+    fields = ("draft", "message", *sorted(_OPTION_FIELDS))
+    edits = [
+        f'<details class="diag-box" open><summary>{escape(humanize_label(key))}</summary>'
+        f'<pre class="diag">{escape(form[key])}</pre></details>'
+        for key in fields if form.get(key)
+    ]
+    if not edits:
+        return ""
+    return (
+        section_heading("Unsaved changes")
+        + "<p>Copy any changes you want to keep before returning to the conversation.</p>"
+        + "".join(edits)
+    )
 
 
 def correction_form(inbox, cid, fields, token):

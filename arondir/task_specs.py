@@ -46,9 +46,12 @@ def checked_repo(repo: str, repos: list[str] | None, caps: dict, role: str = "ta
 
 
 def draft_text(text: str) -> str:
+    # HTML forms expand textarea newlines to CRLF, including unchanged uploads.
+    if isinstance(text, str):
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
     if not isinstance(text, str) or "\x00" in text or len(text.encode()) > MAX_SPEC_BYTES:
         raise ValueError("Use UTF-8 Markdown up to 32 KiB without NUL bytes.")
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
 
 
 def _parse_spec(spec: str) -> tuple[dict, str]:

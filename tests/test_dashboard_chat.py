@@ -62,13 +62,22 @@ def test_file_preview_save_stale_tab_and_dispatch(env):
     assert "# Keep" not in client.get(path).text
     assert client.post(path, headers=ORIGIN, data=data).status_code == 303
     data.update(action="submit")
-    assert client.post(path, headers=ORIGIN, data=data).status_code == 409
+    conflict = client.post(path, headers=ORIGIN, data=data | {
+        "draft": "# Keep <these> edits", "action": "reply", "message": "My idea", "base_branch": "release",
+    })
+    assert conflict.status_code == 409 and "# Keep &lt;these&gt; edits" in conflict.text
+    assert "My idea" in conflict.text and "release" in conflict.text
+    assert 'value="submit"' not in conflict.text and 'http-equiv="refresh"' not in conflict.text
+    assert "# Keep" not in client.get(path).text
     assert not worker.pending_files()
     data.update(revision="2", draft="# Final edit", base_branch="next")
     assert client.post(path, headers=ORIGIN, data=data).status_code == 303
     page = client.get(path).text
     assert "Queued" in page and "# Final edit" in page and "http-equiv" not in page
     assert client.post(path, headers=ORIGIN, data=data).status_code == 303
+    second = client.post(path, headers=ORIGIN, data=data | {"draft": "# Different version"})
+    assert second.status_code == 409 and "# Different version" in second.text
+    assert client.post(path, headers=ORIGIN, data=data | {"base_branch": "other"}).status_code == 409
     assert len(worker.pending_files()) == 1
     store = Store(config, lambda *_a, **_kw: None)
     assert store.ingest_inbox() == 1
