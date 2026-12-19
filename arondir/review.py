@@ -23,7 +23,7 @@ class ReviewMixin:
             raise _wf().WorkflowError("GitHub did not report a full pull request head SHA")
         return sha
 
-    def _review_permission(self, job, repo, number, pull):
+    def _review_permission(self, job, repo, number, pull, *, allow_private=False):
         if pull.get("state") != "open" or pull.get("merged"):
             return "pull request is closed or merged"
         if self._is_mcp(job) and not self._mcp_authorized(job):
@@ -31,7 +31,8 @@ class ReviewMixin:
         if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
             return "review assignment explicitly withdrawn"
         if self._is_private_mcp_review(job):
-            return None
+            # A private analysis may start, but cannot authorize a saved public write.
+            return None if allow_private else "public review permission was not granted"
         # A distinct app may review the owner's PR only with explicit publication consent.
         author = (pull.get("user") or {}).get("login", "").casefold()
         if author == self.actor.casefold():
@@ -223,7 +224,7 @@ class ReviewMixin:
             self._submit_review(job, repo, number, reviews)
             return
         self._resume_question(job)
-        if problem := self._review_permission(job, repo, number, pull):
+        if problem := self._review_permission(job, repo, number, pull, allow_private=True):
             self._review_problem(job, problem)
             return
 

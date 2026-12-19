@@ -170,7 +170,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         return work_type
 
     def _is_private_mcp_review(self, job):
-        return self._is_mcp(job) and self._review(job) and not bool(job.meta.get("publish_review"))
+        return self._is_mcp(job) and self._review(job) and job.meta.get("publish_review") is not True
 
     def _attachments_dir(self, job):
         if not self._is_mcp(job):
@@ -456,7 +456,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             raise
         if job.meta.get("status") != "ready_for_implementation":
             return True
-        problem = self._review_permission(job, repo, number, pull)
+        problem = self._review_permission(job, repo, number, pull, allow_private=True)
         return problem in {None, "self-review is blocked"}
 
     def _eligible_pr_maintenance(self, job):

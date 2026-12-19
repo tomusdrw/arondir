@@ -248,7 +248,11 @@ def test_public_self_review_guard(app_config, mode, source, publish, author):
         assert worker._review_permission(job, "acme/lib", 7, pull) == "self-review is blocked"
 
 
-def test_explicit_app_review_rechecks_mcp_consent_before_publication(app_config, monkeypatch):
+@pytest.mark.parametrize("change, blocker", [
+    ("revoke", "MCP session is no longer authorized"),
+    ("private", "public review permission was not granted"),
+])
+def test_explicit_app_review_rechecks_mcp_consent_before_publication(app_config, monkeypatch, change, blocker):
     cfg, _ = app_config
     cfg["mcp"]["enabled"] = True
     revoked = Mock(return_value=False)
@@ -256,16 +260,19 @@ def test_explicit_app_review_rechecks_mcp_consent_before_publication(app_config,
     job = SimpleNamespace(is_mcp=True, key="k", record={"mcp": {"session_id": "id", "granted_scopes": ["jobs:submit"]}},
                           meta={"work_type": "pr_review", "publish_review": True}, local={}, save_local=Mock())
     job.update = job.meta.update
-    job.assert_current = lambda: setattr(revoked, "return_value", True)
+    if change == "revoke":
+        job.assert_current = lambda: setattr(revoked, "return_value", True)
+    else:
+        job.assert_current = lambda: job.meta.update(publish_review=False)
     pull = {"state": "open", "user": {"login": "worker"}, "head": {"sha": "a" * 40},
             "base": {"ref": "main", "sha": "b" * 40}}
     monkeypatch.setattr(GitHub, "pull", lambda *args: pull)
-    submit = Mock()
+    submit = Mock(side_effect=AssertionError("Review posted without publication consent"))
     monkeypatch.setattr(GitHub, "review", submit)
     with worker.github_task("pr_review"):
         worker._intent(job, "review", sha=pull["head"]["sha"], base=pull["base"], outcome="commented", payload={})
         worker._submit_review(job, "acme/lib", 7, [])
-    assert job.meta["blocker"] == "MCP session is no longer authorized"
+    assert job.meta["blocker"] == blocker
     assert "pending" not in job.local
     submit.assert_not_called()
 
