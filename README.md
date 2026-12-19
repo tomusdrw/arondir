@@ -358,6 +358,10 @@ Dodaj `--state /path/to/data_dir/autoresearch-state`, żeby czytać wyniki ekspe
 
 Widok aktywności odświeża się co 15 sekund, a trwającego eksperymentu co 5 sekund. Szczegóły Autoresearch zawierają diagnostykę, plan z `.auto/prompt.md` i wyniki prób. Przycisk **Retry job** pozwala ponowić zakończone zadanie z kolejki.
 
+Open **Activity → Live log** to follow a running Pi or OpenCode session. The newest assistant messages, tool calls, command output tails and experiment measurements appear first. The run page refreshes every two seconds until completion. Use **Pause updates** to read, **Older entries** to browse history and **Resume live** to catch up. Each **Autoresearch** job also shows its two latest entries beside the metrics. Choose **View session log** to see the run.
+
+New runs keep up to 4,000 entries with up to 4,000 characters per body in `data_dir/logs/session-<run_id>.sqlite3`. These files expire with their run traces and use the existing logs mount. The dashboard masks recognized credentials and omits oversized payloads. Messages and command output can still contain private repository data. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. The CLI, MCP job logs and Autoresearch JSON API exclude session transcripts.
+
 Worker runs write private JSON Lines traces under `data_dir/logs/`. The worker discards successful idle automatic review polls to keep the activity feed useful. The run ID correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace.
 
 ```sh

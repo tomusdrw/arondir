@@ -797,6 +797,8 @@ def test_autoresearch_monitor_tracks_merge_and_close_only(tmp_path):
     wf = _make_workflow(config, remote, github, harness, pi, [])
     wf.run(job_merge)
     wf.run(job_close)
+    research_run = wf.emit.run_id
+    wf.emit.run_id = "b" * 32
 
     # Simulate review comments and CHANGES_REQUESTED on open PRs: monitor keeps pr_open with zero edits/replies.
     github.review_comments_list = [{"id": 10, "body": "Please rename variable", "user": {"login": "reviewer"}}]
@@ -819,6 +821,7 @@ def test_autoresearch_monitor_tracks_merge_and_close_only(tmp_path):
     assert store._is_terminal(job_merge) is True
     state_merge = autoresearch_store.read_state(data_dir / "autoresearch-state", id_merge)
     assert state_merge["status"] == "completed"
+    assert state_merge["run_id"] == research_run  # PR polling must not hide the Pi session.
 
     # Closed unmerged PR transitions to blocked and updates state snapshot.
     github.merged_at = None

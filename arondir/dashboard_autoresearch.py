@@ -23,6 +23,8 @@ from .autoresearch_store import (
     request_cancel,
     sanitize_diagnostic_text,
 )
+from .dashboard_session import session_panel
+from .session_log import read_session
 from .ui import PALETTE, escape, format_time, humanize_label, icon, page_heading, section_heading, status_pill
 
 _AUTORESEARCH_JOB_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})")
@@ -958,7 +960,10 @@ class AutoresearchDashboardMixin:
                 f"{escape(safe_pr)}</a></dd>"
             )
         run_id = job.get("run_id")
+        session = ""
         if isinstance(run_id, str) and JOB_ID_RE.fullmatch(run_id):
+            entries = read_session(self.logs_dir, run_id, limit=2, research_id=jid)
+            session = session_panel(entries, run_id, preview=True)
             meta_items.append(f'<dt>Run trace</dt><dd><a class="mono" href="/runs/{run_id}">{escape(run_id[:8])}</a></dd>')
         details_panel = f'<div class="ui-card ui-card-pad"><dl class="meta-grid">{"".join(meta_items)}</dl></div>'
 
@@ -1036,7 +1041,7 @@ class AutoresearchDashboardMixin:
             table_html = '<div class="ui-card"><p class="ui-empty">No experiments recorded yet.</p></div>'
 
         body = (
-            f"{heading}{cards}"
+            f"{heading}{cards}{session}"
             f'<section>{section_heading("Metric trend")}{sparkline}</section>'
             f'<section>{section_heading("Experiments", count=len(exp_rows))}{table_html}</section>'
             f"{diag_section}"

@@ -404,9 +404,9 @@ class AutoresearchWorkflowMixin:
                 snapshot["finished_at"] = finished_at
             if merged_at is not None:
                 snapshot["merged_at"] = merged_at
-            run_id = self._run_id(job)
-            if run_id:
-                snapshot["run_id"] = run_id
+            # Keep the session with the experiments when a later pass checks the PR.
+            if not snapshot.get("run_id"):
+                snapshot["run_id"] = self._run_id(job)
         self._write_autoresearch_state(state_dir, job, job_id, snapshot)
 
     @contextmanager

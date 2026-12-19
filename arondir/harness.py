@@ -81,11 +81,18 @@ def _error_detail(event):
     return f"OpenCode returned an error ({', '.join(details)})"
 
 
-def _answer(stream, emit):
-    texts = []
-    reason = None
-    step_start = None
-    for line in stream.splitlines():
+class _OpenCodeAnswer:
+    """Consume one JSONL record at a time, retaining only the final step's text."""
+
+    def __init__(self, emit, *, session=None, stage=""):
+        self.emit = emit
+        self.session = session
+        self.stage = stage
+        self.texts = []
+        self.reason = None
+        self.step_start = None
+
+    def consume(self, line):
         try:
             event = json.loads(line)
             kind = event["type"]
@@ -97,21 +104,25 @@ def _answer(stream, emit):
                 raise TypeError
             if kind == "error":
                 detail = _error_detail(event)
-                emit("harness_event", **fields, detail=detail)
+                self.emit("harness_event", **fields, detail=detail)
+                if self.session:
+                    self.session.record(self.stage, "stage", detail, status="error")
                 raise HarnessError(detail)
             if kind == "step_start":
-                texts = []
-                reason = None
-                step_start = event.get("timestamp")
+                self.texts = []
+                self.reason = None
+                self.step_start = event.get("timestamp")
             elif kind == "text":
                 text = part["text"]
                 if not isinstance(text, str):
                     raise TypeError
-                texts.append(text)
+                self.texts.append(text)
+                if self.session:
+                    self.session.record(self.stage, "message", "Assistant", text)
             elif kind == "step_finish":
-                reason = part["reason"]
-                fields["reason"] = _label(reason)
-                _duration(fields, step_start, event.get("timestamp"))
+                self.reason = part["reason"]
+                fields["reason"] = _label(self.reason)
+                _duration(fields, self.step_start, event.get("timestamp"))
                 if usage := _usage(part):
                     fields["usage"] = usage
             elif kind == "tool_use":
@@ -122,17 +133,32 @@ def _answer(stream, emit):
                     timing = state.get("time")
                     if isinstance(timing, dict):
                         _duration(fields, timing.get("start"), timing.get("end"))
-            emit("harness_event", **fields)
-        except (ValueError, KeyError, TypeError) as exc:
+                    if self.session:
+                        self.session.tool(
+                            self.stage, fields["tool"], state.get("input"), state.get("output"),
+                            status=fields["tool_status"], duration_ms=fields.get("duration_ms"),
+                        )
+            self.emit("harness_event", **fields)
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
             raise HarnessError("OpenCode emitted malformed JSON events") from exc
-    answer = "\n".join(texts).strip()
-    if reason != "stop" or not answer:
-        raise HarnessError("OpenCode did not return a complete answer")
-    return answer
+
+    def finish(self):
+        answer = "\n".join(self.texts).strip()
+        if self.reason != "stop" or not answer:
+            raise HarnessError("OpenCode did not return a complete answer")
+        return answer
+
+
+def _answer(stream, emit):
+    answer = _OpenCodeAnswer(emit)
+    for line in stream.splitlines():
+        answer.consume(line)
+    return answer.finish()
 
 
 class Harness:
-    def __init__(self, config, emit):
+    def __init__(self, config, emit, *, session=None):
+        self.session = session
         self.endpoint = _endpoint(config["endpoint"])
         self.model = config["model"]
         self.timeout = config["timeout"]
@@ -235,8 +261,10 @@ class Harness:
                     "Read the attached assignment and carry it out in /workspace.",
                 ]
                 try:
-                    output = self._run(stage, checkout, mounts, command, limit=4 * 1024 * 1024,
-                                       readonly=review)
+                    answer = _OpenCodeAnswer(lambda event, **fields: self.emit(event, stage=stage, **fields),
+                                             session=self.session, stage=stage)
+                    self._run(stage, checkout, mounts, command, limit=4 * 1024 * 1024,
+                              readonly=review, on_line=answer.consume)
                 except HarnessError as exc:
                     if broker.diagnostics:
                         raise HarnessError(f"{exc}\n{broker.diagnostics[-1]}") from exc
@@ -244,7 +272,7 @@ class Harness:
                 finally:
                     for detail in dict.fromkeys(broker.diagnostics.copy()):
                         self.emit("model_endpoint_error", stage=stage, detail=detail)
-        return _answer(output, lambda event, **fields: self.emit(event, stage=stage, **fields))
+        return answer.finish()
 
     def check(self, checkout, command):
         return self._run("verification", checkout, [], ["/bin/bash", "-c", command], limit=65536)
@@ -337,7 +365,7 @@ class Harness:
 
         return ignore
 
-    def _run(self, stage, checkout, mounts, command, *, limit, readonly=False):
+    def _run(self, stage, checkout, mounts, command, *, limit, readonly=False, on_line=None):
         bwrap = shutil.which("bwrap")
         if not bwrap:
             raise HarnessError("Bubblewrap must be installed for sandboxed execution")
@@ -350,6 +378,8 @@ class Harness:
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
         ) as process:
             output = {process.stdout: bytearray(), process.stderr: bytearray()}
+            offset = 0
+            status = "error"
             try:
                 with selectors.DefaultSelector() as selector:
                     for pipe in output:
@@ -364,26 +394,30 @@ class Harness:
                                 selector.unregister(key.fileobj)
                                 continue
                             buffer = output[key.fileobj]
+                            start_at = len(buffer)
                             buffer.extend(chunk)
                             if len(buffer) > limit:
+                                status = "output_limit"
                                 raise HarnessError(f"Sandbox {stage} exceeded its output limit")
+                            if on_line and key.fileobj is process.stdout:
+                                # Frame bytes on LF so a split UTF-8 character stays intact.
+                                while (end := buffer.find(b"\n", start_at)) >= 0:
+                                    on_line(buffer[offset:end].decode("utf-8", errors="replace"))
+                                    offset = start_at = end + 1
+                if on_line and offset < len(output[process.stdout]):
+                    on_line(output[process.stdout][offset:].decode("utf-8", errors="replace"))
                 status = process.wait(timeout=max(0, self.timeout - (time.monotonic() - start)))
             except subprocess.TimeoutExpired as exc:
-                self.emit("sandbox_finished", stage=stage, status="timeout",
-                          duration_ms=int((time.monotonic() - start) * 1000))
+                status = "timeout"
                 raise HarnessError(f"Sandbox {stage} exceeded its timeout") from exc
-            except HarnessError:
-                self.emit("sandbox_finished", stage=stage, status="output_limit",
-                          duration_ms=int((time.monotonic() - start) * 1000))
-                raise
             finally:
                 if process.poll() is None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
-        stdout = output[process.stdout].decode("utf-8", errors="replace")
+                self.emit("sandbox_finished", stage=stage, status=status,
+                          duration_ms=int((time.monotonic() - start) * 1000))
+        stdout = "" if on_line else output[process.stdout].decode("utf-8", errors="replace")
         stderr = output[process.stderr].decode("utf-8", errors="replace")
-        self.emit("sandbox_finished", stage=stage, status=status,
-                  duration_ms=int((time.monotonic() - start) * 1000))
         if status:
             message = f"Sandbox {stage} exited with status {status}"
             if stage in {"verification", "project_setup"} or stderr.startswith("bwrap:"):

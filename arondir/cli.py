@@ -50,7 +50,7 @@ def components(config, emit):
     from .harness import Harness
     from .workflow import Workflow
 
-    return Store(config, emit), Workflow(config, Harness(config, emit), emit)
+    return Store(config, emit), Workflow(config, Harness(config, emit, session=emit.trace.session), emit)
 
 
 def missing_intake(config, store, trace):
@@ -221,6 +221,8 @@ def _notify_autoresearch_complete_if_needed(job, repo, stage, outcome, url, obse
 def process_job(job, action, trace, alerts, config=None, *, notify=True):
     repo = job.meta.get("target_repo", "")
     scope_fields = {"job": job.key, "repo": repo}
+    if job.meta.get("work_type") == "autoresearch":
+        scope_fields["research_id"] = _autoresearch_job_id(job)[1]
     mcp_id = getattr(job, "mcp_id", None)
     if mcp_id:
         scope_fields["job_id"] = mcp_id

@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .autoresearch_store import parse_experiment_log, sanitize_diagnostic_text
+from .autoresearch_store import format_metric_number, parse_experiment_log, sanitize_diagnostic_text
 from .harness import Harness
 from .sandbox import (
     _LAUNCH,
@@ -29,6 +29,7 @@ from .sandbox import (
     check_tree,
     project_runtime_mounts,
 )
+from .session_log import MAX_SOURCE, visible_text
 
 _DEFAULT_PI_BIN = Path("/opt/pi/bin/pi")
 _DEFAULT_EXTENSION_PATH = Path("/opt/pi/pi-autoresearch")
@@ -123,6 +124,81 @@ def _extract_pi_usage(message: dict) -> dict[str, int]:
     return out
 
 
+class _PiActivity:
+    """Coalesce Pi deltas and parallel tool updates into stable dashboard rows."""
+
+    def __init__(self, session):
+        self.session = session
+        self.tools = {}
+        self.message_id = None
+        self.text = ""
+        self.block_start = 0
+        self.next_write = 0
+
+    def consume(self, record, now):
+        kind = record.get("type")
+        if kind == "message_update":
+            event = record.get("assistantMessageEvent")
+            if not isinstance(event, dict):
+                return
+            update = event.get("type")
+            if update == "text_delta" and isinstance(event.get("delta"), str):
+                if len(self.text) <= MAX_SOURCE:
+                    self.text += event["delta"][:MAX_SOURCE + 1 - len(self.text)]
+            elif update == "text_end" and isinstance(event.get("content"), str):
+                self.text = (self.text[:self.block_start] + event["content"])[:MAX_SOURCE + 1]
+                self.block_start = len(self.text)
+            elif update != "thinking_start":
+                return
+            if now >= self.next_write or update == "text_end":
+                self.message_id = self.session.record(
+                    "autoresearch", "message", "Assistant" if self.text else "Thinking", self.text,
+                    status="running", replace=self.message_id,
+                )
+                self.next_write = now + 0.5
+        elif kind == "message_end":
+            message = record.get("message")
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                return
+            # The final message replaces streamed deltas. Only accept visible text.
+            text = visible_text(message.get("content")) or self.text
+            failed = message.get("stopReason") == "error"
+            if text or self.message_id or failed:
+                self.session.record("autoresearch", "message", "Assistant" if text else "Model turn", text,
+                                    status="error" if failed else "", replace=self.message_id)
+            self.message_id = None
+            self.text = ""
+            self.block_start = 0
+            self.next_write = 0
+        elif kind in ("tool_execution_start", "tool_execution_update", "tool_execution_end"):
+            call = record.get("toolCallId")
+            if not isinstance(call, str) or len(call) > 512:
+                return
+            name = _label(record.get("toolName"))
+            if kind == "tool_execution_start":
+                raw = record.get("args")
+                args = {k: raw[k] for k in ("command", "description", "filePath", "path")
+                        if isinstance(raw, dict) and isinstance(raw.get(k), str) and len(raw[k]) <= 4096}
+                row = self.session.tool("autoresearch", name, args, status="running")
+                if len(self.tools) < 64:
+                    self.tools[call] = (name, args, row, 0)
+            elif kind == "tool_execution_update":
+                if call in self.tools:
+                    name, args, row, after = self.tools[call]
+                    if now >= after:
+                        row = self.session.tool("autoresearch", name, args, record.get("partialResult"),
+                                                status="running", replace=row)
+                        self.tools[call] = (name, args, row, now + 0.5)
+            else:
+                name, args, row, _ = self.tools.pop(call, (name, None, None, 0))
+                duration = record.get("durationMs")
+                self.session.tool(
+                    "autoresearch", name, args, record.get("result"), replace=row,
+                    status="error" if record.get("isError") else "completed",
+                    duration_ms=duration if type(duration) is int and 0 <= duration <= 86400000 else None,
+                )
+
+
 class PiHarness:
     """Manage disposable sandbox setup, RPC driving, live tailing, and shutdown for pi."""
 
@@ -142,6 +218,7 @@ class PiHarness:
         self._clock = clock
         self._poll_interval = max(0.01, float(poll_interval))
         self._grace_seconds = max(0.05, float(grace_seconds))
+        self._experiment_count = 0
 
     def _autoresearch_config(self) -> dict:
         ar = self.config.get("autoresearch") or {}
@@ -325,6 +402,18 @@ class PiHarness:
         parsed = self._parse_log(checkout, default_direction=default_direction)
         if on_progress is not None:
             on_progress(parsed)
+        if self.harness.session:
+            experiments = parsed["experiments"]
+            metric = parsed["metric"]
+            for entry in experiments[max(self._experiment_count, len(experiments) - 500):]:
+                title = f"Experiment #{entry['index']}"
+                if entry["metric"] is not None:
+                    value = format_metric_number(entry["metric"])
+                    title += f" · {metric['name'] or 'Metric'} {value}{metric['unit'] or ''}"
+                body = "\n".join(filter(None, (entry["description"], entry["diagnostic"])))
+                self.harness.session.record("autoresearch", "experiment", title, body,
+                                            status=_label(entry["status"]), duration_ms=entry["duration_ms"])
+            self._experiment_count = len(experiments)
         return sig, parsed
 
     @staticmethod
@@ -347,7 +436,7 @@ class PiHarness:
     def _handle_rpc_line(self, raw_line: bytes, process: subprocess.Popen, state: dict) -> None:
         try:
             record = json.loads(raw_line.decode("utf-8", errors="replace"))
-        except ValueError:
+        except (ValueError, RecursionError):
             self.emit("pi_event", stage="autoresearch", kind="malformed")
             return
         if not isinstance(record, dict):
@@ -355,7 +444,11 @@ class PiHarness:
             return
 
         raw_type = record.get("type")
-        if raw_type in {"message_update", "tool_execution_update", "bash_execution_update"}:
+        if self.harness.session:
+            if "activity" not in state:
+                state["activity"] = _PiActivity(self.harness.session)
+            state["activity"].consume(record, self._clock())
+        if not isinstance(raw_type, str) or raw_type in {"message_update", "tool_execution_update", "bash_execution_update"}:
             return
 
         kind = _label(raw_type)
@@ -697,6 +790,7 @@ class PiHarness:
             effective_grace = self._grace_seconds
 
         resolved_inputs = self._resolve_sandbox_inputs(resolved_checkout, runtime)
+        self._experiment_count = 0
         self._seed_workspace(resolved_checkout, max_iterations)
 
         if is_cancelled is not None and is_cancelled():

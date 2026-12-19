@@ -60,6 +60,8 @@ _ICONS: dict[str, str] = {
     "chevron-right": "m9 6 6 6-6 6",
     "plus": "M12 5v14M5 12h14",
     "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
+    "pause": "M8 5v14M16 5v14",
+    "terminal": "M3 4h18v16H3zM6 9l3 3-3 3m6 0h5",
     "delayed": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m9-5v5l3 2",
     "reviewing": "M3 11a8 8 0 1 0 16 0 8 8 0 0 0-16 0m14 6 5 5M8 11l2 2 4-4",
     "watching": "M2 12Q12 -3 22 12 12 27 2 12Zm7 0a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
@@ -115,7 +117,7 @@ def humanize_label(raw: object) -> str:
     return " ".join(formatted)
 
 
-def format_time(raw: object, *, now: datetime | None = None, empty: str = "") -> str:
+def format_time(raw: object, *, now: datetime | None = None, empty: str = "", clock: bool = False) -> str:
     if not isinstance(raw, str) or not raw.strip():
         return escape(empty) if empty else ""
     text = raw.strip()
@@ -131,7 +133,9 @@ def format_time(raw: object, *, now: datetime | None = None, empty: str = "") ->
     ref = now.astimezone(UTC) if now is not None else datetime.now(UTC)
     delta = (ref - dt).total_seconds()
     title = dt.strftime("%Y-%m-%d %H:%M:%S UTC")
-    if -60 <= delta < 60:
+    if clock:
+        label = dt.strftime("%H:%M:%S UTC")
+    elif -60 <= delta < 60:
         label = "just now"
     elif 60 <= delta < 3600:
         label = f"{int(delta // 60)}m ago"

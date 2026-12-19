@@ -13,6 +13,8 @@ from unittest.mock import patch
 
 from arondir.discovery import PreparationBlocked, ProjectMetadataError
 from arondir.harness import Harness, HarnessError, _answer, _model_socket
+from arondir.session_log import read_session
+from arondir.telemetry import Trace
 
 
 class SyntheticModel(BaseHTTPRequestHandler):
@@ -303,11 +305,12 @@ class HarnessTests(unittest.TestCase):
             worker = threading.Thread(target=model.serve_forever, args=(0.05,), daemon=True)
             worker.start()
             events = []
+            trace = Trace(Path(directory), "run")
             try:
                 harness = Harness(dict(endpoint=f"http://127.0.0.1:{model.server_port}/v1",
                                        model="fixture-model", timeout=20, data_dir=directory,
                                        rules_file=str(rules)),
-                                  lambda event, **fields: events.append((event, fields)))
+                                  lambda event, **fields: events.append((event, fields)), session=trace.session)
                 task = "Write proof.txt to demonstrate the harness."
                 answer = harness.ask("planning", checkout, task)
             finally:
@@ -322,6 +325,11 @@ class HarnessTests(unittest.TestCase):
             self.assertFalse((checkout / "plugin-ran").exists())
             self.assertFalse((checkout / ".git").exists())
             self.assertTrue(any(fields.get("tool") == "write" for _, fields in events))
+            log = read_session(trace.path.parent, trace.run_id)
+            self.assertTrue(any("proof.txt" in row["title"] for row in log))
+            self.assertTrue(any(row["body"] == "synthetic smoke success" for row in log))
+            self.assertNotIn("sandboxed edit", str(log))
+            self.assertNotIn(task, str(log))
 
     def _require_sandbox(self, require=False):
         if not shutil.which("bwrap"):

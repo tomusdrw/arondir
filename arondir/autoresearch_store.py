@@ -33,7 +33,8 @@ _PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
 )
 _PRIVATE_KEY_HEADER_RE = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY")
-_CREDENTIAL_URL_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/:@]+(?::[^\s/@]*)?@")
+# Start at the delimiter to avoid rescanning long unbroken tool output for a scheme.
+_CREDENTIAL_URL_RE = re.compile(r"(://)[^\s/:@]+(?::[^\s/@]*)?@")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;\"']+")
 _TOKEN_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}")
 _SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
