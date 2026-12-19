@@ -2,16 +2,40 @@
 
 The CI workflow publishes the tested Linux/amd64 image to `ghcr.io/<owner>/<repo>:latest` after a passing push to the default branch. Every published commit also receives `sha-<full-git-sha>`. The first image becomes available after the setup PR merges and its default-branch workflow succeeds. A private GHCR package requires registry credentials in Nori with package read access.
 
-1. On the Linux Docker host, copy [config.example.toml](../config.example.toml) to a durable path such as `/srv/arondir/config.toml`. Set **`data_dir = "/var/lib/arondir"`**, the GitHub worker account, repositories, model identifier, loopback endpoint, and check commands. Make the config readable by the container's UID 10001. Choose [GitHub identities for each task](../README.md#choose-an-identity-per-task) and grant access to the relevant repositories.
-2. Use a host that allows nested unprivileged user namespaces. On Ubuntu 24.04 with AppArmor, install the [worker profile](apparmor-profile) on the Docker host and load it with `sudo apparmor_parser -r /etc/apparmor.d/arondir-worker` after copying it to that path. Set `ARONDIR_APPARMOR_PROFILE=arondir-worker` in Nori. On hosts without AppArmor, omit that variable.
-3. In Nori, create an image-watching service using **Custom deployment script**. Set the watched image to the GHCR `latest` tag and paste [nori-deploy.sh](nori-deploy.sh) into the script field. Set `ARONDIR_CONFIG_PATH` to the **Docker host's** absolute config path. For user tasks set `GH_TOKEN` to the worker token. For app tasks configure `[github.app]`, omit `private_key_file` and set `ARONDIR_GITHUB_APP_PRIVATE_KEY` to the PEM with literal `\n` separators on one line. Set both secrets for mixed operation. The image includes Git, `gh`, OpenCode v2.2.5, and offline Node.js v26.15.0 + `@earendil-works/pi-coding-agent` 1.10.0 (`pi`) + `davebcn87/pi-autoresearch` v2.4.0 under `/opt/pi`. For Resend email alerts, add `RESEND_API_KEY` (or the variable named by `resend_api_key_env`). For authenticated SMTP, add the variable named by `password_env`. Keep secrets in Nori's environment store.
-4. Deploy manually first. Nori pulls its selected digest, checks that the new image can read configuration, write state (including `meta/allowed-repos.json`) and run bubblewrap, then replaces the existing labeled container. Use Nori's logs to find a run ID. On the Docker host, `docker exec <service> arondir logs <run-id>` prints its trace.
+1. Copy [config.example.toml](../config.example.toml) to a durable path on the Linux host, such as `/srv/arondir/config.toml`. Set **`data_dir = "/var/lib/arondir"`**, the GitHub worker account, repositories, model identifier, loopback endpoint and check commands. Choose [GitHub identities for each task](../README.md#choose-an-identity-per-task) and grant access to the relevant repositories.
+2. On Docker, make the file readable by container UID 10001. On [rootless Podman](#rootless-podman), keep the file owned by the account running Podman. Both engines need nested unprivileged user namespaces. [Install the worker sandbox profile](#worker-sandbox) before deploying.
+3. In Nori, create an image-watching service using **Custom deployment script**. Watch the GHCR `latest` tag and paste [nori-deploy.sh](nori-deploy.sh) into the script field. Set `ARONDIR_CONFIG_PATH` to the **host's absolute path** to the config. Set `ARONDIR_SECCOMP_PROFILE=/config/arondir-seccomp.json` to require the profile on every deployment.
+4. For user tasks set `GH_TOKEN` to the worker token. For app tasks configure `[github.app]`, omit `private_key_file` and set `ARONDIR_GITHUB_APP_PRIVATE_KEY` to the PEM with literal `\n` separators on one line. Set both secrets for mixed operation. For Resend email alerts, add `RESEND_API_KEY` (or the variable named by `resend_api_key_env`). For authenticated SMTP, add the variable named by `password_env`. Keep secrets in Nori's environment store.
+5. Deploy manually first. Nori pulls the selected digest, checks that the image can read configuration, write state (including `meta/allowed-repos.json`) and run bubblewrap, then creates the replacement worker. If publishing is enabled, it also probes the candidate dashboard's `/healthz` before stopping the old worker. If the new worker fails to start or restarts during the three startup checks, the script attempts to restore the previous containers. The shared state volume is not rolled back.
 
-The controller runs as UID 10001, drops all Linux capabilities, and has no Docker socket or host home mount. It shares the Linux host's network so its configured loopback model endpoint remains reachable. Docker's default seccomp and masked-system-path settings prevent nested bubblewrap from creating namespaces and disabling further namespace creation. The deployment script relaxes these outer policies for this container. The inner OpenCode, `pi-autoresearch`, and verification sandboxes retain their filesystem and network isolation. Use a dedicated worker host if this outer policy is unsuitable on a shared Docker daemon.
+Use Nori's logs to find a run ID. On the host, run `docker exec <service> arondir logs <run-id>` or the equivalent `podman exec` command to see the trace. The image includes Git, `gh`, OpenCode v2.2.5, and offline Node.js v26.15.0 + `@earendil-works/pi-coding-agent` 1.10.0 (`pi`) + `davebcn87/pi-autoresearch` v2.4.0 under `/opt/pi`.
 
 Arondir runs `arondir serve`, polling the local `inbox/` every 2 seconds for immediate MCP command and autoresearch job wakeups, monitoring active MCP jobs every `mcp.monitor_interval_seconds` (default 60s), and running full assignment and PR-monitoring passes every `ARONDIR_POLL_SECONDS` (default 600s). Each active pass acquires the normal `worker.lock`. Stop other schedulers for the same worker identity at cutover. The named volume `<service>-state` persists checkouts, action intents, manual specs, inbox commands, public-state projections, autoresearch state snapshots, metadata, MCP auth sessions, logs, and alert deduplication across image updates. Back it up as private data. Verification tools and offline dependencies can be staged under its `toolchains/` directory.
 
 For a local build use `docker build -t arondir:local .`. The Dockerfile selects checksum-verified OpenCode, Node.js, and `pi-autoresearch` releases for amd64 or arm64 alongside a lockfile-pinned `pi` install. The published image and CI smoke test currently target amd64.
+
+## Rootless Podman
+
+Mount the user's Podman socket at `/var/run/docker.sock` inside Nori. Install a matching executable `podman-remote` at `/config/podman-remote` inside Nori or set `ARONDIR_PODMAN_REMOTE` to its path. Keep the Docker CLI available for image pulls, volumes and container management.
+
+The script uses the native client for `run` and `create` when the local socket reports a rootless Podman service. It maps the host account to UID and GID 10001 with `--userns=keep-id:uid=10001,gid=10001`. Set `ARONDIR_CONTAINER_ENGINE=podman` to require this mode or `docker` to skip detection. The default is `auto`.
+
+## Worker sandbox
+
+From the repository root, generate the profile and copy it to Nori's persistent `/config` mount. Replace `nori` with the container name. On Podman, use `podman cp` in the second command.
+
+```sh
+python3 deploy/seccomp.py > arondir-seccomp.json &&
+  docker cp arondir-seccomp.json nori:/config/arondir-seccomp.json
+```
+
+[The generator](seccomp.py) downloads a [pinned Moby filter](https://github.com/moby/profiles/blob/a0fa70805f742f7da15b367770d802ea2a86c68b/seccomp/default.json), checks its SHA-256 digest and allows five calls for nested bubblewrap (`clone`, `unshare`, `mount`, `umount2` and `pivot_root`). Docker reads the profile inside Nori. For Podman, the script maps paths under `/config/` to the mount's source on the host.
+
+**Set `ARONDIR_SECCOMP_PROFILE=/config/arondir-seccomp.json` to stop deployment if the file is missing.** With the variable unset, the script uses that file when present. If absent, it warns and runs the worker with `seccomp=unconfined` for compatibility. This disables the [outer syscall filter](https://docs.docker.com/engine/security/seccomp/).
+
+On Ubuntu 24.04 with AppArmor, copy the [worker profile](apparmor-profile) to `/etc/apparmor.d/arondir-worker` on the host, run `sudo apparmor_parser -r /etc/apparmor.d/arondir-worker` and set `ARONDIR_APPARMOR_PROFILE=arondir-worker` in Nori. On hosts without AppArmor, omit that variable.
+
+The worker runs as UID 10001, drops all Linux capabilities and has no engine socket or host home mount. It uses host networking for the loopback model endpoint and `systempaths=unconfined` for nested bubblewrap. The inner OpenCode, `pi-autoresearch` and verification sandboxes retain their filesystem and network isolation. Use a dedicated worker host if this outer policy is unsuitable on a shared daemon.
 
 ## Activity dashboard and MCP server
 
@@ -23,7 +47,7 @@ Obraz ustawia `ARONDIR_WEB_DIR=/var/lib/arondir-web`. Przy starcie aplikacja spr
 
 Do celowego podglądu samych logów w kontenerze wyczyść `ARONDIR_WEB_DIR` wyłącznie w procesie panelu i przekaż `--logs`. Nie udostępniaj panelowi całego wolumenu workera.
 
-Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, `ARONDIR_GITHUB_APP_PRIVATE_KEY`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
+The engine must support volume subpath mounts. Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, `ARONDIR_GITHUB_APP_PRIVATE_KEY`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
 ### Task conversations
 
@@ -88,7 +112,5 @@ To enable remote Streamable HTTP MCP (`/mcp`) and OAuth 2.1 (`/authorize`, `/tok
    - `docker exec <service> arondir mcp-token list`
    - `docker exec <service> arondir mcp-token revoke <session-id>`
 5. For local `stdio` MCP access without HTTP, run `arondir mcp` (defaults to `jobs:read,jobs:submit,jobs:steer`, excluding `jobs:merge` unless explicitly requested with `--scopes` and allowed by `mcp.allow_auto_merge`).
-
-The engine must support volume subpath mounts. On rootless Podman the deployment uses keep-id and the native remote client at `/config/podman-remote` (override with `ARONDIR_PODMAN_REMOTE`). It probes `/healthz` before replacing the worker.
 
 To migrate from the former separate dashboard service, pause automatic updates on that service and release its published port. Enable publishing on the worker and deploy the combined script. Confirm `/healthz` and run history on the assigned port before removing the old dashboard service. Keep the existing worker service name and state volume.
