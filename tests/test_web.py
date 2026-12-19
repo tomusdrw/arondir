@@ -695,6 +695,20 @@ def test_sessions_ui_creates_and_revokes_static_token(tmp_path):
         assert caps["session_id"] == session_id_val
         assert caps["scopes"] == ["jobs:read", "jobs:submit"]
 
+        # A scoped HTTP client can turn a file into a job without a dashboard login.
+        draft = _mcp_call_tool(client, static_token, mcp_sid, 3, "start_conversation", {
+            "spec": "---\ntarget_repo: acme/app\n---\n# Add export",
+        })
+        ref = {"conversation_id": draft["conversation_id"], "revision": draft["revision"]}
+        result = _mcp_call_tool(client, static_token, mcp_sid, 4, "submit_conversation", ref)
+        assert _mcp_call_tool(client, static_token, mcp_sid, 5, "get_job", {
+            "job_id": result["job_id"],
+        })["status"] == "queued"
+        assert client.get("/chat/" + ref["conversation_id"]).status_code == 404
+        # Opening a draft form in another tab must preserve the session revocation form.
+        chat_form = client.get("/chat")
+        assert "arondir_csrf" in chat_form.cookies
+
         # Revoke session via UI.
         revoke_csrf = _extract_input_value(created.text, "csrf_token")
         revoked = client.post(

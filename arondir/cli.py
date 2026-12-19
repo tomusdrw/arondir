@@ -37,6 +37,7 @@ from .cache import prune
 from .config import MCP_SCOPES, REPO_NAME, load
 from .coordination import WORK_TYPES
 from .discovery import PreparationBlocked
+from .draft_agent import serve_drafts
 from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
@@ -636,6 +637,9 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     ar_backoff = DEFER_BASE_SECONDS
     next_ar_attempt = 0.0
     last_unclaimed_ar_sig: frozenset[tuple[str, int, int]] = frozenset()
+    draft_stop = threading.Event()
+    if config.get("mcp", {}).get("enabled"):
+        threading.Thread(target=serve_drafts, args=(config, draft_stop), daemon=True).start()
     try:
         while not stop.is_set():
             now = time.monotonic()
@@ -725,6 +729,7 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                 delay = max(0.0, wake_at - now_sleep)
             stop.wait(timeout=delay)
     finally:
+        draft_stop.set()
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
     return 0

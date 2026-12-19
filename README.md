@@ -4,7 +4,7 @@
 
 Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests, follow up on CI failures and review feedback, and run autonomous [`pi-autoresearch` optimization loops](#autoresearch-optimization-loops).
 
-Start with a [manual assignment](#feed-an-assignment) in a disposable repository, [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
+Start with [Chat](#draft-a-task-in-chat), a [manual assignment](#feed-an-assignment) in a disposable repository, [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
 
 ## Companion projects
 
@@ -62,6 +62,26 @@ Nie dotyczą poleceń weryfikacji ani zadań `autoresearch` wykonywanych przez P
 Użyj zwykłego pliku UTF-8 do 16 KiB. Brak pliku, błąd odczytu lub przekroczenie
 limitu powoduje wpis `rules_file_warning` w [dzienniku](#diagnostics-and-email)
 i wykonanie zadania bez reguł. Pusty plik jest pomijany bez ostrzeżenia.
+
+## Draft a task in Chat
+
+Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations). Run `arondir serve` with `enabled = true` under `[mcp]` and allow `jobs:read` and `jobs:submit` in `max_scopes`. Chat uses this worker inbox policy even when the HTTP MCP endpoint is off.
+
+1. Choose a task and enter a repository or a GitHub pull request URL.
+2. Upload a UTF-8 `.md`, `.markdown` or `.txt` file up to 32 KiB, write a message, or do both. **Prepare draft** opens a file directly in the editor. A message asks the worker's local model to help write the draft.
+3. Edit the draft, answer questions or save it for later. The agent sees the conversation and current draft. It has no tools or repository checkout. **Stop waiting** lets you continue manually and discards a late reply.
+4. Check the settings and use the start button to queue the task. The conversation page shows the job ID, status, blockers and available result links. A repeated submission returns the same job.
+
+| Task | Target | What the worker receives |
+| --- | --- | --- |
+| Implementation | `owner/repo` | Markdown requirements, optional branch, title and issue URL |
+| Autoresearch | `owner/repo` | Goal, iteration and time limits, PR choice and optional measurement settings |
+| PR review | GitHub pull URL | Review scope. Findings stay private unless you choose to publish on GitHub |
+| PR handoff | GitHub pull URL | Context for ongoing maintenance. Use **First action** to request an immediate change |
+
+The [example files](examples/) use optional YAML frontmatter. Select the matching `work_type` in Chat. You can leave the target empty when the file supplies `target_repo` or `source_pr_url`. Check the imported settings before starting. Files cannot opt into publishing reviews or supplying an active handoff instruction. Chat always starts jobs with auto-merge off.
+
+The dashboard shares its conversation history among operators. MCP conversations are private to the creating authorization session (one process for stdio). Drafts and transcripts persist under `inbox/conversations/`. The task receives only the confirmed draft, target and task settings. Messages are limited to 8 KiB each and 64 KiB or 100 messages per conversation.
 
 ## Feed an assignment
 
@@ -221,6 +241,24 @@ Run the worker with `arondir serve` (default in the container image) so inbox co
 }
 ```
 
+### Draft through MCP
+
+With `jobs:read` and `jobs:submit`, call `start_conversation` with the following arguments. To start from a file, send its UTF-8 contents in `spec`. The client can omit `message` to skip model drafting.
+
+```json
+{
+  "job_type": "implementation",
+  "target": "example-org/widget",
+  "message": "Help me define acceptance criteria for a CSV export of filtered orders."
+}
+```
+
+- Use `get_conversation(conversation_id)` while the status is `waiting`. `list_conversations` returns the 30 most recent conversations visible to the session.
+- Call `reply_to_conversation(conversation_id, revision, message)` for another turn. Pass an edited `draft` or `options` without a message to save manual changes. `stop_conversation_turn(conversation_id, revision)` stops waiting for a reply.
+- After confirmation, call `submit_conversation(conversation_id, revision)` and track the returned `job_id` with `get_job`. Always use the latest revision. An outdated edit fails instead of replacing newer work.
+
+`target` accepts a repository for `implementation` and `autoresearch`, or a pull request URL for `pr_review` and `pr_maintenance`. Options use the direct tools' field names, including `publish_review`, `initial_instruction`, and the autoresearch budgets and measurement commands. The agent can revise only the Markdown draft. The existing direct submission tools remain available for prepared tasks.
+
 ### Tools
 
 - **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `submit_autoresearch` (`pi-autoresearch` optimization loop with goal, benchmark/check commands, iteration/minute budgets, metric direction, `open_pr`, and optional `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope).
@@ -252,7 +290,7 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-[Panel Arondira](deploy/README.md#activity-dashboard-and-mcp-server) łączy **Activity**, **Reviews** i **Autoresearch**. Po włączeniu MCP dochodzi **MCP Sessions**. Widok aktywności pokazuje 30 ostatnich uruchomień. Aby uruchomić panel lokalnie z przygotowanymi katalogami workera, użyj polecenia
+[Panel Arondira](deploy/README.md#activity-dashboard-and-mcp-server) łączy **Activity**, **Chat**, **Reviews** i **Autoresearch**. Po włączeniu MCP dochodzi **MCP Sessions**. Widok aktywności pokazuje 30 ostatnich uruchomień. Aby uruchomić panel lokalnie z przygotowanymi katalogami workera, użyj polecenia
 
 ```sh
 python -m arondir.web --web-dir /path/to/data_dir
@@ -325,6 +363,7 @@ For a recovery bug, start with the action's boundary:
 | W zadaniu brakuje globalnych reguł | [Ścieżka `rules_file`](arondir/config.py) i [zapis `assignment.md` na hoście w `Harness.ask()`](arondir/harness.py) | [Zawartość zadania](tests/test_agent_rules.py) i [wiadomość odebrana przez model](tests/test_harness.py) |
 | An autoresearch job, inbox claim, or dashboard route misbehaved | [Autoresearch store](arondir/autoresearch_store.py) and [Dashboard](arondir/dashboard.py) | [Store tests](tests/test_autoresearch_store.py), [Autoresearch workflow](tests/test_autoresearch_workflow.py), [Dashboard UI and API](tests/test_dashboard.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
+| A conversation or draft submission stalled | [Chat forms](arondir/dashboard_chat.py), [Conversation store](arondir/conversations.py), [Draft agent](arondir/draft_agent.py) | [Dashboard and model integration](tests/test_dashboard_chat.py), [Draft lifecycle](tests/test_conversations.py) |
 | An MCP tool call, OAuth consent, or token revocation behaved unexpectedly | [Web ASGI server](arondir/web.py), [OAuth provider](arondir/mcp_auth.py), [FastMCP server](arondir/mcp_server.py), and [Inbox bridge](arondir/inbox.py) | [Web/OAuth E2E](tests/test_web.py), [OAuth/revocation](tests/test_mcp_auth.py), [MCP tools](tests/test_mcp_server.py), [Inbox protocol](tests/test_inbox.py) |
 | An MCP job, `pr_maintenance`, steering, or `auto_merge` gate stalled or misfired | [MCP store](arondir/mcp_store.py), [PR maintenance](arondir/maintenance.py), [Coordination store](arondir/coordination.py), and [Workflow](arondir/workflow.py) (`Workflow.register_handler`) | [MCP coordination](tests/test_mcp_coordination.py), [MCP workflow & auto-merge](tests/test_mcp_workflow.py) |
 

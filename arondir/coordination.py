@@ -125,7 +125,7 @@ class _Spec:
     closing: str
 
     @classmethod
-    def read(cls, contents):
+    def read(cls, contents, *, allow_aliases=True):
         lines = contents.splitlines(keepends=True)
         if not lines or lines[0].strip() != "---":
             raise ValueError("missing YAML frontmatter")
@@ -135,6 +135,8 @@ class _Spec:
         else:
             raise ValueError("missing YAML frontmatter closing marker")
         header = "".join(lines[1:end])
+        if not allow_aliases and any(isinstance(t, yaml.tokens.AliasToken) for t in yaml.scan(header)):
+            raise ValueError("YAML aliases are not supported")
         raw = yaml.load(header, Loader=_UniqueLoader)
         if not isinstance(raw, dict) or not all(isinstance(key, str) for key in raw):
             raise ValueError("frontmatter must be a mapping with string keys")

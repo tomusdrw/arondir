@@ -1,0 +1,225 @@
+"""Private task drafting, worker turns and explicit inbox submission."""
+
+import json
+
+import pytest
+
+from arondir import draft_agent
+from arondir.conversations import Conversations
+from arondir.coordination import Store, WORK_TYPES
+from arondir.draft_agent import process_turn
+from arondir.inbox import InboxClient, InboxWorker
+
+
+@pytest.fixture
+def env(tmp_path):
+    config = {
+        "data_dir": str(tmp_path),
+        "owner": "worker",
+        "allowed_repos": ["example/*"],
+        "mcp": {"enabled": True},
+        "autoresearch": {"default_max_iterations": 5, "max_iterations_limit": 10},
+    }
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    worker.write_capabilities(config, sorted(WORK_TYPES))
+    inbox = InboxClient(worker.inbox_dir, worker.public_state_dir, worker.logs_dir)
+    chats = Conversations(inbox, "session-a", ["example/app"])
+    return config, worker, inbox, chats
+
+
+def test_upload_edit_and_submit_once_even_after_restart(env):
+    config, worker, inbox, chats = env
+    chat = chats.start(spec="---\ntarget_repo: Example/App\nbase_branch: next\nauto_merge: true\n---\n# First")
+    assert chat["draft"] == "# First"
+    assert chat["options"] == {"base_branch": "next"}
+    assert chat["target_repo"] == "example/app"
+    assert not worker.pending_files()
+    cid = chat["conversation_id"]
+    resumed = Conversations(inbox, "session-a", ["example/app"])
+    assert resumed.get(cid) == chat
+    result = resumed.submit(cid, chat["revision"], draft="# Final")
+    assert chats.submit(cid, chat["revision"])["job_id"] == result["job_id"]
+    assert len(worker.pending_files()) == 1
+    store = Store(config, lambda *_a, **_kw: None)
+    assert store.ingest_inbox() == 1
+    job = store._find_mcp_job(result["job_id"])
+    assert job.body == "# Final" and job.meta["base_branch"] == "next"
+    assert not job.local["auto_merge"]
+    assert chats.get(cid)["status"] == "submitted"
+    assert "# Final" not in json.dumps(inbox.get_job(result["job_id"]))
+    with pytest.raises(ValueError, match="submitted"):
+        chats.reply(cid, chat["revision"], "Change this")
+
+
+@pytest.mark.parametrize(("job_type", "target", "options", "body_key"), [
+    ("implementation", "example/app", {"title": "Small fix"}, "spec"),
+    ("autoresearch", "example/app", {"open_pr": False, "measure_cmd": "make bench"}, "goal"),
+    ("review", "https://github.com/example/app/pull/42", {}, "scope"),
+    ("handoff_pr", "https://github.com/example/app/pull/42", {"initial_instruction": "Fix CI"}, "context"),
+])
+def test_each_task_routes_to_existing_worker(env, job_type, target, options, body_key):
+    config, worker, inbox, chats = env
+    chat = chats.start(job_type, target, spec="Private brief")
+    result = chats.submit(chat["conversation_id"], chat["revision"], options=options)
+    cmd = json.loads(worker.pending_files()[0].read_text())
+    assert cmd["payload"][body_key] == "Private brief"
+    assert cmd["granted_scopes"] == ["jobs:submit"]
+    store = Store(config, lambda *_a, **_kw: None)
+    assert store.ingest_inbox() == 1
+    job = store._find_mcp_job(result["job_id"])
+    assert job.body == "Private brief" and job.meta["work_type"] == chat["job_type"]
+    if job_type == "autoresearch":
+        assert job.meta["max_iterations"] == 5 and not job.meta["open_pr"]
+        assert job.meta["measure_cmd"] == "make bench"
+    elif job_type == "review":
+        assert job.meta["publish_review"] is False
+    elif job_type == "handoff_pr":
+        assert job.record["mcp"]["steering"][0]["instruction"] == "Fix CI"
+
+
+def test_turns_retain_context_and_do_not_dispatch_or_leak_transcript(env, monkeypatch):
+    config, worker, inbox, chats = env
+    requests = []
+
+    def answer(_config, messages):
+        requests.append(messages)
+        return ("Which timezone?", "Show dates") if len(requests) == 1 else ("Ready.", "Show dates in UTC")
+
+    monkeypatch.setattr(draft_agent, "ask_agent", answer)
+    chat = chats.start(target="example/app", message="Private discussion")
+    cid = chat["conversation_id"]
+    assert chat["status"] == "waiting"
+    with pytest.raises(ValueError, match="waiting"):
+        chats.submit(cid, chat["revision"])
+    assert process_turn(config)
+    assert not process_turn(config)
+    first = chats.get(cid)
+    assert first["draft"] == "Show dates"
+    assert first["messages"][-1]["content"] == "Which timezone?"
+    with pytest.raises(ValueError, match="changed"):
+        chats.reply(cid, chat["revision"], "Stale")
+    chats.reply(cid, first["revision"], "UTC", draft="Show short dates")
+    assert process_turn(config)
+    assert "Show short dates" in str(requests[1])
+    assert [m["role"] for m in requests[1]] == ["system", "user", "assistant", "user"]
+    assert not worker.pending_files()
+    final = chats.get(cid)
+    chats.submit(cid, final["revision"])
+    raw = worker.pending_files()[0].read_text()
+    assert "Show dates in UTC" in raw and "Private discussion" not in raw
+    assert "Private discussion" not in str(inbox.list_jobs())
+
+
+def test_unauthorized_sessions_and_invalid_inputs(env):
+    config, worker, inbox, chats = env
+    chat = chats.start(target="example/app", spec="Safe")
+    cid = chat["conversation_id"]
+    for other in (Conversations(inbox, "other"), Conversations(inbox, "session-a", ["example/other"])):
+        assert other.recent() == []
+        with pytest.raises(ValueError):
+            other.get(cid)
+        with pytest.raises(ValueError):
+            other.submit(cid, chat["revision"])
+    for args in (
+        {"target": "other/repo"}, {"target": "example/no-access"},
+        {"target": "example/app", "job_type": "bogus"},
+        {"target": "example/app", "job_type": "pr_review"},
+        {"target": "example/app", "spec": "---\ntarget_repo: example/other\n---\nunsafe"},
+        {"target": "example/app", "spec": "x\x00y"},
+        {"target": "example/app", "spec": "ą" * 32768},
+        {"target": "example/app", "spec": "---\ninvalid: [\n---\nbody"},
+    ):
+        with pytest.raises(ValueError):
+            chats.start(**({"spec": "body"} | args))
+    for options in ({"auto_merge": True}, {"job_type": "pr_review"}, {"base_branch": "-bad"},
+                    {"source_issue_url": "https://github.com/example/other/issues/2"}):
+        with pytest.raises(ValueError):
+            chats.submit(cid, chat["revision"], options=options)
+    worker.write_capabilities(config | {"mcp": {"enabled": False}}, sorted(WORK_TYPES))
+    with pytest.raises(ValueError, match="disabled"):
+        chats.submit(cid, chat["revision"])
+    assert not worker.pending_files()
+
+
+def test_failed_turn_can_be_edited_and_retry_cannot_overwrite_a_newer_draft(env, monkeypatch):
+    config, worker, inbox, chats = env
+
+    def fail(*args):
+        raise OSError("private exception body")
+
+    monkeypatch.setattr(draft_agent, "ask_agent", fail)
+    chat = chats.start(target="example/app", message="Refine", spec="Keep this")
+    cid = chat["conversation_id"]
+    assert process_turn(config)
+    failed = chats.get(cid)
+    assert failed["draft"] == "Keep this" and failed["status"] == "failed"
+    assert "private exception" not in str(failed)
+    retry = chats.reply(cid, failed["revision"], "Try again")
+
+    def late(*args):
+        chats.stop(cid, retry["revision"])
+        return "Old answer", "Stale"
+
+    monkeypatch.setattr(draft_agent, "ask_agent", late)
+    assert process_turn(config)
+    assert chats.get(cid)["draft"] == "Keep this"
+    assert not worker.pending_files()
+
+
+def test_restart_after_enqueue_preserves_confirmed_edits(env, monkeypatch):
+    from arondir import conversations
+
+    config, worker, inbox, chats = env
+    chat = chats.start(target="example/app", spec="Old draft")
+    cid = chat["conversation_id"]
+    real_save = conversations.save_chat
+
+    def stop_after_enqueue(root, data):
+        if data["status"] == "submitted":
+            raise OSError("process stopped before saving the receipt")
+        real_save(root, data)
+
+    monkeypatch.setattr(conversations, "save_chat", stop_after_enqueue)
+    with pytest.raises(OSError):
+        chats.submit(cid, chat["revision"], draft="Confirmed at submission")
+    store = Store(config, lambda *_a, **_kw: None)
+    assert store.ingest_inbox() == 1
+    resumed = Conversations(inbox, "session-a", ["example/app"])
+    result = resumed.submit(cid, chat["revision"])
+    assert result["status"] == "submitted" and result["draft"] == "Confirmed at submission"
+    assert result["job_id"] == next(store._mcp_jobs()).mcp_id and not worker.pending_files()
+
+
+def test_worker_checks_revocation_before_using_model(env, monkeypatch):
+    config, worker, _, chats = env
+    chat = chats.start(target="example/app", message="Refine this")
+    (worker.mcp_auth_dir / "revoked.json").write_text(json.dumps({"revoked_sessions": ["session-a"]}))
+    monkeypatch.setattr(draft_agent, "ask_agent", lambda *_: pytest.fail("revoked session reached the model"))
+    assert process_turn(config)
+    assert chats.get(chat["conversation_id"])["status"] == "failed"
+    assert not worker.pending_files()
+
+
+def test_invalid_record_does_not_block_the_next_turn(env, monkeypatch):
+    config, _, _, chats = env
+    broken = chats.start(target="example/app", message="First")["conversation_id"]
+    (chats.root / f"{broken}.json").write_text(json.dumps({"conversation_id": broken, "session_id": "session-a"}))
+    valid = chats.start(target="example/app", message="Second")["conversation_id"]
+    monkeypatch.setattr(draft_agent, "ask_agent", lambda *_: ("Ready", "Second draft"))
+    assert process_turn(config)
+    assert not process_turn(config)
+    assert [row["conversation_id"] for row in chats.recent()] == [valid]
+    assert chats.get(valid)["draft"] == "Second draft"
+
+
+def test_stop_allows_manual_submission_even_before_first_reply(env):
+    config, worker, _, chats = env
+    chat = chats.start(target="example/app", message="Help write this")
+    cid = chat["conversation_id"]
+    stopped = chats.stop(cid, chat["revision"])
+    assert not process_turn(config)
+    result = chats.submit(cid, stopped["revision"], draft="Manual task")
+    assert result["status"] == "submitted"
+    assert len(worker.pending_files()) == 1
+    assert json.loads(worker.pending_files()[0].read_text())["payload"]["spec"] == "Manual task"

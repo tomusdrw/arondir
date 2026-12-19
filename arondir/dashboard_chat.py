@@ -1,0 +1,426 @@
+"""Server-rendered task conversations and Markdown uploads for the dashboard."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import NamedTuple
+
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+
+from .conversations import Conflict, Conversations, UnknownConversation, check_access
+from .coordination import AUTORESEARCH, PR_MAINTENANCE, REVIEW
+from .dashboard_autoresearch import _HttpError
+from .inbox import InboxClient, _repo_from_pr_url
+from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, checked_job_type
+from .ui import escape, format_time, humanize_label, icon, page_heading, section_heading, status_pill
+
+
+class Task(NamedTuple):
+    label: str
+    glyph: str
+    description: str
+    draft_label: str
+    submit_label: str
+
+
+_TASKS = {
+    "implementation": Task("Implementation", "spec", "Build a change", "Specification", "Start implementation"),
+    AUTORESEARCH: Task("Autoresearch", "flask", "Optimize a metric", "Research goal", "Start research"),
+    REVIEW: Task("PR review", "reviewing", "Check a pull request", "Review scope", "Start review"),
+    PR_MAINTENANCE: Task("PR handoff", "pull", "Follow CI and feedback", "Handoff context", "Hand off PR"),
+}
+
+
+def _task(kind: str) -> Task:
+    return _TASKS.get(kind) or Task(humanize_label(kind), "spec", "Custom task", "Specification", "Start task")
+
+
+async def parse_form(request: Request, raw: bytes) -> dict[str, str]:
+    """Parse only the bytes already bounded by the dashboard's request reader."""
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() not in {
+        "multipart/form-data", "application/x-www-form-urlencoded",
+    }:
+        raise _HttpError(415, "Expected an HTML form.")
+
+    async def receive():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    fields = {}
+    try:
+        async with Request(request.scope, receive).form(max_files=1, max_fields=24) as form:
+            for name, value in form.multi_items():
+                if name in fields:
+                    raise _HttpError(400, "Duplicate form field.")
+                if isinstance(value, UploadFile):
+                    if name != "spec_file" or (value.filename and Path(value.filename).suffix.lower() not in {
+                        ".md", ".markdown", ".txt",
+                    }):
+                        raise _HttpError(400, "Upload a Markdown or plain text file.")
+                    contents = await value.read(MAX_SPEC_BYTES + 1)
+                    if len(contents) > MAX_SPEC_BYTES:
+                        raise _HttpError(413, "The file exceeds 32 KiB.")
+                    if value.filename and not contents.strip():
+                        raise _HttpError(400, "The uploaded file is empty.")
+                    value = contents.decode("utf-8-sig")
+                fields[name] = value
+    except UnicodeDecodeError as exc:
+        raise _HttpError(400, "Save the specification as UTF-8 before uploading.") from exc
+    except (HTTPException, ValueError, LookupError) as exc:
+        raise _HttpError(400, "Invalid form or file upload.") from exc
+    return fields
+
+
+def _options(form: dict) -> dict:
+    options = {}
+    for key in set().union(*OPTIONS.values()) & form.keys():
+        value = form[key].strip()
+        if key in {"max_minutes", "max_iterations"}:
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+                raise ValueError(f"{humanize_label(key)} must be a positive number.")
+            value = int(value)
+        if key in {"open_pr", "publish_review"}:
+            if value not in {"true", "false"}:
+                raise ValueError("Invalid publication choice.")
+            value = value == "true"
+        options[key] = value
+    return options
+
+
+def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
+    chats = Conversations(inbox, "dashboard")
+    message = form.get("message", "").strip()
+    if cid is None:
+        kind = form.get("job_type")
+        target = form.get("pr_url" if kind in PR_TYPES else "target_repo", "").strip()
+        chat = chats.start(kind, target, spec=form.get("spec_file", ""), message=message)
+        return f'/chat/{chat["conversation_id"]}'
+    action = form.get("action")
+    if not re.fullmatch(r"[0-9]{1,10}", form.get("revision", "")):
+        raise ValueError("Missing or invalid draft revision.")
+    revision = int(form["revision"])
+    if action == "stop":
+        chats.stop(cid, revision)
+    elif action == "reply":
+        if not message:
+            raise ValueError("Enter a message to send to Arondir.")
+        chats.reply(cid, revision, message, draft=form.get("draft"), options=_options(form))
+    elif action in {"submit", "save"}:
+        if message:
+            raise ValueError("Send or clear the unsent message before saving or starting work.")
+        change = chats.submit if action == "submit" else chats.reply
+        change(cid, revision, draft=form.get("draft"), options=_options(form))
+    else:
+        raise ValueError("Unknown conversation action.")
+    return f"/chat/{cid}"
+
+
+def error_page(exc: Exception, cid: str | None) -> tuple[str, int]:
+    if isinstance(exc, _HttpError):
+        status, message = exc.status, exc.message
+    elif isinstance(exc, OSError):
+        status, message = 503, "Conversation storage is unavailable."
+    else:
+        status = 404 if isinstance(exc, UnknownConversation) else 409 if isinstance(exc, Conflict) else 400
+        message = str(exc)
+    back = ("/chat", "Back to Chat")
+    if cid and re.fullmatch(r"[0-9a-f]{32}", cid) and status != 404:
+        back = (f"/chat/{cid}", "Back to conversation")
+    return page_heading("Chat", back=back) + f'<div role="alert" class="banner error">{escape(message)}</div>', status
+
+
+def _hidden(token, revision=None):
+    csrf = f'<input type="hidden" name="_csrf" value="{escape(token)}">'
+    if revision is not None:
+        csrf += f'<input type="hidden" name="revision" value="{int(revision)}">'
+    return csrf
+
+
+def correction_form(inbox, cid, fields, token):
+    """Redisplay unsaved input only for validated, same-origin form submissions."""
+    caps = inbox.capabilities()
+    if cid is None:
+        hint = '<p>Choose the specification file again before continuing.</p>' if fields.get("spec_file") else ""
+        return hint + _new_task(caps, token, fields)
+    chat = Conversations(inbox, "dashboard").get(cid)
+    if str(chat["revision"]) != fields.get("revision") or chat["status"] not in {"draft", "failed"}:
+        return ""
+    chat["draft"] = fields.get("draft", chat["draft"])
+    for key in OPTIONS.get(chat["job_type"], set()) & fields.keys():
+        chat["options"][key] = fields[key]
+    return _editor(chat, caps, token, message=fields.get("message", ""))
+
+
+def _new_task(caps, token, fields=None):
+    fields = fields or {}
+    try:
+        check_access(caps, write=True)
+    except ValueError as exc:
+        return f'<div class="banner notice" role="status">{escape(exc)}</div>'
+    cards = []
+    supported = caps.get("supported_job_types", [])
+    for kind in dict.fromkeys([*_TASKS, *supported]):
+        try:
+            checked_job_type(kind, caps)
+        except ValueError:
+            continue
+        task = _task(kind)
+        pr = ' class="chat-kind-pr"' if kind in PR_TYPES else ""
+        checked = " checked" if kind == fields.get("job_type") or (not cards and not fields.get("job_type")) else ""
+        cards.append(
+            f'<label class="ui-choice">{icon(task.glyph)}'
+            f'<span class="choice-meta"><span class="choice-name">{escape(task.label)}</span>'
+            f'<span class="choice-desc">{escape(task.description)}</span></span>'
+            f'<input{pr} type="radio" name="job_type" value="{escape(kind)}" required{checked}></label>'
+        )
+    if not cards:
+        return '<div class="banner notice" role="status">No task types are enabled on this worker.</div>'
+    repos = caps.get("allowed_repos", [])
+    choices = "".join(f'<option value="{escape(repo)}"></option>' for repo in repos if "*" not in repo)
+    default = repos[0] if len(repos) == 1 and "*" not in repos[0] else ""
+    return (
+        '<section>' + section_heading("New task")
+        + '<form class="ui-card ui-card-pad chat-new" method="post" action="/chat" enctype="multipart/form-data">'
+        + _hidden(token)
+        + f'<div class="chat-kinds" role="radiogroup" aria-label="Task type">{"".join(cards)}</div>'
+        '<div class="field chat-repo"><label for="target_repo">Repository</label>'
+        f'<input type="text" list="chat-repos" id="target_repo" name="target_repo" value="{escape(fields.get("target_repo", default))}" '
+        f'placeholder="owner/repo"><datalist id="chat-repos">{choices}</datalist></div>'
+        '<div class="field chat-pr"><label for="pr_url">GitHub pull request URL</label>'
+        f'<input type="text" id="pr_url" name="pr_url" value="{escape(fields.get("pr_url", ""))}" '
+        'placeholder="https://github.com/owner/repo/pull/42"></div>'
+        '<div class="field"><label for="message">Message to Arondir</label>'
+        '<textarea id="message" name="message" rows="4" '
+        'placeholder="Describe your goal or ask Arondir to help refine the attached spec.">'
+        f'{escape(fields.get("message", ""))}</textarea></div>'
+        '<div class="chat-upload"><label for="spec_file">Specification file</label>'
+        '<input id="spec_file" type="file" name="spec_file" accept=".md,.markdown,.txt" aria-describedby="file-help">'
+        '<span class="help" id="file-help">UTF-8 Markdown or text · 32 KiB max</span></div>'
+        '<div class="actions chat-actions"><span class="help">A file alone opens the editor. '
+        'Add a message to ask the agent for help.</span>'
+        f'<button type="submit">Prepare draft {icon("arrow")}</button></div></form></section>'
+    )
+
+
+def _recent(chats):
+    items = chats.recent()
+    if not items:
+        return ""
+    rows = []
+    for row in items:
+        task = _task(row["job_type"])
+        status = row["status"]
+        variant = {"waiting": "open", "draft": "muted", "failed": "attention"}.get(status, "")
+        title = row["summary"].partition("\n")[0].lstrip("# ") or task.label
+        rows.append(
+            f'<a class="ui-row ui-list-row ui-row-nav" href="/chat/{escape(row["conversation_id"])}">'
+            f'<span class="ui-mark">{icon(task.glyph)}</span><span class="ui-info">'
+            f'<span class="ui-title">{escape(title)}</span>'
+            f'<span class="ui-meta"><span>{escape(row["target_repo"])}</span><span>{escape(task.label)}</span></span></span>'
+            f'<span class="ui-side">{status_pill(humanize_label(status), variant)}{format_time(row["updated_at"])}</span>'
+            f'{icon("chevron-right", cls="ui-row-chevron")}</a>'
+        )
+    return (
+        '<section>' + section_heading("Recent conversations", count=len(items))
+        + f'<div class="ui-card">{"".join(rows)}</div></section>'
+    )
+
+
+def _edit_options(chat, caps):
+    opts = chat["options"]
+    kind = chat["job_type"]
+
+    def field(name, label, *, limit=None, long=False):
+        value = escape(opts.get(name, ""))
+        attrs = f'id="{name}" name="{name}"'
+        if long:
+            control = f'<textarea {attrs} rows="2">{value}</textarea>'
+        else:
+            attr = f'type="number" min="1" max="{int(limit)}" required' if limit else 'type="text"'
+            control = f'<input {attr} {attrs} value="{value}">'
+        return f'<div class="field"><label for="{name}">{label}</label>{control}</div>'
+
+    def select(name, label, choices):
+        selected = str(opts.get(name, "")).lower()
+        items = "".join(
+            f'<option value="{value}"{" selected" if selected == value else ""}>{text}</option>'
+            for value, text in choices
+        )
+        return (
+            f'<div class="field"><label for="{name}">{label}</label>'
+            f'<select id="{name}" name="{name}">{items}</select></div>'
+        )
+
+    if kind == REVIEW:
+        return select("publish_review", "Review visibility", [
+            ("false", "Private findings only"), ("true", "Publish review on GitHub"),
+        ])
+    if kind == PR_MAINTENANCE:
+        return (
+            field("initial_instruction", "First action (optional)", long=True)
+            + '<p class="help">Context is for reference. Add an action here to request an immediate change.</p>'
+        )
+    if kind not in {"implementation", AUTORESEARCH}:
+        return ""
+    controls = field("base_branch", "Base branch")
+    main = ""
+    if kind == AUTORESEARCH:
+        ar = caps["autoresearch"]
+        main = (
+            '<div class="form-grid">'
+            + field("max_iterations", "Max iterations", limit=ar.get("max_iterations_limit", 100))
+            + field("max_minutes", "Max minutes", limit=ar.get("max_minutes_limit", 480))
+            + '</div>'
+            + select("open_pr", "On improvement", [("true", "Open a pull request"), ("false", "Keep results local")])
+        )
+        controls += (
+            field("public_title", "Public PR title")
+            + field("measure_cmd", "Measurement command", long=True)
+            + field("checks_cmd", "Checks command", long=True)
+            + field("metric_name", "Metric name") + field("metric_unit", "Unit")
+            + select("metric_direction", "Metric direction", [
+                ("", "Automatic"), ("lower", "Lower is better"), ("higher", "Higher is better"),
+            ])
+        )
+    else:
+        controls += field("title", "Task title") + field("source_issue_url", "Source issue URL")
+    expanded = " open" if opts.keys() - {"max_minutes", "max_iterations", "open_pr"} else ""
+    return (
+        main + f'<details class="ui-advanced"{expanded}><summary>Task settings'
+        f'{icon("down", cls="ui-icon ui-chevron")}</summary><div class="ui-advanced-body">{controls}</div></details>'
+    )
+
+
+def _transcript(chat):
+    rows = []
+    for msg in chat["messages"]:
+        agent = msg["role"] == "assistant"
+        rows.append(
+            f'<article class="chat-turn{" chat-agent" if agent else ""}">'
+            f'<strong>{"Arondir" if agent else "You"}</strong>'
+            f'<div class="chat-text">{escape(msg["content"])}</div></article>'
+        )
+    if not rows:
+        return '<p class="ui-empty">Your draft is ready to edit. Ask Arondir to refine it or start the task.</p>'
+    if len(rows) > 4:
+        rows = [
+            '<details class="chat-previous"><summary>Earlier messages '
+            f'{icon("down", cls="ui-icon ui-chevron")}</summary>{"".join(rows[:-4])}</details>', *rows[-4:],
+        ]
+    return "".join(rows)
+
+
+def _editor(chat, caps, token, *, message=""):
+    task = _task(chat["job_type"])
+    waiting = chat["status"] == "waiting"
+    if waiting:
+        return (
+            '<section>' + section_heading("Conversation")
+            + f'<div class="ui-card">{_transcript(chat)}'
+            '<form method="post" class="ui-card-pad chat-actions">'
+            + _hidden(token, chat["revision"])
+            + f'<span role="status">{status_pill("Waiting for Arondir", "open", icon_name="delayed")}</span>'
+            '<button class="ui-btn-secondary" name="action" value="stop">Stop waiting</button></form></div></section>'
+        )
+    notice = ""
+    if chat["status"] == "failed":
+        notice = (
+            '<div class="banner error" role="alert">The agent could not finish this reply. '
+            'Send another message or edit the draft directly.</div>'
+        )
+    note = {
+        "implementation": "Arondir can open a pull request for this change.",
+        PR_MAINTENANCE: "Arondir can push fixes to this PR. Auto-merge is off.",
+        REVIEW: "Only a published review is sent to GitHub.",
+        AUTORESEARCH: "The worker stops when it reaches either limit.",
+    }.get(chat["job_type"], "Only the draft and settings go to the worker.")
+    return (
+        notice + '<form class="chat-layout" method="post" enctype="multipart/form-data">'
+        + _hidden(token, chat["revision"])
+        + '<div>' + section_heading("Conversation")
+        + f'<div class="ui-card">{_transcript(chat)}'
+        '<div class="ui-card-pad chat-compose"><div class="field"><label for="message">Message to Arondir</label>'
+        '<textarea id="message" name="message" placeholder="Answer a question or suggest a change.">'
+        f'{escape(message)}</textarea></div>'
+        '<div class="chat-actions"><span class="help">The agent sees your draft edits.</span>'
+        f'<button name="action" value="reply" class="ui-btn-secondary">{icon("send")}Send</button></div>'
+        '</div></div></div><div>'
+        + section_heading("Task draft", action_html=status_pill("Draft", "muted"))
+        + '<div class="ui-card ui-card-pad chat-editor">'
+        f'<div class="field"><label for="draft">{escape(task.draft_label)}</label>'
+        f'<textarea name="draft" id="draft" rows="10">{escape(chat["draft"])}</textarea></div>'
+        + _edit_options(chat, caps)
+        + f'<p class="help chat-note">{escape(note)}</p><div class="actions chat-actions">'
+        '<button type="submit" class="ui-btn-secondary" name="action" value="save">Save draft</button>'
+        f'<button type="submit" name="action" value="submit">{escape(task.submit_label)}{icon("arrow")}</button>'
+        '</div></div></div></form>'
+    )
+
+
+def _job(chats, chat, show_research):
+    job_id = chat["job_id"]
+    job = chats.inbox.get_job(job_id, include_events=False) or {}
+    stage = job.get("stage") or job.get("status") or "unavailable"
+    variant = "open"
+    if stage in {"completed", "reviewed", "merged", "finished", "done"}:
+        variant = ""
+    elif stage in {"rejected", "failed", "blocked", "unavailable"}:
+        variant = "attention"
+    elif stage in {"cancelled", "canceled", "withdrawn"}:
+        variant = "muted"
+    refresh = f'<a class="ui-refresh" href="/chat/{escape(chat["conversation_id"])}">{icon("refresh")}Refresh</a>'
+    parts = [
+        section_heading("Task status", action_html=refresh),
+        '<div class="ui-card ui-card-pad">',
+        f'<div class="chat-job">{status_pill(humanize_label(stage), variant)}<code>{escape(job_id)}</code></div>',
+    ]
+    if job.get("blocker"):
+        parts.append(f'<p role="alert">{escape(job["blocker"])}</p>')
+    if job.get("progress_summary"):
+        parts.append(f'<p>{escape(job["progress_summary"])}</p>')
+    if review := job.get("review_result"):
+        parts.append(f'<h3>{escape(humanize_label(review["verdict"]))}</h3><p>{escape(review["body"])}</p>')
+        for item in review.get("findings", []):
+            parts.append(
+                f'<code>{escape(item.get("path"))} · {escape(item.get("line"))}</code>'
+                f'<p>{escape(item.get("body"))}</p>'
+            )
+    links = []
+    if _repo_from_pr_url(job.get("pr_url")):
+        links.append(f'<a href="{escape(job["pr_url"])}">View pull request {icon("external")}</a>')
+    research = job.get("progress", {}).get("autoresearch_job_id")
+    if show_research and isinstance(research, str) and re.fullmatch(r"[a-f0-9]{32}", research):
+        links.append(f'<a href="/autoresearch/{research}">View experiments</a>')
+    runs = job.get("run_ids") or []
+    if runs and re.fullmatch(r"[a-f0-9]{32}", runs[-1]):
+        links.append(f'<a href="/runs/{runs[-1]}">View latest run</a>')
+    if links:
+        parts.append('<div class="actions">' + "".join(links) + '</div>')
+    parts.append("</div>")
+    parts.append(f'<details class="diag-box"><summary>Submitted draft</summary><pre class="diag">{escape(chat["draft"])}</pre></details>')
+    if chat["messages"]:
+        parts.append('<section class="chat-history">' + section_heading("Conversation") + f'<div class="ui-card">{_transcript(chat)}</div></section>')
+    return "".join(parts)
+
+
+def render(inbox: InboxClient, cid: str | None, token: str, *, show_research: bool) -> tuple[str, int]:
+    chats = Conversations(inbox, "dashboard")
+    caps = inbox.capabilities()
+    if cid is None:
+        meta = f'{icon("chat")}<span>Prepare a task with the agent or upload a spec.</span>'
+        body = page_heading("Chat", landscape="chat", meta_html=meta) + _new_task(caps, token)
+        if caps.get("worker_ready") and caps.get("enabled", True) and "jobs:read" in caps.get("max_scopes", ["jobs:read"]):
+            body += _recent(chats)
+        return body, 0
+    chat = chats.get(cid)
+    task = _task(chat["job_type"])
+    target = chat["target_repo"]
+    if chat["pr_url"]:
+        target += " #" + chat["pr_url"].split("/")[-1]
+    meta = f'{icon(task.glyph)}<span>{escape(target)}</span><span>{format_time(chat["updated_at"])}</span>'
+    heading = page_heading(task.label, meta_html=meta, back=("/chat", "All conversations"))
+    if chat["status"] == "submitted":
+        return heading + _job(chats, chat, show_research), 0
+    return heading + _editor(chat, caps, token), 3 if chat["status"] == "waiting" else 0

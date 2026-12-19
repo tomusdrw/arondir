@@ -8,7 +8,7 @@ Cały system UI opiera się na trzech elementach:
 
 - `arondir/ui.py` — jedyny shell HTML (`render_page`), słownik tokenów kolorystycznych (`PALETTE`), rejestr ikon SVG (`icon`), ładowanie ilustracji nagłówkowych (`LANDSCAPES`), formatowanie czasów i etykiet (`format_time`, `humanize_label`) oraz helpery komponentów (`page_heading`, `section_heading`, `status_pill`, `count_badge`, `escape`).
 - `arondir/ui.css` — jedyny arkusz CSS dla wszystkich podstron webowych, wstrzykiwany inline w `<style>` przez `render_page`.
-- `arondir/landscape-*.svg` — seria 4 spójnych krajobrazów SVG (`420×133`) przypisanych do głównych zakładek (`activity`, `reviews`, `autoresearch`, `mcp`).
+- `arondir/landscape-*.svg` — seria 5 spójnych krajobrazów SVG (`420×133`) przypisanych do głównych zakładek (`activity`, `chat`, `reviews`, `autoresearch`, `mcp`).
 
 ### Zasady twarde
 
@@ -59,8 +59,8 @@ Cały system UI opiera się na trzech elementach:
   - Aktywna zakładka dostaje `class="active" aria-current="page"`.
   - Gdy włączona jest autoryzacja admina, na każdej zalogowanej stronie przekazuj `show_logout=True`. Na stronach niezalogowanych (`/login`) przekazuj `nav_links=None, show_logout=False`.
 - **Nagłówek strony (`page_heading`)**:
-  - Główne 4 zakładki przekazują `landscape="activity" | "reviews" | "autoresearch" | "mcp"` oraz `meta_html` (pasek z ikoną i separatorami `·`).
-  - Podstrony detali (`/runs/{id}`, `/autoresearch/{id}`), `/oauth/consent`, `/login` i strony błędów używają `page_heading` bez ilustracji (`landscape=None`) oraz opcjonalnego `back=(href, label)`.
+  - Główne zakładki przekazują `landscape="activity" | "chat" | "reviews" | "autoresearch" | "mcp"` oraz `meta_html` (pasek z ikoną i separatorami `·`).
+  - Podstrony detali (`/runs/{id}`, `/chat/{id}`, `/autoresearch/{id}`), `/oauth/consent`, `/login` i strony błędów używają `page_heading` bez ilustracji (`landscape=None`) oraz opcjonalnego `back=(href, label)`.
 - **Nagłówek sekcji (`section_heading`)**: `section_heading("Jobs", count=len(jobs), action_html=refresh_link)`.
 - **Statystyki (`.ui-stats` / `.ui-stat`)**: siatka 3 kolumn (1 kolumna poniżej `680px`), opcjonalny akcent górny `.ui-stat-warn` / `.ui-stat-danger`.
 - **Listy i wiersze (`.ui-card` + `.ui-row.ui-list-row`)**: kafelek ikony `.ui-mark` (`38×38`, `border-radius: 11px`), `.ui-info` (`.ui-title` + `.ui-meta`), prawa kolumna `.ui-side` (`.pill` + czas/akcja) i opcjonalny chevron `.ui-row-chevron` (`.ui-row-nav`). Wiersze z dodatkowym linkiem bocznym używają wzorca stretched-link (`.ui-row-link` + `.ui-row-action`), aby klikalny był cały wiersz.

@@ -17,6 +17,12 @@ from arondir.mcp_server import create_mcp_server, run_stdio
 
 EXPECTED_TOOLS = {
     "arondir_capabilities",
+    "start_conversation",
+    "list_conversations",
+    "get_conversation",
+    "reply_to_conversation",
+    "stop_conversation_turn",
+    "submit_conversation",
     "submit_implementation",
     "submit_autoresearch",
     "handoff_pr",
@@ -78,7 +84,7 @@ def _call_tool(mcp, name: str, arguments: dict | None = None) -> dict:
     return result.structured_content
 
 
-def test_all_eleven_tools_registered_and_capabilities_intersected(tmp_path: Path):
+def test_all_tools_registered_and_capabilities_intersected(tmp_path: Path):
     _, _, _, inbox, _ = _make_env(
         tmp_path,
         allowed_repos=["example/*", "other/special"],
@@ -718,3 +724,53 @@ def test_submit_autoresearch_tool_validation_and_policy(tmp_path: Path):
     ar_id = cancelled_proj["progress"]["autoresearch_job_id"]
     assert (data_dir / "inbox" / f"cancel-{ar_id}.json").is_file()
 
+
+
+def test_conversation_tools_session_scopes_and_submission(tmp_path, monkeypatch):
+    from arondir import draft_agent
+
+    _, config, worker, inbox, store = _make_env(tmp_path, allow_pr_maintenance=False)
+
+    def server(sid, scopes):
+        return create_mcp_server(
+            inbox=inbox, fixed_session={"session_id": sid, "scopes": scopes, "repos": ["example/app"]},
+        )
+
+    readonly = server("reader", ["jobs:read"])
+    writer = server("writer", ["jobs:read", "jobs:submit"])
+    with pytest.raises(ToolError, match="jobs:submit"):
+        _call_tool(readonly, "start_conversation", {"target": "example/app", "spec": "Secret"})
+    with pytest.raises(ToolError, match="session"):
+        _call_tool(writer, "start_conversation", {"target": "example/other", "spec": "Secret"})
+    with pytest.raises(ToolError, match="disabled"):
+        _call_tool(writer, "start_conversation", {
+            "job_type": "handoff_pr", "target": "https://github.com/example/app/pull/42",
+        })
+
+    result = _call_tool(writer, "start_conversation", {
+        "spec": "---\ntarget_repo: example/app\n---\n# Original", "message": "Refine this",
+    })
+    ref = {"conversation_id": result["conversation_id"]}
+    assert result["status"] == "waiting"
+    assert not worker.pending_files()
+    assert _call_tool(readonly, "list_conversations") == {"conversations": []}
+    with pytest.raises(ToolError, match="not found"):
+        _call_tool(readonly, "get_conversation", ref)
+    with pytest.raises(ToolError, match="jobs:submit"):
+        _call_tool(readonly, "reply_to_conversation", {**ref, "revision": 1, "message": "Edit"})
+    monkeypatch.setattr(draft_agent, "ask_agent", lambda *_: ("Ready", "# Revised"))
+    assert draft_agent.process_turn(config)
+    updated = _call_tool(writer, "get_conversation", ref)
+    assert updated["draft"] == "# Revised"
+    waiting = _call_tool(writer, "reply_to_conversation", {
+        **ref, "revision": updated["revision"], "message": "Another idea",
+    })
+    stopped = _call_tool(writer, "stop_conversation_turn", {**ref, "revision": waiting["revision"]})
+    assert stopped["status"] == "draft"
+    args = {**ref, "revision": stopped["revision"]}
+    with pytest.raises(ToolError, match="Unsupported option"):
+        _call_tool(writer, "submit_conversation", {**args, "options": {"auto_merge": True}})
+    submitted = _call_tool(writer, "submit_conversation", args)
+    assert _call_tool(writer, "get_job", {"job_id": submitted["job_id"]})["status"] == "queued"
+    assert store.ingest_inbox() == 1
+    assert store._find_mcp_job(submitted["job_id"]).body == "# Revised"

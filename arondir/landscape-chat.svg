@@ -1,0 +1,51 @@
+<svg class="ui-landscape" viewBox="0 0 420 133" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="chat-fade">
+      <stop stop-color="#f6f8f5"/>
+      <stop offset="1" stop-color="#f6f8f5" stop-opacity="0"/>
+    </linearGradient>
+    <path id="chat-pine" d="M0 0 -3 13 -1 12 -6 22 -3 21 -10 32 -6 31 -12 40 -7 39 -14 49 -6 47 -16 60 -8 58 -19 70 -8 68 -21 81 -2 78 -2 90 2 90 2 78 19 81 10 69 17 70 8 58 15 60 7 47 13 49 6 38 11 40 5 31 9 32 3 21 6 22 1 11 3 13Z"/>
+    <g id="chat-grove">
+      <use href="#chat-pine" transform="translate(0 11) scale(.43)"/>
+      <use href="#chat-pine" transform="translate(12 22) scale(.32)"/>
+      <use href="#chat-pine" transform="translate(22 3) scale(.58)"/>
+      <use href="#chat-pine" transform="translate(32 17) scale(.39)"/>
+      <use href="#chat-pine" transform="translate(41 9) scale(.52)"/>
+      <use href="#chat-pine" transform="translate(53 23) scale(.31)"/>
+    </g>
+  </defs>
+  <circle cx="248" cy="51" r="28" fill="#f3d9a2"/>
+  <g fill="none" stroke="#548773" stroke-linecap="round" stroke-width="1.7">
+    <path d="M288 33q5 0 8 4 2-6 9-7M306 45q4-1 6 2 2-4 6-5M196 47q4-1 7 3 2-4 7-5"/>
+  </g>
+  <path fill="#dce8df" d="M12 114 87 84 127 89 167 72 201 78 244 60 308 83 389 46 420 55V133H12Z"/>
+  <path fill="#bdd5c8" d="M0 119 110 83 154 52 235 95 270 82 293 89 364 57 420 80V133H0Z"/>
+  <path fill="#9abfaf" d="M0 133 84 90 153 80 218 100 252 92 299 84 378 74 420 84V133Z"/>
+  <g fill="#739e8c">
+    <use href="#chat-grove" transform="translate(118 66) scale(.67)"/>
+    <use href="#chat-grove" transform="translate(165 75) scale(.61)"/>
+    <use href="#chat-grove" transform="translate(280 72) scale(.56)"/>
+    <use href="#chat-grove" transform="translate(316 62) scale(.65)"/>
+  </g>
+  <path fill="#548773" d="M0 118Q110 69 227 103L260 113Q347 88 420 80V133H0Z"/>
+  <path fill="#427965" d="M194 133Q277 99 331 99L420 74V133Z"/>
+  <path fill="#bdd5c8" d="M270 101Q210 104 239 113T194 133H156Q248 119 221 112T270 101"/>
+  <path fill="#376e5d" d="M250 85h48v17h-48zM290 68h5v13h-5z"/>
+  <path fill="#205444" d="m244 87 18-18h24l18 18z"/>
+  <path fill="#427965" d="m250 87 12-13 12 13v15h-24z"/>
+  <path fill="#f3d9a2" d="M258 90h7v12h-7zM279 90h5v6h-5zM287 90h5v6h-5z"/>
+  <g fill="#376e5d">
+    <use href="#chat-grove" transform="translate(105 69) scale(.91)"/>
+    <use href="#chat-grove" transform="translate(149 87) scale(.67)"/>
+    <use href="#chat-grove" transform="translate(299 58) scale(1.05)"/>
+    <use href="#chat-grove" transform="translate(347 45) scale(1.25)"/>
+  </g>
+  <path fill="#205444" d="M0 133 110 103 184 120 201 133ZM230 133Q354 89 420 92V133Z"/>
+  <g fill="#1d5143">
+    <use href="#chat-pine" transform="translate(317 83) scale(.65)"/>
+    <use href="#chat-pine" transform="translate(344 70) scale(.95)"/>
+    <use href="#chat-pine" transform="translate(378 23) scale(1.4)"/>
+    <use href="#chat-pine" transform="translate(408 50) scale(1.1)"/>
+  </g>
+  <path fill="url(#chat-fade)" d="M0 0h178v133H0Z"/>
+</svg>

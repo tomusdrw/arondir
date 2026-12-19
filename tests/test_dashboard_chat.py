@@ -1,0 +1,204 @@
+"""Chat forms, uploads and worker-side drafting on an isolated loopback model."""
+
+import json
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from starlette.testclient import TestClient
+
+from arondir import cli
+from arondir.coordination import Store, WORK_TYPES
+from arondir.inbox import InboxWorker
+from arondir.web import FORM_CSP_HEADER, create_app
+
+ORIGIN = {"Origin": "https://testserver"}
+
+
+@pytest.fixture
+def env(tmp_path):
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    config = {
+        "owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["acme/*"],
+        "mcp": {"enabled": True}, "autoresearch": {"max_iterations_limit": 50},
+    }
+    worker.write_capabilities(config, sorted(WORK_TYPES))
+    app = create_app(
+        logs_dir=worker.logs_dir, public_state_dir=worker.public_state_dir, inbox_dir=worker.inbox_dir,
+        admin_password="password", allowed_hosts={"testserver"},
+    )
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        for response in (client.get("/chat"), client.post("/chat"), client.get("/chat/" + "a" * 32)):
+            assert response.status_code == 303 and response.headers["location"].startswith("/login?")
+        client.post("/login", data={"password": "password"})
+        response = client.get("/chat")
+        assert response.status_code == 200 and 'href="/mcp/sessions"' not in response.text
+        assert response.headers["content-security-policy"] == FORM_CSP_HEADER
+        assert response.headers["cache-control"] == "no-store"
+        assert 'enctype="multipart/form-data"' in response.text and "<script" not in response.text
+        token = re.search(r'name="_csrf" value="([^"]+)"', response.text)[1]
+        yield config, worker, client, token
+
+
+def test_file_preview_save_stale_tab_and_dispatch(env):
+    config, worker, client, token = env
+    response = client.post(
+        "/chat", headers=ORIGIN, data={"_csrf": token, "job_type": "implementation"},
+        files={"spec_file": ("task.md", b"---\ntarget_repo: acme/app\n---\n# Fix </textarea><script>alert()</script>")},
+    )
+    assert response.status_code == 303
+    path = response.headers["location"]
+    page = client.get(path).text
+    assert "Fix &lt;/textarea&gt;&lt;script&gt;" in page and "<script>" not in page
+    assert "http-equiv" not in page and not worker.pending_files()
+    assert path in client.get("/chat").text
+    data = {"_csrf": token, "revision": "1", "draft": "# Fixed", "action": "save"}
+    error = client.post(path, headers=ORIGIN, data=data | {"base_branch": "-bad", "draft": "# Keep <these> edits"})
+    assert error.status_code == 400 and "# Keep &lt;these&gt; edits" in error.text
+    assert 'value="-bad"' in error.text and 'role="alert"' in error.text
+    assert "# Keep" not in client.get(path).text
+    assert client.post(path, headers=ORIGIN, data=data).status_code == 303
+    data.update(action="submit")
+    assert client.post(path, headers=ORIGIN, data=data).status_code == 409
+    assert not worker.pending_files()
+    data.update(revision="2", draft="# Final edit", base_branch="next")
+    assert client.post(path, headers=ORIGIN, data=data).status_code == 303
+    page = client.get(path).text
+    assert "Queued" in page and "# Final edit" in page and "http-equiv" not in page
+    assert client.post(path, headers=ORIGIN, data=data).status_code == 303
+    assert len(worker.pending_files()) == 1
+    store = Store(config, lambda *_a, **_kw: None)
+    assert store.ingest_inbox() == 1
+    job = next(store._mcp_jobs())
+    assert job.body == "# Final edit" and job.meta["base_branch"] == "next"
+
+
+def test_reject_unsafe_forms_files_and_disallowed_settings(env):
+    config, worker, client, token = env
+    fields = {"_csrf": token, "target_repo": "acme/app", "message": "Test"}
+    for headers in ({}, {"Origin": "https://different"}, {**ORIGIN, "Host": "bad.test"}):
+        assert client.post("/chat", data=fields, headers=headers).status_code == 403
+    assert client.post("/chat", data=fields | {"_csrf": ""}, headers=ORIGIN).status_code == 403
+    for name, contents, error in (
+        ("binary.zip", b"file", 400), ("invalid.md", b"\xff", 400), ("file.md", b"X\0Y", 400),
+        ("empty.md", b"", 400), ("large.md", b"x" * 32769, 413), ("huge.md", b"x" * 70000, 413),
+    ):
+        result = client.post("/chat", data=fields, files={"spec_file": (name, contents)}, headers=ORIGIN)
+        assert result.status_code == error and 'role="alert"' in result.text
+    result = client.post("/chat", data=fields | {"target_repo": "no/access"}, headers=ORIGIN)
+    assert result.status_code == 400
+    config["mcp"]["allow_pr_maintenance"] = False
+    config["autoresearch"]["enabled"] = False
+    worker.write_capabilities(config, sorted(WORK_TYPES))
+    page = client.get("/chat").text
+    for kind in ("pr_maintenance", "autoresearch"):
+        assert f'value="{kind}"' not in page
+        result = client.post("/chat", data=fields | {"job_type": kind}, headers=ORIGIN)
+        assert result.status_code == 400
+    assert not worker.pending_files() and not list(worker.inbox_dir.glob("conversations/*.json"))
+
+
+@pytest.mark.parametrize(("kind", "options", "key"), [
+    ("pr_review", {"publish_review": "true"}, "scope"),
+    ("pr_maintenance", {"initial_instruction": "Fix CI"}, "context"),
+    ("autoresearch", {"max_iterations": "7", "open_pr": "false", "metric_direction": "lower"}, "goal"),
+])
+def test_dashboard_task_controls(env, kind, options, key):
+    config, worker, client, token = env
+    data = {"_csrf": token, "job_type": kind, "pr_url": "https://github.com/acme/app/pull/42", "target_repo": "acme/app"}
+    response = client.post("/chat", headers=ORIGIN, data=data, files={"spec_file": ("spec.txt", b"Focus here")})
+    path = response.headers["location"]
+    page = client.get(path).text
+    for name in options:
+        assert f'name="{name}"' in page
+    submission = {"_csrf": token, "revision": "1", "action": "submit", **options}
+    if kind == "autoresearch":
+        assert client.post(path, headers=ORIGIN, data=submission | {"max_iterations": "51"}).status_code == 400
+        assert not worker.pending_files()
+    assert client.post(path, headers=ORIGIN, data=submission).status_code == 303
+    command = json.loads(worker.pending_files()[0].read_text())
+    payload = command["payload"]
+    assert payload[key] == "Focus here"
+    for name, value in options.items():
+        assert str(payload[name]).lower() == value.lower()
+    if kind == "pr_review":
+        worker.write_job_projection({
+            "job_id": command["job_id"], "stage": "reviewed", "pr_url": "javascript:alert()",
+            "review_result": {"verdict": "COMMENT", "body": "Summary", "findings": [
+                {"path": "app.py", "line": 42, "body": "Handle <script>"},
+            ]},
+        })
+        page = client.get(path).text
+        assert "Handle &lt;script&gt;" in page and "app.py" in page and "javascript:" not in page
+
+
+def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, monkeypatch):
+    config, worker, client, token = env
+    requests = []
+    busy = threading.Event()
+    stop = threading.Event()
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            reply = {"reply": "Which dates?", "draft": "# Export orders", "auto_merge": True, "submit": True}
+            if len(requests) == 2:
+                reply = {"reply": "Which format?"}
+            data = {"choices": [{"message": {"content": json.dumps(reply)}, "finish_reason": "stop"}]}
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(data).encode())
+
+    def busy_worker(*args, **kwargs):
+        busy.set()
+        stop.wait(timeout=10)
+        return 0
+
+    monkeypatch.setattr(cli, "_run_pass", busy_worker)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
+        config.update(model="test", endpoint=f"http://127.0.0.1:{model.server_port}/v1", timeout=5)
+        server = threading.Thread(target=model.serve_forever, args=(0.05,), daemon=True)
+        supervisor = threading.Thread(target=cli.serve, args=(config, worker.data_dir), kwargs={"stop_event": stop})
+        server.start()
+        supervisor.start()
+        try:
+            assert busy.wait(timeout=3)
+            response = client.post(
+                "/chat", headers=ORIGIN,
+                data={"_csrf": token, "target_repo": "acme/widget", "message": "Export my orders"},
+            )
+            path = response.headers["location"]
+
+            def wait_for_reply():
+                deadline = time.monotonic() + 6
+                while 'http-equiv="refresh"' in (page := client.get(path).text):
+                    assert "textarea " not in page.partition("</style>")[2]
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+                return page
+
+            page = wait_for_reply()
+            assert "Which dates?" in page and "# Export orders" in page
+            assert not worker.pending_files()
+            assert len(requests) == 1
+            url, body = requests[0]
+            assert url == "/v1/chat/completions" and body["model"] == "test"
+            assert "tools" not in body and "Export my orders" in body["messages"][-1]["content"]
+            assert "acme/widget" in str(body) and "auto_merge" not in page
+            response = client.post(path, headers=ORIGIN, data={
+                "_csrf": token, "revision": "2", "action": "reply",
+                "message": "Last week", "draft": "# Export last week's orders",
+            })
+            assert response.status_code == 303
+            page = wait_for_reply()
+            assert "Which format?" in page and "# Export last week" in page
+            assert "Last week" in requests[1][1]["messages"][-1]["content"]
+            assert not worker.pending_files()
+        finally:
+            stop.set()
+            supervisor.join(timeout=3)
+            model.shutdown()
+            server.join(timeout=3)

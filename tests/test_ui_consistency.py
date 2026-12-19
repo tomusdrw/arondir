@@ -26,7 +26,7 @@ def test_palette_matches_ui_css_tokens():
 
 
 def test_landscapes_share_canvas_fade_and_unique_ids():
-    expected = {"activity", "reviews", "autoresearch", "mcp"}
+    expected = {"activity", "chat", "reviews", "autoresearch", "mcp"}
     assert set(ui.LANDSCAPES) == expected
 
     seen_ids: dict[str, str] = {}
@@ -191,6 +191,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
         # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
         tab_specs = [
             ("/", "activity", "Activity"),
+            ("/chat", "chat", "Chat"),
             ("/reviews", "reviews", "Reviews"),
             ("/autoresearch", "autoresearch", "Autoresearch"),
             ("/mcp/sessions", "mcp", "MCP Sessions"),
@@ -207,9 +208,19 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
             ), f"{route} missing CSRF-protected logout form"
             assert ui.LANDSCAPES[landscape_key] in resp.text
 
+        token = re.search(r'name="_csrf" value="([^"]+)"', client.get("/chat").text)[1]
+        created = client.post(
+            "/chat", data={"_csrf": token, "target_repo": "acme/app"},
+            files={"spec_file": ("task.md", b"# Feature")}, headers={"Origin": "https://testserver"},
+        )
+        assert created.status_code == 303
+        chat_url = created.headers["location"]
+
         # Detail, form & error pages: unified shell + logout + no decorative landscape
         for route, expected_status in [
             (f"/runs/{run_id}", 200),
+            (chat_url, 200),
+            ("/chat/unknown", 404),
             ("/autoresearch/new", 200),
             (f"/autoresearch/{job_id}", 200),
             ("/autoresearch/" + "9" * 32, 404),

@@ -43,10 +43,13 @@ STYLE: str = (_DIR / "ui.css").read_text(encoding="utf-8")
 
 LANDSCAPES: dict[str, str] = {
     name: (_DIR / f"landscape-{name}.svg").read_text(encoding="utf-8").strip()
-    for name in ("activity", "reviews", "autoresearch", "mcp")
+    for name in ("activity", "chat", "reviews", "autoresearch", "mcp")
 }
 
 _ICONS: dict[str, str] = {
+    "chat": "M6 17 3 21V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3ZM8 8h8m-8 4h5",
+    "spec": "M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8Zm0 0v5h5M9 12h6m-6 4h4",
+    "send": "M3 3l18 9-18 9 3-9Zm3 9h15",
     "pull": "M6 8v8m-3-11a3 3 0 1 0 6 0 3 3 0 0 0-6 0m0 14a3 3 0 1 0 6 0 3 3 0 0 0-6 0M18 16V9a4 4 0 0 0-4-4h-1m3-3-3 3 3 3m-1 11a3 3 0 1 0 6 0 3 3 0 0 0-6 0",
     "external": "M6 18 18 6M7 6h11v11",
     "arrow": "M4 12h16m-7-7 7 7-7 7",
