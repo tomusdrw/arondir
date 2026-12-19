@@ -1,10 +1,11 @@
 """Controller-side GitHub API operations."""
 import json
-import os
 import re
 import subprocess
 import time
 from urllib.parse import quote, urlencode
+
+from .github_auth import GitHubError, github_env
 
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", re.ASCII)
 SOURCE = re.compile(
@@ -15,25 +16,25 @@ SOURCE = re.compile(
 SHA = re.compile(r"[a-f0-9]{40}")
 
 
-class GitHubError(RuntimeError):
-    pass
-
-
 class GitHub:
-    def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None):
+    def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.timeout = timeout
         self.emit = emit
+        self.app = app
 
     def _run(self, argv, operation, **kwargs):
         started = time.monotonic()
         try:
-            env = os.environ | {"GH_PROMPT_DISABLED": "1"}
+            env = github_env(self.app)
             result = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout, cwd="/",
                                     env=env, **kwargs)
         except subprocess.TimeoutExpired:
             self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3), reason="timeout")
             raise GitHubError(f"GitHub {operation} timed out") from None
         match = re.search(r"HTTP (\d{3})", result.stderr) if result.returncode else None
+        if self.app and match and match[1] == "401":
+            # Refresh on the next operation. Only the workflow may replay a write.
+            self.app.invalidate(env["GH_TOKEN"])
         self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
                   exit_status=result.returncode, **({"http_status": int(match[1])} if match else {}))
         return result
@@ -63,7 +64,72 @@ class GitHub:
         return self.api(f"repos/{repo}")
 
     def login(self):
+        if self.app:
+            return self.app.login()
         return self.api("user")["login"]
+
+    def assigned_issue_urls(self, scope, login):
+        flag, value = ("--owner", scope[:-2]) if scope.endswith("/*") else ("--repo", scope)
+        limit = 1000
+        command = ["gh", "search", "issues", flag, value, "--assignee", login, "--state", "open",
+                   "--sort", "created", "--order", "asc", "--limit", str(limit), "--json", "url,createdAt"]
+        urls = []
+        since = None
+        while True:
+            result = self._run(command + (["--created", ">=" + since] if since else []), "assigned issues")
+            if result.returncode:
+                # Only expose known diagnostics. CLI stderr can include credentials.
+                status = re.search(r"HTTP \d{3}", result.stderr)
+                detail = status[0] if status else f"gh exit {result.returncode}"
+                if "rate limit" in result.stderr.lower():
+                    detail += ", rate limit exceeded"
+                raise GitHubError(f"GitHub assignment reconciliation failed for {scope} ({detail})")
+            issues = json.loads(result.stdout)
+            urls.extend(item["url"] for item in issues)
+            if len(issues) < limit:
+                return list(dict.fromkeys(urls))
+            # Search caps each query at 1,000. Include ties at the last creation time.
+            boundary = issues[-1].get("createdAt")
+            if not boundary or (since and boundary <= since):
+                raise GitHubError(f"GitHub assignment search limit reached for {scope} at one timestamp")
+            since = boundary
+
+    def review_requests(self, login):
+        result = self._run([
+            "gh", "search", "prs", "--review-requested", login, "--state", "open",
+            "--limit", "1000", "--sort", "updated", "--json", "url",
+        ], "review requests")
+        if result.returncode:
+            raise GitHubError("GitHub review request discovery failed")
+        return [item["url"] for item in json.loads(result.stdout)]
+
+    def review_activity(self, ids, login):
+        """Return freshness signals only. Missing or partial nodes require a regular PR read."""
+        query = """query($ids: [ID!]!) {
+          nodes(ids: $ids) { ... on PullRequest {
+            id url state updatedAt headRefOid baseRefName isDraft
+            reviewRequests(first: 100) {
+              pageInfo { hasNextPage }
+              nodes { requestedReviewer { ... on User { login } } }
+            }
+          } }
+        }"""
+        activity = {}
+        for start in range(0, len(ids), 50):
+            result = self.api("graphql", {"query": query, "variables": {"ids": ids[start:start + 50]}})
+            if not result or result.get("errors"):
+                continue
+            for node in (result.get("data") or {}).get("nodes") or []:
+                if not node or node.get("state") != "OPEN" or not node.get("id"):
+                    continue
+                requests = node.get("reviewRequests") or {}
+                if (requests.get("pageInfo") or {}).get("hasNextPage") is not False or requests.get("nodes") is None:
+                    continue
+                direct = any(((entry or {}).get("requestedReviewer") or {}).get("login", "").lower() == login
+                             for entry in requests["nodes"])
+                activity[node["id"]] = [(node.get("url") or "").lower(), node.get("updatedAt"),
+                                        node.get("headRefOid"), node.get("baseRefName"), node.get("isDraft"), direct]
+        return activity
 
     def issue(self, repo, number):
         return self.api(f"repos/{repo}/issues/{number}")
@@ -94,6 +160,17 @@ class GitHub:
 
     def create_pull(self, repo, payload):
         return self.api(f"repos/{repo}/pulls", payload)
+
+    def merge_pull(self, repo, number, *, sha, method="squash"):
+        if method not in {"squash", "merge", "rebase"}:
+            raise ValueError(f"Invalid merge method: {method}")
+        if not isinstance(sha, str) or not SHA.fullmatch(sha):
+            raise ValueError("Invalid commit SHA")
+        return self.api(
+            f"repos/{repo}/pulls/{number}/merge",
+            {"sha": sha, "merge_method": method},
+            method="PUT",
+        )
 
     def reviews(self, repo, number):
         return self.api(f"repos/{repo}/pulls/{number}/reviews?per_page=100", pages=True)
@@ -254,7 +331,7 @@ class GitHub:
           repository(owner: $owner, name: $name) { issue(number: $number) {
             closedByPullRequestsReferences(first: 100, after: $cursor) {
               pageInfo { hasNextPage endCursor }
-              nodes { url state baseRefName author { login } }
+              nodes { url state baseRefName author { __typename login } }
             }
           }}
         }"""
@@ -268,7 +345,14 @@ class GitHub:
             if not issue:
                 raise GitHubError("Source issue is unavailable during pull request recovery")
             connection = issue["closedByPullRequestsReferences"]
-            pulls.extend(item for item in connection["nodes"] if item)
+            for item in connection["nodes"]:
+                if not item:
+                    continue
+                author = item.get("author") or {}
+                # GraphQL Bot.login can omit the REST suffix. A User may have the same slug.
+                if author.get("__typename") == "Bot" and not author["login"].endswith("[bot]"):
+                    author["login"] += "[bot]"
+                pulls.append(item)
             if not connection["pageInfo"]["hasNextPage"]:
                 return pulls
             cursor = connection["pageInfo"]["endCursor"]

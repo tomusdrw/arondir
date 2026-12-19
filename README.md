@@ -2,7 +2,9 @@
 
 # Arondir
 
-A self-hosted developer for GitHub repositories. Give Arondir a Markdown specification and it can plan the change, implement it with OpenCode against a local model, run the project's checks, and open a pull request. It also takes explicit review assignments and follows up on CI and review feedback. A person or a separate tool supplies the requirements.
+Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests, follow up on CI failures and review feedback, and run autonomous [`pi-autoresearch` optimization loops](#autoresearch-optimization-loops).
+
+Start with [Chat](#draft-a-task-in-chat), a [manual assignment](#feed-an-assignment) in a disposable repository, [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
 
 ## Companion projects
 
@@ -13,19 +15,20 @@ Arondir implements externally written specs. Two companion tools cover dependenc
 
 ## Install
 
-The container image includes OpenCode, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, a GitHub worker account and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
+The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, GitHub credentials and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
 
 | Source install requirement | How Arondir uses it |
 | --- | --- |
-| **OpenCode v2.2.5** | Required for every model stage. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
+| **OpenCode v2.2.5** | Required for `implementation` and `pr_review` model stages. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
+| **Pi 1.10.0 (`@earendil-works/pi-coding-agent`) + `pi-autoresearch` v2.4.0** | Required for `autoresearch` optimization jobs. The container image bundles Node.js v26.15.0, `pi`, and `davebcn87/pi-autoresearch` offline under `/opt/pi/`. For source installs, install them separately and set `autoresearch.pi_bin` (if not on `PATH`) and `autoresearch.extension_path` in `config.toml`. |
 | **GitHub CLI (`gh`) and Git** | The controller calls `gh api` for GitHub REST and GraphQL operations and `gh search issues` for assignment reconciliation. Git fetches and pushes over HTTPS using `gh auth git-credential` for target repositories. |
 | **Linux, Python 3.11+, bubblewrap (`bwrap`)** | The controller runs OpenCode and repository checks in separate sandboxes. The host must permit unprivileged user namespaces. |
 
 ### GitHub authentication
 
-Set `owner` to the dedicated worker's GitHub login. Give the account read/write access to the private specs repository when using a queue, and access to the allowed targets to push branches, open PRs, post reviews, read checks and rerun eligible Actions jobs. The controller holds the credentials. The model and repository checks run with a separate environment.
+Set `owner` to the GitHub user who receives issue assignments and direct review requests. Arondir also uses this login for `claimed_by` in the queue. By default, all work runs as this user. You can [select a GitHub App for some or all tasks](#choose-an-identity-per-task). The controller holds the credentials. The model and repository checks run with a separate environment.
 
-For a container, set `GH_TOKEN` to the worker account's token in the service environment. The image configures the GitHub Git credential helper. For an interactive source install, authenticate and configure the helper under the account running Arondir:
+For user mode in a container, set `GH_TOKEN` to the worker account's token in the service environment. The image configures the GitHub Git credential helper. To install from source, use [uv](https://docs.astral.sh/uv/). Run these commands from the repository root as the account that will run Arondir. Skip the three `gh` commands for app-only operation.
 
 ```sh
 uv tool install .
@@ -38,6 +41,96 @@ gh api --hostname github.com user --jq .login  # must match owner
 
 Edit the [example configuration](config.example.toml) for your login, repository allowlist, private specs remote, model endpoint and verification commands. The default config path is `~/.config/arondir/config.toml`. Override it with `ARONDIR_CONFIG` or `arondir --config FILE …`. Use a dedicated private data directory and one active controller per worker identity. Stop earlier schedules that implement or maintain assignments for that identity before enabling Arondir. An external spec writer can keep running.
 
+#### Choose an identity per task
+
+To publish reviews as a GitHub App and implement changes as `owner`, add these tables to the local worker configuration. Replace both example IDs and restart the worker.
+
+```toml
+[github]
+default = "user"
+implementation = "user"
+pr_review = "app"
+
+[github.app]
+id = 123456
+installation_id = 789012
+private_key_file = "github-app.pem"
+```
+
+1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) and install it on the repositories it needs. Use the numeric App ID from the app settings and the installation ID from the installation settings URL. One worker configuration uses one installation.
+2. Store the app's private PEM file outside repositories, shared volumes and sandbox mounts. Keep it readable only by the worker. Relative paths start at the TOML directory. To use a secret store, omit `private_key_file` and supply the PEM in `ARONDIR_GITHUB_APP_PRIVATE_KEY`. Actual line breaks and literal `\n` separators both work.
+3. Grant each identity access to its repositories and operations. For reviews, allow reading contents, issues, checks and commit statuses, and writing pull requests. Add contents write access for pushes and Actions access for reading logs or rerunning jobs. Give the queue identity read/write access to the specs repository. Check the [GitHub App permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) for the endpoints you use.
+
+Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitted. For **app-only** operation, set `default = "app"`, remove all overrides and keep `[github.app]`. This requires no user token. Keep `owner` as the user login for incoming assignments in either mode.
+
+**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and [explicit publication consent for that PR](#review-a-pr-opened-by-owner). Automatic reviews and queued assignments cannot authorize this exception. The publishing account can never review its own PR publicly.
+
+| Key under `[github]` | Operations |
+| --- | --- |
+| `pr_review` | Manual, queued, MCP and automatic reviews, including discovery, shared policy reads and follow-up |
+| `implementation` | Issue reconciliation, implementation, PR creation and maintenance of those PRs |
+| `pr_maintenance` | Standalone maintenance jobs for an existing PR |
+| `autoresearch` | Experiment checkout, publication and monitoring |
+| `specs` | Fetches and pushes to the private assignment queue. App mode supports GitHub.com HTTPS remotes. Local paths need no credentials. |
+| `propose_config` | Branch, commit and PR creation for `arondir propose-config` |
+
+Arondir uses the selected identity for GitHub API calls, Git fetches, commits and pushes. The controller verifies the app, obtains a [short-lived installation token](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) and refreshes it in memory. An authentication failure stops that operation. Arondir never falls back to another account. Finish pending writes and open implementation PRs before switching their identity. If the worker reports a pending write from another identity, restore the previous setting and rerun to reconcile it.
+
+### Editing configuration in the dashboard
+
+The **Config** tab at `/config` uses the worker's existing private specs repository and branch. Arondir reads `specs_url` and `specs_branch` from the host configuration. The file `arondir/config.toml` is separate from assignments under `<project>/requirements/*.md` and the optional review policy in `reviews.config_repo`.
+
+1. [Enable sync in Nori](deploy/README.md#configuration-editor) or set `ARONDIR_CONFIG_SYNC=1` for `arondir serve`. When running the dashboard separately, pass `--config-socket <data_dir>/config-editor/worker.sock` to `python -m arondir.web` and configure admin authentication.
+2. Open **Config**. If the file is absent in Git, the editor starts with the deployment's TOML. Check the draft before the first save. Nothing is published at startup.
+3. Edit the TOML or ask the **Configuration agent** about your draft. Review the proposed changes and choose **Apply to editor**. The agent uses the active local model, the draft, the schema and recent chat history. **Validate** checks the draft without saving and shows a numbered preview. If validation fails, **Ask agent to repair** requests a fix. **Configuration reference** lists fields, types and defaults and links to the JSON Schema.
+4. **Save** validates the file, commits it to the specs branch and writes a private copy to the state volume. **Apply to worker** loads the saved version between passes. **Reload file** discards your edits and fetches changes made in Git. The worker also reads Git on startup.
+
+Concurrent changes to assignments are preserved. An edit to the same TOML stops the save. Copy your draft before reloading. If the connection drops during a save, retry **Save** with the same draft. The worker checks whether the commit already reached Git.
+
+### Globalne reguły zadań OpenCode
+
+Zapisz reguły w `~/.config/agents/AGENTS.md` na koncie, które uruchamia Arondira.
+Sadoc domyślnie czyta ten sam plik. W kontenerze ścieżka musi być dostępna
+dla procesu Arondira. **Model otrzyma treść pliku**, więc pomiń hasła i klucze.
+
+Aby zmienić ścieżkę, ustaw `rules_file` na początku [konfiguracji](config.example.toml),
+przed pierwszą sekcją TOML. Ścieżki względne zaczynają się w katalogu konfiguracji.
+
+```toml
+rules_file = "~/.config/agents/AGENTS.md"  # Ustaw "", aby wyłączyć reguły.
+```
+
+Arondir czyta plik przed każdym wywołaniem OpenCode, także podczas recenzji.
+Zmiany działają bez restartu. Do piaskownicy trafia treść reguł w `assignment.md`.
+Reguły uzupełniają [wytyczne projektu](#project-rules-and-review-depth).
+Nie dotyczą poleceń weryfikacji ani zadań `autoresearch` wykonywanych przez Pi.
+
+Użyj zwykłego pliku UTF-8 do 16 KiB. Brak pliku, błąd odczytu lub przekroczenie
+limitu powoduje wpis `rules_file_warning` w [dzienniku](#diagnostics-and-email)
+i wykonanie zadania bez reguł. Pusty plik jest pomijany bez ostrzeżenia.
+
+## Draft a task in Chat
+
+Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations). Run `arondir serve` with `enabled = true` under `[mcp]` and allow `jobs:read` and `jobs:submit` in `max_scopes`. Chat uses this worker inbox policy even when the HTTP MCP endpoint is off.
+
+With the optional **Config** tab, choose **Apply to worker** after saving a configuration change. Chat uses the newly active model and worker policy on subsequent turns.
+
+1. Describe what you want, attach a UTF-8 Markdown or text file up to 32 KiB, or do both. A message such as “Add CSV export to acme/shop and review the resulting PR” is enough to start. Choose **Send**.
+2. Answer any questions. Arondir works out which tasks are needed, their targets and the order in which to run them. Ask for changes in the same conversation. **Stop waiting** discards a late reply.
+3. Expand any proposed task to inspect its brief and settings. Choose **Start tasks** to approve the whole proposal. Arondir queues nothing before confirmation. If the conversation has changed in another tab, reopen it to see the latest proposal.
+4. Use **View progress** for job status, results and available PR links. Keep the conversation open for follow-up work. Each new confirmation starts only the tasks in the new proposal.
+
+| Task | What the agent prepares |
+| --- | --- |
+| Implementation | Repository, requirements, acceptance criteria and optional branch or issue link |
+| Autoresearch | Goal, measurement settings, iteration and time limits and whether to open a PR |
+| PR review | Inspection scope for an existing PR or one opened by an earlier task. Findings stay private |
+| PR handoff | Monitoring and repair context for an existing PR. The worker can push fixes |
+
+A proposal can contain up to eight tasks. Independent tasks may run separately. A review of a new PR waits for its URL. If the earlier task fails, is cancelled or finishes without a PR, the review does not run. Auto-merge is off.
+
+The [example files](examples/) use optional YAML frontmatter. The local model sees the attachment, your messages, the current proposal and summaries of earlier work in this thread. It has no tools or repository checkout. Jobs receive the confirmed briefs and settings. Operators share dashboard history. MCP conversations are private to the creating authorization session. See [limits, recovery and private storage](docs/task-conversations.md).
+
 ## Feed an assignment
 
 For a manual trial, copy [the example implementation](examples/implementation.md), set its target to a **disposable repository you control**, replace its requirements, and run:
@@ -47,7 +140,7 @@ arondir run ./my-spec.md
 arondir monitor
 ```
 
-These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and `checks` supplies the verification commands (a repository-specific entry or a `"*"` default). Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
+These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and Arondir uses the configured or discovered verification commands. Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
 
 If an unlinked manual implementation asks for clarification, answer in the Markdown body and run the same file again. Keep the YAML frontmatter exactly as it was. Arondir accepts the revision while the assignment is waiting for clarification and before publication, and retains both versions in the private assignment record.
 
@@ -70,6 +163,179 @@ Verify the round trip with a fixture from the previous file format.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
 
+### Review a PR opened by owner
+
+Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The following options authorize a public verdict, including approval when required checks pass. Neither requires a GitHub review request.
+
+- **Manual file.** Copy [manual-review.md](examples/manual-review.md) to `review.md`. Update `target_repo`, `source_pr_url` and the review instructions. Keep `publish_review: true` and run `arondir run ./review.md`.
+- **MCP.** Call `submit_review` with the PR URL, the review scope and `publish_review` set to `true`. Omit that flag for private findings.
+
+## Automatic PR reviews
+
+1. Set `allowed_repos` in the [worker configuration](config.example.toml). Use exact names or an organization such as `example-org/*`. This is the outer limit for review targets.
+2. Enable the following section and restart `arondir serve`. The worker account needs access to read code, PRs, discussions, checks and rules, and to submit reviews. Running `arondir reviews` performs one scan and **can publish to GitHub**.
+
+   ```toml
+   [reviews]
+   enabled = true
+   poll_seconds = 30
+   delay_seconds = 1800
+   trusted_repos = []
+   ```
+
+3. Request a review from the `owner` user on an open PR, even when `github.pr_review = "app"`. The app publishes as `<app-slug>[bot]`. Its review can leave the user's request pending on GitHub. Arondir tracks the submitted review to avoid repeating it. Open **Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews until that PR closes. For all current and future direct requests in that repository, select **Trust repository** and confirm with **Trust & review**.
+
+Use **Ignore** for a pending request. Expand an **In progress** row to open the latest review, check the earliest follow-up time in UTC or **Stop watching**. Ignoring or stopping a PR lasts until closure. Expand **Trusted repositories** to revoke a dashboard grant. Explicit single-PR grants and configuration grants remain independent. **Refresh** reloads the worker's latest status and remaining wait time.
+
+Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments, mentions on untracked PRs and self-reviews do not start a review. Drafts wait until ready. The opt-in mode runs independently of manual, queue and MCP assignments.
+
+### What triggers another review
+
+Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, even on the same commit, or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing, merging or explicitly withdrawing a request stops follow-up.
+
+The worker checks up to `monitor_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first.
+
+Without a webhook, the worker checks known PRs every `poll_seconds` using batched GitHub queries. It reuses [GitHub CLI review-request search](https://cli.github.com/manual/gh_search_prs) results for two minutes between searches for up to 1,000 open requests. Running `arondir reviews` bypasses both optimizations. The worker rechecks GitHub identity, current PR and authorization before publication. It saves pending reviews privately so a restart can reconcile an accepted review.
+
+### If a review appears stuck
+
+| What you see in Reviews | What to check |
+| --- | --- |
+| A request is missing | Check the worker's GitHub login, the direct reviewer assignment and `allowed_repos`. Allow two minutes for the next search at default settings. A busy installation may need several scans. |
+| Paused by the shared policy | Check `enabled` on the configured GitHub branch. If the panel reports an error instead, check the worker logs, file contents and read access. |
+| Waiting for required checks | Arondir retries after 30 seconds, doubling the interval up to five minutes. A new review request or eligible comment skips this wait. |
+| Blocked after a submission failure | Check the worker logs. Arondir looks for an accepted review before retrying an uncertain submission after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |
+| PR unavailable | Check that the account still has access. A temporary GitHub 404 preserves the watch and any decision to ignore the PR. |
+
+### Project rules and review depth
+
+Use [AGENTS.md](https://agents.md/) for portable guidance. Arondir reads the root file and those in directories containing changed code, plus root `CLAUDE.md` and `.github/copilot-instructions.md`. It understands [CodeRabbit path instructions](https://docs.coderabbit.ai/pr-reviews/review-instructions) in root `.coderabbit.yaml` or `.coderabbit.yml` and [instruction documents](https://docs.coderabbit.ai/configuration/documents) under root `.coderabbit/instructions/`. Supported patterns include `*`, `**`, `?`, bracket classes and a single brace list. Custom checks, nested package configurations and full Minimatch syntax are outside this subset.
+
+All review modes take advisory rules from regular files at the verified **base commit**. Proposed changes to those rules remain visible in the diff. Guidance is bounded to 1,024 changed paths, 64 files (64 KiB each, 128 KiB combined) and 24 KiB of prompt text. Malformed or oversized rules can be skipped. The read-only reviewer inspects the diff, surrounding code, callers, tests, prior threads and CI. In automatic mode a separate model session challenges proposed blocking findings. The controller checks inline locations against the diff and requires passing required checks for approval. Reviews never authorize branch edits or merging.
+
+### Shared review policy on GitHub
+
+Keep the worker's credentials and local access limits on the host. To share the review policy, set these additional keys inside the local `[reviews]` table and put [this example](examples/arondir.toml) in the selected repository. Choose a trusted branch and restrict who can merge into it.
+
+```toml
+config_repo = "example-org/arondir-policy"
+config_branch = "main"
+config_path = "arondir.toml"
+```
+
+The shared file accepts only `[reviews]` with optional `enabled`, `delay_seconds`, `trusted_repos` and `instructions`. Each supplied value replaces its local counterpart. Omitted values inherit local settings. Dashboard grants remain separate. The remote policy can pause locally enabled reviews. It cannot turn on a locally disabled worker, extend `allowed_repos`, set commands or change the policy source. Keep secrets out of the file and instructions. The worker reloads it each scan and checks it before publication. Invalid or unavailable policy pauses automatic reviews until it recovers.
+
+Anyone with access can propose changes in GitHub. To have Arondir open a proposal, give its account branch and PR write access to the policy repository and run `arondir propose-config ./examples/arondir.toml` with the desired shared file. This validates the policy, commits on a separate branch and prints the PR URL. The new settings take effect after merge.
+
+Retry with the same file contents to recover an interrupted proposal. Arondir verifies the branch, commit and author before returning an existing open PR. If the previous PR closed, retrying opens a fresh proposal against the current base. If the file already matches the configured branch, the command reports that the policy is already in effect and makes no writes.
+
+## Autoresearch optimization loops
+
+Arondir supports `work_type: autoresearch` assignments powered by [`davebcn87/pi-autoresearch`](https://github.com/davebcn87/pi-autoresearch) running via `pi --mode rpc` inside a networkless `bwrap` sandbox. Each run uses a disposable remote-free local `.git` repository in `work/` (with no credentials or hooks), streams experiment metrics to `data_dir/autoresearch-state/<job_id>.json` (and live MCP `public-state/jobs/<job_id>.json` projections when submitted over MCP), resets cleanly to the best kept commit when finished, and strips `.auto/` and `.pi*` runtime files before running verification and opening a PR.
+
+Submit, inspect, or cancel jobs from the CLI (or via MCP `submit_autoresearch` / `submit_job` and the dashboard `/autoresearch` tab):
+
+```sh
+arondir autoresearch --repo example-org/widget --goal "Reduce parser latency" \
+  [--base main] [--public-title "Speed up parser"] \
+  [--max-iterations 25] [--max-minutes 60] [--no-pr] \
+  [--measure-cmd "./bench.sh"] [--checks-cmd "pytest -q"] \
+  [--metric-name latency] [--metric-unit ms] [--metric-direction lower] [--now]
+arondir autoresearch status [JOB_ID]
+arondir autoresearch cancel JOB_ID
+```
+
+Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/inbox/` for the worker to claim; with `--now`, it runs immediately under `worker.lock`. You can also queue or run Markdown specs like [the example autoresearch spec](examples/autoresearch.md) with `work_type: autoresearch` and the same optional frontmatter fields (`base_branch`, `public_title`, `max_iterations`, `max_minutes`, `open_pr`, `measure_cmd`, `checks_cmd`, `metric_name`, `metric_unit`, `metric_direction`).
+
+When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting `pi`, and opens a PR only if an improvement is kept and passes verification. By default (`resume_on_restart = false`), interrupted runs finalize already-kept commits on the next `arondir run`, and post-launch harness or verification failures end in terminal `failed` rather than auto-retrying; setting `resume_on_restart = true` resumes mid-run from the last kept or baseline commit within remaining iteration and time budgets. Inbox-submitted terminal jobs can also be retried from the dashboard or JSON API.
+
+Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml):
+
+- `enabled`: enable or disable UI/API/CLI/MCP autoresearch submissions (`true`).
+- `pi_bin`, `extension_path`: optional overrides for source installs (container defaults to `/opt/pi/bin/pi` and `/opt/pi/pi-autoresearch`).
+- `default_max_iterations` / `max_iterations_limit`: default and ceiling for experiment count (`25` / `100`).
+- `default_max_minutes` / `max_minutes_limit`: default and ceiling for wall-clock budget in minutes (`60` / `480`).
+- `default_open_pr`: whether improvements open a PR by default (`true`).
+- `notify_on_complete`: send a completion email report when `[email]` is enabled (`true`).
+- `resume_on_restart`: resume interrupted runs from the last kept or baseline commit within remaining budgets instead of finalizing immediately on restart (`false`).
+
+## MCP server for external coding agents
+
+External coding agents (Claude Code, Codex, OpenCode) can delegate long-running tasks directly to Arondir over MCP without round-tripping through GitHub issues or the specs repository.
+
+Enable `[mcp]` in `config.toml` (see [config.example.toml](config.example.toml)):
+
+```toml
+[mcp]
+enabled = true
+allow_auto_merge = false
+auto_merge_require_checks = true
+merge_check_settle_seconds = 60
+allow_pr_maintenance = true
+default_merge_method = "squash"
+allowed_merge_methods = ["squash", "merge", "rebase"]
+max_scopes = ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"]
+monitor_interval_seconds = 60
+```
+
+Run the worker with `arondir serve` (default in the container image) so inbox commands wake the worker within 2 seconds while Git queue polling remains on `ARONDIR_POLL_SECONDS` (default 600s).
+
+### Connecting an agent
+
+- **Remote Streamable HTTP + OAuth 2.1 (recommended on Nori over Tailscale):** Point your MCP client at `https://<your-host>.<tailnet>.ts.net/mcp`. Connecting opens `/oauth/consent` in your browser where you toggle session scopes (`jobs:read`, `jobs:submit`, `jobs:steer`, and opt-in `jobs:merge` — unchecked by default) and can restrict allowed repositories. Manage or revoke sessions and static Bearer tokens at `/mcp/sessions` or via `arondir mcp-token {create,list,revoke}`. See [Exposing MCP over Tailscale](deploy/README.md#exposing-mcp-over-tailscale).
+- **Local `stdio` (same host, no HTTP):** Configure your agent to run `arondir mcp` (defaults to `jobs:read,jobs:submit,jobs:steer`; pass `--scopes` to opt into `jobs:merge` and `--repos` to restrict targets):
+
+```json
+{
+  "mcpServers": {
+    "arondir": {
+      "command": "arondir",
+      "args": ["mcp", "--config", "/path/to/config.toml"]
+    }
+  }
+}
+```
+
+### Draft through MCP
+
+With `jobs:read` and `jobs:submit`, call `start_conversation` with a message, the UTF-8 contents of a file in `spec`, or both. The agent can infer multiple task types in one turn.
+
+```json
+{
+  "message": "Add CSV export to acme/shop and review the resulting PR."
+}
+```
+
+1. Call `get_conversation(conversation_id)` while the status is `waiting`. Read the assistant's reply and the proposed `tasks`. An empty list can indicate a question. Check `model_http_status` on failed turns.
+2. Use `reply_to_conversation(conversation_id, revision, message)` to answer or request changes. Each reply replaces the unsubmitted proposal. `stop_conversation_turn` stops a pending turn.
+3. Show the user the tasks and effects. After approval, call `submit_conversation(conversation_id, revision)` with the reviewed revision. Repeating the same request after a timeout does not duplicate work.
+4. Read `batches` for submitted tasks with individual job IDs and stages. `job_ids` lists all jobs from the thread. Use `get_job` for details. Send another message to request follow-up work. `list_conversations` lists up to 30 recent threads.
+
+A file or message can include an optional `target` hint. For a fixed single-task draft, pass `job_type` and a target in the arguments or file metadata. Those drafts support manual `draft` and `options` edits. The direct submission tools remain available.
+
+### Tools
+
+- **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `submit_autoresearch` (`pi-autoresearch` optimization loop with goal, benchmark/check commands, iteration/minute budgets, metric direction, `open_pr`, and optional `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope).
+- **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job` (including live autoresearch experiment metrics and sanitized diagnostics), `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job` (also aborts active `pi-autoresearch` loops cleanly).
+
+Auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
+
+## Automatic project preparation
+
+For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir reads the root manifests, version files and GitHub Actions workflows before implementation. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts. Arondir discovers root verification scripts from CI and falls back to conventional script names. A repository-specific `[checks]` entry or the `"*"` entry takes precedence.
+
+Preparation runs in three steps:
+
+1. A separate process with an empty temporary home downloads the Linux Node runtime and pnpm from their official endpoints. It prepares public npm packages from the v9 lockfile using their integrity hashes. The checkout and its scripts stay outside the package-download sandbox.
+2. Before planning, Arondir replays a frozen offline install in a disposable copy of the clean Git snapshot. Planning and implementation can use the prepared binaries. For verification, Arondir installs again into a fresh copy of the candidate tree and runs the required checks there. The sandbox mounts the runtime and package store read-only and has no external network.
+3. The private worker volume retains runtime and dependency caches under `data_dir/project-cache`, scoped to the target repository and platform. A changed lockfile prepares another store. Set the top-level `project_cache_limit_mib` to a positive integer to budget retained disk space across all repositories (default 10240 MiB). After each `run` or `monitor`, Arondir evicts the least recently used stores and runtimes until their combined allocated size fits. Shared hard-linked files count once. Active preparation and verification can temporarily exceed the budget, so leave room for a cold build. A single environment larger than the limit will be rebuilt on its next use. Operator-provided bundles are outside this budget. The `preparation_cache_pruned` log event reports bytes before and after cleanup and the number of entries evicted.
+
+Missing inputs or unsupported dependencies create an actionable blocker in the private assignment and an email when alerts are enabled. Arondir retries through its existing queue after the retry delay. If a project needs a private registry, prepare a credential-free offline bundle outside Arondir. Place `bin/node`, `bin/pnpm`, the files those executables need, and the pnpm `store/` in the exact `data_dir/provided-runtimes/…` directory named in the blocker. The next attempt validates it by running the same frozen offline install. Keep registry credentials out of the bundle. Transient download failures can recover automatically.
+
+If the clean base has a missing or inconsistent lockfile, fix it on the target branch. A queued implementation becomes eligible for retry after 15 minutes. For a manual assignment, rerun `arondir run path/to/spec.md`. When the model introduces a missing, malformed, or out-of-date lockfile during implementation, Arondir passes the diagnostic back to the model for repair. If verification instead needs a missing package from an offline store, Arondir saves the candidate and resumes verification after the store is supplied.
+
+Other project types can use operator-provided checks and toolchains. Set the top-level `auto_prepare = false` to use that path for pnpm projects too.
+
 ## Local toolchains
 
 Verification runs with distro tools and workspace files in a private network namespace. Prepare any extra dependencies or executables separately, then place them under `data_dir/toolchains/NAME`. Set `toolchains = ["NAME"]` in the top-level configuration. Arondir mounts each directory read-only at `/toolchain/NAME` and prepends its `bin` directory to the sandbox PATH in configuration order.
@@ -78,7 +344,21 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-Every invocation that acquires the worker lock writes a private JSON Lines trace under `data_dir/logs/`. The run ID printed to stderr correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace:
+[Panel Arondira](deploy/README.md#activity-dashboard-and-mcp-server) łączy **Activity**, **Chat**, **Reviews** i **Autoresearch**. Po włączeniu MCP dochodzi **MCP Sessions**. Widok aktywności pokazuje 30 ostatnich uruchomień. Aby uruchomić panel lokalnie z przygotowanymi katalogami workera, użyj polecenia
+
+```sh
+python -m arondir.web --web-dir /path/to/data_dir
+```
+
+Otwórz [panel lokalny](http://127.0.0.1:8765/). Pełny panel wymaga katalogów `logs`, `public-state`, `autoresearch-state`, `meta`, `inbox` i `mcp-auth`. Umożliwia przekazywanie zadań i decyzji do workera. W kontenerze udostępnij wyłącznie [sześć podkatalogów](deploy/README.md#activity-dashboard-and-mcp-server).
+
+Do podglądu samych logów wystarczy `python -m arondir.web --logs /path/to/data_dir/logs`. Dawna komenda `python -m arondir.dashboard` uruchamia tę samą aplikację.
+
+Dodaj `--state /path/to/data_dir/autoresearch-state`, żeby czytać wyniki eksperymentów. Zestaw `--logs` i `--inbox` pozwala przeglądać kolejkę Autoresearch i anulować oczekujące zadania. Zlecanie nowych zadań wymaga też `--meta` z włączonym Autoresearch i listą dozwolonych repozytoriów. Jeśli używasz `--public-state` i `--inbox` do obsługi Reviews lub MCP, dodaj `--state` lub `--meta`, żeby udostępnić Autoresearch.
+
+Widok aktywności odświeża się co 15 sekund, a trwającego eksperymentu co 5 sekund. Szczegóły Autoresearch zawierają diagnostykę, plan z `.auto/prompt.md` i wyniki prób. Przycisk **Retry job** pozwala ponowić zakończone zadanie z kolejki.
+
+Worker runs write private JSON Lines traces under `data_dir/logs/`. The worker discards successful idle automatic review polls to keep the activity feed useful. The run ID correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace.
 
 ```sh
 arondir logs
@@ -117,26 +397,34 @@ uv run pytest
 uv build
 ```
 
-To require the live sandbox and OpenCode integration tests, run:
+To require the live sandbox, OpenCode, and packaged `pi-autoresearch` integration tests, run:
 
 ```sh
-ARONDIR_REQUIRE_SANDBOX_TESTS=1 ARONDIR_REQUIRE_OPENCODE_TESTS=1 uv run pytest -q
+ARONDIR_REQUIRE_SANDBOX_TESTS=1 ARONDIR_REQUIRE_OPENCODE_TESTS=1 ARONDIR_REQUIRE_PI_TESTS=1 uv run pytest -q
 ```
 
-Those tests run the installed OpenCode binary against a temporary loopback server that produces a tool call. The delivery test uses a temporary Git remote and a simulated GitHub response lost immediately after PR creation. A production trial still needs the operator's model and a disposable GitHub target.
+On a host where `pi` and `pi-autoresearch` live outside `/opt/pi`, pass `ARONDIR_PI_BIN=/path/to/pi` and `ARONDIR_EXTENSION_PATH=/path/to/pi-autoresearch`. Those tests run the installed OpenCode and `pi` binaries against temporary loopback servers that produce tool calls. The delivery test uses a temporary Git remote and a simulated GitHub response lost immediately after PR creation. A production trial still needs the operator's model and a disposable GitHub target.
 
 For a recovery bug, start with the action's boundary:
 
 | What happened | Where to look | Regression test |
 |---|---|---|
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
-| GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py) and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
-| A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) | [Sandbox integration](tests/test_harness.py) |
+| The wrong GitHub account was selected or an installation token stopped working | [Identity and recovery rules](plan/github-auth.md), [credentials](arondir/github_auth.py), [task dispatch](arondir/workflow.py) | [Mixed identities and token refresh](tests/test_github_auth.py), [polling after an account switch](tests/test_review_polling.py) |
+| GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
+| An automatic review did not start or repeated unexpectedly | [Review watcher](arondir/review_watch.py), [shared policy](arondir/review_config.py) and [approval panel](arondir/dashboard_reviews.py) | [Triggers and recovery](tests/test_review_watch.py), [webhook](tests/test_review_intake.py), [policy](tests/test_review_config.py), [project guidance](tests/test_review_rules.py) |
+| Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
+| A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) and [Pi harness](arondir/pi_harness.py) | [Sandbox integration](tests/test_harness.py), [Pi harness and disposable git](tests/test_pi_harness.py) |
+| W zadaniu brakuje globalnych reguł | [Ścieżka `rules_file`](arondir/config.py) i [zapis `assignment.md` na hoście w `Harness.ask()`](arondir/harness.py) | [Zawartość zadania](tests/test_agent_rules.py) i [wiadomość odebrana przez model](tests/test_harness.py) |
+| An autoresearch job, inbox claim, or dashboard route misbehaved | [Autoresearch store](arondir/autoresearch_store.py) and [Dashboard](arondir/dashboard.py) | [Store tests](tests/test_autoresearch_store.py), [Autoresearch workflow](tests/test_autoresearch_workflow.py), [Dashboard UI and API](tests/test_dashboard.py) |
 | A fault notification was missed or repeated | [Alert ledger](arondir/telemetry.py) and [CLI supervision](arondir/cli.py) | [Resend delivery and retry](tests/test_cli.py), [SMTP delivery and retry](tests/test_telemetry.py) |
+| A conversation or draft submission stalled | [Chat forms](arondir/dashboard_chat.py), [Conversation store](arondir/conversations.py), [Draft agent](arondir/draft_agent.py) | [Dashboard and model integration](tests/test_dashboard_chat.py), [Draft lifecycle](tests/test_conversations.py) |
+| An MCP tool call, OAuth consent, or token revocation behaved unexpectedly | [Web ASGI server](arondir/web.py), [OAuth provider](arondir/mcp_auth.py), [FastMCP server](arondir/mcp_server.py), and [Inbox bridge](arondir/inbox.py) | [Web/OAuth E2E](tests/test_web.py), [OAuth/revocation](tests/test_mcp_auth.py), [MCP tools](tests/test_mcp_server.py), [Inbox protocol](tests/test_inbox.py) |
+| An MCP job, `pr_maintenance`, steering, or `auto_merge` gate stalled or misfired | [MCP store](arondir/mcp_store.py), [PR maintenance](arondir/maintenance.py), [Coordination store](arondir/coordination.py), and [Workflow](arondir/workflow.py) (`Workflow.register_handler`) | [MCP coordination](tests/test_mcp_coordination.py), [MCP workflow & auto-merge](tests/test_mcp_workflow.py) |
 
 When adding a GitHub write, save the intended action before making the request. Test a restart after GitHub accepts it but before the local state update. The second run should reconcile the accepted action exactly once.
 
-The [design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary.
+The [core design](docs/superpowers/specs/2026-11-26-arondir-design.md) describes assignment ownership, restart recovery, public interactions and the sandbox boundary; the [pi-autoresearch design](docs/superpowers/specs/2026-12-11-pi-autoresearch-design.md) describes the disposable `.git` sandbox, volume-isolated `inbox/` / `autoresearch-state/` / `meta/` contract, dashboard routes, and PR privacy rules; and the [MCP server design](docs/superpowers/specs/2026-12-11-arondir-mcp-server-design.md) covers OAuth 2.1 scoping, the volume-subpath inbox/state boundary, `pr_maintenance`, steering, guarded `auto_merge`, and extensible job types.
 
 ## Container deployment
 

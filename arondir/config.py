@@ -1,5 +1,6 @@
 """Load operator settings without expanding arbitrary environment variables."""
 
+import os
 import re
 import tomllib
 from email import policy
@@ -9,6 +10,9 @@ from urllib.parse import urlsplit
 
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
+MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
+MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
+DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
 
 
 def _mailbox(value):
@@ -23,14 +27,90 @@ def _mailbox(value):
         return False
 
 
+def _choice_list(value: object, allowed: tuple[str, ...], field: str) -> list[str]:
+    if not isinstance(value, list) or not value or not all(
+        isinstance(item, str) and item in allowed for item in value
+    ):
+        raise ValueError(f"{field} must be a non-empty subset of {', '.join(allowed)}")
+    return list(dict.fromkeys(value))
+
+
+def _validate_github(settings, directory):
+    from .coordination import WORK_TYPES
+
+    modes = WORK_TYPES | {"default", "specs", "propose_config"}
+    if not isinstance(settings, dict) or settings.keys() - modes - {"app"}:
+        raise ValueError("github must be a table of recognized settings")
+    settings.setdefault("default", "user")
+    for task in modes & settings.keys():
+        if settings[task] not in ("user", "app"):
+            raise ValueError(f"github.{task} must be user or app")
+    if "app" not in settings and "app" not in settings.values():
+        return
+    app = settings.get("app")
+    if not isinstance(app, dict) or app.keys() - {"id", "installation_id", "private_key_file"}:
+        raise ValueError("configure [github.app] with id, installation_id and optional private_key_file")
+    for key in ("id", "installation_id"):
+        if type(app.get(key)) is not int or app[key] <= 0:
+            raise ValueError(f"github.app.{key} must be a positive integer")
+    if "private_key_file" in app:
+        path = app["private_key_file"]
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
+            raise ValueError("github.app.private_key_file must be a nonempty path")
+        app["private_key_file"] = str(directory / Path(path).expanduser())
+
+
+def _validate_mcp(mcp: object) -> dict:
+    if not isinstance(mcp, dict):
+        raise ValueError("mcp must be a configuration table")
+    for key, default in (
+        ("enabled", False),
+        ("allow_auto_merge", False),
+        ("auto_merge_require_checks", True),
+        ("allow_pr_maintenance", True),
+    ):
+        if type(mcp.setdefault(key, default)) is not bool:
+            raise ValueError(f"mcp.{key} must be a boolean")
+    for key, minimum in (("merge_check_settle_seconds", 0), ("monitor_interval_seconds", 1)):
+        if type(mcp.setdefault(key, 60)) is not int or mcp[key] < minimum:
+            raise ValueError(f"mcp.{key} must be an integer >= {minimum}")
+    mcp["allowed_merge_methods"] = _choice_list(
+        mcp.setdefault("allowed_merge_methods", list(MERGE_METHODS)),
+        MERGE_METHODS,
+        "mcp.allowed_merge_methods",
+    )
+    default_method = mcp.setdefault("default_merge_method", "squash")
+    if not isinstance(default_method, str) or default_method not in mcp["allowed_merge_methods"]:
+        raise ValueError("mcp.default_merge_method must be in mcp.allowed_merge_methods")
+    mcp["max_scopes"] = _choice_list(
+        mcp.setdefault("max_scopes", list(MCP_SCOPES)),
+        MCP_SCOPES,
+        "mcp.max_scopes",
+    )
+    return mcp
+
+
 def load(path: Path) -> dict:
-    with path.expanduser().open("rb") as stream:
-        config = tomllib.load(stream)
+    path = path.expanduser().absolute()
+    return parse(path.read_bytes().decode("utf-8"), path)
+
+
+def parse(text: str, path: Path, *, strict: bool = False) -> dict:
+    """Validate a draft exactly where it will be used, including relative rules_file."""
+    from .review_config import validate_reviews
+
+    path = path.expanduser().absolute()
+    config = tomllib.loads(text)
+    if strict:
+        from .config_schema import validate_fields
+
+        validate_fields(config)
     for name in ("owner", "model", "endpoint"):
         if not isinstance(config.get(name), str) or not config[name].strip():
             raise ValueError(f"set {name} in the configuration file")
     if not LOGIN.fullmatch(config["owner"]):
         raise ValueError("owner must be a GitHub login")
+    _validate_github(config.setdefault("github", {}), path.parent)
     allowed = config.get("allowed_repos")
     if not isinstance(allowed, list) or not allowed or not all(
         isinstance(scope, str) and REPO_NAME.fullmatch(scope) and scope.split("/")[1] not in {".", ".."}
@@ -39,17 +119,27 @@ def load(path: Path) -> dict:
         raise ValueError("allowed_repos must list owner/repository or owner/* entries")
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())
+    rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
+    if not isinstance(rules_file, str):
+        raise ValueError("rules_file must be a string")
+    config["rules_file"] = str(path.parent / os.path.expanduser(rules_file)) if rules_file.strip() else ""
     config.setdefault("specs_url", "")
     config.setdefault("specs_branch", "main")
     if config["specs_url"] and "://" in config["specs_url"]:
         u = urlsplit(config["specs_url"])
         if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment:
             raise ValueError("specs_url must be a credential-free HTTPS URL or a local path")
+        github = config["github"]
+        if github.get("specs", github["default"]) == "app" and u.netloc.lower() != "github.com":
+            raise ValueError("github.specs in app mode requires a github.com remote or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
-    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20)):
+    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20),
+                         ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    if type(config.setdefault("auto_prepare", True)) is not bool:
+        raise ValueError("auto_prepare must be a boolean")
     checks = config.setdefault("checks", {})
     if not isinstance(checks, dict) or not all(
         isinstance(cmds, list) and cmds and all(isinstance(c, str) and c.strip() for c in cmds)
@@ -82,4 +172,33 @@ def load(path: Path) -> dict:
                 raise ValueError("email.security must be tls or starttls")
             if email.get("username") and not email.get("password_env"):
                 raise ValueError("set email.password_env to the name of the SMTP password variable")
+    autoresearch = config.setdefault("autoresearch", {})
+    if not isinstance(autoresearch, dict):
+        raise ValueError("autoresearch must be a configuration table")
+    for key, default in (
+        ("enabled", True),
+        ("default_open_pr", True),
+        ("notify_on_complete", True),
+        ("resume_on_restart", False),
+    ):
+        if type(autoresearch.setdefault(key, default)) is not bool:
+            raise ValueError(f"autoresearch.{key} must be a boolean")
+    for key in ("pi_bin", "extension_path"):
+        value = autoresearch.setdefault(key, None)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"autoresearch.{key} must be a nonempty string")
+    for key, default in (
+        ("default_max_iterations", 25),
+        ("max_iterations_limit", 100),
+        ("default_max_minutes", 60),
+        ("max_minutes_limit", 480),
+    ):
+        if type(autoresearch.setdefault(key, default)) is not int or autoresearch[key] < 1:
+            raise ValueError(f"autoresearch.{key} must be a positive integer")
+    if autoresearch["default_max_iterations"] > autoresearch["max_iterations_limit"]:
+        raise ValueError("autoresearch.default_max_iterations must not exceed autoresearch.max_iterations_limit")
+    if autoresearch["default_max_minutes"] > autoresearch["max_minutes_limit"]:
+        raise ValueError("autoresearch.default_max_minutes must not exceed autoresearch.max_minutes_limit")
+    config["mcp"] = _validate_mcp(config.setdefault("mcp", {}))
+    config["reviews"] = validate_reviews(config)
     return config

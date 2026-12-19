@@ -1,6 +1,6 @@
 include config.example.toml
 include assets/icon.svg assets/arondir-logo.png
-recursive-include examples *.md
+recursive-include examples *.md *.toml
 recursive-include systemd *.timer *.service
 recursive-include docs *.md
 include CONTRIBUTING.md Dockerfile .dockerignore

@@ -1,0 +1,1395 @@
+import json
+
+from arondir.dashboard import render
+
+
+def test_run_views(tmp_path):
+    run_id = "a" * 32
+    path = tmp_path / f"run-{run_id}.jsonl"
+    record = dict(command="run", event="workflow", stage="<verify>", secret="top-secret-token")
+    path.write_text(json.dumps(record) + '\n{"partial"')
+    for route in ["/", f"/runs/{run_id}"]:
+        page = render(tmp_path, route)
+        assert "&lt;verify&gt;" in page
+        assert "top-secret-token" not in page
+        assert "partial" not in page
+    assert render(tmp_path, "/runs/../../secret") is None
+    path.unlink()
+    assert render(tmp_path, f"/runs/{run_id}") is None
+    assert "No run events" in render(tmp_path, "/")
+
+
+def test_http_errors_and_recovery(tmp_path, monkeypatch):
+    with _start_dashboard_harness(tmp_path, monkeypatch, logs_only=True) as (_, _, request, (logs, *_)):
+        logs.rmdir()
+        assert request("GET", "http://[x")[0] in (400, 404)
+        assert request("GET", "/")[0] == 500
+        logs.mkdir()
+        assert request("GET", "/unknown")[0] == 404
+        assert request("GET", "/")[0] == 200
+
+
+def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
+    run_id = "b" * 32
+    events = [
+        {"event": "job.finished", "repo": "example/service", "blocker": "Needs input"},
+        {"event": "run.finished", "command": "run", "success": True},
+    ]
+    (tmp_path / f"run-{run_id}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    overview = render(tmp_path, "/")
+    assert "example/service" in overview
+    assert '<span class="pill attention">Attention</span>' in overview
+    assert "Needs input" in render(tmp_path, f"/runs/{run_id}")
+
+
+def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running(tmp_path):
+    from datetime import UTC, datetime
+
+    recent_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    stale_ts = "2020-01-01T00:00:00Z"
+
+    active_id = "c" * 32
+    (tmp_path / f"run-{active_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh" content="15">' in render(tmp_path, f"/runs/{active_id}")
+
+    stale_id = "d" * 32
+    (tmp_path / f"run-{stale_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": stale_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{stale_id}")
+
+    finished_id = "e" * 32
+    (tmp_path / f"run-{finished_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
+        + "\n"
+        + json.dumps({"event": "run.finished", "command": "run", "success": True, "time": recent_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{finished_id}")
+
+
+def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False, extra_argv=()):
+    from contextlib import contextmanager
+    from http.client import HTTPConnection
+    from threading import Thread
+
+    from arondir import dashboard
+
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    state = tmp_path / "autoresearch-state"
+    meta = tmp_path / "meta"
+    inbox = tmp_path / "inbox"
+
+    @contextmanager
+    def run_server():
+        argv = ["dashboard", "--logs", str(logs), "--port", "0"]
+        if state_only:
+            state.mkdir(exist_ok=True)
+            argv.extend(["--state", str(state)])
+        elif not logs_only:
+            argv.extend(["--state", str(state), "--meta", str(meta), "--inbox", str(inbox)])
+        argv.extend(extra_argv)
+        monkeypatch.setattr("sys.argv", argv)
+
+        import socket
+        import time
+
+        import uvicorn
+
+        # Use the actual CLI and ASGI server, with an ephemeral loopback socket even
+        # when testing a proxy bind. Some tests send raw HTTP over this socket.
+        def capture(app, **kwargs):
+            nonlocal server
+            server = uvicorn.Server(uvicorn.Config(app, **kwargs, log_level="error"))
+
+        server = None
+        monkeypatch.setattr(uvicorn, "run", capture)
+        dashboard.main()
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        connect_host, port = listener.getsockname()
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        base_url = f"http://{connect_host}:{port}"
+
+        def request(method, path, body=None, headers=None):
+            client = HTTPConnection(connect_host, port, timeout=5)
+            try:
+                req_headers = {"Host": f"{connect_host}:{port}"}
+                if headers:
+                    req_headers.update(headers)
+                client.request(method, path, body=body, headers=req_headers)
+                resp = client.getresponse()
+                data = resp.read()
+                return resp.status, resp.headers, resp.headers.get_all("Set-Cookie") or [], data
+            finally:
+                client.close()
+
+        try:
+            deadline = time.monotonic() + 5.0
+            while not server.started:
+                if not thread.is_alive() or time.monotonic() > deadline:
+                    raise RuntimeError("dashboard server failed to start")
+                time.sleep(0.01)
+            yield listener.getsockname(), base_url, request, (logs, state, meta, inbox)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+            listener.close()
+            assert not thread.is_alive()
+
+    return run_server()
+
+
+def _seed_meta(meta_dir, *, allowed_repos=None, max_iterations_limit=50, max_minutes_limit=120):
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "allowed-repos.json").write_text(
+        json.dumps(
+            {
+                "allowed_repos": allowed_repos if allowed_repos is not None else ["acme/app"],
+                "enabled": True,
+                "default_max_iterations": 10,
+                "max_iterations_limit": max_iterations_limit,
+                "default_max_minutes": 30,
+                "max_minutes_limit": max_minutes_limit,
+                "default_open_pr": True,
+            }
+        )
+    )
+
+
+def _extract_csrf(set_cookies, html_body):
+    import re
+
+    cookie_match = None
+    for header in set_cookies:
+        m = re.search(r"arondir_csrf=([^;]+)", header)
+        if m:
+            cookie_match = m.group(1)
+            assert "HttpOnly" in header
+            assert "SameSite=Strict" in header
+            assert "Path=/" in header
+    assert cookie_match, f"missing arondir_csrf cookie in {set_cookies}"
+    field_match = re.search(r'name="_csrf"\s+value="([^"]+)"', html_body)
+    assert field_match, "missing hidden _csrf field in HTML"
+    assert field_match.group(1) == cookie_match
+    return cookie_match
+
+
+def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
+    from arondir.autoresearch_store import enqueue_job, write_state
+
+    strict_csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, _, request, (logs, state, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        meta_data = json.loads((meta / "allowed-repos.json").read_text())
+
+        queued = enqueue_job(
+            inbox,
+            {"repo": "acme/app", "goal": "Optimize <script>alert(1)</script> latency"},
+            meta_data,
+        )
+
+        running_id = "1" * 32
+        write_state(
+            state,
+            running_id,
+            {
+                "job_id": running_id,
+                "repo": "acme/app",
+                "base_branch": "main",
+                "goal_summary": "Speed up <script>alert(1)</script> parser",
+                "status": "researching",
+                "stop_reason": None,
+                "started_at": "2026-12-11T09:00:00Z",
+                "finished_at": None,
+                "iterations_completed": 3,
+                "max_iterations": 10,
+                "max_minutes": 30,
+                "metric": {
+                    "name": "latency",
+                    "unit": "ms",
+                    "direction": "lower",
+                    "baseline": 120.0,
+                    "best": 95.0,
+                    "delta_pct": -20.83,
+                },
+                "kept_count": 2,
+                "discarded_count": 1,
+                "crashed_count": 0,
+                "experiments": [
+                    {
+                        "index": 1,
+                        "status": "keep",
+                        "metric": 120.0,
+                        "commit": "aaa1111",
+                        "description": "baseline <script>x</script>",
+                        "duration_ms": 1000,
+                    },
+                    {
+                        "index": 2,
+                        "status": "discard",
+                        "metric": 130.0,
+                        "commit": "bbb2222",
+                        "description": "regression",
+                        "duration_ms": 1100,
+                    },
+                    {
+                        "index": 3,
+                        "status": "keep",
+                        "metric": 95.0,
+                        "commit": "ccc3333",
+                        "description": "fast path <img src=x onerror=alert(1)>",
+                        "duration_ms": 900,
+                    },
+                ],
+                "branch": "arondir/autoresearch-111111111111",
+                "head": "ccc3333",
+                "pr_url": "https://github.com/acme/app/pull/42",
+                "verification_summary": "2 checks passed",
+                "run_id": None,
+            },
+        )
+
+        done_id = "2" * 32
+        write_state(
+            state,
+            done_id,
+            {
+                "job_id": done_id,
+                "repo": "acme/app",
+                "base_branch": "main",
+                "goal_summary": "Done job",
+                "status": "completed",
+                "stop_reason": "max_iterations",
+                "started_at": "2026-12-11T08:00:00Z",
+                "finished_at": "2026-12-11T08:10:00Z",
+                "iterations_completed": 1,
+                "max_iterations": 1,
+                "max_minutes": 30,
+                "metric": {
+                    "name": "latency",
+                    "unit": "ms",
+                    "direction": "lower",
+                    "baseline": 100.0,
+                    "best": 90.0,
+                    "delta_pct": -10.0,
+                },
+                "kept_count": 1,
+                "discarded_count": 0,
+                "crashed_count": 0,
+                "experiments": [
+                    {
+                        "index": 1,
+                        "status": "keep",
+                        "metric": 90.0,
+                        "commit": "ddd4444",
+                        "description": "improved",
+                        "duration_ms": 500,
+                    }
+                ],
+                "branch": "arondir/autoresearch-222222222222",
+                "head": "ddd4444",
+                "pr_url": "javascript:alert(1)",
+                "verification_summary": None,
+                "run_id": None,
+            },
+        )
+
+        status_root, _, _, root_body = request("GET", "/")
+        assert status_root == 200
+        assert 'href="/autoresearch"' in root_body.decode()
+
+        status_list, hdrs_list, cookies_list, list_body = request("GET", "/autoresearch")
+        assert status_list == 200
+        assert hdrs_list.get("Content-Security-Policy") == strict_csp
+        assert hdrs_list.get("Cache-Control") == "no-store"
+        assert hdrs_list.get("X-Content-Type-Options") == "nosniff"
+        list_html = list_body.decode()
+        assert 'href="/autoresearch/new"' in list_html
+        assert queued["job_id"] in list_html
+        assert running_id in list_html
+        assert "<script>" not in list_html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in list_html
+
+        status_new, hdrs_new, cookies_new, new_body = request("GET", "/autoresearch/new")
+        assert status_new == 200
+        assert hdrs_new.get("Content-Security-Policy") == strict_csp
+        new_html = new_body.decode()
+        _extract_csrf(cookies_new, new_html)
+        assert '<meta http-equiv="refresh"' not in new_html
+        assert 'action="/autoresearch/new"' in new_html
+
+        status_run, hdrs_run, _, run_body = request("GET", f"/autoresearch/{running_id}")
+        assert status_run == 200
+        assert hdrs_run.get("Content-Security-Policy") == strict_csp
+        assert hdrs_run.get("Cache-Control") == "no-store"
+        assert hdrs_run.get("X-Content-Type-Options") == "nosniff"
+        run_html = run_body.decode()
+        assert '<meta http-equiv="refresh" content="5">' in run_html
+        assert "<svg" in run_html
+        assert "<script>" not in run_html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in run_html
+        assert "&lt;img src=x onerror=alert(1)&gt;" in run_html
+        assert 'href="https://github.com/acme/app/pull/42"' in run_html
+        assert 'action="/autoresearch/' + running_id + '/cancel"' in run_html
+
+        status_done, hdrs_done, _, done_body = request("GET", f"/autoresearch/{done_id}")
+        assert status_done == 200
+        assert hdrs_done.get("Content-Security-Policy") == strict_csp
+        done_html = done_body.decode()
+        assert '<meta http-equiv="refresh"' not in done_html
+        assert "<svg" in done_html
+        assert 'href="javascript:' not in done_html
+
+
+def test_autoresearch_form_post_csrf_origin_and_redirect(tmp_path, monkeypatch):
+    from urllib.parse import urlencode
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, base_url, request, (_, state, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        status, _, cookies, body = request("GET", "/autoresearch/new")
+        assert status == 200
+        csrf = _extract_csrf(cookies, body.decode())
+
+        form_fields = {
+            "_csrf": csrf,
+            "repo": "acme/app",
+            "goal": "Speed up query planner",
+            "public_title": "Optimize query planner",
+            "base_branch": "main",
+            "max_iterations": "5",
+            "max_minutes": "15",
+            "open_pr": "false",
+        }
+        encoded = urlencode(form_fields).encode()
+
+        # Cross-origin Origin -> 403, writes zero files
+        st_bad_origin, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=encoded,
+            headers={
+                "Origin": "https://evil.example",
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_bad_origin == 403
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+        # Missing CSRF token -> 403, writes zero files
+        no_csrf_encoded = urlencode({k: v for k, v in form_fields.items() if k != "_csrf"}).encode()
+        st_no_csrf, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=no_csrf_encoded,
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_no_csrf == 403
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+        # Mismatched CSRF cookie -> 403, writes zero files
+        st_bad_csrf, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=encoded,
+            headers={
+                "Origin": base_url,
+                "Cookie": "arondir_csrf=forged.token",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_bad_csrf == 403
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+        # Missing both Origin and Referer -> 403
+        st_no_origin, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=encoded,
+            headers={
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_no_origin == 403
+
+        # Invalid numeric field -> 400
+        bad_num = dict(form_fields, max_iterations="not-a-number")
+        st_bad_num, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=urlencode(bad_num).encode(),
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_bad_num == 400
+
+        # Valid POST -> 303 redirect and creates inbox/job-<id>.json
+        st_ok, hdrs_ok, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=encoded,
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_ok == 303
+        location = hdrs_ok.get("Location") or ""
+        assert location.startswith("/autoresearch/")
+        job_id = location.rsplit("/", 1)[-1]
+        job_file = inbox / f"job-{job_id}.json"
+        assert job_file.is_file()
+        job_data = json.loads(job_file.read_text())
+        assert job_data["repo"] == "acme/app"
+        assert job_data["max_iterations"] == 5
+        assert job_data["max_minutes"] == 15
+        assert job_data["open_pr"] is False
+
+        # Cross-origin cancel -> 403
+        cancel_body = urlencode({"_csrf": csrf}).encode()
+        st_cancel_evil, _, _, _ = request(
+            "POST",
+            f"/autoresearch/{job_id}/cancel",
+            body=cancel_body,
+            headers={
+                "Origin": "https://evil.example",
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_cancel_evil == 403
+        assert not (inbox / f"cancel-{job_id}.json").exists()
+
+        # Valid cancel via same-origin Referer -> 303 and creates inbox/cancel-<id>.json
+        st_cancel_ok, hdrs_cancel, _, _ = request(
+            "POST",
+            f"/autoresearch/{job_id}/cancel",
+            body=cancel_body,
+            headers={
+                "Referer": f"{base_url}/autoresearch/{job_id}",
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_cancel_ok == 303
+        assert hdrs_cancel.get("Location") == f"/autoresearch/{job_id}"
+        assert (inbox / f"cancel-{job_id}.json").is_file()
+
+
+def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
+    import socket
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (address, base_url, request, (_, state, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"], max_iterations_limit=20)
+
+        # Wrong Content-Type -> 415
+        st_ct, hdrs_ct, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=b"repo=acme/app&goal=test",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert st_ct in (400, 415)
+        assert hdrs_ct.get("Cache-Control") == "no-store"
+        assert hdrs_ct.get("X-Content-Type-Options") == "nosniff"
+
+        st_txt, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=b'{"repo":"acme/app","goal":"test"}',
+            headers={"Content-Type": "text/plain"},
+        )
+        assert st_txt == 415
+
+        # Cross-origin Origin -> 403
+        st_origin, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json.dumps({"repo": "acme/app", "goal": "test"}).encode(),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        assert st_origin == 403
+
+        # Opaque "null" Origin -> 403
+        st_null_origin, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json.dumps({"repo": "acme/app", "goal": "test"}).encode(),
+            headers={"Content-Type": "application/json", "Origin": "null"},
+        )
+        assert st_null_origin == 403
+
+        # Body > 64 KiB -> 413
+        oversized = json.dumps({"repo": "acme/app", "goal": "x" * 70000}).encode()
+        st_big, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=oversized,
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_big == 413
+
+        # Uvicorn rejects malformed lengths before the application sees them.
+        host, port = address
+        for expected, framing in (
+            (411, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"),
+            (411, "Connection: close\r\n\r\n"),
+            (400, "Content-Length: -5\r\nConnection: close\r\n\r\n"),
+            (413, "Content-Length: 75000\r\nConnection: close\r\n\r\n"),
+        ):
+            request_bytes = (
+                f"POST /api/autoresearch/jobs HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Content-Type: application/json\r\n{framing}"
+            ).encode()
+            with socket.create_connection(address, timeout=5) as sock:
+                sock.sendall(request_bytes)
+                assert int(sock.makefile("rb").readline().split()[1]) == expected
+        assert not inbox.exists() or not list(inbox.iterdir())
+
+        # Disallowed repo -> 400
+        st_repo, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json.dumps({"repo": "other/evil", "goal": "test"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_repo == 400
+
+        # max_iterations > max_iterations_limit -> 400
+        st_iter, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json.dumps({"repo": "acme/app", "goal": "test", "max_iterations": 21}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_iter == 400
+
+        # Valid POST without Origin (non-browser CLI/MCP client) -> 201
+        st_create, hdrs_create, _, body_create = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json.dumps({"repo": "acme/app", "goal": "Optimize JSON parser", "max_iterations": 5}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_create == 201
+        assert hdrs_create.get("Cache-Control") == "no-store"
+        assert hdrs_create.get("X-Content-Type-Options") == "nosniff"
+        created = json.loads(body_create)
+        job_id = created["job_id"]
+        assert created == {"job_id": job_id, "status": "queued"}
+
+        # GET list -> 200
+        st_list, hdrs_list, _, body_list = request("GET", "/api/autoresearch/jobs")
+        assert st_list == 200
+        assert hdrs_list.get("Cache-Control") == "no-store"
+        assert hdrs_list.get("X-Content-Type-Options") == "nosniff"
+        listed = json.loads(body_list)
+        assert any(item["job_id"] == job_id for item in listed["jobs"])
+        assert listed["meta"]["allowed_repos"] == ["acme/app"]
+
+        # GET detail -> 200
+        st_get, _, _, body_get = request("GET", f"/api/autoresearch/jobs/{job_id}")
+        assert st_get == 200
+        detail = json.loads(body_get)
+        assert detail["job_id"] == job_id
+        assert detail["status"] == "queued"
+
+        # POST cancel -> 202
+        st_cancel, _, _, body_cancel = request(
+            "POST",
+            f"/api/autoresearch/jobs/{job_id}/cancel",
+            body=b"{}",
+            headers={"Content-Type": "application/json", "Origin": base_url},
+        )
+        assert st_cancel == 202
+        assert json.loads(body_cancel) == {"job_id": job_id, "cancel_requested": True}
+        assert (inbox / f"cancel-{job_id}.json").is_file()
+
+        # Invalid/traversal job_id -> 404 or 400
+        for bad_target in (
+            "/api/autoresearch/jobs/not-a-valid-id",
+            "/api/autoresearch/jobs/../../etc/passwd",
+            "/api/autoresearch/jobs/..%2fsecret",
+            "/autoresearch/../../etc/passwd",
+        ):
+            st_bad_id, _, _, _ = request("GET", bad_target)
+            assert st_bad_id in (400, 404)
+
+        # Symlinked state file -> 404 (HTML 404 under /autoresearch* uses strict CSP + nosniff + no-store)
+        state.mkdir(parents=True, exist_ok=True)
+        sym_id = "f" * 32
+        secret_target = tmp_path / "secret.json"
+        secret_target.write_text(json.dumps({"job_id": sym_id, "status": "completed"}))
+        (state / f"{sym_id}.json").symlink_to(secret_target)
+        st_sym_api, _, _, _ = request("GET", f"/api/autoresearch/jobs/{sym_id}")
+        assert st_sym_api == 404
+        st_sym_html, hdrs_sym_html, _, sym_html_body = request("GET", f"/autoresearch/{sym_id}")
+        assert st_sym_html == 404
+        assert hdrs_sym_html.get("Content-Security-Policy") == "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+        assert hdrs_sym_html.get("X-Content-Type-Options") == "nosniff"
+        assert hdrs_sym_html.get("Cache-Control") == "no-store"
+        assert b"Request error (404)" in sym_html_body
+
+        # Missing autoresearch job HTML route -> 404 with strict security headers
+        st_missing_html, hdrs_missing_html, _, _ = request("GET", f"/autoresearch/{'9' * 32}")
+        assert st_missing_html == 404
+        assert hdrs_missing_html.get("Content-Security-Policy") == "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+        assert hdrs_missing_html.get("X-Content-Type-Options") == "nosniff"
+        assert hdrs_missing_html.get("Cache-Control") == "no-store"
+
+        # Non-string metric["name"] in state snapshot renders detail page cleanly
+        from arondir.autoresearch_store import write_state
+
+        num_metric_id = "c" * 32
+        write_state(
+            state,
+            num_metric_id,
+            {
+                "job_id": num_metric_id,
+                "repo": "acme/app",
+                "status": "completed",
+                "metric": {"name": 123, "unit": "ms", "direction": "lower", "baseline": 10.0, "best": 5.0},
+            },
+        )
+        st_num_metric, _, _, body_num_metric = request("GET", f"/autoresearch/{num_metric_id}")
+        assert st_num_metric == 200
+        assert b"Metric (123)" in body_num_metric
+
+        # 5000-digit integer JSON payload and deeply nested JSON payload return 400 cleanly
+        huge_int_body = ('{"repo":"acme/app","goal":"test","max_iterations":' + ("9" * 5000) + "}").encode("utf-8")
+        st_huge_int, _, _, body_huge_int = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=huge_int_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_huge_int == 400
+        assert json.loads(body_huge_int)["error"] == "Invalid JSON payload"
+
+        deep_json_body = (('{"a":' * 10000) + "1" + ("}" * 10000)).encode("utf-8")
+        st_deep_json, _, _, body_deep_json = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=deep_json_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_deep_json == 400
+        # Python <3.15 hits RecursionError -> "Invalid JSON payload"; Python 3.15+ parses iteratively
+        # and fails submission validation cleanly with 400.
+        assert json.loads(body_deep_json)["error"] in {
+            "Invalid JSON payload",
+            "repo must be a valid owner/repository",
+        }
+
+        # Symlinked inbox job file -> 404
+        sym_inbox_id = "e" * 32
+        (inbox / f"job-{sym_inbox_id}.json").symlink_to(secret_target)
+        st_sym_inbox, _, _, _ = request("GET", f"/api/autoresearch/jobs/{sym_inbox_id}")
+        assert st_sym_inbox == 404
+
+        # HTML POST > 64 KiB -> 413
+        _, _, cookies_html, body_html = request("GET", "/autoresearch/new")
+        csrf_html = _extract_csrf(cookies_html, body_html.decode())
+        st_html_big, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=f"_csrf={csrf_html}&repo=acme/app&goal=" + ("a" * 70000),
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf_html}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_html_big == 413
+
+
+def test_legacy_dashboard_command_uses_web_health_and_authentication(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARONDIR_ADMIN_PASSWORD", "test-password")
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, _, request, _):
+        status, _, _, body = request("GET", "/healthz")
+        assert status == 200 and json.loads(body) == {"ok": True}
+        for path in ("/", "/autoresearch"):
+            status, headers, _, _ = request("GET", path)
+            assert status == 303 and headers["Location"].startswith("/login?")
+        assert request("GET", "/api/autoresearch/jobs")[0] == 401
+
+
+def test_dashboard_logs_only_mode_remains_read_only(tmp_path, monkeypatch):
+    with _start_dashboard_harness(tmp_path, monkeypatch, logs_only=True) as (_, _, request, _):
+        st_root, _, _, body_root = request("GET", "/")
+        assert st_root == 200
+        assert "/autoresearch" not in body_root.decode()
+
+        for method, path, headers, body in (
+            ("GET", "/autoresearch", {}, None),
+            ("GET", f"/autoresearch/{'a' * 32}", {}, None),
+            ("POST", "/autoresearch/new", {"Content-Type": "application/x-www-form-urlencoded"}, b"repo=acme/app"),
+            ("GET", "/api/autoresearch/jobs", {}, None),
+            ("POST", "/api/autoresearch/jobs", {"Content-Type": "application/json"}, b"{}"),
+        ):
+            status, _, _, _ = request(method, path, body=body, headers=headers)
+            assert status == 404
+
+
+def test_dashboard_inbox_without_metadata_can_list_and_cancel_queued_jobs(tmp_path, monkeypatch):
+    from arondir.autoresearch_store import enqueue_job, is_cancelled
+
+    inbox = tmp_path / "inbox"
+    payload = {"repo": "acme/app", "goal": "Reduce latency"}
+    job = enqueue_job(inbox, payload, {"enabled": True, "allowed_repos": ["acme/app"]})
+    job_id = job["job_id"]
+    with _start_dashboard_harness(
+        tmp_path, monkeypatch, logs_only=True, extra_argv=("--inbox", str(inbox)),
+    ) as (_, base_url, request, _):
+        assert b'href="/autoresearch"' in request("GET", "/")[3]
+        status, _, _, page = request("GET", "/autoresearch")
+        assert status == 200 and job_id.encode() in page
+        status, _, _, body = request("GET", "/api/autoresearch/jobs")
+        assert status == 200
+        assert [item["job_id"] for item in json.loads(body)["jobs"]] == [job_id]
+
+        headers = {"Content-Type": "application/json", "Origin": base_url}
+        status, _, _, body = request("POST", "/api/autoresearch/jobs", json.dumps(payload), headers)
+        assert status == 400 and json.loads(body)["error"] == "autoresearch is disabled"
+        status, _, _, _ = request("POST", f"/api/autoresearch/jobs/{job_id}/cancel", b"{}", headers)
+        assert status == 202
+        assert is_cancelled(inbox, job_id)
+
+
+def test_dashboard_state_only_mode_is_read_only(tmp_path, monkeypatch):
+    with _start_dashboard_harness(tmp_path, monkeypatch, state_only=True) as (_, _, request, _):
+        st_list, _, _, body_list = request("GET", "/autoresearch")
+        assert st_list == 200
+        assert 'action="/autoresearch/new"' not in body_list.decode()
+
+        st_api, _, _, _ = request("GET", "/api/autoresearch/jobs")
+        assert st_api == 200
+
+        for method, path, headers, body in (
+            ("POST", "/autoresearch/new", {"Content-Type": "application/x-www-form-urlencoded"}, b"repo=acme/app"),
+            ("POST", "/api/autoresearch/jobs", {"Content-Type": "application/json"}, b"{}"),
+        ):
+            status, _, _, _ = request(method, path, body=body, headers=headers)
+            assert status == 404
+
+
+def test_non_ascii_csrf_and_overlong_content_length_rejected(tmp_path, monkeypatch):
+    import socket
+    from urllib.parse import urlencode
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (address, base_url, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        host, port = address
+
+        # Non-ASCII CSRF cookie on GET /autoresearch mints a fresh cookie and returns 200
+        with socket.create_connection((host, port), timeout=5) as sock:
+            raw_get = (
+                f"GET /autoresearch HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Cookie: arondir_csrf=caf\xe9.sig\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin-1")
+            sock.sendall(raw_get)
+            raw_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
+        assert raw_resp.splitlines()[0].startswith("HTTP/1.0 200") or raw_resp.splitlines()[0].startswith("HTTP/1.1 200")
+        assert "set-cookie: arondir_csrf=" in raw_resp.lower()
+
+        # Fetch valid CSRF token for comparison
+        st, _, cookies, body = request("GET", "/autoresearch/new")
+        assert st == 200
+        csrf = _extract_csrf(cookies, body.decode())
+
+        # Non-ASCII CSRF cookie on POST /autoresearch/new -> 403, writes zero files
+        form_bytes = urlencode({"_csrf": csrf, "repo": "acme/app", "goal": "test"}).encode("utf-8")
+        with socket.create_connection((host, port), timeout=5) as sock:
+            raw_post = (
+                f"POST /autoresearch/new HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Origin: {base_url}\r\n"
+                f"Cookie: arondir_csrf=caf\xe9.sig\r\n"
+                f"Content-Type: application/x-www-form-urlencoded\r\n"
+                f"Content-Length: {len(form_bytes)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("latin-1") + form_bytes
+            sock.sendall(raw_post)
+            raw_post_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
+        assert "403" in raw_post_resp.splitlines()[0]
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+        # Non-ASCII _csrf form value with valid ASCII cookie -> 403, writes zero files
+        non_ascii_form = urlencode({"_csrf": "café.sig", "repo": "acme/app", "goal": "test"}).encode("utf-8")
+        st_non_ascii_form, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=non_ascii_form,
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_non_ascii_form == 403
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+        # Overlong lengths may be rejected by the HTTP parser before reaching the app.
+        huge_cl = "9" * 5000
+        with socket.create_connection((host, port), timeout=5) as sock:
+            raw_cl_req = (
+                f"POST /api/autoresearch/jobs HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {huge_cl}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(raw_cl_req)
+            raw_cl_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
+        assert int(raw_cl_resp.splitlines()[0].split()[1]) in (400, 413)
+
+
+def test_autoresearch_retry_routes_csrf_and_privacy(tmp_path, monkeypatch):
+    from urllib.parse import urlencode
+
+    from arondir.autoresearch_store import enqueue_job, write_state
+
+    strict_csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, base_url, request, (_, state, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        meta_data = json.loads((meta / "allowed-repos.json").read_text())
+
+        failed_id = "1" * 32
+        secret_goal = "Secret full goal text with internal constraint XYZ-999"
+        write_state(
+            state,
+            failed_id,
+            {
+                "job_id": failed_id,
+                "repo": "acme/app",
+                "base_branch": "main",
+                "goal_summary": "Secret full goal text",
+                "status": "failed",
+                "stop_reason": "verification_failed",
+                "retry_spec": {
+                    "repo": "acme/app",
+                    "goal": secret_goal,
+                    "base_branch": "main",
+                    "public_title": "Public title",
+                    "max_iterations": 7,
+                    "max_minutes": 20,
+                    "open_pr": True,
+                    "measure_cmd": "./private-bench.sh --token=secret",
+                    "checks_cmd": "pytest -q --private",
+                    "metric_name": "latency",
+                    "metric_unit": "ms",
+                    "metric_direction": "lower",
+                },
+            },
+        )
+
+        git_spec_id = "2" * 32
+        write_state(
+            state,
+            git_spec_id,
+            {
+                "job_id": git_spec_id,
+                "repo": "acme/app",
+                "goal_summary": "Git-queued spec",
+                "status": "failed",
+                "stop_reason": "error",
+            },
+        )
+
+        active_id = "3" * 32
+        write_state(
+            state,
+            active_id,
+            {
+                "job_id": active_id,
+                "repo": "acme/app",
+                "goal_summary": "Currently running",
+                "status": "researching",
+                "retry_spec": {"repo": "acme/app", "goal": "Still running"},
+            },
+        )
+
+        queued = enqueue_job(inbox, {"repo": "acme/app", "goal": "Still queued"}, meta_data)
+
+        # Public JSON endpoints never expose retry_spec, measure_cmd, checks_cmd, or full goal.
+        st_list, _, _, body_list = request("GET", "/api/autoresearch/jobs")
+        assert st_list == 200
+        raw_list = body_list.decode("utf-8")
+        for secret in ("retry_spec", "measure_cmd", "checks_cmd", "private-bench.sh", "--private", "XYZ-999"):
+            assert secret not in raw_list
+
+        st_get, _, _, body_get = request("GET", f"/api/autoresearch/jobs/{failed_id}")
+        assert st_get == 200
+        raw_get = body_get.decode("utf-8")
+        for secret in ("retry_spec", "measure_cmd", "checks_cmd", "private-bench.sh", "--private", "XYZ-999"):
+            assert secret not in raw_get
+        detail_failed = json.loads(raw_get)
+        assert detail_failed["retryable"] is True
+
+        detail_git = json.loads(request("GET", f"/api/autoresearch/jobs/{git_spec_id}")[3].decode("utf-8"))
+        assert detail_git["retryable"] is False
+
+        detail_active = json.loads(request("GET", f"/api/autoresearch/jobs/{active_id}")[3].decode("utf-8"))
+        assert detail_active["retryable"] is False
+
+        # Detail HTML shows Retry job button ONLY for retryable jobs.
+        st_html, _, cookies, html_failed_bytes = request("GET", f"/autoresearch/{failed_id}")
+        assert st_html == 200
+        html_failed = html_failed_bytes.decode("utf-8")
+        csrf = _extract_csrf(cookies, html_failed)
+        assert f'action="/autoresearch/{failed_id}/retry"' in html_failed
+        assert "Retry job</button>" in html_failed
+
+        html_git = request("GET", f"/autoresearch/{git_spec_id}")[3].decode("utf-8")
+        assert "/retry" not in html_git
+
+        html_active = request("GET", f"/autoresearch/{active_id}")[3].decode("utf-8")
+        assert "/retry" not in html_active
+
+        # HTML POST /autoresearch/<id>/retry: cross-origin/missing CSRF -> 403
+        st_bad_csrf, _, _, _ = request(
+            "POST",
+            f"/autoresearch/{failed_id}/retry",
+            body=urlencode({"_csrf": "wrong.token"}).encode("utf-8"),
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_bad_csrf == 403
+
+        st_bad_origin, _, _, _ = request(
+            "POST",
+            f"/autoresearch/{failed_id}/retry",
+            body=urlencode({"_csrf": csrf}).encode("utf-8"),
+            headers={
+                "Origin": "https://evil.example",
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_bad_origin == 403
+
+        # HTML POST /autoresearch/<id>/retry: valid CSRF + same-origin -> 303 to new job
+        st_html_retry, hdrs_retry, _, _ = request(
+            "POST",
+            f"/autoresearch/{failed_id}/retry",
+            body=urlencode({"_csrf": csrf}).encode("utf-8"),
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_html_retry == 303
+        new_loc = hdrs_retry.get("Location") or ""
+        assert new_loc.startswith("/autoresearch/")
+        new_html_id = new_loc.rsplit("/", 1)[-1]
+        assert new_html_id != failed_id
+        enqueued_html = json.loads((inbox / f"job-{new_html_id}.json").read_text(encoding="utf-8"))
+        assert enqueued_html["goal"] == secret_goal
+        assert enqueued_html["measure_cmd"] == "./private-bench.sh --token=secret"
+        assert enqueued_html["checks_cmd"] == "pytest -q --private"
+        assert enqueued_html["max_iterations"] == 7
+
+        # HTML POST on active job -> 409 with strict CSP
+        st_html_conflict, hdrs_conflict, _, _ = request(
+            "POST",
+            f"/autoresearch/{active_id}/retry",
+            body=urlencode({"_csrf": csrf}).encode("utf-8"),
+            headers={
+                "Origin": base_url,
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_html_conflict == 409
+        assert hdrs_conflict.get("Content-Security-Policy") == strict_csp
+
+        # JSON POST /api/autoresearch/jobs/<id>/retry -> 201
+        st_api_retry, _, _, body_api_retry = request(
+            "POST",
+            f"/api/autoresearch/jobs/{failed_id}/retry",
+            body=b"",
+            headers={"Content-Type": "application/json", "Origin": base_url},
+        )
+        assert st_api_retry == 201
+        retry_resp = json.loads(body_api_retry.decode("utf-8"))
+        new_api_id = retry_resp["job_id"]
+        assert retry_resp == {"job_id": new_api_id, "status": "queued", "retried_from": failed_id}
+        assert (inbox / f"job-{new_api_id}.json").is_file()
+
+        # JSON POST on active & queued jobs -> 409
+        assert (
+            request(
+                "POST",
+                f"/api/autoresearch/jobs/{active_id}/retry",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )[0]
+            == 409
+        )
+        assert (
+            request(
+                "POST",
+                f"/api/autoresearch/jobs/{queued['job_id']}/retry",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )[0]
+            == 409
+        )
+
+        # JSON POST on terminal job without retry_spec -> 400
+        assert (
+            request(
+                "POST",
+                f"/api/autoresearch/jobs/{git_spec_id}/retry",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )[0]
+            == 400
+        )
+
+        # JSON POST on missing job -> 404
+        assert (
+            request(
+                "POST",
+                f"/api/autoresearch/jobs/{'9' * 32}/retry",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )[0]
+            == 404
+        )
+
+        # Symlinked state file -> 404
+        sym_id = "e" * 32
+        secret_file = tmp_path / "secret_state.json"
+        secret_file.write_text(json.dumps({"job_id": sym_id, "status": "failed", "retry_spec": {"repo": "acme/app", "goal": "x"}}))
+        (state / f"{sym_id}.json").symlink_to(secret_file)
+        assert (
+            request(
+                "POST",
+                f"/api/autoresearch/jobs/{sym_id}/retry",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )[0]
+            == 404
+        )
+
+
+def test_autoresearch_retry_disabled_in_read_only_mode(tmp_path, monkeypatch):
+    from arondir.autoresearch_store import write_state
+
+    with _start_dashboard_harness(tmp_path, monkeypatch, state_only=True) as (_, _, request, (_, state, _, _)):
+        job_id = "4" * 32
+        write_state(
+            state,
+            job_id,
+            {
+                "job_id": job_id,
+                "repo": "acme/app",
+                "status": "failed",
+                "retry_spec": {"repo": "acme/app", "goal": "Retry me"},
+            },
+        )
+        st_page, _, _, body_page = request("GET", f"/autoresearch/{job_id}")
+        assert st_page == 200
+        assert "/retry" not in body_page.decode("utf-8")
+        assert (
+            request(
+                "POST",
+                f"/api/autoresearch/jobs/{job_id}/retry",
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )[0]
+            == 404
+        )
+
+
+def test_autoresearch_diagnostics_and_playbook_rendering_and_xss_escaping(tmp_path, monkeypatch):
+    from arondir.autoresearch_store import write_state
+
+    strict_csp = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, _, request, (_, state, meta, _)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+
+        failed_id = "a" * 32
+        write_state(
+            state,
+            failed_id,
+            {
+                "job_id": failed_id,
+                "repo": "acme/app",
+                "status": "failed",
+                "stop_reason": "verification_failed",
+                "diagnostic_tail": (
+                    "\x1b[31mFAIL <script>alert(1)</script>\x1b[0m "
+                    "at /home/alice/repo/test.py with ghp_1234567890abcdef"
+                ),
+                "prompt_summary": "Playbook <img src=x onerror=alert(2)> at /Users/bob/proj",
+                "experiments": [
+                    {
+                        "index": 1,
+                        "status": "crash",
+                        "metric": None,
+                        "commit": "abc1234",
+                        "description": "Crash step",
+                        "duration_ms": 200,
+                        "diagnostic": "Trace <script>exp()</script> sk-1234567890",
+                    }
+                ],
+            },
+        )
+
+        done_id = "b" * 32
+        write_state(
+            state,
+            done_id,
+            {
+                "job_id": done_id,
+                "repo": "acme/app",
+                "status": "completed",
+                "stop_reason": "completed",
+                "diagnostic_tail": "minor warning",
+                "prompt_summary": "Done playbook",
+                "experiments": [],
+            },
+        )
+
+        # JSON API returns sanitized bounded diagnostics.
+        st_api, _, _, body_api = request("GET", f"/api/autoresearch/jobs/{failed_id}")
+        assert st_api == 200
+        api_snap = json.loads(body_api.decode("utf-8"))
+        assert api_snap["diagnostic_tail"] == "FAIL <script>alert(1)</script> at [redacted-path] with [redacted]"
+        assert api_snap["prompt_summary"] == "Playbook <img src=x onerror=alert(2)> at [redacted-path]"
+        assert api_snap["experiments"][0]["diagnostic"] == "Trace <script>exp()</script> [redacted]"
+
+        # Failed job HTML opens diagnostic tail <details> by default, escapes XSS, preserves strict CSP.
+        st_fail, hdrs_fail, _, body_fail = request("GET", f"/autoresearch/{failed_id}")
+        assert st_fail == 200
+        assert hdrs_fail.get("Content-Security-Policy") == strict_csp
+        html_fail = body_fail.decode("utf-8")
+        assert '<details class="diag-box" open><summary>Diagnostic tail</summary><pre class="diag">' in html_fail
+        assert '<details class="diag-box"><summary>Research playbook (.auto/prompt.md)</summary><pre class="diag">' in html_fail
+        assert '<details class="exp-diag"><summary>Output</summary><pre>Trace &lt;script&gt;exp()&lt;/script&gt; [redacted]</pre></details>' in html_fail
+        assert "<script>" not in html_fail
+        assert "<img src=x" not in html_fail
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_fail
+        assert "&lt;img src=x onerror=alert(2)&gt;" in html_fail
+        assert "ghp_" not in html_fail
+        assert "/home/" not in html_fail
+
+        # Completed job renders diagnostic tail collapsed (no open attribute).
+        st_done, _, _, body_done = request("GET", f"/autoresearch/{done_id}")
+        assert st_done == 200
+        html_done = body_done.decode("utf-8")
+        assert '<details class="diag-box"><summary>Diagnostic tail</summary><pre class="diag">minor warning</pre></details>' in html_done
+        assert '<details class="diag-box" open>' not in html_done
+
+
+def test_dashboard_host_allowlist_blocks_dns_rebinding_and_supports_proxied_mode(tmp_path, monkeypatch):
+    from urllib.parse import urlencode
+
+    # 1. Default loopback bind rejects DNS-rebinding Host even when Origin matches forged Host.
+    with _start_dashboard_harness(tmp_path / "loopback", monkeypatch) as (address, _, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        _, port = address
+        st_get, _, cookies, body_get = request("GET", "/autoresearch/new")
+        assert st_get == 200
+        csrf = _extract_csrf(cookies, body_get.decode("utf-8"))
+        assert csrf
+
+        rebind_host = f"evil.example:{port}"
+        form_body = urlencode({"_csrf": csrf, "repo": "acme/app", "goal": "Rebind HTML"}).encode("utf-8")
+        st_html, _, _, _ = request(
+            "POST",
+            "/autoresearch/new",
+            body=form_body,
+            headers={
+                "Host": rebind_host,
+                "Origin": f"http://{rebind_host}",
+                "Cookie": f"arondir_csrf={csrf}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        assert st_html == 403
+
+        json_body = json.dumps({"repo": "acme/app", "goal": "Rebind JSON"}).encode("utf-8")
+        st_json_origin, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": rebind_host,
+                "Origin": f"http://{rebind_host}",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_json_origin == 403
+
+        st_json_no_origin, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={"Host": rebind_host, "Content-Type": "application/json"},
+        )
+        assert st_json_no_origin == 403
+        assert not inbox.exists() or list(inbox.iterdir()) == []
+
+    # 2. Explicit --allowed-host allows configured proxy host and blocks unallowlisted hosts.
+    with _start_dashboard_harness(
+        tmp_path / "explicit",
+        monkeypatch,
+        extra_argv=("--allowed-host", "arondir.example.com"),
+    ) as (_, _, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        json_body = json.dumps({"repo": "acme/app", "goal": "Allowed host"}).encode("utf-8")
+        st_ok, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "arondir.example.com",
+                "Origin": "https://arondir.example.com",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_ok == 201
+
+        st_denied, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "evil.example",
+                "Origin": "https://evil.example",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_denied == 403
+        assert len(list(inbox.glob("job-*.json"))) == 1
+
+    # 3. Non-loopback bind (e.g. Nori --bind 0.0.0.0) without --allowed-host preserves proxy Host forwarding.
+    with _start_dashboard_harness(
+        tmp_path / "proxied",
+        monkeypatch,
+        extra_argv=("--bind", "0.0.0.0"),
+    ) as (_, _, request, (_, _, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+        json_body = json.dumps({"repo": "acme/app", "goal": "Proxied Nori host"}).encode("utf-8")
+        st_proxy, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "arondir.nori.internal",
+                "Origin": "https://arondir.nori.internal",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_proxy == 201
+
+        st_cross, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json_body,
+            headers={
+                "Host": "arondir.nori.internal",
+                "Origin": "https://evil.example",
+                "Content-Type": "application/json",
+            },
+        )
+        assert st_cross == 403
+
+
+def test_dashboard_list_jobs_avoids_per_inbox_read_state_and_handles_bad_meta(tmp_path, monkeypatch):
+    from arondir import dashboard_autoresearch
+    from arondir.autoresearch_store import enqueue_job, read_meta, write_state
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, _, request, (_, state, meta, inbox)):
+        _seed_meta(meta, allowed_repos=["acme/app"])
+
+        # Seed 55 state snapshots so oldest 5 fall outside the top-50 list_states window.
+        oldest_ids = []
+        for idx in range(55):
+            jid = f"{idx + 1:032x}"
+            write_state(
+                state,
+                jid,
+                {
+                    "job_id": jid,
+                    "repo": "acme/app",
+                    "status": "completed",
+                    "updated_at": f"2026-12-01T00:{idx // 60:02d}:{idx % 60:02d}+00:00",
+                },
+            )
+            if idx < 3:
+                oldest_ids.append(jid)
+
+        # Create leftover inbox files matching older states plus one genuinely queued job.
+        inbox.mkdir(parents=True, exist_ok=True)
+        for jid in oldest_ids:
+            (inbox / f"job-{jid}.json").write_text(
+                json.dumps({"job_id": jid, "repo": "acme/app", "goal": "Old already materialized"}),
+                encoding="utf-8",
+            )
+        queued = enqueue_job(inbox, {"repo": "acme/app", "goal": "Freshly queued"}, read_meta(meta))
+
+        # Corrupt meta numeric fields with float/bool to verify _meta_public falls back safely.
+        bad_meta = {
+            "allowed_repos": ["acme/app"],
+            "enabled": True,
+            "default_max_iterations": 2.5,
+            "max_iterations_limit": True,
+            "default_max_minutes": 0,
+            "max_minutes_limit": "bad",
+        }
+        (meta / "allowed-repos.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+
+        def forbid_read_state(*args, **kwargs):
+            raise AssertionError("read_state must not be called per inbox item during _list_jobs")
+
+        monkeypatch.setattr(dashboard_autoresearch, "read_state", forbid_read_state)
+        st, _, _, body = request("GET", "/api/autoresearch/jobs")
+        assert st == 200
+        payload = json.loads(body.decode("utf-8"))
+        returned_ids = [job["job_id"] for job in payload["jobs"]]
+        assert queued["job_id"] in returned_ids
+        for old_id in oldest_ids:
+            assert old_id not in returned_ids
+        assert payload["meta"]["default_max_iterations"] == 25
+        assert payload["meta"]["max_iterations_limit"] == 100
+        assert payload["meta"]["default_max_minutes"] == 60
+        assert payload["meta"]["max_minutes_limit"] == 480
+
+        # Strict submission against malformed meta returns 400 instead of truncating.
+        st_post, _, _, _ = request(
+            "POST",
+            "/api/autoresearch/jobs",
+            body=json.dumps({"repo": "acme/app", "goal": "Should fail strict meta"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_post == 400

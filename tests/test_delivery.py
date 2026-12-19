@@ -3,7 +3,10 @@
 import json
 import subprocess
 
+import pytest
+
 from arondir import cli
+from arondir.discovery import PreparationBlocked
 from arondir.coordination import Store
 from arondir.targetgit import TargetGit
 from arondir.workflow import Workflow
@@ -13,10 +16,16 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
 
-def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prepared", [False, True])
+def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch, prepared):
     source = tmp_path / "project"
     source.mkdir()
     git(source, "init", "-b", "main")
+    if prepared:
+        (source / "package.json").write_text('{"packageManager":"pnpm@10.9.0","scripts":{"lint":"checker"}}')
+        (source / ".node-version").write_text("24")
+        (source / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+        git(source, "add", ".")
     git(source, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
         "commit", "--allow-empty", "-m", "Initial commit")
     remote = tmp_path / "remote.git"
@@ -40,8 +49,21 @@ endpoint = "http://127.0.0.1:8000/v1"
             return super().git("-c", "protocol.file.allow=always", *args, **kwargs)
 
     stages = []
+    runtime = tmp_path / "prepared-runtime"
+    setup_attempts = []
+    monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: runtime)
     class Model:
-        def ask(self, stage, checkout, prompt):
+        def project_checks(self, checkout, selected, commands, on_check):
+            assert prepared and selected == runtime
+            if commands:
+                setup_attempts.append(checkout)
+                if len(setup_attempts) == 1:
+                    raise PreparationBlocked("Add the missing package to the offline store.")
+                for number, command in enumerate(commands, 1):
+                    on_check(number, command, lambda: self.check(checkout, command))
+
+        def ask(self, stage, checkout, prompt, *, runtime=None):
+            assert (runtime is not None) == prepared
             stages.append(stage)
             if stage == "planning":
                 plan = checkout / "docs/plans/greeting.md"
@@ -49,6 +71,13 @@ endpoint = "http://127.0.0.1:8000/v1"
                 plan.write_text("Add greeting.txt and check its contents.\n")
                 return json.dumps({"plan_path": "docs/plans/greeting.md", "public_title": "Add greeting"})
             if stage == "implementing":
+                if prepared:
+                    lock = checkout / "pnpm-lock.yaml"
+                    if stages.count("implementing") == 1:
+                        lock.unlink()
+                    else:
+                        assert "pnpm-lock.yaml" in prompt
+                        lock.write_text("lockfileVersion: '9.0'\n")
                 (checkout / "greeting.txt").write_text("Hello!\n")
                 return json.dumps({"public_summary": "Includes a plain text greeting."})
             if stage == "maintaining":
@@ -100,6 +129,7 @@ endpoint = "http://127.0.0.1:8000/v1"
             return self.published[0] if self.published else None
         def create_pull(self, repo, payload):
             self.published.append({"html_url": "https://github.com/example/project/pull/3",
+                                   "user": {"login": "example-bot"},
                                    "number": 3, "head": {"ref": payload["head"], "repo": {"full_name": repo},
                                                          "sha": git(remote, "rev-parse", payload["head"])},
                                    "base": {"ref": payload["base"]}, "state": "open"})
@@ -111,13 +141,20 @@ endpoint = "http://127.0.0.1:8000/v1"
     monkeypatch.setattr(cli, "components", components)
 
     args = ["--config", str(config), "run", str(spec)]
+    if prepared:
+        assert cli.main(args) == 1
+        assert not forge.published
+        record, = (data / "assignments").glob("*.json")
+        blocker = json.loads(record.read_text())["manual"]["meta"]["blocker"]
+        assert "missing package" in blocker
+        assert "data_dir/provided-runtimes/example/project/" in blocker
     assert cli.main(args) == 1
     assert len(forge.published) == 1
     branch = forge.published[0]["head"]["ref"]
     assert git(remote, "show", branch + ":greeting.txt") == "Hello!"
     assert cli.main(args) == 0
     assert len(forge.published) == 1
-    assert stages.count("implementing") == 1
+    assert stages.count("implementing") == (2 if prepared else 1)
     (record,) = (data / "assignments").glob("*.json")
     assert json.loads(record.read_text())["manual"]["meta"]["implementation_pr"] == forge.published[0]["html_url"]
     # Repair one observed failing check on the original branch, then inspect it twice.
@@ -170,3 +207,72 @@ def test_thread_reply_recovery_resolves_only_after_published_fix(tmp_path):
     worker._resume_maintenance_actions(job, "example/project", 1, head)
     assert forge.replies == 1 and forge.resolved
     assert job.local["addressed"] == [17]
+
+
+def test_nori_deploy_and_entrypoint_wire_web_mcp_and_serve():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    deploy = (root / "deploy/nori-deploy.sh").read_text(encoding="utf-8")
+    entrypoint = (root / "deploy/container-entrypoint").read_text(encoding="utf-8")
+
+    # Entrypoint delegates serve to `arondir` after preflight instead of a fixed sleep loop.
+    assert "exec arondir" in entrypoint
+    assert "arondir run ||" not in entrypoint
+
+    # Dashboard section of nori-deploy.sh starts after `dashboard_name=` and before worker swap.
+    dash_section = deploy.split('if [[ -n "${NORI_PUBLISH_NETWORK:-}" ]]; then', 1)[1].split(
+        'if [[ -n "$previous" ]]; then', 1
+    )[0]
+
+    # Pre-create the 4 volume subdirectories with mode 0700.
+    for subdir in ("logs", "inbox", "public-state", "mcp-auth"):
+        assert subdir in dash_section
+
+    # Mount only the 4 volume subpaths with exact ro/rw permissions.
+    assert "target=/var/lib/arondir-web/logs,volume-subpath=logs,readonly" in dash_section
+    assert "target=/var/lib/arondir-web/public-state,volume-subpath=public-state,readonly" in dash_section
+    assert "target=/var/lib/arondir-web/inbox,volume-subpath=inbox\"" in dash_section
+    assert "target=/var/lib/arondir-web/mcp-auth,volume-subpath=mcp-auth\"" in dash_section
+
+    # Never pass worker --env-file to the credential-free dashboard container.
+    assert "--env-file" not in dash_section
+    assert "ARONDIR_MCP_ENABLED" in dash_section
+    assert "ARONDIR_MCP_PUBLIC_URL" in dash_section
+    assert "ARONDIR_ADMIN_PASSWORD" in dash_section
+
+    # Launch unified arondir.web server and probe /healthz.
+    assert "-m arondir.web" in dash_section
+    assert "--logs /var/lib/arondir-web/logs" in dash_section
+    assert "--public-state /var/lib/arondir-web/public-state" in dash_section
+    assert "--inbox /var/lib/arondir-web/inbox" in dash_section
+    assert "--mcp-auth /var/lib/arondir-web/mcp-auth" in dash_section
+    assert "/healthz" in dash_section
+    assert "arondir.dashboard" not in dash_section
+
+
+def test_ci_workflow_exercises_credential_free_web_and_mcp_container():
+    from pathlib import Path
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent
+    workflow = yaml.safe_load((root / ".github/workflows/test.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["image"]["steps"]
+    step = next(
+        s for s in steps
+        if isinstance(s, dict) and s.get("name") == "Exercise the credential-free web + MCP server inside the container"
+    )
+    script = step["run"]
+
+    assert "--read-only" in script
+    assert "--cap-drop ALL" in script
+    assert "--security-opt no-new-privileges" in script
+    assert "-m arondir.web" in script
+    assert "/healthz" in script
+    assert "/.well-known/oauth-authorization-server" in script
+    assert "/.well-known/oauth-protected-resource" in script
+    assert "/mcp" in script
+    assert "401" in script
+    assert "/login" in script
+
+

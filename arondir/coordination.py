@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import subprocess
@@ -18,10 +17,26 @@ from time import time
 
 import yaml
 
+from .autoresearch_store import (
+    JOB_ID_RE,
+    _atomic_write_json,
+    _check_not_symlink,
+    _read_json_file,
+    _require_positive_int,
+    _valid_branch,
+    consume_inbox_job,
+    list_inbox_jobs,
+)
+from arondir.github_auth import app_for, github_env
+from arondir.inbox import InboxWorker
+from arondir.mcp_store import McpStoreMixin
+
 READY = "ready_for_implementation"
 ACTIVE = "in_progress"
 REVIEW = "pr_review"
-WORK_TYPES = {"implementation", REVIEW}
+AUTORESEARCH = "autoresearch"
+PR_MAINTENANCE = "pr_maintenance"
+WORK_TYPES = {"implementation", REVIEW, PR_MAINTENANCE, AUTORESEARCH}
 UNSUPPORTED = "unsupported work type"
 TECHNICAL_BLOCKER = "Technical failure. See the private run log."
 RETRY_DELAY = 900
@@ -37,6 +52,39 @@ CONTROL = (
     "review_history", "review_round", "reviewed_at", "merged_at", "last_checked_at", "blocker",
 )
 TERMINAL = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn"}
+_INBOX_META_FIELDS = (
+    "created_at",
+    "base_branch",
+    "public_title",
+    "max_iterations",
+    "max_minutes",
+    "open_pr",
+    "measure_cmd",
+    "checks_cmd",
+    "metric_name",
+    "metric_unit",
+    "metric_direction",
+)
+
+
+def _initial_stage(work_type):
+    if work_type == REVIEW:
+        return "reviewing"
+    if work_type == AUTORESEARCH:
+        return "researching"
+    return "planning"
+
+
+def _validate_text(value, field, *, max_bytes, allow_newlines=False):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"invalid {field}")
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL bytes")
+    if not allow_newlines and any(ord(c) < 32 for c in value):
+        raise ValueError(f"{field} must not contain control characters")
+    if len(value.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{field} exceeds {max_bytes} bytes")
+    return value.strip()
 
 
 def _now():
@@ -77,7 +125,7 @@ class _Spec:
     closing: str
 
     @classmethod
-    def read(cls, contents):
+    def read(cls, contents, *, allow_aliases=True):
         lines = contents.splitlines(keepends=True)
         if not lines or lines[0].strip() != "---":
             raise ValueError("missing YAML frontmatter")
@@ -87,6 +135,8 @@ class _Spec:
         else:
             raise ValueError("missing YAML frontmatter closing marker")
         header = "".join(lines[1:end])
+        if not allow_aliases and any(isinstance(t, yaml.tokens.AliasToken) for t in yaml.scan(header)):
+            raise ValueError("YAML aliases are not supported")
         raw = yaml.load(header, Loader=_UniqueLoader)
         if not isinstance(raw, dict) or not all(isinstance(key, str) for key in raw):
             raise ValueError("frontmatter must be a mapping with string keys")
@@ -134,12 +184,23 @@ def _reason(error):
     return str(error)
 
 
+@contextmanager
+def specs_git(config, *, timeout=None):
+    """Isolate each assignment or configuration operation in a fresh bare repository."""
+    with tempfile.TemporaryDirectory(prefix="coordination-", dir=config["data_dir"]) as directory:
+        url = config["specs_url"]
+        yield _Git(directory, url, config.get("specs_branch", "main"),
+                   timeout or config.get("git_timeout", 60),
+                   app=app_for(config, "specs") if url.startswith("https://") else None)
+
+
 class _Git:
-    def __init__(self, directory, url, branch, timeout):
+    def __init__(self, directory, url, branch, timeout, *, app=None):
         self.directory = directory
         self.url = url
         self.ref = f"refs/heads/{branch}"
         self.timeout = timeout
+        self.app = app
         self.head = None
         self.run("check-ref-format", self.ref)
         self.run("init", "--bare", "--template=")
@@ -149,16 +210,28 @@ class _Git:
         # Use a bare repository with no checkout, template, hooks or repo-controlled config.
         command = ["git", "-C", str(self.directory), "-c", "core.hooksPath=/dev/null",
                    "-c", "protocol.ext.allow=never", "-c", "protocol.https.allow=always",
-                   "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=never", *args]
+                   "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=never"]
+        remote = self.url.startswith("https://") and args[0] in {"fetch", "push"}
+        env = github_env(self.app, remote=remote)
+        name, email = "Arondir", "arondir@example.invalid"
+        if self.app:
+            env = {key: value for key, value in env.items() if not key.startswith("GIT_")}
+            env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+            command.extend(["-c", "http.followRedirects=false", "-c", "credential.helper=",
+                            "-c", "credential.https://github.com.helper=!gh auth git-credential"])
+            if args[0] == "commit-tree":
+                name, email = self.app.login(), self.app.commit_email
         try:
             completed = subprocess.run(
-                command, input=data, capture_output=True, timeout=self.timeout, check=False,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
-                     "GIT_AUTHOR_NAME": "Arondir", "GIT_AUTHOR_EMAIL": "arondir@example.invalid",
-                     "GIT_COMMITTER_NAME": "Arondir", "GIT_COMMITTER_EMAIL": "arondir@example.invalid"},
+                [*command, *args], input=data, capture_output=True, timeout=self.timeout, check=False,
+                env={**env, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true",
+                     "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                     "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email},
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f"coordination git {args[0]} failed") from error
+        if remote and self.app and completed.returncode and b"authentication failed" in completed.stderr.lower():
+            self.app.invalidate(env["GH_TOKEN"])
         if required and completed.returncode:
             raise self.error(args[0], completed)
         return completed
@@ -199,12 +272,24 @@ class _Git:
             raise ValueError("spec disappeared")
         return _Spec.read(result.stdout.decode("utf-8"))
 
-    def write(self, path, content):
+    def read_text(self, path, limit):
+        entry = self.run("ls-tree", "-z", self.head, "--", path).stdout
+        if not entry:
+            return None
+        record, _, name = entry.removesuffix(b"\0").partition(b"\t")
+        if not record.startswith(b"100644 blob ") or os.fsdecode(name) != path:
+            raise ValueError("Expected a regular file in the specifications repository")
+        oid = record.split()[2].decode("ascii")
+        if int(self.run("cat-file", "-s", oid).stdout) > limit:
+            raise ValueError("File in the specifications repository exceeds the size limit")
+        return self.run("cat-file", "blob", oid).stdout.decode("utf-8")
+
+    def write(self, path, content, *, message="Update assignment state", create=False):
         blob = self.run("hash-object", "-w", "--stdin", data=content.encode("utf-8")).stdout.decode().strip()
         self.run("read-tree", self.head)
-        self.run("update-index", "--cacheinfo", "100644", blob, path)
+        self.run("update-index", *(["--add"] if create else []), "--cacheinfo", "100644", blob, path)
         tree = self.run("write-tree").stdout.decode().strip()
-        commit = self.run("commit-tree", tree, "-p", self.head, "-m", "Update assignment state")
+        commit = self.run("commit-tree", tree, "-p", self.head, "-m", message)
         commit = commit.stdout.decode().strip()
         push = self.run("push", "--", self.url, f"{commit}:{self.ref}", required=False)
         if push.returncode == 0:
@@ -220,7 +305,7 @@ class _Git:
 class Job:
     """One authoritative assignment and its private recovery ledger."""
 
-    def __init__(self, store, key, meta, body, path=None, record=None):
+    def __init__(self, store, key, meta, body, path=None, record=None, source=None):
         self.store = store
         self.key = key
         self.meta = meta
@@ -228,13 +313,33 @@ class Job:
         self.path = path
         self.record = record if record is not None else store._record(key)
         self.local = self.record.setdefault("local", {})
+        if source is not None:
+            self.source = source
+        elif path is not None:
+            self.source = "queue"
+        elif self.record.get("inbox"):
+            self.source = "inbox"
+        else:
+            self.source = "manual"
+
+    @property
+    def is_mcp(self) -> bool:
+        return self.record.get("source") == "mcp"
+
+    @property
+    def mcp_id(self) -> str | None:
+        mcp = self.record.get("mcp")
+        return mcp.get("job_id") if isinstance(mcp, dict) else None
 
     @property
     def is_manual(self):
-        return self.path is None
+        return self.path is None and not self.is_mcp
 
-    def save_local(self):
-        self.store._save(self.key, self.record)
+    def save_local(self, *, exclusive=False):
+        saved = self.store._save(self.key, self.record, exclusive=exclusive)
+        if saved and self.is_mcp:
+            self.store.project_job(self)
+        return saved
 
     def update(self, **fields):
         self.store._update(self, fields)
@@ -245,11 +350,12 @@ class Job:
 
     @property
     def technical_failure(self):
-        if self.meta.get("blocker") == TECHNICAL_BLOCKER:
-            return self.local.get("technical_failure")
+        failure = self.local.get("technical_failure")
+        if failure and self.meta.get("blocker") == failure.get("blocker", TECHNICAL_BLOCKER):
+            return failure
         return None
 
-    def record_failure(self):
+    def record_failure(self, *, blocker=TECHNICAL_BLOCKER):
         if (
             not self.store._owned(self) or self.store._is_terminal(self) or self.local.get("pending")
             or self.meta.get("status") == "needs_clarification"
@@ -257,10 +363,20 @@ class Job:
         ):
             return
         self.assert_current()
+        if (
+            self.meta.get("work_type") == AUTORESEARCH
+            and self.local.get("pi_started")
+            and not self.meta.get("implementation_pr")
+            and not self.local.get("head")
+        ):
+            if self.local.pop("technical_failure", None) is not None:
+                self.save_local()
+            self.update(status="failed", implementation_status="failed", blocker=blocker)
+            return
         stage = self.technical_failure["stage"] if self.technical_failure else self.meta.get("implementation_status")
-        self.local["technical_failure"] = {"stage": stage, "retry_at": time() + RETRY_DELAY}
+        self.local["technical_failure"] = {"stage": stage, "retry_at": time() + RETRY_DELAY, "blocker": blocker}
         self.save_local()
-        self.update(implementation_status="blocked", blocker=TECHNICAL_BLOCKER)
+        self.update(implementation_status="blocked", blocker=blocker)
 
     def finish_work(self):
         if not self.local.get("technical_failure"):
@@ -272,7 +388,7 @@ class Job:
         self.save_local()
 
 
-class Store:
+class Store(McpStoreMixin):
     def __init__(self, config: dict, emit: Callable):
         self.config = config
         self.owner = config["owner"]
@@ -282,45 +398,95 @@ class Store:
         self.url = config.get("specs_url", "")
         if self.url and not (self.url.startswith("https://") or Path(self.url).is_absolute()):
             raise ValueError("specs_url must be an HTTPS URL or an absolute Git repository path")
-        self.records = Path(config["data_dir"]) / "assignments"
+        data_dir = Path(config["data_dir"])
+        _check_not_symlink(data_dir)
+        self.records = data_dir / "assignments"
         self.records.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_not_symlink(self.records)
         self.records.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.records, 0o700)
+        self.attachments_dir = data_dir / "attachments"
+        self.inbox = InboxWorker(data_dir)
+        self.inbox_dir = self.inbox.inbox_dir
+        self.registered_work_types: set[str] = set(WORK_TYPES)
         self.allowed = {pattern.lower() for pattern in config["allowed_repos"]}
         self.emit = emit
         self.known_issue_urls = set()
 
-    @contextmanager
     def _git(self):
-        with tempfile.TemporaryDirectory(prefix="coordination-", dir=self.records.parent) as directory:
-            yield _Git(directory, self.url, self.config.get("specs_branch", "main"),
-                       self.config.get("git_timeout", 60))
+        return specs_git(self.config)
 
     def _record(self, key):
-        try:
-            raw = (self.records / f"{key}.json").read_text(encoding="utf-8")
-        except FileNotFoundError:
+        _check_not_symlink(self.records)
+        record = _read_json_file(self.records / f"{key}.json", missing_ok=True)
+        if record is None:
             return {}
-        record = json.loads(raw)
-        if not isinstance(record, dict) or not isinstance(record.get("local", {}), dict):
+        if not isinstance(record.get("local", {}), dict):
             raise ValueError("invalid recovery record")
         return record
 
-    def _save(self, key, record):
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=self.records, delete=False,
-        ) as temporary:
-            try:
-                json.dump(record, temporary, sort_keys=True, default=str)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-                os.replace(temporary.name, self.records / f"{key}.json")
-                fd = os.open(self.records, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-            finally:
-                Path(temporary.name).unlink(missing_ok=True)
+    def _save(self, key, record, *, exclusive=False):
+        try:
+            _atomic_write_json(self.records, f"{key}.json", record, exclusive=exclusive)
+        except FileExistsError:
+            if exclusive:
+                return False
+            raise
+        self._note_record_saved(key, record)
+        return True
+
+    def _validate_autoresearch_meta(self, meta, work_type):
+        """Validate optional autoresearch fields and apply operator config defaults/ceilings."""
+        base_branch = meta.get("base_branch")
+        if base_branch is not None and (
+            not isinstance(base_branch, str) or not _valid_branch(base_branch) or base_branch == "@"
+        ):
+            raise ValueError("invalid base_branch")
+        for field, max_bytes, allow_newlines in (
+            ("public_title", 256, False),
+            ("measure_cmd", 4096, True),
+            ("checks_cmd", 4096, True),
+            ("metric_name", 128, False),
+            ("metric_unit", 64, False),
+        ):
+            value = meta.get(field)
+            if value is not None:
+                meta[field] = _validate_text(value, field, max_bytes=max_bytes, allow_newlines=allow_newlines)
+        direction = meta.get("metric_direction")
+        if direction is not None and direction not in {"lower", "higher"}:
+            raise ValueError("metric_direction must be 'lower' or 'higher'")
+        job_id = meta.get("job_id")
+        if job_id is not None and (not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id)):
+            raise ValueError("invalid job_id")
+        for field in ("max_iterations", "max_minutes"):
+            value = meta.get(field)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f"{field} must be a positive integer")
+        open_pr = meta.get("open_pr")
+        if open_pr is not None and type(open_pr) is not bool:
+            raise ValueError("open_pr must be a boolean")
+        if work_type != AUTORESEARCH:
+            return
+        ar = self.config.get("autoresearch") or {}
+        iter_limit = _require_positive_int(ar.get("max_iterations_limit", 100), "max_iterations_limit")
+        iter_default = min(
+            _require_positive_int(ar.get("default_max_iterations", 25), "default_max_iterations"),
+            iter_limit,
+        )
+        min_limit = _require_positive_int(ar.get("max_minutes_limit", 480), "max_minutes_limit")
+        min_default = min(
+            _require_positive_int(ar.get("default_max_minutes", 60), "default_max_minutes"),
+            min_limit,
+        )
+        open_pr_default = bool(ar.get("default_open_pr", True))
+        meta["max_iterations"] = (
+            iter_default if meta.get("max_iterations") is None else min(meta["max_iterations"], iter_limit)
+        )
+        meta["max_minutes"] = (
+            min_default if meta.get("max_minutes") is None else min(meta["max_minutes"], min_limit)
+        )
+        if meta.get("open_pr") is None:
+            meta["open_pr"] = open_pr_default
 
     def _meta(self, raw):
         meta = dict(raw)
@@ -359,7 +525,7 @@ class Store:
         ):
             raise ValueError("source repository disagrees with source URL")
         repo = raw.get("target_repo") or raw.get("repository") or raw.get("repo")
-        if not repo and work_type == REVIEW and pr_url:
+        if not repo and work_type in {REVIEW, PR_MAINTENANCE} and pr_url:
             repo = meta["source_pr_url"].split("/pull/")[0].split("github.com/")[1]
         repo = _repo(repo).lower()
         self._check_allowed(repo, "target")
@@ -367,6 +533,10 @@ class Store:
             f"https://github.com/{repo}/pull/"
         )):
             raise ValueError("review requires a source PR in its target repository")
+        if work_type == PR_MAINTENANCE and (not pr_url or not meta["source_pr_url"].startswith(
+            f"https://github.com/{repo}/pull/"
+        )):
+            raise ValueError("pr_maintenance requires a source PR in its target repository")
         request_url = raw.get("review_request_url")
         if request_url is not None:
             if work_type != REVIEW or not isinstance(request_url, str):
@@ -397,6 +567,7 @@ class Store:
             f"https://github.com/{repo}/pull/"
         ):
             raise ValueError("implementation PR is outside the target repository")
+        self._validate_autoresearch_meta(meta, work_type)
         meta["target_repo"] = repo
         meta["work_type"] = work_type
         return meta
@@ -415,6 +586,8 @@ class Store:
             if meta.get("review_request_url"):
                 request = meta["review_request_url"].split("#", 1)[1]
             return f"review:{meta['source_pr_url']}:{request}"
+        if meta["work_type"] == PR_MAINTENANCE:
+            return f"pr_maintenance:{meta['source_pr_url']}"
         if meta.get("source_issue_url"):
             return f"issue:{meta['source_issue_url']}"
         return None
@@ -447,7 +620,7 @@ class Store:
                 self.emit("identity_conflict", path=job.path, reason="multiple active queue records")
                 continue
             if (
-                self._owned(job) and job.meta["work_type"] not in WORK_TYPES
+                self._owned(job) and job.meta["work_type"] not in self.registered_work_types
                 and job.meta.get("implementation_status") == "blocked"
             ):
                 self._report_unsupported(job)
@@ -458,6 +631,8 @@ class Store:
 
     @staticmethod
     def _is_followup(job):
+        if getattr(job, "is_mcp", False) and not bool(job.meta.get("publish_review")):
+            return False
         return job.meta["work_type"] == REVIEW and str(job.meta.get("review_outcome", "")).lower().replace(
             "-", "_",
         ) in {"changes_requested", "request_changes"}
@@ -468,6 +643,8 @@ class Store:
         stage = job.meta.get("implementation_status")
         if cls._is_followup(job) and (status in {"reviewed", "blocked"} or stage in {"reviewed", "blocked"}):
             return False
+        if job.meta.get("work_type") == AUTORESEARCH and (status == "failed" or stage == "failed"):
+            return True
         return status in TERMINAL or stage in TERMINAL or stage == "review_not_needed"
 
     @staticmethod
@@ -480,13 +657,15 @@ class Store:
 
     @classmethod
     def _monitorable(cls, job):
+        work_types = job.store.registered_work_types if getattr(job, "store", None) else WORK_TYPES
         stage = (job.technical_failure["stage"] if job.technical_failure
                  else job.meta.get("implementation_status"))
         status = job.meta.get("status")
-        return job.meta["work_type"] in WORK_TYPES and not cls._is_terminal(job) and (
+        return job.meta["work_type"] in work_types and not cls._is_terminal(job) and (
             stage in {"pr_open", "merge_ready", "review_followup"}
             or cls._is_followup(job)
             or bool(job.meta.get("implementation_pr"))
+            or job.meta["work_type"] == PR_MAINTENANCE
             or job.meta["work_type"] == REVIEW
             and (status == "needs_clarification" or status == ACTIVE and stage == "blocked")
         )
@@ -498,16 +677,15 @@ class Store:
 
     def _runnable(self, job):
         return (
-            job.meta["work_type"] in WORK_TYPES and self._owned(job)
+            job.meta["work_type"] in self.registered_work_types and self._owned(job)
             and not self._is_terminal(job) and not self._monitorable(job)
             and job.meta.get("status") in {ACTIVE, "needs_clarification"}
         )
 
     def _claim(self, git, job):
-        review = job.meta["work_type"] == REVIEW
-        stage = "reviewing" if review else "planning"
+        stage = _initial_stage(job.meta["work_type"])
         fields = dict(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(), implementation_status=stage)
-        if job.meta["work_type"] not in WORK_TYPES:
+        if job.meta["work_type"] not in self.registered_work_types:
             fields.update(status="blocked", implementation_status="blocked", blocker=UNSUPPORTED)
         if job.record.get("manual") and fields["status"] == ACTIVE:
             manual = job.record["manual"]["meta"]
@@ -520,7 +698,7 @@ class Store:
             return False
         job.meta.update(fields)
         self.emit("assignment_claimed", path=job.path, assignment=job.key, stage=fields["implementation_status"])
-        if job.meta["work_type"] not in WORK_TYPES:
+        if job.meta["work_type"] not in self.registered_work_types:
             self._report_unsupported(job)
         return True
 
@@ -535,11 +713,147 @@ class Store:
             self.emit("assignment_deferred", assignment=candidate.key, reason=str(error))
             return False
 
-    def next_job(self, manual: Path | None = None, eligible=lambda job: True):
+    def _prepare_inbox_job(self, payload, *, claiming=False):
+        """Build a validated inbox-backed Job without modifying disk state."""
+        if not isinstance(payload, dict):
+            raise ValueError("inbox payload must be a JSON object")
+        job_id = payload.get("job_id")
+        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+            raise ValueError("invalid job_id")
+        goal = payload.get("goal")
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("assignment body is empty")
+        if "\x00" in goal:
+            raise ValueError("goal must not contain NUL bytes")
+        work_type = payload.get("work_type")
+        if work_type is not None and work_type != AUTORESEARCH:
+            raise ValueError("inbox jobs must have work_type autoresearch")
+        raw_meta = {
+            "target_repo": payload.get("target_repo") or payload.get("repository") or payload.get("repo"),
+            "work_type": AUTORESEARCH,
+            "job_id": job_id,
+        }
+        for field in _INBOX_META_FIELDS:
+            if field in payload:
+                raw_meta[field] = payload[field]
+        meta = self._meta(raw_meta)
+        if claiming:
+            meta.update(
+                status=ACTIVE,
+                claimed_by=self.owner,
+                claimed_at=_now(),
+                implementation_status="researching",
+                last_checked_at=_now(),
+            )
+        else:
+            meta.setdefault("status", READY)
+            meta.setdefault("implementation_status", "researching")
+        key = _sha(f"inbox:{job_id}")
+        body = goal.strip()
+        record = {
+            "inbox": {
+                "job_id": job_id,
+                "created_at": payload.get("created_at"),
+                "meta": meta,
+                "body": body,
+            },
+            "local": {},
+        }
+        return Job(self, key, meta, body, record=record, source="inbox")
+
+    def _claim_inbox_entry(self, job_id, eligible):
+        """Validate eligibility, persist assignments/<key>.json durably, then remove inbox/job-<id>.json."""
+        _check_not_symlink(self.inbox_dir)
+        fresh = _read_json_file(self.inbox_dir / f"job-{job_id}.json", missing_ok=True)
+        if fresh is None:
+            return None
+        normalized = dict(fresh)
+        normalized.setdefault("job_id", job_id)
+        if normalized["job_id"] != job_id:
+            raise ValueError("inbox job_id mismatch")
+        candidate = self._prepare_inbox_job(normalized)
+        if not eligible(candidate):
+            return None
+        job = self._prepare_inbox_job(normalized, claiming=True)
+        if not job.save_local(exclusive=True):
+            return None
+        consume_inbox_job(self.inbox_dir, job_id)
+        self.emit("assignment_claimed", path=None, assignment=job.key, stage=job.meta["implementation_status"])
+        return job
+
+    def _next_inbox_job(self, eligible):
+        """Return an already-claimed runnable inbox job or claim the oldest eligible pending one."""
+        local = sorted(self._inbox_jobs(), key=self._sort)
+        for job in local:
+            if self._runnable(job) and not job.technical_failure and eligible(job):
+                return job
+        for payload in list_inbox_jobs(self.inbox_dir):
+            job_id = payload.get("job_id")
+            if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+                self.emit("invalid_spec", path=str(self.inbox_dir), reason="invalid job_id")
+                continue
+            inbox_path = self.inbox_dir / f"job-{job_id}.json"
+            if not inbox_path.is_file():
+                self.emit("invalid_spec", path=str(self.inbox_dir), reason="inbox job_id mismatch")
+                continue
+            key = _sha(f"inbox:{job_id}")
+            try:
+                existing = self._record(key)
+                if existing:
+                    if existing.get("inbox", {}).get("job_id") == job_id:
+                        # Recover from a crash after save_local() and before inbox file removal.
+                        consume_inbox_job(self.inbox_dir, job_id)
+                        continue
+                    self.emit("identity_conflict", path=str(inbox_path),
+                              reason="inbox job already has an assignment record")
+                    continue
+                claimed = self._claim_inbox_entry(job_id, eligible)
+            except ValueError as error:
+                self.emit("invalid_spec", path=str(inbox_path), reason=_reason(error))
+                continue
+            if claimed is not None:
+                return claimed
+        retries = sorted(
+            (job for job in local if self._runnable(job) and job.technical_failure and self._retry_due(job)),
+            key=lambda job: job.technical_failure["retry_at"],
+        )
+        return next((job for job in retries if eligible(job)), None)
+
+    def claim_inbox_job(self, job_id: str, eligible: Callable = lambda job: True):
+        """Claim and return a specific inbox job by job_id (or resume if already claimed)."""
+        if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+            raise ValueError("invalid job_id: expected 32 lowercase hex characters")
+        key = _sha(f"inbox:{job_id}")
+        existing = self._record(key)
+        if existing.get("inbox"):
+            inbox = existing["inbox"]
+            if inbox.get("job_id") == job_id:
+                _check_not_symlink(self.inbox_dir)
+                if (self.inbox_dir / f"job-{job_id}.json").exists():
+                    consume_inbox_job(self.inbox_dir, job_id)
+            job = Job(self, key, inbox["meta"], inbox["body"], record=existing, source="inbox")
+            if self._runnable(job) and (not job.technical_failure or self._retry_due(job)) and eligible(job):
+                return job
+            return None
+        return self._claim_inbox_entry(job_id, eligible)
+
+    def next_job(self, manual: Path | None = None, eligible=lambda job: True, *, inbox_only: bool = False):
         if manual is not None:
             return self._manual(Path(manual), eligible)
-        if not self.url:
-            return None
+        self.ingest_inbox()
+        mcp_jobs = sorted(self._mcp_jobs(active_only=True), key=self._sort)
+        for job in mcp_jobs:
+            if self._mcp_actionable(job) and not job.technical_failure and eligible(job):
+                return job
+        inbox_job = self._next_inbox_job(eligible)
+        if inbox_job is not None:
+            return inbox_job
+        mcp_retries = sorted(
+            (job for job in mcp_jobs if self._mcp_actionable(job) and job.technical_failure and self._retry_due(job)),
+            key=lambda job: job.technical_failure["retry_at"],
+        )
+        if inbox_only or not self.url:
+            return next((job for job in mcp_retries if eligible(job)), None)
         with self._git() as git:
             for _ in range(5):
                 jobs = sorted(self._queued(git), key=self._sort)
@@ -558,12 +872,23 @@ class Store:
                         (job for job in jobs if self._runnable(job) and job.technical_failure and self._retry_due(job)),
                         key=lambda job: job.technical_failure["retry_at"],
                     )
-                    return next((job for job in retries if eligible(job)), None)
+                    return next((job for job in (*retries, *mcp_retries) if eligible(job)), None)
         raise RuntimeError("coordination branch changed repeatedly during claim")
 
     def _update(self, job, fields):
         fields.pop("last_checked_at", None)
         if not fields:
+            return
+        if job.is_mcp:
+            if not self._owned(job):
+                raise RuntimeError("MCP assignment owner changed")
+            if all(job.meta.get(key) == value for key, value in fields.items()):
+                return
+            fields = {**fields, "claimed_by": self.owner, "last_checked_at": _now()}
+            updated = {**job.meta, **fields}
+            job.meta = {key: value for key, value in updated.items() if key not in fields or value is not None}
+            job.record["meta"] = job.meta
+            job.save_local()
             return
         if job.path is None:
             if not self._owned(job):
@@ -573,7 +898,10 @@ class Store:
             fields = {**fields, "claimed_by": self.owner, "last_checked_at": _now()}
             updated = {**job.meta, **fields}
             job.meta = {key: value for key, value in updated.items() if key not in fields or value is not None}
-            job.record["manual"]["meta"] = job.meta
+            if job.record.get("inbox") is not None:
+                job.record["inbox"]["meta"] = job.meta
+            else:
+                job.record["manual"]["meta"] = job.meta
             job.save_local()
             return
         with self._git() as git:
@@ -618,6 +946,22 @@ class Store:
         return spec, meta
 
     def _assert_current(self, job):
+        if job.is_mcp:
+            if not self._owned(job):
+                raise RuntimeError("MCP assignment owner changed")
+            disk = self._record(job.key)
+            disk_meta = disk.get("meta") if isinstance(disk.get("meta"), dict) else job.meta
+            if (
+                disk_meta.get("status") in {"cancelled", "canceled"}
+                or job.meta.get("status") in {"cancelled", "canceled"}
+            ):
+                raise RuntimeError("MCP job was cancelled")
+            if self._is_terminal(Job(self, job.key, disk_meta, job.body, record=disk)):
+                raise RuntimeError("MCP job is no longer active")
+            if job.mcp_id and self.inbox.has_pending_control(job.mcp_id)["cancel"]:
+                raise RuntimeError("MCP job was cancelled")
+            self._meta(job.meta)
+            return
         if job.path:
             with self._git() as git:
                 spec, _ = self._same_assignment(git, job)
@@ -628,6 +972,11 @@ class Store:
                     for other in self._queued_for_identity(git, job.key)
                 ):
                     raise RuntimeError(f"assignment identity conflict for {job.path}")
+            return
+        if job.record.get("inbox") is not None:
+            if not self._owned(job):
+                raise RuntimeError("inbox assignment owner changed")
+            self._meta(job.meta)
             return
         manual = job.record["manual"]
         if not self._owned(job):
@@ -679,7 +1028,7 @@ class Store:
             contents = path.read_bytes().decode("utf-8")
             spec = _Spec.read(contents)
             meta = self._meta(spec.raw)
-            if meta["work_type"] not in WORK_TYPES:
+            if meta["work_type"] not in self.registered_work_types:
                 raise ValueError(UNSUPPORTED)
             if not spec.body.strip():
                 raise ValueError("assignment body is empty")
@@ -702,7 +1051,7 @@ class Store:
                 if previous.record["manual"]["path"] == str(path) and not self._is_terminal(previous):
                     raise RuntimeError(f"active manual assignment changed: {path}")
             meta.update(status=ACTIVE, claimed_by=self.owner, claimed_at=_now(),
-                        implementation_status="reviewing" if meta["work_type"] == REVIEW else "planning",
+                        implementation_status=_initial_stage(meta["work_type"]),
                         last_checked_at=_now())
             digest = _sha(contents)
             record["manual"] = {"path": str(path), "digest": digest, "original": contents,
@@ -769,22 +1118,47 @@ class Store:
         self.emit("assignment_clarified", assignment=job.key)
         return True
 
-    def _manual_jobs(self):
+    def _local_records(self):
+        _check_not_symlink(self.records)
         for path in sorted(self.records.glob("*.json")):
             if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
                 continue
-            record = self._record(path.stem)
+            yield path.stem, self._record(path.stem)
+
+    def _manual_jobs(self):
+        for key, record in self._local_records():
             manual = record.get("manual")
             if manual:
-                yield Job(self, path.stem, manual["meta"], manual["body"], record=record)
+                yield Job(self, key, manual["meta"], manual["body"], record=record, source="manual")
+
+    def _inbox_jobs(self):
+        for key, record in self._local_records():
+            inbox = record.get("inbox")
+            if inbox:
+                yield Job(self, key, inbox["meta"], inbox["body"], record=record, source="inbox")
 
     @staticmethod
     def _retry_due(job):
         return not job.technical_failure or job.local.get("pending") or time() >= job.technical_failure["retry_at"]
 
-    def monitor_jobs(self):
+    def monitor_jobs(self, *, mcp_only: bool = False):
+        self.ingest_inbox()
+        urgent_mcp: list[Job] = []
+        regular_mcp: list[Job] = []
+        for job in sorted(self._mcp_jobs(active_only=True), key=self._sort):
+            if not self._monitorable(job) or not self._owned(job):
+                continue
+            if self._mcp_has_urgent_update(job):
+                urgent_mcp.append(job)
+            elif self._retry_due(job):
+                regular_mcp.append(job)
+        yield from urgent_mcp
+        yield from regular_mcp
+        if mcp_only:
+            return
         queued_keys = set()
         manuals = list(self._manual_jobs())
+        inboxes = list(self._inbox_jobs())
         if self.url:
             try:
                 with self._git() as git:
@@ -825,3 +1199,7 @@ class Store:
                     yield job
             except (RuntimeError, ValueError) as error:
                 self.emit("assignment_deferred", assignment=job.key, reason=str(error))
+        for job in inboxes:
+            if job.key in queued_keys or not self._monitorable(job) or not self._owned(job) or not self._retry_due(job):
+                continue
+            yield job

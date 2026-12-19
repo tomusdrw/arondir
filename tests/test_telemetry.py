@@ -147,3 +147,46 @@ def test_blocked_report_links_only_to_github_work_items(tmp_path, monkeypatch):
     assert "Choose &lt;A&gt; or B" in report
     assert f'href="{url}"' in report and "Open pull request #42" in report
     assert 'href=' not in unsafe and 'javascript:' not in unsafe
+
+
+def test_completed_autoresearch_email_renders_and_deduplicates(tmp_path, monkeypatch):
+    trace = Trace(tmp_path, "run")
+    config = {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]}
+    sent = []
+    alerts = Alerts(tmp_path, config, trace)
+    monkeypatch.setattr(alerts, "_send", lambda message: sent.append(message) or {})
+
+    job_id = "0123456789abcdef0123456789abcdef"
+    pr_url = "https://github.com/example/widget/pull/99"
+    summary = "Status: pr_open (max_iterations)\nMetric (latency): 120ms → 84ms (-30.0%)\nExperiments: 10 run (3 kept)"
+
+    alerts.notify_autoresearch_complete(job_id, "example/widget", summary, url=pr_url)
+    alerts.notify_autoresearch_complete(job_id, "example/widget", summary, url=pr_url)
+
+    assert len(sent) == 1
+    msg = sent[0]
+    assert msg["Subject"] == "Arondir completed in example/widget"
+    plain = msg.get_body(("plain",)).get_content()
+    html = msg.get_body(("html",)).get_content()
+    assert "120ms → 84ms (-30.0%)" in plain
+    assert pr_url in plain
+    assert "Autoresearch complete" in html
+    assert "#196249" in html
+    assert "120ms → 84ms (-30.0%)" in html
+    assert f'href="{pr_url}"' in html
+    assert "Open pull request #99 on GitHub" in html
+
+    # Disabled email config never sends, and no-PR / non-GitHub URL omits PR link.
+    disabled = Alerts(tmp_path, {"enabled": False, "from": "worker@example.org", "to": ["ops@example.org"]}, trace)
+    monkeypatch.setattr(disabled, "_send", lambda message: sent.append(message) or {})
+    disabled.notify_autoresearch_complete("fedcba9876543210fedcba9876543210", "example/widget", "Status: completed")
+    assert len(sent) == 1
+
+    alerts.notify_autoresearch_complete(
+        "fedcba9876543210fedcba9876543210", "example/widget", "Status: completed (no_improvement)", url=""
+    )
+    assert len(sent) == 2
+    no_pr_html = sent[1].get_body(("html",)).get_content()
+    assert "Autoresearch complete" in no_pr_html
+    assert "href=" not in no_pr_html
+

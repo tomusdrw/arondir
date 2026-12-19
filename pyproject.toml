@@ -9,7 +9,7 @@ description = "A self-hosted developer for externally specified GitHub work"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6.0.1,<7"]
+dependencies = ["PyYAML>=6.0.1,<7", "mcp>=2.3,<3", "PyJWT[crypto]>=2.10,<3"]
 
 [project.scripts]
 arondir = "arondir.cli:main"
@@ -18,7 +18,7 @@ arondir = "arondir.cli:main"
 packages = ["arondir"]
 
 [tool.setuptools.package-data]
-arondir = ["logo.png"]
+arondir = ["logo.png", "ui.css", "landscape-*.svg", "sadoc-LICENSE"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "httpx>=0.27"]

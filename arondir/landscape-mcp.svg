@@ -1,0 +1,55 @@
+<svg class="ui-landscape" viewBox="0 0 420 133" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="mcp-fade">
+      <stop stop-color="#f6f8f5"/>
+      <stop offset="1" stop-color="#f6f8f5" stop-opacity="0"/>
+    </linearGradient>
+    <path id="mcp-pine" d="M0 0 -3 13 -1 12 -6 22 -3 21 -10 32 -6 31 -12 40 -7 39 -14 49 -6 47 -16 60 -8 58 -19 70 -8 68 -21 81 -2 78 -2 90 2 90 2 78 19 81 10 69 17 70 8 58 15 60 7 47 13 49 6 38 11 40 5 31 9 32 3 21 6 22 1 11 3 13Z"/>
+    <g id="mcp-grove">
+      <use href="#mcp-pine" transform="translate(0 11) scale(.43)"/>
+      <use href="#mcp-pine" transform="translate(12 22) scale(.32)"/>
+      <use href="#mcp-pine" transform="translate(22 3) scale(.58)"/>
+      <use href="#mcp-pine" transform="translate(32 17) scale(.39)"/>
+      <use href="#mcp-pine" transform="translate(41 9) scale(.52)"/>
+      <use href="#mcp-pine" transform="translate(53 23) scale(.31)"/>
+    </g>
+  </defs>
+  <circle cx="272" cy="54" r="28" fill="#f3d9a2"/>
+  <g stroke="#f6f8f5" stroke-width="2.5" stroke-linecap="round">
+    <path d="M226 48h32m26 10h24m-68 4h46"/>
+  </g>
+  <path fill="#dce8df" d="M44 114 110 92 164 74 220 82 276 62 332 76 384 52 420 58V133H44Z"/>
+  <path fill="#bdd5c8" d="M16 122 86 102 146 84 202 92 262 78 324 88 378 66 420 74V133H16Z"/>
+  <!-- Stone arch viaduct bridging the valley -->
+  <path fill="#548773" d="M188 86h168v32h-16v-15a14 14 0 0 0-28 0v15h-14v-15a14 14 0 0 0-28 0v15h-14v-15a14 14 0 0 0-28 0v15h-14v-15a14 14 0 0 0-26 0z"/>
+  <rect x="186" y="83" width="172" height="3.5" rx="1" fill="#376e5d"/>
+  <g fill="#f3d9a2">
+    <circle cx="212" cy="81" r="2"/>
+    <circle cx="254" cy="81" r="2"/>
+    <circle cx="296" cy="81" r="2"/>
+    <circle cx="338" cy="81" r="2"/>
+  </g>
+  <g fill="#739e8c">
+    <use href="#mcp-grove" transform="translate(88 94) scale(.48)"/>
+    <use href="#mcp-grove" transform="translate(132 88) scale(.54)"/>
+    <use href="#mcp-grove" transform="translate(342 74) scale(.6)"/>
+  </g>
+  <!-- Left & right framing hills -->
+  <path fill="#427965" d="M0 133 78 106 154 98 220 112 270 133Z"/>
+  <path fill="#376e5d" d="M260 133 326 106 376 88 420 76V133Z"/>
+  <g fill="#376e5d">
+    <use href="#mcp-grove" transform="translate(96 86) scale(.86)"/>
+    <use href="#mcp-grove" transform="translate(148 92) scale(.76)"/>
+    <use href="#mcp-grove" transform="translate(328 74) scale(.88)"/>
+    <use href="#mcp-grove" transform="translate(372 60) scale(1.06)"/>
+  </g>
+  <path fill="#205444" d="M276 133 340 112 384 94 420 82V133Z"/>
+  <g fill="#1d5143">
+    <use href="#mcp-pine" transform="translate(316 84) scale(.68)"/>
+    <use href="#mcp-pine" transform="translate(346 66) scale(.88)"/>
+    <use href="#mcp-pine" transform="translate(374 48) scale(1.08)"/>
+    <use href="#mcp-pine" transform="translate(400 18) scale(1.42)"/>
+    <use href="#mcp-pine" transform="translate(418 46) scale(1.1)"/>
+  </g>
+  <path fill="url(#mcp-fade)" d="M0 0h178v133H0Z"/>
+</svg>

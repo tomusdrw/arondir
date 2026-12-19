@@ -1,0 +1,67 @@
+<svg class="ui-landscape" viewBox="0 0 420 133" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="ar-fade">
+      <stop stop-color="#f6f8f5"/>
+      <stop offset="1" stop-color="#f6f8f5" stop-opacity="0"/>
+    </linearGradient>
+    <path id="ar-pine" d="M0 0 -3 13 -1 12 -6 22 -3 21 -10 32 -6 31 -12 40 -7 39 -14 49 -6 47 -16 60 -8 58 -19 70 -8 68 -21 81 -2 78 -2 90 2 90 2 78 19 81 10 69 17 70 8 58 15 60 7 47 13 49 6 38 11 40 5 31 9 32 3 21 6 22 1 11 3 13Z"/>
+    <g id="ar-grove">
+      <use href="#ar-pine" transform="translate(0 11) scale(.43)"/>
+      <use href="#ar-pine" transform="translate(12 22) scale(.32)"/>
+      <use href="#ar-pine" transform="translate(22 3) scale(.58)"/>
+      <use href="#ar-pine" transform="translate(32 17) scale(.39)"/>
+      <use href="#ar-pine" transform="translate(41 9) scale(.52)"/>
+      <use href="#ar-pine" transform="translate(53 23) scale(.31)"/>
+    </g>
+  </defs>
+  <!-- Warm celestial disc & rising experiment arc -->
+  <circle cx="352" cy="36" r="22" fill="#f3d9a2"/>
+  <circle cx="360" cy="31" r="18" fill="#f6f8f5"/>
+  <path fill="none" stroke="#9abfaf" stroke-width="1.5" stroke-dasharray="3 4" stroke-linecap="round"
+        d="M156 56Q204 54 232 42T292 26"/>
+  <g fill="#416c5d">
+    <circle cx="176" cy="54" r="2"/>
+    <circle cx="206" cy="49" r="2.2"/>
+    <circle cx="236" cy="40" r="2.5"/>
+    <circle cx="264" cy="30" r="2.5"/>
+  </g>
+  <circle cx="292" cy="26" r="3.4" fill="#196249"/>
+  <circle cx="292" cy="26" r="6.5" fill="none" stroke="#9abfaf" stroke-width="1.2"/>
+  <path fill="#dce8df" d="M48 112 114 90 170 66 218 74 274 52 332 68 386 44 420 50V133H48Z"/>
+  <path fill="#bdd5c8" d="M12 122 76 104 134 78 192 84 246 66 302 82 362 58 420 69V133H12Z"/>
+  <path fill="#9abfaf" d="M88 116 154 96 214 82 276 74 338 88 394 70 420 76V133H88Z"/>
+  <!-- Mountain observatory dome on central-right peak -->
+  <g>
+    <path fill="#376e5d" d="M262 76A20 20 0 0 1 302 76Z"/>
+    <path fill="#548773" d="M262 76A20 20 0 0 1 284 56.2A18 20 0 0 0 274 76Z"/>
+    <path fill="#f3d9a2" d="M284 57.5 292 59.5 289 76H282Z"/>
+    <rect x="259" y="76" width="46" height="12" rx="1.5" fill="#205444"/>
+    <rect x="278" y="79" width="8" height="5" rx="1" fill="#f3d9a2"/>
+  </g>
+  <g fill="#739e8c">
+    <use href="#ar-grove" transform="translate(88 94) scale(.46)"/>
+    <use href="#ar-grove" transform="translate(132 88) scale(.52)"/>
+    <use href="#ar-grove" transform="translate(178 86) scale(.5)"/>
+    <use href="#ar-grove" transform="translate(216 84) scale(.52)"/>
+    <use href="#ar-grove" transform="translate(314 82) scale(.58)"/>
+    <use href="#ar-grove" transform="translate(352 72) scale(.64)"/>
+  </g>
+  <path fill="#548773" d="M0 133 80 112 162 106 238 92 318 104 378 90 420 80V133Z"/>
+  <g fill="#376e5d">
+    <use href="#ar-grove" transform="translate(106 94) scale(.78)"/>
+    <use href="#ar-grove" transform="translate(158 96) scale(.68)"/>
+    <use href="#ar-grove" transform="translate(206 90) scale(.74)"/>
+    <use href="#ar-grove" transform="translate(324 84) scale(.86)"/>
+    <use href="#ar-grove" transform="translate(370 68) scale(1.04)"/>
+  </g>
+  <path fill="#205444" d="M214 133 288 118 352 102 420 84V133Z"/>
+  <g fill="#1d5143">
+    <use href="#ar-pine" transform="translate(262 92) scale(.58)"/>
+    <use href="#ar-pine" transform="translate(292 84) scale(.68)"/>
+    <use href="#ar-pine" transform="translate(332 70) scale(.86)"/>
+    <use href="#ar-pine" transform="translate(364 52) scale(1.04)"/>
+    <use href="#ar-pine" transform="translate(394 22) scale(1.38)"/>
+    <use href="#ar-pine" transform="translate(418 48) scale(1.08)"/>
+  </g>
+  <path fill="url(#ar-fade)" d="M0 0h178v133H0Z"/>
+</svg>

@@ -6,7 +6,15 @@
 !arondir/
 !arondir/*.py
 !arondir/logo.png
+!arondir/ui.css
+!arondir/landscape-*.svg
+!arondir/sadoc-LICENSE
 !deploy/
 !deploy/container-entrypoint
 !deploy/licenses/
 !deploy/licenses/opencode-LICENSE
+!deploy/licenses/pi-LICENSE
+!deploy/licenses/pi-autoresearch-LICENSE
+!deploy/pi/
+!deploy/pi/package.json
+!deploy/pi/package-lock.json

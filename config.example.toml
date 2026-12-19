@@ -1,8 +1,11 @@
-# GitHub login used by the controller and written into assignment claims.
+# GitHub user login for claims, issue assignments and direct review requests.
+# In user mode, the authenticated gh account must match this login.
 owner = "example-worker"
 allowed_repos = ["example-org/widget"]
 specs_url = "https://github.com/example-org/private-assignments.git"
 specs_branch = "main"
+# Set ARONDIR_CONFIG_SYNC=1 on the worker to edit arondir/config.toml
+# in the same private repository and branch as assignments.
 # An empty specs_url enables standalone manual assignments.
 # legacy_owner = "<stable-owner-id>"
 data_dir = "~/.local/state/arondir"
@@ -10,16 +13,59 @@ data_dir = "~/.local/state/arondir"
 # OpenAI-compatible local model server listening on loopback.
 endpoint = "http://127.0.0.1:8080/v1"
 model = "local-coder"
+# Arondir czyta plik UTF-8 na hoście przed każdym zadaniem OpenCode, także recenzją.
+# Ścieżki względne liczy od katalogu tego pliku TOML.
+# Pusty ciąg "" lub same białe znaki wyłączają reguły.
+# Jeśli pliku brakuje lub przekracza 16 KiB,
+# Arondir zapisze ostrzeżenie i przekaże zadanie bez reguł.
+rules_file = "~/.config/agents/AGENTS.md"
 timeout = 900
 monitor_limit = 20
 retention_days = 30
+# Discover and prepare a frozen offline environment for pnpm projects.
+auto_prepare = true
+# Combined retention budget for completed project runtimes and stores, in MiB.
+project_cache_limit_mib = 10240
+
 # Optional directory names beneath data_dir/toolchains, in sandbox PATH order.
 toolchains = []
 
-# Commands are selected by the operator and run in the sandbox.
+# Optional GitHub identity per task. Omit this section for user-only operation.
+# Uncomment both tables to publish reviews as the app and implement as owner.
+# Set default = "app" and omit overrides to use only the app.
+# [github]
+# default = "user"
+# pr_review = "app"
+# implementation = "user"
+# pr_maintenance = "user"  # Standalone maintenance jobs
+# autoresearch = "user"
+# specs = "user"           # Private GitHub assignment queue
+# propose_config = "user"  # Shared policy proposals
+#
+# [github.app]
+# id = 123456
+# installation_id = 789012
+# Supply the PEM via ARONDIR_GITHUB_APP_PRIVATE_KEY or set a worker-only file.
+# private_key_file = "github-app.pem"  # Relative to this TOML file
+
+# Optional overrides for discovered checks. Other projects can specify their own checks here.
 [checks]
 "example-org/widget" = ["python3 -m unittest discover -s tests"]
 # "*" = ["make test"]
+
+# Opt in to direct GitHub review requests. Keep trusted_repos empty to
+# approve individual PRs or trust a repository in the Reviews dashboard.
+[reviews]
+enabled = false
+poll_seconds = 30
+delay_seconds = 1800  # Wait 30 minutes after the latest push.
+trusted_repos = []
+# trusted_repos = ["example-org/widget"]  # Exact names inside allowed_repos
+# instructions = "Pay particular attention to migrations and backward compatibility."
+# Optional shared policy, read from a trusted GitHub branch on each poll.
+# config_repo = "example-org/arondir-policy"
+# config_branch = "main"
+# config_path = "arondir.toml"
 
 [email]
 enabled = false
@@ -34,3 +80,31 @@ resend_api_key_env = "RESEND_API_KEY"
 # security = "starttls"
 # username = "arondir@example.org"
 # password_env = "ARONDIR_SMTP_PASSWORD"
+
+[autoresearch]
+enabled = true
+# Optional overrides for source installs; the container image provides /opt/pi.
+# pi_bin = "/opt/pi/bin/pi"
+# extension_path = "/opt/pi/pi-autoresearch"
+default_max_iterations = 25
+max_iterations_limit = 100
+default_max_minutes = 60
+max_minutes_limit = 480
+default_open_pr = true
+notify_on_complete = true
+# Resume interrupted runs from last kept/baseline commit instead of finalizing on restart.
+resume_on_restart = false
+
+# Optional MCP server policy settings (run stdio MCP via `arondir mcp` and worker via `arondir serve`).
+# Chat also uses this worker inbox. Enable it with jobs:read and jobs:submit
+# to draft and start tasks without exposing an HTTP MCP endpoint.
+# [mcp]
+# enabled = false
+# allow_auto_merge = false
+# auto_merge_require_checks = true
+# merge_check_settle_seconds = 60
+# allow_pr_maintenance = true
+# default_merge_method = "squash"
+# allowed_merge_methods = ["squash", "merge", "rebase"]
+# max_scopes = ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"]
+# monitor_interval_seconds = 60

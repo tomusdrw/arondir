@@ -1,0 +1,297 @@
+"""Regression tests for the unified Arondir UI system, tokens, routes, and alert emails."""
+
+import json
+import re
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+from arondir import ui
+from arondir.autoresearch_store import write_state
+from arondir.email_template import render_alert
+from arondir.web import create_app
+
+_LEGACY_PARCHMENT_HEX = ("#f4f4ed", "#fffefa", "#e9e2d2", "#faf5e8", "#d8c9a6", "#ccd4c9")
+
+
+def test_palette_matches_ui_css_tokens():
+    assert ui.PALETTE
+    for key, value in ui.PALETTE.items():
+        css_var = f"--{key.replace('_', '-')}"
+        match = re.search(rf"{re.escape(css_var)}\s*:\s*([^;]+);", ui.STYLE)
+        assert match is not None, f"Missing CSS variable {css_var} in arondir/ui.css"
+        assert match.group(1).strip().lower() == value.lower(), (
+            f"CSS variable {css_var}={match.group(1).strip()!r} != PALETTE[{key!r}]={value!r}"
+        )
+
+
+def test_landscapes_share_canvas_fade_and_unique_ids():
+    expected = {"activity", "chat", "reviews", "autoresearch", "mcp", "config"}
+    assert set(ui.LANDSCAPES) == expected
+
+    seen_ids: dict[str, str] = {}
+    for name, svg in ui.LANDSCAPES.items():
+        assert 'viewBox="0 0 420 133"' in svg, f"{name} landscape must use 420x133 viewBox"
+        assert 'class="ui-landscape"' in svg, f"{name} landscape must use .ui-landscape class"
+        assert 'aria-hidden="true"' in svg, f"{name} landscape must be decorative (aria-hidden)"
+        assert ui.PALETTE["bg"] in svg.lower(), f"{name} landscape must fade into --bg ({ui.PALETTE['bg']})"
+        ids = re.findall(r'\bid="([^"]+)"', svg)
+        assert ids, f"{name} landscape should define reusable SVG defs"
+        for svg_id in ids:
+            assert svg_id not in seen_ids, f"Duplicate SVG id {svg_id!r} in {name} and {seen_ids[svg_id]}"
+            seen_ids[svg_id] = name
+
+
+def test_render_page_shell_nav_active_logout_and_escaping():
+    nav = [
+        ("Activity", "/"),
+        ("Reviews", "/reviews"),
+        ("Autoresearch", "/autoresearch"),
+        ("MCP Sessions", "/mcp/sessions"),
+    ]
+    page = ui.render_page(
+        "Reviews <script>",
+        ui.page_heading("Reviews <script>", landscape="reviews", back=("/", "All <runs>"))
+        + ui.section_heading("Queue <tag>", count=3)
+        + ui.status_pill("Attention <x>", "attention"),
+        nav_links=nav,
+        active_href="/reviews",
+        refresh_seconds=15,
+        show_logout=True,
+    )
+    assert f"<style>{ui.STYLE}</style>" in page
+    assert "<script>" not in page
+    assert "Reviews &lt;script&gt;" in page
+    assert "All &lt;runs&gt;" in page
+    assert "Queue &lt;tag&gt;" in page
+    assert "Attention &lt;x&gt;" in page
+    assert '<a href="/reviews" class="active" aria-current="page">Reviews</a>' in page
+    assert page.count('aria-current="page"') == 1
+    assert 'action="/logout"' in page
+    assert '<meta http-equiv="refresh" content="15">' in page
+
+    login_page = ui.render_page(
+        "Sign in",
+        ui.page_heading("Sign in"),
+        nav_links=None,
+        show_logout=False,
+        main_class="ui-main-narrow",
+    )
+    assert 'action="/logout"' not in login_page
+    assert "<nav" not in login_page
+    assert '<main class="ui-main-narrow">' in login_page
+
+
+def _seed_full_dashboard(tmp_path: Path) -> tuple[str, str, dict[str, Path]]:
+    dirs = {
+        name: tmp_path / name
+        for name in ("logs", "public-state", "autoresearch-state", "meta", "inbox", "mcp-auth")
+    }
+    for path in dirs.values():
+        path.mkdir(parents=True, exist_ok=True)
+
+    run_id = "a" * 32
+    (dirs["logs"] / f"run-{run_id}.jsonl").write_text(
+        json.dumps({"command": "run", "event": "run.finished", "repo": "acme/app", "stage": "done", "time": "2026-12-19T12:00:00Z"})
+        + "\n",
+        encoding="utf-8",
+    )
+    (dirs["public-state"] / "reviews.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "delay_seconds": 600,
+            "requests": [
+                {"id": "b" * 32, "repo": "acme/app", "number": 42, "title": "Polish UI", "author": "alice", "status": "pending"},
+            ],
+            "trusted_repos": ["acme/docs"],
+            "configured_repos": ["acme/app"],
+        }),
+        encoding="utf-8",
+    )
+    (dirs["public-state"] / "capabilities.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "allowed_repos": ["acme/app"],
+            "supported_job_types": ["implementation", "pr_review", "pr_maintenance"],
+            "allow_auto_merge": True,
+            "max_scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+            "worker_busy": False,
+            "worker_ready": True,
+        }),
+        encoding="utf-8",
+    )
+    (dirs["meta"] / "allowed-repos.json").write_text(
+        json.dumps({"allowed_repos": ["acme/app"], "enabled": True}),
+        encoding="utf-8",
+    )
+    job_id = "1" * 32
+    write_state(
+        dirs["autoresearch-state"],
+        job_id,
+        {
+            "job_id": job_id,
+            "repo": "acme/app",
+            "goal_summary": "Reduce startup latency",
+            "status": "completed",
+            "iterations_completed": 2,
+            "max_iterations": 5,
+            "metric": {"name": "latency", "unit": "ms", "direction": "lower", "baseline": 100.0, "best": 80.0, "delta_pct": -20.0},
+            "kept_count": 1,
+            "discarded_count": 1,
+            "crashed_count": 0,
+            "experiments": [
+                {"index": 1, "status": "keep", "metric": 100.0, "commit": "abc1111", "description": "baseline", "duration_ms": 500},
+                {"index": 2, "status": "discard", "metric": 105.0, "commit": "abc1112", "description": "slower", "duration_ms": 480},
+                {"index": 3, "status": "crash", "metric": None, "commit": "abc1113", "description": "oom", "duration_ms": 120},
+                {"index": 4, "status": "keep", "metric": 80.0, "commit": "abc2222", "description": "cache init", "duration_ms": 420},
+            ],
+        },
+    )
+    return run_id, job_id, dirs
+
+
+def _assert_unified_style(html_doc: str, route: str) -> None:
+    styles = re.findall(r"<style>(.*?)</style>", html_doc, re.S)
+    assert len(styles) == 1, f"{route} should have exactly one <style> block, found {len(styles)}"
+    assert styles[0] == ui.STYLE, f"{route} <style> block diverges from arondir/ui.css"
+    lowered = html_doc.lower()
+    for legacy in _LEGACY_PARCHMENT_HEX:
+        assert legacy not in lowered, f"{route} still contains legacy parchment color {legacy}"
+    assert "style=" not in lowered, f"{route} should not contain ad-hoc inline style attributes"
+
+
+def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monkeypatch):
+    async def editor_request(path, action, body):
+        if action == "read":
+            return 200, {"text": "owner = 'operator'", "revision": "a" * 64}
+        if action == "conversation":
+            return 200, {"turns": []}
+        assert action == "inspect"
+        return 200, {
+            "config_repo": "acme/specs", "config_branch": "main", "config_path": "arondir/config.toml",
+            "github": True, "pending": False, "initial": True, "saved": False,
+        }
+
+    monkeypatch.setattr("arondir.dashboard_config.request_editor", editor_request)
+    run_id, job_id, dirs = _seed_full_dashboard(tmp_path)
+    app = create_app(
+        logs_dir=dirs["logs"],
+        public_state_dir=dirs["public-state"],
+        state_dir=dirs["autoresearch-state"],
+        meta_dir=dirs["meta"],
+        inbox_dir=dirs["inbox"],
+        mcp_auth_dir=dirs["mcp-auth"],
+        mcp_enabled=True,
+        public_url="https://arondir.example.test",
+        admin_password="secret",
+        allowed_hosts={"testserver"},
+        config_socket=tmp_path / "worker.sock",
+    )
+
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        # Unauthenticated /login uses narrow unified shell without nav links or logout
+        login_resp = client.get("/login")
+        assert login_resp.status_code == 200
+        _assert_unified_style(login_resp.text, "/login")
+        assert '<main class="ui-main-narrow">' in login_resp.text
+        assert "<nav" not in login_resp.text
+        assert 'action="/logout"' not in login_resp.text
+        assert 'class="ui-landscape"' not in login_resp.text
+
+        # Authenticate as admin
+        assert client.post("/login", data={"password": "secret", "next": "/"}).status_code == 303
+
+        # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
+        tab_specs = [
+            ("/", "activity", "Activity"),
+            ("/chat", "chat", "Chat"),
+            ("/reviews", "reviews", "Reviews"),
+            ("/autoresearch", "autoresearch", "Autoresearch"),
+            ("/mcp/sessions", "mcp", "MCP Sessions"),
+            ("/config", "config", "Config"),
+        ]
+        for route, landscape_key, nav_label in tab_specs:
+            resp = client.get(route)
+            assert resp.status_code == 200, route
+            _assert_unified_style(resp.text, route)
+            assert f'href="{route}" class="active" aria-current="page">{nav_label}</a>' in resp.text
+            assert resp.text.count('aria-current="page"') == 1
+            assert re.search(
+                r'<form method="post" action="/logout"><input type="hidden" name="logout_csrf" value="[0-9a-f]{64}">',
+                resp.text,
+            ), f"{route} missing CSRF-protected logout form"
+            assert ui.LANDSCAPES[landscape_key] in resp.text
+            assert 'href="/config"' in resp.text
+            assert '<script' not in resp.text
+            if route == "/config":
+                assert '<meta http-equiv="refresh"' not in resp.text
+                assert "script-src" not in resp.headers["content-security-policy"]
+
+        token = re.search(r'name="_csrf" value="([^"]+)"', client.get("/chat").text)[1]
+        created = client.post(
+            "/chat", data={"_csrf": token},
+            files={"spec_file": ("task.md", b"# Feature")}, headers={"Origin": "https://testserver"},
+        )
+        assert created.status_code == 303
+        chat_url = created.headers["location"]
+        waiting = client.get(chat_url)
+        _assert_unified_style(waiting.text, chat_url)
+        assert '<meta http-equiv="refresh"' in waiting.text and 'name="message"' not in waiting.text
+        stopped = client.post(
+            chat_url, data={"_csrf": token, "revision": "1", "action": "stop"},
+            headers={"Origin": "https://testserver"},
+        )
+        assert stopped.status_code == 303 and 'name="message"' in client.get(chat_url).text
+
+        # Detail, form & error pages: unified shell + logout + no decorative landscape
+        for route, expected_status in [
+            (f"/runs/{run_id}", 200),
+            (chat_url, 200),
+            ("/chat/unknown", 404),
+            ("/autoresearch/new", 200),
+            (f"/autoresearch/{job_id}", 200),
+            ("/autoresearch/" + "9" * 32, 404),
+            ("/oauth/consent?request=unknown", 400),
+        ]:
+            resp = client.get(route)
+            assert resp.status_code == expected_status, route
+            _assert_unified_style(resp.text, route)
+            assert re.search(
+                r'<form method="post" action="/logout"><input type="hidden" name="logout_csrf" value="[0-9a-f]{64}">',
+                resp.text,
+            ), f"{route} missing CSRF-protected logout form"
+            assert 'class="ui-landscape"' not in resp.text
+            assert '<meta http-equiv="refresh"' not in resp.text
+
+        # Experiment statuses render distinct semantic pills (not green for crash/discard)
+        detail_html = client.get(f"/autoresearch/{job_id}").text
+        assert '<span class="pill">Keep</span>' in detail_html
+        assert '<span class="pill muted">Discard</span>' in detail_html
+        assert '<span class="pill attention">Crash</span>' in detail_html
+
+
+def test_email_alert_uses_unified_palette_and_no_legacy_parchment():
+    expected_accents = {
+        "completed": ui.PALETTE["pine"],
+        "blocked": ui.PALETTE["warn_fg"],
+        "failed": ui.PALETTE["danger_fg"],
+    }
+    for kind, accent in expected_accents.items():
+        html_doc = render_alert(
+            kind,
+            "Sample detail line",
+            "acme/app#12",
+            "acme/app",
+            "https://github.com/acme/app/pull/12",
+            "a" * 32,
+            "run.jsonl",
+        )
+        lowered = html_doc.lower()
+        assert ui.PALETTE["bg"] in lowered
+        assert ui.PALETTE["paper"] in lowered
+        assert ui.PALETTE["header_bg"] in lowered
+        assert ui.PALETTE["accent_gold"] in lowered
+        assert accent in lowered
+        assert 'font:14px/1.45 -apple-system,blinkmacsystemfont,\'segoe ui\'' in lowered
+        for legacy in _LEGACY_PARCHMENT_HEX:
+            assert legacy not in lowered, f"Email ({kind}) still contains legacy color {legacy}"
