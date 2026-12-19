@@ -32,7 +32,7 @@ class ReviewMixin:
             if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
                 return "review assignment explicitly withdrawn"
             return None
-        if (pull.get("user") or {}).get("login", "").casefold() == self.owner.casefold():
+        if (pull.get("user") or {}).get("login", "").casefold() in {self.owner.casefold(), self.actor.casefold()}:
             return "self-review is blocked"
         if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
             return "review assignment explicitly withdrawn"
@@ -103,7 +103,7 @@ class ReviewMixin:
 
     def _own_review(self, reviews, pending):
         return next((item for item in reviews
-                     if (item.get("user") or {}).get("login", "").casefold() == self.owner.casefold()
+                     if (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
                      and item.get("commit_id") == pending["sha"]
                      and pending["marker"] in (item.get("body") or "")), None)
 
@@ -162,7 +162,8 @@ class ReviewMixin:
                     self._clear(job)
                 raise
         outcome = submitted.get("state", "").casefold()
-        if outcome != pending["outcome"] or submitted.get("commit_id") != pending["sha"]:
+        if (outcome != pending["outcome"] or submitted.get("commit_id") != pending["sha"]
+                or (submitted.get("user") or {}).get("login", "").casefold() != self.actor.casefold()):
             raise _wf().WorkflowError("GitHub did not return the expected review result")
         job.local["review_evidence"] = pending["evidence"]
         job.save_local()
@@ -342,7 +343,7 @@ class ReviewMixin:
             self._event(job, "review_waiting", head=sha, next_condition="passing required checks")
             return
         equivalent = next((item for item in reversed(reviews)
-                           if (item.get("user") or {}).get("login", "").casefold() == self.owner.casefold()
+                           if (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
                            and item.get("commit_id") == sha and item.get("state") in
                            {"APPROVED", "DISMISSED", "CHANGES_REQUESTED", "COMMENTED"}), None)
         if (equivalent and not automatic
@@ -365,7 +366,7 @@ class ReviewMixin:
         own_marker = re.compile(r"<!-- arondir-(?:question|review):")
 
         def own(item):
-            return (item.get("user") or {}).get("login", "").casefold() == self.owner.casefold()
+            return (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
 
         own_review_ids = {item["id"] for item in evidence["prior_reviews"]
                           if own(item) and own_marker.search(item.get("body") or "")}

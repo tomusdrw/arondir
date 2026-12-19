@@ -35,6 +35,31 @@ def _choice_list(value: object, allowed: tuple[str, ...], field: str) -> list[st
     return list(dict.fromkeys(value))
 
 
+def _validate_github(settings, directory):
+    from .coordination import WORK_TYPES
+
+    modes = WORK_TYPES | {"default", "specs", "propose_config"}
+    if not isinstance(settings, dict) or settings.keys() - modes - {"app"}:
+        raise ValueError("github must be a table of recognized settings")
+    settings.setdefault("default", "user")
+    for task in modes & settings.keys():
+        if settings[task] not in ("user", "app"):
+            raise ValueError(f"github.{task} must be user or app")
+    if "app" not in settings and "app" not in settings.values():
+        return
+    app = settings.get("app")
+    if not isinstance(app, dict) or app.keys() - {"id", "installation_id", "private_key_file"}:
+        raise ValueError("configure [github.app] with id, installation_id and optional private_key_file")
+    for key in ("id", "installation_id"):
+        if type(app.get(key)) is not int or app[key] <= 0:
+            raise ValueError(f"github.app.{key} must be a positive integer")
+    if "private_key_file" in app:
+        path = app["private_key_file"]
+        if not isinstance(path, str) or not path.strip() or "\0" in path:
+            raise ValueError("github.app.private_key_file must be a nonempty path")
+        app["private_key_file"] = str(directory / Path(path).expanduser())
+
+
 def _validate_mcp(mcp: object) -> dict:
     if not isinstance(mcp, dict):
         raise ValueError("mcp must be a configuration table")
@@ -76,6 +101,7 @@ def load(path: Path) -> dict:
             raise ValueError(f"set {name} in the configuration file")
     if not LOGIN.fullmatch(config["owner"]):
         raise ValueError("owner must be a GitHub login")
+    _validate_github(config.setdefault("github", {}), path.parent)
     allowed = config.get("allowed_repos")
     if not isinstance(allowed, list) or not allowed or not all(
         isinstance(scope, str) and REPO_NAME.fullmatch(scope) and scope.split("/")[1] not in {".", ".."}
@@ -94,6 +120,9 @@ def load(path: Path) -> dict:
         u = urlsplit(config["specs_url"])
         if u.scheme != "https" or not u.hostname or u.username or u.password or u.query or u.fragment:
             raise ValueError("specs_url must be a credential-free HTTPS URL or a local path")
+        github = config["github"]
+        if github.get("specs", github["default"]) == "app" and u.netloc.lower() != "github.com":
+            raise ValueError("github.specs in app mode requires a github.com remote or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
     for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20),

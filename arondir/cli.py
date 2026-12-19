@@ -10,7 +10,6 @@ import math
 import os
 import re
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -37,6 +36,8 @@ from .cache import prune
 from .config import MCP_SCOPES, REPO_NAME, load
 from .coordination import WORK_TYPES
 from .discovery import PreparationBlocked
+from .github import GitHub
+from .github_auth import APP_KEY_ENV, app_for
 from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
@@ -52,18 +53,11 @@ def components(config, emit):
 
 
 def missing_intake(config, store, trace):
+    client = GitHub(config.get("git_timeout", 60), emit=trace.emit, app=app_for(config, "implementation"))
     known = {url.lower().rstrip("/") for url in store.known_issue_urls}
     seen = set()
     for scope in config["allowed_repos"]:
-        flag, value = ("--owner", scope[:-2]) if scope.endswith("/*") else ("--repo", scope)
-        result = subprocess.run(
-            ["gh", "search", "issues", flag, value, "--assignee", config["owner"], "--state",
-             "open", "--limit", "1000", "--json", "url"], capture_output=True,
-            text=True, timeout=60, env=os.environ | {"GH_PROMPT_DISABLED": "1"},
-        )
-        if result.returncode:
-            raise RuntimeError("GitHub assignment reconciliation failed: " + result.stderr.strip()[:500])
-        seen.update(row["url"].lower().rstrip("/") for row in json.loads(result.stdout))
+        seen.update(url.lower().rstrip("/") for url in client.assigned_issue_urls(scope, config["owner"]))
     for url in sorted(seen - known):
         trace.emit("intake.missing", issue=url)
         print(f"Assigned issue awaiting external intake: {url}")
@@ -296,10 +290,10 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
 
 def supervise(args, config, trace, alerts, events):
     if args.command == "propose-config":
-        from .github import GitHub
         from .review_config import propose_reviews
 
-        print(propose_reviews(config, GitHub(config.get("git_timeout", 90), emit=events), args.file))
+        client = GitHub(config.get("git_timeout", 90), emit=events, app=app_for(config, "propose_config"))
+        print(propose_reviews(config, client, args.file))
         return True
     store, worker = components(config, events)
     if args.command in {"reviews", "review-events"}:
@@ -543,7 +537,8 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             inbox.set_worker_busy(True)
         try:
             trace = Trace(root, command, config["retention_days"],
-                          [config["email"].get("password_env"), config["email"].get("resend_api_key_env")])
+                          [config["email"].get("password_env"), config["email"].get("resend_api_key_env"),
+                           APP_KEY_ENV])
             alerts = Alerts(root, config["email"], trace)
             trace.emit("run.started")
             scheduled_review = inbox is not None and command in {"reviews", "review-events"}

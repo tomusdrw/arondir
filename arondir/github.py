@@ -1,10 +1,11 @@
 """Controller-side GitHub API operations."""
 import json
-import os
 import re
 import subprocess
 import time
 from urllib.parse import quote, urlencode
+
+from .github_auth import GitHubError, github_env
 
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", re.ASCII)
 SOURCE = re.compile(
@@ -15,25 +16,25 @@ SOURCE = re.compile(
 SHA = re.compile(r"[a-f0-9]{40}")
 
 
-class GitHubError(RuntimeError):
-    pass
-
-
 class GitHub:
-    def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None):
+    def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.timeout = timeout
         self.emit = emit
+        self.app = app
 
     def _run(self, argv, operation, **kwargs):
         started = time.monotonic()
         try:
-            env = os.environ | {"GH_PROMPT_DISABLED": "1"}
+            env = github_env(self.app)
             result = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout, cwd="/",
                                     env=env, **kwargs)
         except subprocess.TimeoutExpired:
             self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3), reason="timeout")
             raise GitHubError(f"GitHub {operation} timed out") from None
         match = re.search(r"HTTP (\d{3})", result.stderr) if result.returncode else None
+        if self.app and match and match[1] == "401":
+            # Refresh on the next operation. Only the workflow may replay a write.
+            self.app.invalidate()
         self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
                   exit_status=result.returncode, **({"http_status": int(match[1])} if match else {}))
         return result
@@ -63,7 +64,19 @@ class GitHub:
         return self.api(f"repos/{repo}")
 
     def login(self):
+        if self.app:
+            return self.app.login()
         return self.api("user")["login"]
+
+    def assigned_issue_urls(self, scope, login):
+        flag, value = ("--owner", scope[:-2]) if scope.endswith("/*") else ("--repo", scope)
+        result = self._run([
+            "gh", "search", "issues", flag, value, "--assignee", login, "--state",
+            "open", "--limit", "1000", "--json", "url",
+        ], "assigned issues")
+        if result.returncode:
+            raise GitHubError("GitHub assignment reconciliation failed")
+        return [item["url"] for item in json.loads(result.stdout)]
 
     def review_requests(self, login):
         result = self._run([
@@ -302,7 +315,7 @@ class GitHub:
           repository(owner: $owner, name: $name) { issue(number: $number) {
             closedByPullRequestsReferences(first: 100, after: $cursor) {
               pageInfo { hasNextPage endCursor }
-              nodes { url state baseRefName author { login } }
+              nodes { url state baseRefName author { __typename login } }
             }
           }}
         }"""
@@ -316,7 +329,14 @@ class GitHub:
             if not issue:
                 raise GitHubError("Source issue is unavailable during pull request recovery")
             connection = issue["closedByPullRequestsReferences"]
-            pulls.extend(item for item in connection["nodes"] if item)
+            for item in connection["nodes"]:
+                if not item:
+                    continue
+                author = item.get("author") or {}
+                # GraphQL Bot.login can omit the REST suffix. A User may have the same slug.
+                if author.get("__typename") == "Bot" and not author["login"].endswith("[bot]"):
+                    author["login"] += "[bot]"
+                pulls.append(item)
             if not connection["pageInfo"]["hasNextPage"]:
                 return pulls
             cursor = connection["pageInfo"]["endCursor"]

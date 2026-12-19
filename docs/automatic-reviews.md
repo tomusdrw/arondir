@@ -9,6 +9,10 @@ See [setup and troubleshooting](../README.md#automatic-pr-reviews) for operator 
 3. `ReviewWatch.inspect` checks the live PR and samples the timeline and discussion. `row["change"]` controls when to refresh those inputs. `_schedule` compares the latest head, target branch, request generation and discussion with `local["review_event"]`, the last attempt. `row["handled"]` advances only after a confirmed submission. Keep these records separate so a failed attempt remains retryable.
 4. `ReviewJob` adapts the watcher state to [the shared review workflow](../arondir/review.py). [Project guidance](../arondir/review_rules.py) comes from the verified base commit. A second session verifies proposed blockers. Recheck the live diff and consent before spending that second session and again before publication. Automatic reviews continue watching after every verdict.
 
+## Review identity
+
+The `pr_review` setting in the [local GitHub configuration](../README.md#choose-an-identity-per-task) selects the credentials for discovery, policy reads, checkouts, reviews and follow-up. Direct requests and withdrawals always target the `owner` user. A bot review can leave that request open. The same request, head and discussion must remain idle after a confirmed submission. Check the publishing actor when reconciling a pending review or filtering earlier comments. A change of publishing identity must never cause a pending write to be sent again under the new login.
+
 ## Polling and freshness
 
 The private state caches allowed search results for two minutes across restarts. A change to the worker account or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.

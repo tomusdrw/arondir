@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from .github import SHA
+from .github_auth import github_env
 
 _SAFE_WORK_GIT_CONFIG = (
     "[core]\n"
@@ -31,10 +32,11 @@ class TargetGitError(RuntimeError):
 
 
 class TargetGit:
-    def __init__(self, root, repo, owner, timeout=90, *, emit=lambda *args, **kwargs: None):
+    def __init__(self, root, repo, owner, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.root = Path(root)
         self.repo = repo
         self.owner = owner
+        self.app = app
         self.timeout = timeout
         self.emit = emit
         self.control = self.root / "controller"
@@ -43,7 +45,8 @@ class TargetGit:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None):
-        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        remote = not local_only and args[0] in {"ls-remote", "fetch", "push"}
+        env = {k: v for k, v in github_env(self.app, remote=remote).items() if not k.startswith("GIT_")}
         env.update(
             GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
             GIT_TERMINAL_PROMPT="0",
@@ -61,11 +64,14 @@ class TargetGit:
         if local_only:
             argv.extend(["-c", "user.name=Arondir", "-c", "user.email=arondir@example.invalid"])
         else:
+            email = f"{self.owner}@users.noreply.github.com"
+            if self.app and args[0] in {"commit", "merge"}:
+                email = self.app.commit_email
             argv.extend([
                 "-c", "protocol.https.allow=always",
                 "-c", "credential.helper=!gh auth git-credential",
                 "-c", f"user.name={self.owner}",
-                "-c", f"user.email={self.owner}@users.noreply.github.com",
+                "-c", f"user.email={email}",
             ])
         argv.extend(["-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false", *args])
         start = time.monotonic()
@@ -75,11 +81,17 @@ class TargetGit:
         except subprocess.TimeoutExpired:
             self.emit("target_git", operation=args[0], elapsed=round(time.monotonic() - start, 3), reason="timeout")
             raise TargetGitError(f"Git {args[0]} timed out") from None
-        detail = result.stderr.decode(errors="replace")[-1200:].strip()
+        detail = result.stderr.decode(errors="replace")
+        if remote and self.app and result.returncode and "authentication failed" in detail.lower():
+            self.app.invalidate()
+        for secret in (env.get("GH_TOKEN"), env.get("GITHUB_TOKEN")):
+            if secret:
+                detail = detail.replace(secret, "[redacted]")
+        detail = detail[-1200:].strip()
         detail = detail.replace(self.remote, "[remote]").replace(str(self.root), "[checkout]").replace(
             str(Path.home()), "[home]",
         )
-        detail = re.sub(r"(?:https?://\S+|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]+)", "[redacted]", detail)
+        detail = re.sub(r"(?:https?://\S+|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_.-]+)", "[redacted]", detail)
         self.emit("target_git", operation=args[0], elapsed=round(time.monotonic() - start, 3),
                   exit_status=result.returncode, **({"reason": detail} if result.returncode and detail else {}))
         if result.returncode and not soft:

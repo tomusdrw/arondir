@@ -42,11 +42,11 @@ def _discussion(owner, author, thread, inline, reviews):
     return result
 
 
-def _valid_pull(pull, repo, number, owner):
+def _valid_pull(pull, repo, number, owner, actor):
     return (pull.get("state") == "open" and not pull.get("merged") and pull.get("number") == number
             and ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").lower() == repo
             and type(pull.get("id")) is int and type(pull["base"]["repo"].get("id")) is int
-            and (pull.get("user") or {}).get("login", "").lower() not in {"", owner})
+            and (pull.get("user") or {}).get("login", "").lower() not in {"", owner, actor.lower()})
 
 
 def _job_key(row):
@@ -99,7 +99,7 @@ class ReviewJob:
         repo, number = row["repo"], row["number"]
         if self.local["review_policy"] != digest(watch.policy):
             return "review policy changed since inspection"
-        if (not _valid_pull(pull, repo, number, watch.owner) or pull.get("id") != row["pull_id"]
+        if (not _valid_pull(pull, repo, number, watch.owner, watch.worker.actor) or pull.get("id") != row["pull_id"]
                 or pull["base"]["repo"]["id"] != row["repo_id"]
                 or pull.get("draft") or pull["head"]["sha"] != self.local["review_event"]["head"]):
             return "pull request is no longer ready for this review"
@@ -274,7 +274,7 @@ class ReviewWatch:
                 raise
             self.remove(key)
             return
-        if not _valid_pull(pull, repo, number, self.owner):
+        if not _valid_pull(pull, repo, number, self.owner, self.worker.actor):
             self.remove(key)
             return
         job = self._inspect_pull(key, repo, number, pull, force)
@@ -395,6 +395,11 @@ def _messages(root, name):
 
 def poll_reviews(config, worker, process, *, now=None, wake_only=False, force_scan=False):
     """A webhook only requests a live refresh. It cannot grant consent or supply review data."""
+    with worker.github_task("pr_review"):
+        return _poll_reviews(config, worker, process, now, wake_only, force_scan)
+
+
+def _poll_reviews(config, worker, process, now, wake_only, force_scan):
     root = Path(config["data_dir"])
     try:
         policy = effective_reviews(config, worker.github)

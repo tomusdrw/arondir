@@ -1,0 +1,505 @@
+"""GitHub identity selection and controller-only installation credentials."""
+import json
+import os
+import subprocess
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from arondir import cli
+from arondir.config import load
+from arondir.coordination import Store
+from arondir.github import GitHub, GitHubError
+from arondir.github_auth import GitHubApp, _installation, app_for
+from arondir.review_watch import poll_reviews
+from arondir.targetgit import TargetGitError
+from arondir.workflow import Workflow, WorkflowError
+
+APP = """
+[github.app]
+id = 42
+installation_id = 123
+"""
+KEY = "ARONDIR_GITHUB_APP_PRIVATE_KEY"
+
+
+def settings(root, extra=""):
+    path = root / "config.toml"
+    path.write_text(f'owner = "worker"\nallowed_repos = ["acme/*"]\nmodel = "local"\n'
+                    f'endpoint = "http://localhost"\ndata_dir = "{root}"\n' + extra)
+    return load(path)
+
+
+def test_user_default_and_per_task_overrides(tmp_path):
+    assert app_for(settings(tmp_path), "pr_review") is None
+    config = settings(tmp_path, '[github]\ndefault = "app"\nimplementation = "user"\n' + APP)
+    assert app_for(config, "implementation") is None
+    for task in ("pr_review", "pr_maintenance", "autoresearch", "specs", "propose_config"):
+        assert isinstance(app_for(config, task), GitHubApp)
+
+
+@pytest.mark.parametrize("extra", [
+    'github = "app"', '[github]\npr_reveiw = "app"', '[github]\nimplementation = "bot"',
+    '[github]\npr_review = "app"', '[github]\npr_review = false',
+    APP.replace("42", "true"), APP.replace("123", "0"), APP + 'private_key = "never-inline"',
+    APP + 'private_key_file = ""', APP + 'private_key_env = "not-valid"',
+    APP + 'private_key_file = "key.pem"\nprivate_key_env = "BOTH"',
+])
+def test_bad_github_config_fails_at_load(tmp_path, extra):
+    with pytest.raises(ValueError, match="github"):
+        settings(tmp_path, extra)
+
+
+@pytest.fixture(scope="module")
+def signing_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture
+def app_config(tmp_path, monkeypatch, signing_key):
+    _installation.cache_clear()
+    real_run = subprocess.run
+
+    def local_only(argv, **kwargs):
+        assert argv[0] == "git" and not any("https://" in arg for arg in argv)
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", local_only)
+    cfg = settings(tmp_path, '[github]\npr_review = "app"\n' + APP)
+    pem = signing_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode()
+    monkeypatch.setenv(KEY, pem.replace("\n", "\\n"))
+    monkeypatch.setenv("GH_TOKEN", "personal")
+    monkeypatch.setenv("GITHUB_TOKEN", "other-personal")
+    calls = []
+
+    def request(self, method, path, bearer):
+        if path == "/users/green-elf%5Bbot%5D":
+            assert method == "GET" and bearer.startswith("installation-")
+            return {"id": 789, "type": "Bot", "login": "green-elf[bot]"}
+        claims = jwt.decode(bearer, signing_key.public_key(), algorithms=["RS256"], issuer="42")
+        assert 0 < claims["exp"] - claims["iat"] <= 660
+        calls.append((method, path))
+        if path == "/app":
+            return {"id": 42, "slug": "green-elf"}
+        assert (method, path) == ("POST", "/app/installations/123/access_tokens")
+        return {"token": f"installation-{len(calls)}", "expires_at": datetime.fromtimestamp(
+            claims["iat"] + 3660, UTC).isoformat()}
+
+    monkeypatch.setattr(GitHubApp, "_request", request)
+    yield cfg, calls
+    _installation.cache_clear()
+
+
+def test_installation_token_reuse_refresh_and_separate_subprocess_env(app_config, monkeypatch):
+    config, calls = app_config
+    app = app_for(config, "pr_review")
+    gh = GitHub(app=app)
+    assert gh.login() == "green-elf[bot]"
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "[]", ""))
+    monkeypatch.setattr(subprocess, "run", run)
+    gh.review_requests("worker")
+    first = run.call_args.kwargs["env"]
+    assert first["GH_TOKEN"] == "installation-2"
+    assert "GITHUB_TOKEN" not in first and KEY not in first
+    assert "installation" not in str(run.call_args.args)
+    assert app_for(config, "pr_review").token() == "installation-2"
+    assert len(calls) == 2
+    app._expires_at = 0
+    gh.api("graphql", {"query": "query { viewer { login } }"})
+    assert run.call_args.kwargs["env"]["GH_TOKEN"] == "installation-4"
+    assert os.environ["GH_TOKEN"] == "personal"
+    GitHub().api("user")
+    assert run.call_args.kwargs["env"]["GH_TOKEN"] == "personal"
+    assert KEY not in run.call_args.kwargs["env"]
+
+
+def test_invalid_key_never_uses_user_credentials(tmp_path, monkeypatch):
+    cfg = settings(tmp_path, '[github]\ndefault = "app"\n' + APP + 'private_key_file = "test.pem"')
+    (tmp_path / "test.pem").write_text("private-key-sentinel")
+    monkeypatch.setenv("GH_TOKEN", "personal")
+    run = Mock()
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(GitHubError, match="private key") as caught:
+        GitHub(app=app_for(cfg, "pr_review")).api("repos/acme/lib")
+    assert "sentinel" not in str(caught.value)
+    run.assert_not_called()
+
+
+def test_mixed_worker_selects_the_actor_for_all_dispatch_paths(app_config):
+    config, calls = app_config
+    config["github"]["autoresearch"] = "app"
+    user = Mock()
+    user.login.return_value = "wrong-user"
+    worker = Workflow(config, None, Mock(), github=user)
+    seen = []
+
+    def record(job):
+        seen.append((worker.github.login(), worker.actor))
+        return True
+
+    for kind in ("pr_review", "implementation", "pr_maintenance", "autoresearch"):
+        worker.register_handler(kind, run_fn=record, eligible_fn=record, monitor_fn=record)
+
+    job = SimpleNamespace(meta={"target_repo": "acme/lib", "work_type": "review"}, local={})
+    assert worker.eligible(job)
+    job.meta["work_type"] = "implementation"
+    with pytest.raises(WorkflowError, match="does not match"):
+        worker.eligible(job)
+    user.login.return_value = "worker"
+    for work_type in ("implementation", "pr_review", "pr_maintenance", "autoresearch"):
+        job.meta["work_type"] = work_type
+        assert worker.eligible(job)
+        worker.run(job)
+        worker.monitor(job)
+    bot = ("green-elf[bot]", "green-elf[bot]")
+    personal = ("worker", "worker")
+    assert seen == [bot] + [personal] * 3 + [bot] * 3 + [personal] * 3 + [bot] * 3
+    assert len(calls) == 2
+
+
+def test_review_requests_use_owner_but_recovery_checks_the_actor(app_config, monkeypatch):
+    cfg, _ = app_config
+    worker = Workflow(cfg, None, Mock())
+    job = SimpleNamespace(meta={"target_repo": "acme/lib", "work_type": "pr_review",
+                                "source_pr_url": "https://github.com/acme/lib/pull/7"},
+                          local={}, save_local=Mock(), update=Mock(), key="k")
+    job.update.side_effect = job.meta.update
+    pull = {"state": "open", "user": {"login": "dev"}, "requested_reviewers": [{"login": "worker"}],
+            "head": {"sha": "a" * 40}, "base": {"ref": "main", "sha": "b" * 40}}
+    monkeypatch.setattr(GitHub, "pull", lambda *args: pull)
+    reviews = []
+    monkeypatch.setattr(GitHub, "reviews", lambda *args: reviews)
+    submit = Mock()
+    monkeypatch.setattr(GitHub, "review", submit)
+    assert worker.eligible(job)
+    with worker.github_task("pr_review"):
+        worker._intent(job, "review", marker="unique", sha=pull["head"]["sha"], evidence="old",
+                       base=pull["base"], terminal=True, outcome="commented", payload={})
+    review = {"body": "unique", "commit_id": pull["head"]["sha"], "state": "COMMENTED"}
+    reviews.extend([{**review, "user": {"login": author}, "html_url": job.meta["source_pr_url"]
+                    + f"#pullrequestreview-{i}"} for i, author in enumerate(("worker", "green-elf[bot]"), 1)])
+    Workflow(cfg, None, Mock()).monitor(job)
+    assert job.update.call_args.kwargs["review_url"].endswith("review-2")
+    submit.assert_not_called()
+    job.source = "manual"
+    job.meta["publish_review"] = True
+    for login in ("worker", "green-elf[bot]"):
+        pull["user"]["login"] = login
+        job.update.reset_mock()
+        worker.run(job)
+        assert job.update.call_args.kwargs["blocker"] == "self-review is blocked"
+
+
+def test_target_git_only_passes_selected_credentials_to_remote_operations(app_config, monkeypatch):
+    cfg, _ = app_config
+    cfg["github"]["implementation"] = "app"
+    cfg["github"]["pr_review"] = "user"
+    worker = Workflow(cfg, None, Mock())
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(subprocess, "run", run)
+    job = SimpleNamespace(key="job")
+    with worker.github_task("implementation"):
+        target = worker._target(job, "acme/lib")
+    with worker.github_task("pr_review"):
+        review = worker._target(job, "acme/lib")
+    target.git("commit", "-m", "ok")
+    args = run.call_args.args[0]
+    assert "user.name=green-elf[bot]" in args
+    assert "user.email=789+green-elf[bot]@users.noreply.github.com" in args
+    assert "GH_TOKEN" not in run.call_args.kwargs["env"]
+    for git, operation, token in ((target, "fetch", "installation-2"), (review, "fetch", "personal"),
+                                  (target, "ls-remote", "installation-2"), (target, "push", "installation-2")):
+        git.git(operation)
+        call = run.call_args
+        assert call.kwargs["env"]["GH_TOKEN"] == token
+        assert KEY not in call.kwargs["env"]
+        assert token not in str(call.args)
+    target.git("status", local_only=True)
+    env = run.call_args.kwargs["env"]
+    assert not {KEY, "GH_TOKEN", "GITHUB_TOKEN"} & env.keys()
+    run.return_value = subprocess.CompletedProcess([], 1, b"", b"denied: installation-2")
+    with pytest.raises(TargetGitError, match="redacted") as error:
+        target.git("push")
+    assert "installation-2" not in str(error.value)
+    assert "installation-2" not in str(worker.emit.call_args_list)
+
+
+def test_specs_and_assignment_search_have_independent_auth(app_config, monkeypatch):
+    cfg, _ = app_config
+    cfg["github"]["specs"] = "app"
+    cfg["specs_url"] = "https://github.com/acme/assignments.git"
+    store = Store(cfg, Mock())
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(subprocess, "run", run)
+    with store._git() as git:
+        git.run("commit-tree")
+        assert run.call_args.kwargs["env"]["GIT_AUTHOR_NAME"] == "green-elf[bot]"
+        git.run("push")
+    for call in run.call_args_list:
+        env = call.kwargs["env"]
+        assert KEY not in env
+        if "fetch" in call.args[0] or "push" in call.args[0]:
+            assert env["GH_TOKEN"] == "installation-2"
+            assert "credential.https://github.com.helper=!gh auth git-credential" in call.args[0]
+        else:
+            assert "GH_TOKEN" not in env
+    run.return_value = subprocess.CompletedProcess([], 0, "[]", "")
+    cli.missing_intake(cfg, store, Mock())
+    assert run.call_args.kwargs["env"]["GH_TOKEN"] == "personal"
+    cfg["github"]["implementation"] = "app"
+    cli.missing_intake(cfg, store, Mock())
+    assert run.call_args.kwargs["env"]["GH_TOKEN"] == "installation-2"
+    assert "worker" in run.call_args.args[0]
+
+
+def test_app_credentials_are_never_sent_to_other_specs_hosts(tmp_path):
+    with pytest.raises(ValueError, match="github.specs"):
+        settings(tmp_path, 'specs_url = "https://example.com/team/queue.git"\n[github]\nspecs = "app"\n' + APP)
+
+
+def test_specs_refresh_after_authentication_failure_without_replaying_push(app_config, monkeypatch):
+    cfg, calls = app_config
+    cfg["github"]["specs"] = "app"
+    cfg["specs_url"] = "https://github.com/acme/assignments.git"
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(subprocess, "run", run)
+    with Store(cfg, Mock())._git() as git:
+        run.reset_mock()
+        run.return_value = subprocess.CompletedProcess([], 1, b"", b"Authentication failed")
+        with pytest.raises(RuntimeError, match="remote authentication failed"):
+            git.run("push")
+        run.assert_called_once()
+        run.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+        git.run("fetch")
+        assert len(calls) == 4 and run.call_args.kwargs["env"]["GH_TOKEN"] == "installation-4"
+
+
+def test_switching_accounts_does_not_replay_pending_writes(app_config):
+    cfg, _ = app_config
+    worker = Workflow(cfg, None, Mock())
+    job = SimpleNamespace(meta={"work_type": "pr_review"}, local={"pending": {"kind": "review"}})
+    with pytest.raises(WorkflowError, match="previous GitHub identity"):
+        worker.monitor(job)
+    assert job.local["pending"] == {"kind": "review"}
+
+
+def test_automatic_app_review_finds_user_request_and_recovers_lost_response(app_config, tmp_path, monkeypatch):
+    cfg, _ = app_config
+    cfg["reviews"].update(enabled=True, trusted_repos=["acme/lib"])
+    url = "https://github.com/acme/lib/pull/7"
+    pull = {"id": 1, "number": 7, "state": "open", "user": {"login": "dev"},
+            "requested_reviewers": [{"login": "worker"}], "head": {"sha": "a" * 40},
+            "base": {"sha": "b" * 40, "ref": "main", "repo": {"id": 42, "full_name": "acme/lib"}}}
+    reviews = []
+    calls = []
+
+    def gh(argv, **kwargs):
+        assert kwargs["env"]["GH_TOKEN"].startswith("installation-")
+        assert KEY not in kwargs["env"]
+        calls.append(argv)
+        if argv[:3] == ["gh", "search", "prs"]:
+            assert argv[3:5] == ["--review-requested", "worker"]
+            result = [{"url": url}]
+        elif argv[4] == "repos/acme/lib/pulls/7":
+            result = pull
+        elif argv[4].endswith("/reviews?per_page=100"):
+            result = [reviews]
+        elif argv[4].endswith("/reviews"):
+            data = json.loads(kwargs["input"])
+            reviews.append({"user": {"login": "green-elf[bot]"}, "id": 77, "commit_id": data["commit_id"],
+                            "body": data["body"], "state": "APPROVED", "html_url": url + "#pullrequestreview-77"})
+            raise ConnectionError("review accepted but response lost")
+        else:
+            assert "--paginate" in argv
+            result = [[]]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+
+    monkeypatch.setattr(subprocess, "run", gh)
+    monkeypatch.setattr(GitHub, "required_checks", lambda *args: [])
+    monkeypatch.setattr(GitHub, "review_threads", lambda *args: [])
+    monkeypatch.setattr(GitHub, "checks", lambda *args: [])
+    harness, git = Mock(), Mock()
+    harness.ask.return_value = '{"verdict":"APPROVE","body":"Looks good."}'
+    git.return_value.text.return_value = "diff"
+    for now in range(3):
+        worker = Workflow(cfg, harness, Mock(), git_factory=git)
+
+        def poll():
+            return poll_reviews(cfg, worker, lambda job: worker.monitor(job) or True, now=now)
+
+        if now == 0:
+            with pytest.raises(ConnectionError):
+                poll()
+            _installation.cache_clear()
+        else:
+            assert poll()
+    assert len(reviews) == 1
+    assert harness.ask.call_count == 1 and git.call_args.args[2] == "green-elf[bot]"
+    assert sum(argv[:3] == ["gh", "search", "prs"] for argv in calls) == 1
+    state = (tmp_path / "review-watch.json").read_text()
+    assert "pullrequestreview-77" in state and "installation-" not in state
+    assert json.loads(state)["owner"] == "worker"
+
+
+def test_graphql_closing_pull_authors_are_distinct_from_users_with_the_same_login():
+    github = GitHub()
+    result = {"nodes": [{"author": {"__typename": kind, "login": "green-elf"}}
+                        for kind in ("User", "Bot")], "pageInfo": {"hasNextPage": False}}
+    github.api = Mock(return_value={"data": {"repository": {"issue": {"closedByPullRequestsReferences": result}}}})
+    pulls = github.closing_pulls("acme/lib", 1)
+    assert "__typename" in github.api.call_args.args[1]["query"]
+    assert [pr["author"]["login"] for pr in pulls] == ["green-elf", "green-elf[bot]"]
+
+
+def test_app_implementation_push_recovery_and_monitor_use_one_identity(app_config, tmp_path, monkeypatch):
+    cfg, _ = app_config
+    cfg["github"].update(default="app", pr_maintenance="user")
+    cfg["checks"] = {"*": ["verify"]}
+    monkeypatch.delenv("GH_TOKEN")
+    monkeypatch.delenv("GITHUB_TOKEN")
+    repo = tmp_path / "remote"
+    repo.mkdir()
+    run_git = subprocess.run
+
+    def git(*args):
+        return run_git(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    git("init", "-b", "main")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "Seed")
+    spec = tmp_path / "implement.md"
+    spec.write_text("---\ntarget_repo: acme/lib\n---\nAdd a greeting.")
+    pulls = []
+    pushes = []
+
+    def controller(argv, **kwargs):
+        env = kwargs["env"]
+        assert KEY not in env
+        if argv[0] == "git":
+            remote = "https://github.com/acme/lib.git"
+            if remote in argv:
+                assert env["GH_TOKEN"].startswith("installation-")
+                if "push" in argv:
+                    pushes.append(argv)
+                argv = ["git", "-c", "protocol.file.allow=always",
+                        *(str(repo) if arg == remote else arg for arg in argv[1:])]
+            return run_git(argv, **kwargs)
+        assert argv[0] == "gh" and env["GH_TOKEN"].startswith("installation-")
+        path = argv[4]
+        if path == "repos/acme/lib":
+            result = {"default_branch": "main"}
+        elif path.startswith("repos/acme/lib/pulls?"):
+            result = [pulls]
+        elif path == "repos/acme/lib/pulls":
+            branch = json.loads(kwargs["input"])["head"]
+            pulls.append({"html_url": "https://github.com/acme/lib/pull/5", "state": "open",
+                          "user": {"login": "green-elf[bot]"},
+                          "head": {"ref": branch, "sha": git("rev-parse", branch), "repo": {"full_name": "acme/lib"}},
+                          "base": {"ref": "main", "sha": git("rev-parse", "main")}})
+            raise ConnectionError("PR accepted")
+        elif path == "repos/acme/lib/pulls/5":
+            result = pulls[0]
+        elif "/commits/" in path:
+            result = [{"check_runs": [], "statuses": []}]
+        elif path == "graphql":
+            result = {"data": {"repository": {"pullRequest": {"mergeStateStatus": "CLEAN", "baseRefName": "main",
+                      "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}}
+        else:
+            assert "--paginate" in argv
+            result = [[]]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+
+    def model(stage, checkout, prompt):
+        if stage == "planning":
+            plan = checkout / "docs/plans/greeting.md"
+            plan.parent.mkdir(parents=True)
+            plan.write_text("Add greeting.")
+            return '{"plan_path":"docs/plans/greeting.md"}'
+        assert stage == "implementing"
+        (checkout / "hello.txt").write_text("Hello")
+        return '{"public_summary":"Adds a greeting."}'
+
+    monkeypatch.setattr(subprocess, "run", controller)
+    harness = Mock()
+    harness.ask.side_effect = model
+    worker = Workflow(cfg, harness, Mock())
+    job = Store(cfg, Mock()).next_job(spec, eligible=worker.eligible)
+    with pytest.raises(ConnectionError, match="PR accepted"):
+        worker.run(job)
+    _installation.cache_clear()
+    worker = Workflow(cfg, harness, Mock())
+    job = Store(cfg, Mock()).next_job(spec, eligible=worker.eligible)
+    worker.run(job)
+    assert job.meta["claimed_by"] == "worker"
+    assert job.meta["implementation_pr"] == pulls[0]["html_url"]
+    assert "pending" not in job.local
+    assert len(pulls) == len(pushes) == 1
+    assert git("log", "-1", "--format=%an <%ae>", job.local["branch"]) == (
+        "green-elf[bot] <789+green-elf[bot]@users.noreply.github.com>"
+    )
+    worker.monitor(job)
+    assert worker.emit.call_args.kwargs["stage"] == "merge_ready"
+
+
+def test_rejected_token_is_replaced_without_retrying_a_write(app_config, monkeypatch):
+    cfg, calls = app_config
+    gh = GitHub(app=app_for(cfg, "pr_review"))
+    run = Mock(side_effect=[subprocess.CompletedProcess([], 1, "", "HTTP 401 installation-2"),
+                            subprocess.CompletedProcess([], 0, "{}", "")])
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(GitHubError, match="HTTP 401") as error:
+        gh.review("acme/lib", 1, {"body": "Hello"})
+    assert "installation" not in str(error.value)
+    run.assert_called_once()
+    gh.pull("acme/lib", 1)
+    assert len(calls) == 4 and run.call_args.kwargs["env"]["GH_TOKEN"] == "installation-4"
+
+
+@pytest.mark.parametrize("reply", [
+    {"token": "token-sentinel", "expires_at": "bad date"},
+    {"token": "token-sentinel", "expires_at": "2000-01-01T00:00:00Z"},
+    {"expires_at": "2099-01-01T00:00:00Z"},
+    {"token": "", "expires_at": "2099-01-01T00:00:00Z"},
+    {"token": "a\ntoken-sentinel", "expires_at": "2099-01-01T00:00:00Z"},
+])
+def test_unusable_installation_credentials_fail_closed(app_config, monkeypatch, reply):
+    cfg, _ = app_config
+    app = app_for(cfg, "pr_review")
+    monkeypatch.setattr(app, "_request", Mock(side_effect=[{"id": 42, "slug": "green-elf"}, reply]))
+    with pytest.raises(GitHubError, match="installation token") as error:
+        GitHub(app=app).login()
+    assert "sentinel" not in str(error.value)
+
+
+def test_wrong_app_identity_never_requests_an_installation_token(app_config, monkeypatch):
+    cfg, _ = app_config
+    app = app_for(cfg, "pr_review")
+    request = Mock(return_value={"id": 43, "slug": "some-other-app"})
+    monkeypatch.setattr(app, "_request", request)
+    with pytest.raises(GitHubError, match="identity"):
+        app.token()
+    request.assert_called_once()
+
+
+def test_only_send_app_jwt_to_github_and_sanitize_errors(tmp_path, monkeypatch, signing_key):
+    cfg = settings(tmp_path, '[github]\ndefault = "app"\n' + APP + 'private_key_file = "signing.pem"')
+    (tmp_path / "signing.pem").write_bytes(signing_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()))
+    conn = Mock()
+    monkeypatch.setattr("http.client.HTTPSConnection", conn)
+    conn.return_value.getresponse.return_value.status = 302
+    conn.return_value.getresponse.return_value.read.return_value = b"secret-response"
+    with pytest.raises(GitHubError, match="302") as error:
+        app_for(cfg, "implementation").token()
+    conn.assert_called_once_with("api.github.com", timeout=90)
+    call = conn.return_value.request.call_args
+    assert call.args == ("GET", "/app")
+    assert call.kwargs["headers"]["Authorization"].startswith("Bearer ")
+    assert "secret-response" not in str(error.value)
+    conn.return_value.close.assert_called_once()

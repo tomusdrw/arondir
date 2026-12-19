@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .autoresearch_store import _atomic_write_json, _read_json_file, _valid_branch
 from .github import GitHubError, REPO, SHA
+from .github_auth import app_for
 from .inbox import _repo_allowed
 
 _MAX_CONFIG_BYTES = 64 * 1024
@@ -155,7 +156,8 @@ def propose_reviews(config: dict, github, path: Path) -> str:
         raw = stream.read(_MAX_CONFIG_BYTES + 1)
     text = raw.decode("utf-8")
     _apply_shared(config, settings, text)
-    owner = config["owner"].lower()
+    app = app_for(config, "propose_config")
+    owner = (app.login() if app else config["owner"]).lower()
     if github.login().lower() != owner:
         raise GitHubError("GitHub login differs from configured owner")
     current, previous = _read_branch(github, settings, base)
@@ -194,8 +196,14 @@ def propose_reviews(config: dict, github, path: Path) -> str:
         proposed_sha = _commit_policy(github, settings, branch, expected, raw)
     else:
         if (not head or previous != text or head["parents"]["nodes"] != [{"oid": expected}]
-                or head["changedFilesIfAvailable"] != 1
-                or ((head.get("author") or {}).get("user") or {}).get("login", "").lower() != owner):
+                or head["changedFilesIfAvailable"] != 1):
+            raise GitHubError("Proposal branch was changed outside Arondir")
+        # GitActor.user is a User, so look up the bot author on the exact commit via REST.
+        if app:
+            author = github.api(f'repos/{repo}/commits/{head["oid"]}').get("author")
+        else:
+            author = (head.get("author") or {}).get("user")
+        if (author or {}).get("login", "").lower() != owner:
             raise GitHubError("Proposal branch was changed outside Arondir")
         proposed_sha = head["oid"]
     if not pull:
