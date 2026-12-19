@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -28,8 +29,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from arondir import dashboard, dashboard_chat, dashboard_reviews, ui
+from arondir import dashboard, dashboard_chat, dashboard_config, dashboard_reviews
 from arondir.config import MCP_SCOPES
+from arondir.config_socket import MAX_REQUEST_BYTES, request_editor
 from arondir.dashboard import DashboardApp
 from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError, request_body_length
 from arondir.inbox import InboxClient
@@ -219,6 +221,8 @@ def create_app(
     mcp_enabled: bool = False,
     public_url: str | None = None,
     admin_password: str | None = None,
+    config_socket: Path | None = None,
+    config_trust_proxy: bool = False,
     webhook_secret: str | None = None,
     allowed_hosts: Iterable[str] | None = None,
 ) -> Starlette:
@@ -226,6 +230,8 @@ def create_app(
     logs_path = Path(logs_dir)
     inbox_ui_enabled = public_state_dir is not None and inbox_dir is not None
     admin_secret = admin_password if isinstance(admin_password, str) and admin_password != "" else None
+    if config_socket is not None and not (admin_secret or config_trust_proxy):
+        raise ValueError("Config requires an admin password or an explicitly trusted authentication proxy")
     admin_key = (
         hmac.new(b"arondir-admin-session-v1", admin_secret.encode("utf-8"), hashlib.sha256).digest()
         if admin_secret is not None
@@ -260,6 +266,8 @@ def create_app(
         nav.append(("Autoresearch", "/autoresearch"))
     if mcp_enabled:
         nav.append(("MCP Sessions", "/mcp/sessions"))
+    if config_socket is not None:
+        nav.append(("Config", "/config"))
     dashboard_app.nav_links = nav if len(nav) > 1 else None
 
     if mcp_enabled:
@@ -402,14 +410,14 @@ def create_app(
             msg.add_header(raw_name.decode("latin-1"), raw_value.decode("latin-1"))
         return msg
 
-    async def _dashboard_post_body(request: Request, headers_msg: Message) -> bytes:
-        length = request_body_length(headers_msg)
+    async def _dashboard_post_body(request: Request, headers_msg: Message, *, limit=MAX_BODY_BYTES) -> bytes:
+        length = request_body_length(headers_msg, limit=limit)
         chunks: list[bytes] = []
         total = 0
         async for chunk in request.stream():
             total += len(chunk)
-            if total > MAX_BODY_BYTES:
-                raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
+            if total > limit:
+                raise _HttpError(413, f"Request body exceeds {limit} byte limit")
             chunks.append(chunk)
         if total != length:
             raise _HttpError(400, "Incorrect request body length")
@@ -453,6 +461,77 @@ def create_app(
         )
         response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
         return response
+
+    async def config_page(request: Request) -> Response:
+        redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
+        headers = _to_header_message(request)
+        token, cookie = dashboard_app._resolve_page_csrf(headers)
+
+        def render(body, **options):
+            response = _html_page(
+                title="Configuration", body_html=body, nav_links=nav, active_href="/config",
+                show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request), **options,
+            )
+            response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
+            return response
+
+        try:
+            dashboard_app._check_json_origin(headers)
+            form = None
+            if request.method == "POST":
+                dashboard_app._check_html_same_origin(headers)
+                if headers.get_content_type() != "application/x-www-form-urlencoded":
+                    raise _HttpError(415, "Expected URL-encoded form data.")
+                async with asyncio.timeout(30):
+                    raw = await _dashboard_post_body(request, headers, limit=MAX_REQUEST_BYTES)
+                fields = parse_qs(raw.decode(), keep_blank_values=True, max_num_fields=12, errors="strict")
+                if any(len(values) != 1 for values in fields.values()):
+                    raise _HttpError(400, "Ambiguous form fields.")
+                form = {key: values[0] for key, values in fields.items()}
+                dashboard_app._verify_csrf(headers, form.get("_csrf"))
+            return await dashboard_config.page(config_socket, token, form, request.query_params, render)
+        except _HttpError as exc:
+            return _dashboard_error("/config", exc.status, exc.message)
+        except TimeoutError:
+            return _dashboard_error("/config", 408, "Request timed out.")
+        except (ValueError, KeyError):
+            return _dashboard_error("/config", 400, "Invalid configuration request.")
+
+    async def config_api(request: Request) -> Response:
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if not _is_admin_authenticated(request):
+            return JSONResponse({"error": "Sign in again to continue."}, 401, headers)
+        msg = _to_header_message(request)
+        try:
+            dashboard_app._check_json_origin(msg)
+            action = request.scope["route"].name
+            body = {}
+            if request.method == "POST":
+                dashboard_app._check_html_same_origin(msg)
+                dashboard_app._verify_csrf(msg, request.headers.get("x-arondir-csrf"))
+                if msg.get_content_type() != "application/json":
+                    raise _HttpError(415, "Expected application/json.")
+                async with asyncio.timeout(30):
+                    raw = await _dashboard_post_body(request, msg, limit=MAX_REQUEST_BYTES)
+                body = json.loads(raw.decode("utf-8"))
+                if not isinstance(body, dict):
+                    raise ValueError
+                if action == "conversation":
+                    action = "message"
+            elif action == "schema":
+                return JSONResponse(dashboard_config.SCHEMA, headers=headers)
+            elif action == "conversation":
+                body = {"known": request.query_params.get("known", ""), "before": int(request.query_params.get("before", 0))}
+            status, data = await request_editor(config_socket, action, body)
+            return JSONResponse(data, status, headers)
+        except _HttpError as exc:
+            return JSONResponse({"error": exc.message}, exc.status, headers)
+        except TimeoutError:
+            return JSONResponse({"error": "Request timed out."}, 408, headers)
+        except (ValueError, RecursionError):
+            return JSONResponse({"error": "Invalid configuration request."}, 400, headers)
 
     async def reviews_endpoint(request: Request) -> Response:
         assert public_state_dir is not None and inbox_dir is not None
@@ -753,7 +832,6 @@ def create_app(
         allow_auto_merge = bool(caps.get("allow_auto_merge", False))
         allowed_repos = list(caps.get("allowed_repos", []))
         sessions = auth_provider.list_sessions()
-        active_sessions = sum(1 for sess in sessions if sess.get("active"))
 
         banners: list[str] = []
         if error:
@@ -948,6 +1026,17 @@ def create_app(
         routes.append(Route("/chat/{conversation_id:str}", chat_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/reviews", reviews_endpoint, methods=["GET", "POST"]))
 
+    if config_socket is not None:
+        routes.extend([
+            Route("/config", config_page, methods=["GET", "POST"]),
+            Route("/api/config", config_api, name="read", methods=["GET"]),
+            Route("/api/config/schema", config_api, name="schema", methods=["GET"]),
+            Route("/api/config/status", config_api, name="status", methods=["GET"]),
+            Route("/api/config/conversation", config_api, name="conversation", methods=["GET", "POST"]),
+            Route("/api/config/save", config_api, name="save", methods=["POST"]),
+            Route("/api/config/apply", config_api, name="apply", methods=["POST"]),
+        ])
+
     if webhook_secret and inbox_dir is not None:
         routes.append(Route("/hooks/github", review_webhook(Path(inbox_dir), webhook_secret), methods=["POST"]))
 
@@ -1055,6 +1144,7 @@ def main() -> None:
     )
     for name in _WEB_DIRS:
         parser.add_argument("--" + name.replace("_", "-"), type=Path)
+    parser.add_argument("--config-socket", type=Path, default=os.environ.get("ARONDIR_CONFIG_SOCKET") or None)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--mcp-enabled", action="store_true", default=None)
@@ -1096,6 +1186,8 @@ def main() -> None:
             mcp_enabled=mcp_enabled,
             public_url=public_url,
             admin_password=admin_password,
+            config_socket=args.config_socket,
+            config_trust_proxy=_parse_bool_env(os.environ.get("ARONDIR_CONFIG_TRUST_PROXY")),
             webhook_secret=os.environ.get("ARONDIR_REVIEW_WEBHOOK_SECRET"),
             allowed_hosts=allowed_hosts,
         )

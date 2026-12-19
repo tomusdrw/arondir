@@ -1093,6 +1093,164 @@ thead th:last-child { border-radius: 0 13px 0 0; }
 main .chat-job code { font-size: 12px; }
 .chat-job + p:last-child { margin-bottom: 0; }
 
+/* Configuration */
+.config-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
+  gap: 18px;
+}
+.config-layout .config-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+}
+.config-toolbar, .config-send, .config-guide, .config-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.config-toolbar {
+  min-height: 60px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--rule);
+}
+.config-toolbar h2 { margin: 0; font-size: 16px; }
+.config-toolbar h2 .ui-icon { color: var(--pine); }
+.config-toolbar button.ui-btn-text { margin-right: -6px; }
+#config-text {
+  display: block;
+  width: 100%;
+  flex: 1 0 auto;
+  min-height: 390px;
+  resize: vertical;
+  padding: 16px 18px;
+  border: none;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  tab-size: 2;
+}
+#config-text:focus-visible { outline-offset: -3px; }
+.config-footer {
+  border-top: 1px solid var(--rule);
+  padding: 14px 18px;
+}
+.config-footer .help { flex: 1 1 160px; margin: 0; }
+.config-footer .section-actions { flex-wrap: wrap; gap: 6px; }
+.config-footer button:disabled {
+  color: var(--quiet);
+  border-color: var(--rule);
+  background: var(--surface-subtle);
+  opacity: .7;
+  cursor: default;
+}
+#config-messages {
+  flex: 1 1 0;
+  min-height: 258px;
+  padding: 18px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#config-messages p { margin: 0 0 12px; white-space: pre-wrap; }
+#config-messages article + article {
+  border-top: 1px solid var(--rule);
+  padding-top: 16px;
+  margin-top: 16px;
+}
+.config-question {
+  background: var(--mint);
+  color: var(--pine);
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+#config-starters { display: grid; gap: 10px; }
+#config-starters strong { font-size: 13px; color: var(--quiet); }
+#config-starters button { text-align: left; justify-content: flex-start; line-height: 1.45; }
+.config-panel .field { padding: 16px 18px; margin: 0; border-top: 1px solid var(--rule); }
+.config-panel .field label { font-size: 13px; }
+#config-message { display: block; min-height: 78px; }
+.config-send { margin-top: 10px; }
+.config-send .help { margin: 0; }
+.config-proposal pre {
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  padding: 8px;
+  margin: 8px 0;
+  max-height: 240px;
+  overflow: auto;
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  background: var(--surface-subtle);
+}
+.config-diff del { color: var(--danger-fg); background: var(--danger-bg); text-decoration: none; }
+.config-diff ins { color: var(--ok-fg); background: var(--ok-bg); text-decoration: none; }
+.config-proposal summary { display: flex; align-items: center; gap: 6px; color: var(--pine); font-weight: 600; }
+.config-proposal details { margin: 10px 0; }
+.config-validation { margin: 0 0 18px; }
+.config-preview {
+  max-height: 240px;
+  margin: 10px 0 0;
+  padding: 12px;
+  overflow: auto;
+  background: var(--surface-subtle);
+  border-radius: 10px;
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink);
+}
+.config-preview span, .config-preview i { color: var(--quiet); }
+.config-preview span { user-select: none; }
+.config-preview b { color: var(--pine); }
+.config-preview strong { color: var(--info-fg); }
+.config-preview mark { color: var(--danger-fg); background: var(--danger-bg); }
+#config-editor .banner { overflow-wrap: anywhere; }
+.config-guide { padding: 10px 20px 16px; color: var(--quiet); font-size: 13px; }
+#config-reference-sections details { border-top: 1px solid var(--rule); }
+#config-reference-sections summary { font: 600 14px ui-monospace, monospace; }
+#config-reference dl { margin: 0 20px; }
+#config-reference dl div {
+  display: grid;
+  grid-template-columns: 30% minmax(0, 1fr);
+  gap: 6px 12px;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+#config-reference dl div + div { border-top: 1px solid var(--rule); }
+#config-reference dt { font: 600 13px/1.5 ui-monospace, monospace; color: var(--pine); }
+#config-reference dd { margin: 0; }
+#config-reference small { display: block; margin-top: 3px; color: var(--quiet); }
+main:has(.config-layout) .ui-meta-strip { max-width: 60%; overflow-wrap: anywhere; }
+main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
+#config-messages:has(.config-proposal) { min-height: 368px; }
+@media (max-width: 820px) {
+  .config-layout { grid-template-columns: minmax(0, 1fr); }
+  #config-messages { flex: auto; min-height: 0; max-height: 420px; }
+  #config-text { min-height: 310px; }
+  #config-reference dl div { grid-template-columns: minmax(0, 1fr); }
+  .wrap:has(.nav a:nth-child(5)) .nav {
+    order: 2;
+    flex-basis: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+    gap: 0 8px;
+  }
+  .wrap:has(.nav a:nth-child(5)) .nav a { padding: 10px 0; }
+  .wrap:has(.nav a:nth-child(5)) { padding-top: 8px; gap: 6px; }
+}
+@media (max-width: 360px) {
+  .wrap:has(.nav a:nth-child(5)) .nav { justify-content: flex-start; column-gap: 22px; }
+}
+@media (max-width: 480px) {
+  .config-toolbar, .config-footer, .config-panel .field, #config-messages { padding: 12px; }
+  .config-toolbar { padding-block: 6px; min-height: 54px; }
+  .config-toolbar h2 { font-size: 14px; gap: 5px; }
+  .config-footer .section-actions { justify-content: space-between; width: 100%; }
+  .config-footer .btn-sm { padding: 8px 10px; min-height: 40px; }
+  #config-text { font-size: 12px; padding: 12px; }
+}
+
 /* Responsive breakpoints */
 @media (max-width: 940px) {
   .chat-kinds { grid-template-columns: repeat(2, minmax(0, 1fr)); }

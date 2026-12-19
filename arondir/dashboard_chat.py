@@ -28,7 +28,7 @@ class Task(NamedTuple):
 
 
 _TASKS = {
-    "implementation": Task("Implementation", "spec", "Build a change", "Specification", "Start implementation"),
+    "implementation": Task("Implementation", "file", "Build a change", "Specification", "Start implementation"),
     AUTORESEARCH: Task("Autoresearch", "flask", "Optimize a metric", "Research goal", "Start research"),
     REVIEW: Task("PR review", "reviewing", "Check a pull request", "Review scope", "Start review"),
     PR_MAINTENANCE: Task("PR handoff", "pull", "Follow CI and feedback", "Handoff context", "Hand off PR"),
@@ -37,7 +37,7 @@ _OPTION_FIELDS = set().union(*OPTIONS.values())
 
 
 def _task(kind: str) -> Task:
-    return _TASKS.get(kind) or Task(humanize_label(kind), "spec", "Custom task", "Specification", "Start task")
+    return _TASKS.get(kind) or Task(humanize_label(kind), "file", "Custom task", "Specification", "Start task")
 
 
 async def parse_form(request: Request, raw: bytes) -> dict[str, str]:

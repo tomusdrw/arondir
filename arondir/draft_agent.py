@@ -7,6 +7,7 @@ import http.client
 import json
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from .cache import cache_lock
@@ -115,15 +116,16 @@ def process_turn(config: dict) -> bool:
         return False
 
 
-def serve_drafts(config: dict, stop: threading.Event) -> None:
+def serve_drafts(active_config: Callable[[], dict], stop: threading.Event) -> None:
     """Process one request at a time even during long implementation or research runs."""
     try:
-        upgrade_layout(Path(config["data_dir"]) / "inbox" / "conversations")
+        upgrade_layout(Path(active_config()["data_dir"]) / "inbox" / "conversations")
     except OSError as exc:
         print(f"Draft storage upgrade failed ({type(exc).__name__})", file=sys.stderr)
     while not stop.is_set():
         try:
-            if process_turn(config):
+            config = active_config()
+            if config.get("mcp", {}).get("enabled") and process_turn(config):
                 continue
         except (ValueError, KeyError, OSError) as exc:
             print(f"Draft storage unavailable ({type(exc).__name__})", file=sys.stderr)

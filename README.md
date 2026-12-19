@@ -41,6 +41,17 @@ gh api --hostname github.com user --jq .login  # must match owner
 
 Edit the [example configuration](config.example.toml) for your login, repository allowlist, private specs remote, model endpoint and verification commands. The default config path is `~/.config/arondir/config.toml`. Override it with `ARONDIR_CONFIG` or `arondir --config FILE …`. Use a dedicated private data directory and one active controller per worker identity. Stop earlier schedules that implement or maintain assignments for that identity before enabling Arondir. An external spec writer can keep running.
 
+### Editing configuration in the dashboard
+
+The **Config** tab at `/config` uses the worker's existing private specs repository and branch. Arondir reads `specs_url` and `specs_branch` from the host configuration. The file `arondir/config.toml` is separate from assignments under `<project>/requirements/*.md` and the optional review policy in `reviews.config_repo`.
+
+1. [Enable sync in Nori](deploy/README.md#configuration-editor) or set `ARONDIR_CONFIG_SYNC=1` for `arondir serve`. When running the dashboard separately, pass `--config-socket <data_dir>/config-editor/worker.sock` to `python -m arondir.web` and configure admin authentication.
+2. Open **Config**. If the file is absent in Git, the editor starts with the deployment's TOML. Check the draft before the first save. Nothing is published at startup.
+3. Edit the TOML or ask the **Configuration agent** about your draft. Review the proposed changes and choose **Apply to editor**. The agent uses the active local model, the draft, the schema and recent chat history. **Validate** checks the draft without saving and shows a numbered preview. If validation fails, **Ask agent to repair** requests a fix. **Configuration reference** lists fields, types and defaults and links to the JSON Schema.
+4. **Save** validates the file, commits it to the specs branch and writes a private copy to the state volume. **Apply to worker** loads the saved version between passes. **Reload file** discards your edits and fetches changes made in Git. The worker also reads Git on startup.
+
+Concurrent changes to assignments are preserved. An edit to the same TOML stops the save. Copy your draft before reloading. If the connection drops during a save, retry **Save** with the same draft. The worker checks whether the commit already reached Git.
+
 ### Globalne reguły zadań OpenCode
 
 Zapisz reguły w `~/.config/agents/AGENTS.md` na koncie, które uruchamia Arondira.
@@ -66,6 +77,8 @@ i wykonanie zadania bez reguł. Pusty plik jest pomijany bez ostrzeżenia.
 ## Draft a task in Chat
 
 Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations). Run `arondir serve` with `enabled = true` under `[mcp]` and allow `jobs:read` and `jobs:submit` in `max_scopes`. Chat uses this worker inbox policy even when the HTTP MCP endpoint is off.
+
+With the optional **Config** tab, choose **Apply to worker** after saving a configuration change. Chat uses the newly active model and worker policy on subsequent turns.
 
 1. Choose a task and enter a repository or a GitHub pull request URL.
 2. Upload a UTF-8 `.md`, `.markdown` or `.txt` file up to 32 KiB, write a message, or do both. **Prepare draft** opens a file directly in the editor. A message asks the worker's local model to help write the draft.

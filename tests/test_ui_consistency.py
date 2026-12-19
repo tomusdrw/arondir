@@ -26,7 +26,7 @@ def test_palette_matches_ui_css_tokens():
 
 
 def test_landscapes_share_canvas_fade_and_unique_ids():
-    expected = {"activity", "chat", "reviews", "autoresearch", "mcp"}
+    expected = {"activity", "chat", "reviews", "autoresearch", "mcp", "config"}
     assert set(ui.LANDSCAPES) == expected
 
     seen_ids: dict[str, str] = {}
@@ -160,7 +160,19 @@ def _assert_unified_style(html_doc: str, route: str) -> None:
     assert "style=" not in lowered, f"{route} should not contain ad-hoc inline style attributes"
 
 
-def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
+def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monkeypatch):
+    async def editor_request(path, action, body):
+        if action == "read":
+            return 200, {"text": "owner = 'operator'", "revision": "a" * 64}
+        if action == "conversation":
+            return 200, {"turns": []}
+        assert action == "inspect"
+        return 200, {
+            "config_repo": "acme/specs", "config_branch": "main", "config_path": "arondir/config.toml",
+            "github": True, "pending": False, "initial": True, "saved": False,
+        }
+
+    monkeypatch.setattr("arondir.dashboard_config.request_editor", editor_request)
     run_id, job_id, dirs = _seed_full_dashboard(tmp_path)
     app = create_app(
         logs_dir=dirs["logs"],
@@ -173,6 +185,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
         public_url="https://arondir.example.test",
         admin_password="secret",
         allowed_hosts={"testserver"},
+        config_socket=tmp_path / "worker.sock",
     )
 
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
@@ -195,6 +208,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
             ("/reviews", "reviews", "Reviews"),
             ("/autoresearch", "autoresearch", "Autoresearch"),
             ("/mcp/sessions", "mcp", "MCP Sessions"),
+            ("/config", "config", "Config"),
         ]
         for route, landscape_key, nav_label in tab_specs:
             resp = client.get(route)
@@ -207,6 +221,11 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
                 resp.text,
             ), f"{route} missing CSRF-protected logout form"
             assert ui.LANDSCAPES[landscape_key] in resp.text
+            assert 'href="/config"' in resp.text
+            assert '<script' not in resp.text
+            if route == "/config":
+                assert '<meta http-equiv="refresh"' not in resp.text
+                assert "script-src" not in resp.headers["content-security-policy"]
 
         token = re.search(r'name="_csrf" value="([^"]+)"', client.get("/chat").text)[1]
         created = client.post(

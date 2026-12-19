@@ -33,6 +33,20 @@ Enable `[mcp]` with `enabled = true` on the worker and keep `jobs:read` and `job
 
 Include `inbox/conversations/` in private backups. The worker preserves existing drafts across upgrades. See [conversation storage and recovery](../docs/task-conversations.md) for capacity limits, manual archiving and model errors.
 
+### Configuration editor
+
+Optional configuration sync requires an existing branch in a private specs repository with direct push access. On GitHub the worker verifies repository privacy. **Restrict write access to trusted operators.** Anyone with access to the editor or write access to `arondir/config.toml` on this branch can change the repository allowlist, MCP permissions and review policy.
+
+1. Check `specs_url` and `specs_branch` (default `main`) in the file at `ARONDIR_CONFIG_PATH`. The worker reuses the assignment queue's Git credentials. Keep passwords and API keys in the service environment. The host file remains mounted read-only.
+2. Set `ARONDIR_CONFIG_SYNC=1` and protect the dashboard with `ARONDIR_ADMIN_PASSWORD`. If the dashboard is accessible exclusively through Nori's proxy with **Require authentication** enabled, you can use `ARONDIR_CONFIG_TRUST_PROXY=1` instead of a password. This grants operator access to everyone admitted by the proxy.
+3. Enable dashboard publishing and update the [deployment script](nori-deploy.sh) in Nori, preserving local paths. After deployment open [Config](../README.md#editing-configuration-in-the-dashboard). The first **Save** creates the file if missing.
+
+The dashboard gets an additional read-only `config-editor/` mount with the worker's Unix socket. The worker handles Git and model requests. Chat history, drafts submitted to the assistant and the local TOML copy stay in the private `data_dir/worker-config/` directory. The file limit is 64 KiB of UTF-8. The assistant has no tool or environment access.
+
+The repository stores the complete TOML. The `owner`, `data_dir`, `specs_url`, `specs_branch`, Pi paths and mail credential settings must match the deployment. Set `rules_file` to the host value or an empty string. Relative paths resolve from the host file.
+
+With sync enabled, a failed fetch or invalid configuration prevents worker startup. Restore a valid file in Git if it was changed or removed. To return to the host configuration, disable `ARONDIR_CONFIG_SYNC` and restart the service.
+
 ### Review approvals and webhooks
 
 Enable [automatic PR reviews](../README.md#automatic-pr-reviews) in the worker TOML. Protect the dashboard with Nori authentication or set `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can authorize public reviews within the worker's `allowed_repos`. The **Reviews** tab at `/reviews` reads `public-state/reviews.json` and sends decisions through `inbox/reviews/`. Consent, delayed reviews and pending GitHub writes persist in the worker's private `review-watch.json`.
