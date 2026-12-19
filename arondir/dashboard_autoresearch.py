@@ -1,7 +1,6 @@
 """Autoresearch HTML/SVG rendering, state sanitization, CSRF/Origin checks, and routes."""
 
 import hmac
-import html
 import json
 import math
 import re
@@ -24,6 +23,7 @@ from .autoresearch_store import (
     request_cancel,
     sanitize_diagnostic_text,
 )
+from .ui import PALETTE, escape, icon, page_heading, section_heading, status_pill
 
 _AUTORESEARCH_JOB_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})")
 _AUTORESEARCH_CANCEL_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})/cancel")
@@ -52,10 +52,6 @@ class _HttpError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
-
-
-def escape(value):
-    return html.escape(str(value), quote=True)
 
 
 def _finite_or_none(value) -> int | float | None:
@@ -191,7 +187,7 @@ def _build_sparkline_svg(experiments: list, metric: dict) -> str:
         points.append((label_idx, status, float(val)))
 
     if not points:
-        return '<p class="empty">No numeric metric samples yet.</p>'
+        return '<p class="ui-empty">No numeric metric samples yet.</p>'
 
     width = 640
     height = 150
@@ -229,26 +225,26 @@ def _build_sparkline_svg(experiments: list, metric: dict) -> str:
             by = map_y(base_f)
             svg_parts.append(
                 f'<line x1="{pad_l:.2f}" y1="{by:.2f}" x2="{width - pad_r:.2f}" y2="{by:.2f}" '
-                f'stroke="#ccd4c9" stroke-width="1" stroke-dasharray="4 4"/>'
+                f'stroke="{PALETTE["rule"]}" stroke-width="1" stroke-dasharray="4 4"/>'
             )
 
     if len(coords) >= 2:
         pts_attr = " ".join(f"{x:.2f},{y:.2f}" for x, y, _, _, _ in coords)
         svg_parts.append(
-            f'<polyline fill="none" stroke="#496e61" stroke-width="2.5" '
+            f'<polyline fill="none" stroke="{PALETTE["pine"]}" stroke-width="2.5" '
             f'stroke-linejoin="round" stroke-linecap="round" points="{pts_attr}"/>'
         )
 
-    dot_colors = {"keep": "#23513d", "discard": "#bd8653", "crash": "#863c20"}
+    dot_colors = {"keep": PALETTE["ok_fg"], "discard": PALETTE["focus"], "crash": PALETTE["danger_fg"]}
     for x, y, idx, status, val in coords:
-        fill = dot_colors.get(status, "#496e61")
+        fill = dot_colors.get(status, PALETTE["pine"])
         tip = escape(f"#{idx} ({status}): {_format_metric_number(val)}{unit}")
         svg_parts.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="4.2" fill="{fill}"><title>{tip}</title></circle>')
 
     max_label = escape(f"max {_format_metric_number(max_v)}{unit}")
     min_label = escape(f"min {_format_metric_number(min_v)}{unit}")
-    svg_parts.append(f'<text x="{pad_l:.2f}" y="13.00" fill="#53685e" font-size="11">{max_label}</text>')
-    svg_parts.append(f'<text x="{pad_l:.2f}" y="{height - 6:.2f}" fill="#53685e" font-size="11">{min_label}</text>')
+    svg_parts.append(f'<text x="{pad_l:.2f}" y="13.00" fill="{PALETTE["quiet"]}" font-size="11">{max_label}</text>')
+    svg_parts.append(f'<text x="{pad_l:.2f}" y="{height - 6:.2f}" fill="{PALETTE["quiet"]}" font-size="11">{min_label}</text>')
     svg_parts.append("</svg>")
     return "".join(svg_parts)
 
@@ -674,19 +670,27 @@ class AutoresearchDashboardMixin:
 
         active_count = sum(1 for j in jobs if j.get("status") in _ACTIVE_STATUSES)
         pr_count = sum(1 for j in jobs if j.get("pr_url"))
-        metrics = (("Jobs", len(jobs)), ("Active / queued", active_count), ("With PR", pr_count))
+        refresh = 5 if active_count > 0 else 15
         summary = (
-            '<div class="stats">'
-            + "".join(f'<div class="stat"><strong>{value}</strong><span>{label}</span></div>' for label, value in metrics)
-            + "</div>"
+            '<div class="ui-stats">'
+            f'<div class="ui-stat"><strong>{len(jobs)}</strong><span>Jobs</span></div>'
+            f'<div class="ui-stat"><strong>{active_count}</strong><span>Active / queued</span></div>'
+            f'<div class="ui-stat ui-stat-warn"><strong>{pr_count}</strong><span>With PR</span></div>'
+            "</div>"
         )
 
         rows = []
         for job in jobs:
             jid = str(job.get("job_id") or "")
             status = str(job.get("status") or "unknown")
-            cancel_tag = ' <span class="pill muted">cancelling</span>' if job.get("cancel_requested") else ""
-            pill = f'<span class="pill {_pill_class(status)}">{escape(status)}</span>{cancel_tag}'
+            variant = _pill_class(status)
+            cancel_tag = f' {status_pill("cancelling", "muted")}' if job.get("cancel_requested") else ""
+            pill = f'{status_pill(status, variant)}{cancel_tag}'
+            mark_variant = {
+                "attention": "ui-mark ui-mark-danger",
+                "open": "ui-mark ui-mark-info",
+                "muted": "ui-mark ui-mark-muted",
+            }.get(variant, "ui-mark")
 
             iters = job.get("iterations_completed", 0)
             max_iters = job.get("max_iterations")
@@ -697,20 +701,29 @@ class AutoresearchDashboardMixin:
             kept_text = f"{kept} kept" if kept is not None else ""
             metric_text = _format_metric_summary(job.get("metric") or {})
             elapsed_text = _format_elapsed(job.get("started_at"), job.get("finished_at"), job.get("created_at"))
-            sub_parts = [p for p in (job.get("repo"), iter_text, metric_text, kept_text, elapsed_text) if p]
-            subtitle = " · ".join(escape(p) for p in sub_parts)
+            meta_spans = "".join(
+                f"<span>{escape(p)}</span>"
+                for p in (job.get("repo"), iter_text, metric_text, kept_text, elapsed_text)
+                if p
+            )
             goal_line = escape(job.get("goal_summary") or job.get("public_title") or jid[:12])
             pr_link = ""
             safe_pr = _safe_http_url(job.get("pr_url"))
             if safe_pr:
-                pr_link = f'<time><a href="{escape(safe_pr)}" rel="noopener noreferrer">View PR</a></time>'
+                pr_link = (
+                    f'<a href="{escape(safe_pr)}" rel="noopener noreferrer">'
+                    f'View PR&nbsp;{icon("external")}</a>'
+                )
             rows.append(
-                f'<div class="row"><div><a href="/autoresearch/{escape(jid)}"><strong>{goal_line}</strong></a>'
-                f'<small>{subtitle}</small></div>'
-                f'<div class="side">{pill}<time class="mono">{escape(jid[:8])}</time>{pr_link}</div></div>'
+                f'<div class="ui-row ui-list-row">'
+                f'<span class="{mark_variant}">{icon("flask")}</span>'
+                f'<span class="ui-info"><a class="ui-title" href="/autoresearch/{escape(jid)}">{goal_line}</a>'
+                f'<span class="ui-meta">{meta_spans}</span></span>'
+                f'<span class="ui-side"><span>{pill}</span>'
+                f'<span class="ui-side-links"><time class="mono">{escape(jid[:8])}</time>{pr_link}</span></span></div>'
             )
 
-        jobs_panel = "".join(rows) or '<p class="empty">No autoresearch jobs yet.</p>'
+        jobs_panel = "".join(rows) or '<p class="ui-empty">No autoresearch jobs yet.</p>'
 
         form_html = ""
         if self.write_enabled:
@@ -727,12 +740,15 @@ class AutoresearchDashboardMixin:
                 )
             disabled_notice = ""
             if not meta["enabled"]:
-                disabled_notice = '<div class="notice">Autoresearch submissions are currently disabled in operator metadata.</div>'
+                disabled_notice = (
+                    '<div class="banner notice">Autoresearch submissions are currently disabled in operator metadata.</div>'
+                )
             open_pr_yes = " selected" if meta["default_open_pr"] else ""
             open_pr_no = "" if meta["default_open_pr"] else " selected"
             allowed_hint = ", ".join(allowed_repos) if allowed_repos else "none configured"
             form_html = (
-                f'<h2>New Autoresearch Job</h2>{disabled_notice}<div class="panel panel-pad">'
+                f'<section>{section_heading("New Autoresearch Job")}{disabled_notice}'
+                f'<div class="ui-card ui-card-pad">'
                 f'<form method="post" action="/autoresearch/new">'
                 f'<input type="hidden" name="_csrf" value="{escape(csrf_token)}">'
                 f'<div class="form-grid">'
@@ -766,11 +782,21 @@ class AutoresearchDashboardMixin:
                 f'<div class="field"><label for="f-checks">Checks command (optional)</label>'
                 f'<input id="f-checks" name="checks_cmd" type="text"></div>'
                 f'</div><div class="actions"><button type="submit">Start Autoresearch Job</button></div>'
-                f"</form></div>"
+                f"</form></div></section>"
             )
 
-        body = f"<h1>Autoresearch</h1>{summary}<h2>Jobs</h2><div class=\"panel\">{jobs_panel}</div>{form_html}"
-        refresh = 5 if active_count > 0 else 15
+        heading_meta = (
+            f'{icon("delayed")}<span>Refreshes every {refresh}s</span>'
+            f'<span>{active_count} active · {len(jobs)} total</span>'
+        )
+        heading = page_heading("Autoresearch", landscape="autoresearch", meta_html=heading_meta)
+        refresh_link = f'<a href="/autoresearch" class="ui-refresh">{icon("refresh")}Refresh</a>'
+        body = (
+            f"{heading}{summary}"
+            f'<section>{section_heading("Jobs", count=len(jobs), action_html=refresh_link)}'
+            f'<div class="ui-card">{jobs_panel}</div></section>'
+            f"{form_html}"
+        )
         return self._page_shell("Autoresearch", body, refresh_seconds=refresh, active_nav="autoresearch", show_nav=True)
 
     def _render_autoresearch_detail(self, job: dict, csrf_token: str) -> str:
@@ -788,11 +814,12 @@ class AutoresearchDashboardMixin:
         crashed = int(job.get("crashed_count") or 0)
 
         cards = (
-            '<div class="stats">'
-            f'<div class="stat"><strong>{escape(iter_disp)}</strong><span>Iterations</span></div>'
-            f'<div class="stat"><strong>{escape(metric_disp)}</strong><span>Metric'
+            '<div class="ui-stats">'
+            f'<div class="ui-stat"><strong>{escape(iter_disp)}</strong><span>Iterations</span></div>'
+            f'<div class="ui-stat"><strong>{escape(metric_disp)}</strong><span>Metric'
             f'{escape(" (" + str(metric["name"]) + ")") if metric.get("name") else ""}</span></div>'
-            f'<div class="stat"><strong>{kept}</strong><span>Kept ({discarded} discarded, {crashed} crashed)</span></div>'
+            f'<div class="ui-stat ui-stat-warn"><strong>{kept}</strong>'
+            f'<span>Kept ({discarded} discarded, {crashed} crashed)</span></div>'
             "</div>"
         )
 
@@ -801,7 +828,7 @@ class AutoresearchDashboardMixin:
             cancel_form = (
                 f'<form method="post" action="/autoresearch/{escape(jid)}/cancel">'
                 f'<input type="hidden" name="_csrf" value="{escape(csrf_token)}">'
-                f'<div class="actions"><button class="btn-danger" type="submit">Cancel job</button></div></form>'
+                f'<button class="btn-danger" type="submit">Cancel job</button></form>'
             )
 
         retry_form = ""
@@ -809,13 +836,16 @@ class AutoresearchDashboardMixin:
             retry_form = (
                 f'<form method="post" action="/autoresearch/{escape(jid)}/retry">'
                 f'<input type="hidden" name="_csrf" value="{escape(csrf_token)}">'
-                f'<div class="actions"><button type="submit">Retry job</button></div></form>'
+                f'<button type="submit">Retry job</button></form>'
             )
+        actions_html = f'<div class="actions">{cancel_form}{retry_form}</div>' if (cancel_form or retry_form) else ""
 
-        cancel_badge = ' <span class="pill muted">cancellation requested</span>' if job.get("cancel_requested") else ""
-        header_line = (
-            f'<p class="id">{escape(jid)} · <span class="pill {_pill_class(status)}">{escape(status)}</span>'
-            f"{cancel_badge}</p>"
+        cancel_badge = f' {status_pill("cancellation requested", "muted")}' if job.get("cancel_requested") else ""
+        heading_meta = f'<span class="mono">{escape(jid)}</span>{status_pill(status, _pill_class(status))}{cancel_badge}'
+        heading = page_heading(
+            "Autoresearch job",
+            back=("/autoresearch", "All autoresearch jobs"),
+            meta_html=heading_meta,
         )
 
         meta_items = []
@@ -832,22 +862,22 @@ class AutoresearchDashboardMixin:
         ):
             val = job.get(key)
             if val:
-                meta_items.append(f"<div><dt>{label}</dt><dd>{escape(val)}</dd></div>")
+                meta_items.append(f"<dt>{label}</dt><dd>{escape(val)}</dd>")
         elapsed = _format_elapsed(job.get("started_at"), job.get("finished_at"), job.get("created_at"))
         if elapsed != "-":
-            meta_items.append(f"<div><dt>Elapsed</dt><dd>{escape(elapsed)}</dd></div>")
+            meta_items.append(f"<dt>Elapsed</dt><dd>{escape(elapsed)}</dd>")
         safe_pr = _safe_http_url(job.get("pr_url"))
         if safe_pr:
             meta_items.append(
-                f'<div><dt>Pull Request</dt><dd><a href="{escape(safe_pr)}" rel="noopener noreferrer">'
-                f"{escape(safe_pr)}</a></dd></div>"
+                f'<dt>Pull Request</dt><dd><a href="{escape(safe_pr)}" rel="noopener noreferrer">'
+                f"{escape(safe_pr)}</a></dd>"
             )
         run_id = job.get("run_id")
         if isinstance(run_id, str) and JOB_ID_RE.fullmatch(run_id):
-            meta_items.append(f'<div><dt>Run trace</dt><dd><a href="/runs/{run_id}">{escape(run_id[:8])}</a></dd></div>')
+            meta_items.append(f'<dt>Run trace</dt><dd><a href="/runs/{run_id}">{escape(run_id[:8])}</a></dd>')
         if job.get("goal_summary"):
-            meta_items.append(f'<div><dt>Goal</dt><dd>{escape(job["goal_summary"])}</dd></div>')
-        details_panel = f'<div class="panel meta-dl"><dl>{"".join(meta_items)}</dl>{cancel_form}{retry_form}</div>'
+            meta_items.append(f'<dt>Goal</dt><dd>{escape(job["goal_summary"])}</dd>')
+        details_panel = f'<div class="ui-card ui-card-pad"><dl class="meta-grid">{"".join(meta_items)}</dl>{actions_html}</div>'
 
         diag_blocks = []
         diag_tail = str(job.get("diagnostic_tail") or "")
@@ -863,10 +893,14 @@ class AutoresearchDashboardMixin:
                 f'<details class="diag-box"><summary>Research playbook (.auto/prompt.md)</summary>'
                 f'<pre class="diag">{escape(prompt_summary)}</pre></details>'
             )
-        diag_section = f"<h2>Diagnostics</h2>{''.join(diag_blocks)}" if diag_blocks else ""
+        diag_section = (
+            f'<section>{section_heading("Diagnostics")}{"".join(diag_blocks)}</section>'
+            if diag_blocks
+            else ""
+        )
 
         experiments = job.get("experiments") or []
-        sparkline = f'<div class="panel sparkline">{_build_sparkline_svg(experiments, metric)}</div>'
+        sparkline = f'<div class="ui-card sparkline">{_build_sparkline_svg(experiments, metric)}</div>'
 
         baseline = metric.get("baseline")
         exp_rows = []
@@ -901,7 +935,7 @@ class AutoresearchDashboardMixin:
             exp_rows.append(
                 f"<tr>"
                 f"<td>{escape(idx)}</td>"
-                f"<td><span class=\"pill {_pill_class(exp_status)}\">{escape(exp_status)}</span></td>"
+                f"<td>{status_pill(exp_status, _pill_class(exp_status))}</td>"
                 f"<td>{escape(metric_cell)}</td>"
                 f"<td>{escape(delta_cell)}</td>"
                 f"<td>{escape(dur_cell)}</td>"
@@ -911,31 +945,29 @@ class AutoresearchDashboardMixin:
             )
         if exp_rows:
             table_html = (
-                '<div class="panel table-wrap"><table><thead><tr>'
+                '<div class="ui-card table-wrap"><table><thead><tr>'
                 "<th>#</th><th>Status</th><th>Metric</th><th>Delta</th><th>Duration</th><th>Commit</th><th>Description</th>"
                 f"</tr></thead><tbody>{''.join(exp_rows)}</tbody></table></div>"
             )
         else:
-            table_html = '<div class="panel"><p class="empty">No experiments recorded yet.</p></div>'
+            table_html = '<div class="ui-card"><p class="ui-empty">No experiments recorded yet.</p></div>'
 
         body = (
-            '<a class="back" href="/autoresearch">← All autoresearch jobs</a>'
-            f"<h1>Autoresearch job</h1>{header_line}{cards}"
-            f"<h2>Summary</h2>{details_panel}"
+            f"{heading}{cards}"
+            f'<section>{section_heading("Summary")}{details_panel}</section>'
             f"{diag_section}"
-            f"<h2>Metric trend</h2>{sparkline}"
-            f"<h2>Experiments</h2>{table_html}"
+            f'<section>{section_heading("Metric trend")}{sparkline}</section>'
+            f'<section>{section_heading("Experiments", count=len(exp_rows))}{table_html}</section>'
         )
         refresh = 5 if status in _ACTIVE_STATUSES else 15
         return self._page_shell(f"Autoresearch {jid[:8]}", body, refresh_seconds=refresh, active_nav="autoresearch", show_nav=True)
 
     def _render_error_page(self, status: int, message: str) -> str:
         back_href = "/autoresearch" if self.autoresearch_enabled else "/"
-        back_label = "← Back to Autoresearch" if self.autoresearch_enabled else "← Back to Activity"
+        back_label = "Back to Autoresearch" if self.autoresearch_enabled else "Back to Activity"
         body = (
-            f'<a class="back" href="{back_href}">{back_label}</a>'
-            f"<h1>Request error ({status})</h1>"
-            f'<div class="panel panel-pad"><p>{escape(message)}</p></div>'
+            page_heading(f"Request error ({status})", back=(back_href, back_label))
+            + f'<div class="banner error" role="alert">{escape(message)}</div>'
         )
         return self._page_shell(f"Error {status}", body, refresh_seconds=0, active_nav="autoresearch", show_nav=self.autoresearch_enabled)
 
