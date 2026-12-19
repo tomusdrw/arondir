@@ -182,6 +182,7 @@ def render_page(
     active_href: str | None = None,
     refresh_seconds: int = 0,
     show_logout: bool = False,
+    logout_csrf: str = "",
     main_class: str = "",
 ) -> str:
     nav_html = ""
@@ -192,9 +193,15 @@ def render_page(
             items.append(f'<a href="{escape(href)}"{active}>{escape(label)}</a>')
         nav_html = f'<nav class="nav" aria-label="Primary">{"".join(items)}</nav>'
 
+    csrf_input = (
+        f'<input type="hidden" name="logout_csrf" value="{escape(logout_csrf)}">'
+        if logout_csrf
+        else ""
+    )
     tools_html = (
         '<div class="header-tools">'
-        '<form method="post" action="/logout"><button class="nav-logout" type="submit">Log out</button></form>'
+        f'<form method="post" action="/logout">{csrf_input}'
+        '<button class="nav-logout" type="submit">Log out</button></form>'
         '</div>'
         if show_logout
         else ""

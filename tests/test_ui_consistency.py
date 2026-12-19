@@ -201,7 +201,10 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
             _assert_unified_style(resp.text, route)
             assert f'href="{route}" class="active" aria-current="page">{nav_label}</a>' in resp.text
             assert resp.text.count('aria-current="page"') == 1
-            assert 'action="/logout"' in resp.text
+            assert re.search(
+                r'<form method="post" action="/logout"><input type="hidden" name="logout_csrf" value="[0-9a-f]{64}">',
+                resp.text,
+            ), f"{route} missing CSRF-protected logout form"
             assert ui.LANDSCAPES[landscape_key] in resp.text
 
         # Detail, form & error pages: unified shell + logout + no decorative landscape
@@ -215,7 +218,10 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
             resp = client.get(route)
             assert resp.status_code == expected_status, route
             _assert_unified_style(resp.text, route)
-            assert 'action="/logout"' in resp.text
+            assert re.search(
+                r'<form method="post" action="/logout"><input type="hidden" name="logout_csrf" value="[0-9a-f]{64}">',
+                resp.text,
+            ), f"{route} missing CSRF-protected logout form"
             assert 'class="ui-landscape"' not in resp.text
             assert '<meta http-equiv="refresh"' not in resp.text
 

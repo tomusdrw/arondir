@@ -680,7 +680,7 @@ class AutoresearchDashboardMixin:
             jobs.append(self._sanitize_state_snapshot(snap, include_experiments=False))
         return jobs
 
-    def _render_autoresearch_list(self, csrf_token: str) -> str:
+    def _render_autoresearch_list(self, csrf_token: str, *, logout_csrf: str = "") -> str:
         jobs = self._list_jobs()
 
         active_count = sum(1 for j in jobs if j.get("status") in _ACTIVE_STATUSES)
@@ -759,9 +759,16 @@ class AutoresearchDashboardMixin:
             f'<section>{section_heading("Jobs", count=len(jobs), action_html=section_actions)}'
             f'<div class="ui-card">{jobs_panel}</div></section>'
         )
-        return self._page_shell("Autoresearch", body, refresh_seconds=refresh, active_nav="autoresearch", show_nav=True)
+        return self._page_shell(
+            "Autoresearch",
+            body,
+            refresh_seconds=refresh,
+            active_nav="autoresearch",
+            show_nav=True,
+            logout_csrf=logout_csrf,
+        )
 
-    def _render_autoresearch_new(self, csrf_token: str) -> str:
+    def _render_autoresearch_new(self, csrf_token: str, *, logout_csrf: str = "") -> str:
         meta = self._meta_public(self._load_meta(strict=False))
         allowed_repos = meta["allowed_repos"]
         has_wildcard = any("*" in repo for repo in allowed_repos)
@@ -834,9 +841,16 @@ class AutoresearchDashboardMixin:
             f'<a class="btn ui-btn-secondary" href="/autoresearch">Cancel</a></div>'
             f"</form></div>"
         )
-        return self._page_shell("New Autoresearch Job", body, refresh_seconds=0, active_nav="autoresearch", show_nav=True)
+        return self._page_shell(
+            "New Autoresearch Job",
+            body,
+            refresh_seconds=0,
+            active_nav="autoresearch",
+            show_nav=True,
+            logout_csrf=logout_csrf,
+        )
 
-    def _render_autoresearch_detail(self, job: dict, csrf_token: str) -> str:
+    def _render_autoresearch_detail(self, job: dict, csrf_token: str, *, logout_csrf: str = "") -> str:
         jid = str(job.get("job_id") or "")
         status = str(job.get("status") or "unknown")
         metric = job.get("metric") if isinstance(job.get("metric"), dict) else {}
@@ -1029,16 +1043,30 @@ class AutoresearchDashboardMixin:
             f'<section>{section_heading("Summary")}{details_panel}</section>'
         )
         refresh = 5 if status in _ACTIVE_STATUSES else 0
-        return self._page_shell(f"Autoresearch {jid[:8]}", body, refresh_seconds=refresh, active_nav="autoresearch", show_nav=True)
+        return self._page_shell(
+            f"Autoresearch {jid[:8]}",
+            body,
+            refresh_seconds=refresh,
+            active_nav="autoresearch",
+            show_nav=True,
+            logout_csrf=logout_csrf,
+        )
 
-    def _render_error_page(self, status: int, message: str) -> str:
+    def _render_error_page(self, status: int, message: str, *, logout_csrf: str = "") -> str:
         back_href = "/autoresearch" if self.autoresearch_enabled else "/"
         back_label = "Back to Autoresearch" if self.autoresearch_enabled else "Back to Activity"
         body = (
             page_heading(f"Request error ({status})", back=(back_href, back_label))
             + f'<div class="banner error" role="alert">{escape(message)}</div>'
         )
-        return self._page_shell(f"Error {status}", body, refresh_seconds=0, active_nav="autoresearch", show_nav=self.autoresearch_enabled)
+        return self._page_shell(
+            f"Error {status}",
+            body,
+            refresh_seconds=0,
+            active_nav="autoresearch",
+            show_nav=self.autoresearch_enabled,
+            logout_csrf=logout_csrf,
+        )
 
     def _parse_html_form_post(self, headers, rfile) -> dict[str, list[str]]:
         self._check_html_same_origin(headers)
@@ -1069,26 +1097,32 @@ class AutoresearchDashboardMixin:
             raise _HttpError(400, "JSON payload must be an object")
         return payload
 
-    def _handle_autoresearch_get(self, route: str, headers) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+    def _handle_autoresearch_get(
+        self,
+        route: str,
+        headers,
+        *,
+        logout_csrf: str = "",
+    ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if not self.autoresearch_enabled:
             raise _HttpError(404, "Not found")
 
         if route == "/autoresearch":
             csrf_token, cookie_hdr = self._resolve_page_csrf(headers)
-            page = self._render_autoresearch_list(csrf_token)
+            page = self._render_autoresearch_list(csrf_token, logout_csrf=logout_csrf)
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie_hdr)]
 
         if route == "/autoresearch/new":
             if not self.write_enabled:
                 raise _HttpError(404, "Not found")
             csrf_token, cookie_hdr = self._resolve_page_csrf(headers)
-            page = self._render_autoresearch_new(csrf_token)
+            page = self._render_autoresearch_new(csrf_token, logout_csrf=logout_csrf)
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie_hdr)]
 
         if m := _AUTORESEARCH_JOB_ROUTE.fullmatch(route):
             csrf_token, cookie_hdr = self._resolve_page_csrf(headers)
             job = self._load_job(m[1])
-            page = self._render_autoresearch_detail(job, csrf_token)
+            page = self._render_autoresearch_detail(job, csrf_token, logout_csrf=logout_csrf)
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie_hdr)]
 
         if route == "/api/autoresearch/jobs":

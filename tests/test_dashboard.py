@@ -42,6 +42,36 @@ def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
     assert "Needs input" in render(tmp_path, f"/runs/{run_id}")
 
 
+def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running(tmp_path):
+    from datetime import UTC, datetime
+
+    recent_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    stale_ts = "2020-01-01T00:00:00Z"
+
+    active_id = "c" * 32
+    (tmp_path / f"run-{active_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh" content="15">' in render(tmp_path, f"/runs/{active_id}")
+
+    stale_id = "d" * 32
+    (tmp_path / f"run-{stale_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": stale_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{stale_id}")
+
+    finished_id = "e" * 32
+    (tmp_path / f"run-{finished_id}.jsonl").write_text(
+        json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
+        + "\n"
+        + json.dumps({"event": "run.finished", "command": "run", "success": True, "time": recent_ts})
+        + "\n",
+    )
+    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{finished_id}")
+
+
 def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False, extra_argv=()):
     from contextlib import contextmanager
     from http.client import HTTPConnection

@@ -304,8 +304,15 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
             assert "acme/private" in response.text
         assert client.get("/mcp/sessions", follow_redirects=False).status_code == 200
 
-        # Logout clears session cookie.
-        out = client.post("/logout", follow_redirects=False)
+        # Logout rejects missing or forged CSRF token without clearing session.
+        assert client.post("/logout", follow_redirects=False).status_code == 403
+        assert client.post("/logout", data={"logout_csrf": "forged"}, follow_redirects=False).status_code == 403
+        home = client.get("/", follow_redirects=False)
+        assert home.status_code == 200
+        logout_csrf = _extract_input_value(home.text, "logout_csrf")
+
+        # Valid CSRF token logs out and clears session cookie.
+        out = client.post("/logout", data={"logout_csrf": logout_csrf}, follow_redirects=False)
         assert out.status_code in (302, 303)
         assert client.get("/", follow_redirects=False).status_code in (302, 303)
 

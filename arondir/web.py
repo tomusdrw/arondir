@@ -109,6 +109,7 @@ def _html_page(
     nav_links: list[tuple[str, str]] | None = None,
     active_href: str | None = None,
     show_logout: bool = False,
+    logout_csrf: str = "",
     status_code: int = 200,
     form_page: bool = True,
     main_class: str = "",
@@ -119,6 +120,7 @@ def _html_page(
         nav_links=nav_links,
         active_href=active_href,
         show_logout=show_logout,
+        logout_csrf=logout_csrf,
         main_class=main_class,
     )
     return HTMLResponse(
@@ -366,6 +368,16 @@ def create_app(
         expected = _make_sessions_csrf(cookie_val)
         return hmac.compare_digest(submitted, expected)
 
+    def _logout_csrf(request: Request) -> str:
+        if admin_key is None:
+            return ""
+        raw = request.cookies.get(ADMIN_COOKIE_NAME, "")
+        return _csrf_sig(raw, "logout") if raw else ""
+
+    def _verify_logout_csrf(request: Request, submitted: str) -> bool:
+        expected = _logout_csrf(request)
+        return bool(expected and submitted and hmac.compare_digest(submitted, expected))
+
     # ---- Always-present endpoints ----
 
     async def healthz(_request: Request) -> JSONResponse:
@@ -414,6 +426,7 @@ def create_app(
                 nav_links=nav,
                 active_href="/reviews",
                 show_logout=admin_secret is not None,
+                logout_csrf=_logout_csrf(request),
             )
             response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
             return response
@@ -432,12 +445,12 @@ def create_app(
             resp.headers.append(name, value)
         return resp
 
-    def _dashboard_error(route: str, status: int, message: str) -> Response:
+    def _dashboard_error(route: str, status: int, message: str, *, logout_csrf: str = "") -> Response:
         if route.startswith("/api/"):
             body = json.dumps({"error": message}).encode("utf-8")
             return _dashboard_response(status, "application/json; charset=utf-8", body, [])
         if status in {400, 403, 404, 409, 411, 413, 415} and route.startswith("/autoresearch"):
-            page = dashboard_app._render_error_page(status, message)
+            page = dashboard_app._render_error_page(status, message, logout_csrf=logout_csrf)
             return _dashboard_response(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
         return PlainTextResponse(message, status_code=status, headers={"Cache-Control": "no-store"})
 
@@ -448,14 +461,17 @@ def create_app(
 
         route = request.url.path
         headers_msg = _to_header_message(request)
+        logout_csrf = _logout_csrf(request)
         try:
             if request.method in {"GET", "HEAD"}:
-                status, content_type, body, extra = dashboard_app.handle_get(route, headers_msg)
+                status, content_type, body, extra = dashboard_app.handle_get(
+                    route, headers_msg, logout_csrf=logout_csrf,
+                )
             else:
                 raw_body = await _dashboard_post_body(request, headers_msg)
                 status, content_type, body, extra = dashboard_app.handle_post(route, headers_msg, io.BytesIO(raw_body))
         except _HttpError as exc:
-            return _dashboard_error(route, exc.status, exc.message)
+            return _dashboard_error(route, exc.status, exc.message, logout_csrf=logout_csrf)
         except OSError:
             return PlainTextResponse("Internal Server Error", status_code=500)
         return _dashboard_response(status, content_type, body, extra)
@@ -510,6 +526,18 @@ def create_app(
         return resp
 
     async def logout_endpoint(request: Request) -> Response:
+        if _is_admin_authenticated(request):
+            form = await request.form()
+            submitted = str(form.get("logout_csrf") or "")
+            if not _verify_logout_csrf(request, submitted):
+                return _html_page(
+                    title="Forbidden",
+                    body_html=page_heading("Forbidden") + '<div class="banner error" role="alert">Invalid or missing CSRF token.</div>',
+                    nav_links=nav,
+                    show_logout=True,
+                    logout_csrf=_logout_csrf(request),
+                    status_code=403,
+                )
         resp = RedirectResponse("/login", status_code=303, headers={"Cache-Control": "no-store"})
         resp.delete_cookie(
             ADMIN_COOKIE_NAME,
@@ -527,6 +555,7 @@ def create_app(
         redirect = _require_admin(request)
         if redirect is not None:
             return redirect
+        logout_csrf = _logout_csrf(request)
 
         if request.method == "GET":
             request_id = request.query_params.get("request", "")
@@ -541,6 +570,7 @@ def create_app(
                     nav_links=nav,
                     active_href="/mcp/sessions",
                     show_logout=admin_secret is not None,
+                    logout_csrf=logout_csrf,
                     status_code=400,
                 )
             cookie_val, is_new_cookie = _get_or_create_csrf_cookie(request)
@@ -584,6 +614,7 @@ def create_app(
                 nav_links=nav,
                 active_href="/mcp/sessions",
                 show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 form_page=False,
             )
             if is_new_cookie:
@@ -602,6 +633,7 @@ def create_app(
                 nav_links=nav,
                 active_href="/mcp/sessions",
                 show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 status_code=403,
             )
 
@@ -628,6 +660,7 @@ def create_app(
                     nav_links=nav,
                     active_href="/mcp/sessions",
                     show_logout=admin_secret is not None,
+                    logout_csrf=logout_csrf,
                     status_code=400,
                 )
         except ConsentError as exc:
@@ -638,6 +671,7 @@ def create_app(
                 nav_links=nav,
                 active_href="/mcp/sessions",
                 show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 status_code=status,
             )
 
@@ -646,6 +680,7 @@ def create_app(
     def _render_sessions_page(
         *,
         csrf_token: str,
+        logout_csrf: str = "",
         created_token: dict[str, Any] | None = None,
         error: str | None = None,
         status_code: int = 200,
@@ -773,6 +808,7 @@ def create_app(
             nav_links=nav,
             active_href="/mcp/sessions",
             show_logout=admin_secret is not None,
+            logout_csrf=logout_csrf,
             status_code=status_code,
         )
 
@@ -781,11 +817,12 @@ def create_app(
         redirect = _require_admin(request)
         if redirect is not None:
             return redirect
+        logout_csrf = _logout_csrf(request)
 
         if request.method == "GET":
             cookie_val, is_new_cookie = _get_or_create_csrf_cookie(request)
             csrf_token = _make_sessions_csrf(cookie_val)
-            resp = _render_sessions_page(csrf_token=csrf_token)
+            resp = _render_sessions_page(csrf_token=csrf_token, logout_csrf=logout_csrf)
             if is_new_cookie:
                 _set_csrf_cookie(resp, request, cookie_val)
             return resp
@@ -800,6 +837,7 @@ def create_app(
                 nav_links=nav,
                 active_href="/mcp/sessions",
                 show_logout=admin_secret is not None,
+                logout_csrf=logout_csrf,
                 status_code=403,
             )
 
@@ -819,15 +857,21 @@ def create_app(
                     allow_auto_merge=bool(caps.get("allow_auto_merge", False)),
                 )
             except ValueError as exc:
-                return _render_sessions_page(csrf_token=csrf_token, error=str(exc), status_code=400)
-            return _render_sessions_page(csrf_token=csrf_token, created_token=created, status_code=200)
+                return _render_sessions_page(
+                    csrf_token=csrf_token, logout_csrf=logout_csrf, error=str(exc), status_code=400,
+                )
+            return _render_sessions_page(
+                csrf_token=csrf_token, logout_csrf=logout_csrf, created_token=created, status_code=200,
+            )
 
         if action == "revoke":
             session_id = str(form.get("session_id") or "").strip()
             auth_provider.revoke_session(session_id)
             return RedirectResponse("/mcp/sessions", status_code=303, headers={"Cache-Control": "no-store"})
 
-        return _render_sessions_page(csrf_token=csrf_token, error="Unsupported session action.", status_code=400)
+        return _render_sessions_page(
+            csrf_token=csrf_token, logout_csrf=logout_csrf, error="Unsupported session action.", status_code=400,
+        )
 
     # ---- Assemble unified Starlette application ----
 

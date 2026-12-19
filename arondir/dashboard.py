@@ -99,6 +99,7 @@ def _page_shell(
     show_nav: bool = False,
     nav_links=None,
     show_logout: bool = False,
+    logout_csrf: str = "",
 ) -> str:
     links = nav_links
     if links is None and show_nav:
@@ -110,10 +111,19 @@ def _page_shell(
         active_href=_NAV_HREF.get(active_nav, "/"),
         refresh_seconds=refresh_seconds,
         show_logout=show_logout,
+        logout_csrf=logout_csrf,
     )
 
 
-def render(logs, route, *, autoresearch_nav: bool = False, nav_links=None, show_logout: bool = False):
+def render(
+    logs,
+    route,
+    *,
+    autoresearch_nav: bool = False,
+    nav_links=None,
+    show_logout: bool = False,
+    logout_csrf: str = "",
+):
     selected = _RUN_ROUTE.fullmatch(route)
     if route != "/" and not selected:
         return None
@@ -149,7 +159,8 @@ def render(logs, route, *, autoresearch_nav: bool = False, nav_links=None, show_
         run_events = runs[0][1]
         status, color, _ = _run_status(run_events)
         latest = run_events[-1] if run_events else {}
-        if latest.get("event") in ("run.finished", "run.failed", "job.failed") or status == "Attention":
+        terminal = latest.get("event") in ("run.finished", "run.failed", "job.failed")
+        if terminal or (status == "Attention" and not _is_recent_iso(latest.get("time"))):
             refresh_seconds = 0
         title = "Run timeline"
         for event in reversed(run_events):
@@ -247,6 +258,7 @@ def render(logs, route, *, autoresearch_nav: bool = False, nav_links=None, show_
         show_nav=autoresearch_nav,
         nav_links=nav_links,
         show_logout=show_logout,
+        logout_csrf=logout_csrf,
     )
 
 
@@ -281,6 +293,7 @@ class DashboardApp(AutoresearchDashboardMixin):
         refresh_seconds: int = 15,
         active_nav: str = "activity",
         show_nav: bool = False,
+        logout_csrf: str = "",
     ) -> str:
         return _page_shell(
             title,
@@ -290,9 +303,16 @@ class DashboardApp(AutoresearchDashboardMixin):
             show_nav=show_nav,
             nav_links=self.nav_links,
             show_logout=self._show_logout,
+            logout_csrf=logout_csrf,
         )
 
-    def handle_get(self, route: str, headers) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+    def handle_get(
+        self,
+        route: str,
+        headers,
+        *,
+        logout_csrf: str = "",
+    ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if route == "/" or _RUN_ROUTE.fullmatch(route):
             page = render(
                 self.logs_dir,
@@ -300,12 +320,13 @@ class DashboardApp(AutoresearchDashboardMixin):
                 autoresearch_nav=self.autoresearch_enabled,
                 nav_links=self.nav_links,
                 show_logout=self._show_logout,
+                logout_csrf=logout_csrf,
             )
             if page is None:
                 raise _HttpError(404, "Not found")
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), []
 
-        return self._handle_autoresearch_get(route, headers)
+        return self._handle_autoresearch_get(route, headers, logout_csrf=logout_csrf)
 
     def handle_post(self, route: str, headers, rfile) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         return self._handle_autoresearch_post(route, headers, rfile)
