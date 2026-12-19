@@ -1,16 +1,11 @@
 """Volume-isolated dashboard view and secret-free JSON API for Arondir."""
-import argparse
 import json
 import re
 import secrets
 from collections.abc import Iterable
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .dashboard_autoresearch import (
-    LOOPBACK_HOSTS,
-    MAX_BODY_BYTES,
     AutoresearchDashboardMixin,
     _HttpError,
     escape,
@@ -258,7 +253,7 @@ class DashboardApp(AutoresearchDashboardMixin):
         self.meta_dir = Path(meta) if meta is not None else None
         self.inbox_dir = Path(inbox) if inbox is not None else None
         self.allowed_hosts = normalize_allowed_hosts(allowed_hosts)
-        self._nav_links = nav_links
+        self.nav_links = nav_links
         self._csrf_key = secrets.token_bytes(32)
 
     def _page_shell(self, title: str, body_html: str, *, refresh_seconds: int = 15, active_nav: str = "activity", show_nav: bool = False) -> str:
@@ -268,15 +263,14 @@ class DashboardApp(AutoresearchDashboardMixin):
             refresh_seconds=refresh_seconds,
             active_nav=active_nav,
             show_nav=show_nav,
-            nav_links=self._nav_links,
+            nav_links=self.nav_links,
         )
 
     def handle_get(self, route: str, headers) -> tuple[int, str, bytes, list[tuple[str, str]]]:
-        if route == "/logo.png":
-            return 200, "image/png", Path(__file__).with_name("logo.png").read_bytes(), []
-
         if route == "/" or _RUN_ROUTE.fullmatch(route):
-            page = render(self.logs_dir, route, autoresearch_nav=self.autoresearch_enabled)
+            page = render(
+                self.logs_dir, route, autoresearch_nav=self.autoresearch_enabled, nav_links=self.nav_links,
+            )
             if page is None:
                 raise _HttpError(404, "Not found")
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), []
@@ -287,110 +281,11 @@ class DashboardApp(AutoresearchDashboardMixin):
         return self._handle_autoresearch_post(route, headers, rfile)
 
 
-def make_handler(app: DashboardApp):
-    class Handler(BaseHTTPRequestHandler):
-        def _send_payload(self, status: int, content_type: str, body: bytes, extra_headers: list[tuple[str, str]]):
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if content_type != "image/png":
-                self.send_header("Cache-Control", "no-store")
-            if content_type.startswith("text/html"):
-                self.send_header("Content-Security-Policy", STRICT_CSP)
-            for name, value in extra_headers:
-                self.send_header(name, value)
-            self.end_headers()
-            if body:
-                self.wfile.write(body)
-
-        def _send_http_error(self, route: str, status: int, message: str):
-            self.close_connection = True
-            if route.startswith("/api/"):
-                body = json.dumps({"error": message}).encode("utf-8")
-                self._send_payload(status, "application/json; charset=utf-8", body, [])
-                return
-            if status in {400, 403, 404, 409, 411, 413, 415} and route.startswith("/autoresearch"):
-                page = app._render_error_page(status, message)
-                self._send_payload(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
-                return
-            self.send_error(status)
-
-        def _route(self) -> str | None:
-            try:
-                return urlsplit(self.path).path
-            except ValueError:
-                self.close_connection = True
-                self.send_error(400)
-                return None
-
-        def do_GET(self):
-            route = self._route()
-            if route is None:
-                return
-            try:
-                status, content_type, body, extra = app.handle_get(route, self.headers)
-            except _HttpError as exc:
-                self._send_http_error(route, exc.status, exc.message)
-                return
-            except OSError:
-                self.send_error(500)
-                return
-            self._send_payload(status, content_type, body, extra)
-
-        def do_POST(self):
-            route = self._route()
-            if route is None:
-                return
-            try:
-                status, content_type, body, extra = app.handle_post(route, self.headers, self.rfile)
-            except _HttpError as exc:
-                self._send_http_error(route, exc.status, exc.message)
-                return
-            except OSError:
-                self.close_connection = True
-                self.send_error(500)
-                return
-            self._send_payload(status, content_type, body, extra)
-
-    return Handler
-
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--logs", type=Path, required=True)
-    parser.add_argument("--state", type=Path, default=None)
-    parser.add_argument("--meta", type=Path, default=None)
-    parser.add_argument("--inbox", type=Path, default=None)
-    parser.add_argument("--bind", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument(
-        "--allowed-host",
-        action="append",
-        default=None,
-        help="Allowed Host header hostname for mutating requests (repeatable; defaults to loopback hosts when --bind is loopback)",
-    )
-    args = parser.parse_args()
+    """Compatibility entry point. All HTTP requests go through the same ASGI app."""
+    from .web import main as web_main
 
-    if args.allowed_host:
-        allowed_hosts = args.allowed_host
-    elif args.bind.strip().lower().strip("[]") in LOOPBACK_HOSTS:
-        allowed_hosts = LOOPBACK_HOSTS
-    else:
-        allowed_hosts = None
-
-    try:
-        app = DashboardApp(
-            args.logs,
-            state=args.state,
-            meta=args.meta,
-            inbox=args.inbox,
-            allowed_hosts=allowed_hosts,
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
-    with ThreadingHTTPServer((args.bind, args.port), make_handler(app)) as server:
-        server.serve_forever()
+    web_main()
 
 
 if __name__ == "__main__":

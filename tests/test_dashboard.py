@@ -20,36 +20,13 @@ def test_run_views(tmp_path):
 
 
 def test_http_errors_and_recovery(tmp_path, monkeypatch):
-    from http.client import HTTPConnection
-    from threading import Thread
-
-    from arondir import dashboard
-
-    logs = tmp_path / "logs"
-
-    def exercise(server):
-        def request(target):
-            client = HTTPConnection(*server.server_address, timeout=5)
-            try:
-                thread = Thread(target=server.handle_request, daemon=True)
-                thread.start()
-                client.request("GET", target, headers={"Host": "localhost"})
-                response = client.getresponse()
-                response.read()
-                thread.join(5)
-                return response.status
-            finally:
-                client.close()
-
-        assert request("http://[x") == 400
-        assert request("/") == 500
+    with _start_dashboard_harness(tmp_path, monkeypatch, logs_only=True) as (_, _, request, (logs, *_)):
+        logs.rmdir()
+        assert request("GET", "http://[x")[0] in (400, 404)
+        assert request("GET", "/")[0] == 500
         logs.mkdir()
-        assert request("/unknown") == 404
-        assert request("/") == 200
-
-    monkeypatch.setattr("sys.argv", ["dashboard", "--logs", str(logs), "--port", "0"])
-    monkeypatch.setattr(dashboard.ThreadingHTTPServer, "serve_forever", exercise)
-    dashboard.main()
+        assert request("GET", "/unknown")[0] == 404
+        assert request("GET", "/")[0] == 200
 
 
 def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
@@ -89,27 +66,25 @@ def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_on
         argv.extend(extra_argv)
         monkeypatch.setattr("sys.argv", argv)
 
-        orig_serve = dashboard.ThreadingHTTPServer.serve_forever
-        server_box = {}
-
-        def fake_serve(server):
-            server_box["server"] = server
-            while not getattr(server, "_stop_test_server", False):
-                server.handle_request()
-
-        monkeypatch.setattr(dashboard.ThreadingHTTPServer, "serve_forever", fake_serve)
-        thread = Thread(target=dashboard.main, daemon=True)
-        thread.start()
+        import socket
         import time
 
-        deadline = time.monotonic() + 5.0
-        while "server" not in server_box:
-            if time.monotonic() > deadline:
-                raise TimeoutError("dashboard server failed to start")
-            time.sleep(0.01)
-        server = server_box["server"]
-        host, port = server.server_address
-        connect_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host
+        import uvicorn
+
+        # Use the actual CLI and ASGI server, with an ephemeral loopback socket even
+        # when testing a proxy bind. Some tests send raw HTTP over this socket.
+        def capture(app, **kwargs):
+            nonlocal server
+            server = uvicorn.Server(uvicorn.Config(app, **kwargs, log_level="error"))
+
+        server = None
+        monkeypatch.setattr(uvicorn, "run", capture)
+        dashboard.main()
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        connect_host, port = listener.getsockname()
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
         base_url = f"http://{connect_host}:{port}"
 
         def request(method, path, body=None, headers=None):
@@ -121,20 +96,22 @@ def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_on
                 client.request(method, path, body=body, headers=req_headers)
                 resp = client.getresponse()
                 data = resp.read()
-                return resp.status, dict(resp.getheaders()), resp.headers.get_all("Set-Cookie") or [], data
+                return resp.status, resp.headers, resp.headers.get_all("Set-Cookie") or [], data
             finally:
                 client.close()
 
         try:
-            yield server, base_url, request, (logs, state, meta, inbox)
+            deadline = time.monotonic() + 5.0
+            while not server.started:
+                if not thread.is_alive() or time.monotonic() > deadline:
+                    raise RuntimeError("dashboard server failed to start")
+                time.sleep(0.01)
+            yield listener.getsockname(), base_url, request, (logs, state, meta, inbox)
         finally:
-            server._stop_test_server = True
-            try:
-                request("GET", "/unknown-shutdown")
-            except OSError:
-                pass
+            server.should_exit = True
             thread.join(timeout=5)
-            monkeypatch.setattr(dashboard.ThreadingHTTPServer, "serve_forever", orig_serve)
+            listener.close()
+            assert not thread.is_alive()
 
     return run_server()
 
@@ -481,7 +458,7 @@ def test_autoresearch_form_post_csrf_origin_and_redirect(tmp_path, monkeypatch):
 def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
     import socket
 
-    with _start_dashboard_harness(tmp_path, monkeypatch) as (server, base_url, request, (_, state, meta, inbox)):
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (address, base_url, request, (_, state, meta, inbox)):
         _seed_meta(meta, allowed_repos=["acme/app"], max_iterations_limit=20)
 
         # Wrong Content-Type -> 415
@@ -531,34 +508,23 @@ def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
         )
         assert st_big == 413
 
-        # Missing Content-Length / Transfer-Encoding: chunked / invalid Content-Length -> 411
-        host, port = server.server_address
-        for bad_framing in (
-            (
-                f"POST /api/autoresearch/jobs HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
-                f"Content-Type: application/json\r\n"
-                f"Transfer-Encoding: chunked\r\n"
-                f"Connection: close\r\n\r\n0\r\n\r\n"
-            ),
-            (
-                f"POST /api/autoresearch/jobs HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
-                f"Content-Type: application/json\r\n"
-                f"Connection: close\r\n\r\n"
-            ),
-            (
-                f"POST /api/autoresearch/jobs HTTP/1.1\r\n"
-                f"Host: {host}:{port}\r\n"
-                f"Content-Type: application/json\r\n"
-                f"Content-Length: -5\r\n"
-                f"Connection: close\r\n\r\n"
-            ),
+        # Uvicorn rejects malformed lengths before the application sees them.
+        host, port = address
+        for expected, framing in (
+            (411, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n"),
+            (411, "Connection: close\r\n\r\n"),
+            (400, "Content-Length: -5\r\nConnection: close\r\n\r\n"),
+            (413, "Content-Length: 75000\r\nConnection: close\r\n\r\n"),
         ):
-            with socket.create_connection((host, port), timeout=5) as sock:
-                sock.sendall(bad_framing.encode())
-                raw_resp = sock.recv(4096).decode(errors="replace")
-            assert "411" in raw_resp.splitlines()[0]
+            request_bytes = (
+                f"POST /api/autoresearch/jobs HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Content-Type: application/json\r\n{framing}"
+            ).encode()
+            with socket.create_connection(address, timeout=5) as sock:
+                sock.sendall(request_bytes)
+                assert int(sock.makefile("rb").readline().split()[1]) == expected
+        assert not inbox.exists() or not list(inbox.iterdir())
 
         # Disallowed repo -> 400
         st_repo, _, _, _ = request(
@@ -717,6 +683,17 @@ def test_autoresearch_json_api_validation_and_hardening(tmp_path, monkeypatch):
         assert st_html_big == 413
 
 
+def test_legacy_dashboard_command_uses_web_health_and_authentication(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARONDIR_ADMIN_PASSWORD", "test-password")
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, _, request, _):
+        status, _, _, body = request("GET", "/healthz")
+        assert status == 200 and json.loads(body) == {"ok": True}
+        for path in ("/", "/autoresearch"):
+            status, headers, _, _ = request("GET", path)
+            assert status == 303 and headers["Location"].startswith("/login?")
+        assert request("GET", "/api/autoresearch/jobs")[0] == 401
+
+
 def test_dashboard_logs_only_mode_remains_read_only(tmp_path, monkeypatch):
     with _start_dashboard_harness(tmp_path, monkeypatch, logs_only=True) as (_, _, request, _):
         st_root, _, _, body_root = request("GET", "/")
@@ -732,6 +709,31 @@ def test_dashboard_logs_only_mode_remains_read_only(tmp_path, monkeypatch):
         ):
             status, _, _, _ = request(method, path, body=body, headers=headers)
             assert status == 404
+
+
+def test_dashboard_inbox_without_metadata_can_list_and_cancel_queued_jobs(tmp_path, monkeypatch):
+    from arondir.autoresearch_store import enqueue_job, is_cancelled
+
+    inbox = tmp_path / "inbox"
+    payload = {"repo": "acme/app", "goal": "Reduce latency"}
+    job = enqueue_job(inbox, payload, {"enabled": True, "allowed_repos": ["acme/app"]})
+    job_id = job["job_id"]
+    with _start_dashboard_harness(
+        tmp_path, monkeypatch, logs_only=True, extra_argv=("--inbox", str(inbox)),
+    ) as (_, base_url, request, _):
+        assert b'href="/autoresearch"' in request("GET", "/")[3]
+        status, _, _, page = request("GET", "/autoresearch")
+        assert status == 200 and job_id.encode() in page
+        status, _, _, body = request("GET", "/api/autoresearch/jobs")
+        assert status == 200
+        assert [item["job_id"] for item in json.loads(body)["jobs"]] == [job_id]
+
+        headers = {"Content-Type": "application/json", "Origin": base_url}
+        status, _, _, body = request("POST", "/api/autoresearch/jobs", json.dumps(payload), headers)
+        assert status == 400 and json.loads(body)["error"] == "autoresearch is disabled"
+        status, _, _, _ = request("POST", f"/api/autoresearch/jobs/{job_id}/cancel", b"{}", headers)
+        assert status == 202
+        assert is_cancelled(inbox, job_id)
 
 
 def test_dashboard_state_only_mode_is_read_only(tmp_path, monkeypatch):
@@ -755,9 +757,9 @@ def test_non_ascii_csrf_and_overlong_content_length_rejected(tmp_path, monkeypat
     import socket
     from urllib.parse import urlencode
 
-    with _start_dashboard_harness(tmp_path, monkeypatch) as (server, base_url, request, (_, _, meta, inbox)):
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (address, base_url, request, (_, _, meta, inbox)):
         _seed_meta(meta, allowed_repos=["acme/app"])
-        host, port = server.server_address
+        host, port = address
 
         # Non-ASCII CSRF cookie on GET /autoresearch mints a fresh cookie and returns 200
         with socket.create_connection((host, port), timeout=5) as sock:
@@ -770,7 +772,7 @@ def test_non_ascii_csrf_and_overlong_content_length_rejected(tmp_path, monkeypat
             sock.sendall(raw_get)
             raw_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
         assert raw_resp.splitlines()[0].startswith("HTTP/1.0 200") or raw_resp.splitlines()[0].startswith("HTTP/1.1 200")
-        assert "Set-Cookie: arondir_csrf=" in raw_resp
+        assert "set-cookie: arondir_csrf=" in raw_resp.lower()
 
         # Fetch valid CSRF token for comparison
         st, _, cookies, body = request("GET", "/autoresearch")
@@ -809,7 +811,7 @@ def test_non_ascii_csrf_and_overlong_content_length_rejected(tmp_path, monkeypat
         assert st_non_ascii_form == 403
         assert not inbox.exists() or list(inbox.iterdir()) == []
 
-        # Overlong Content-Length (>4300 digits) -> 413 instead of unhandled ValueError
+        # Overlong lengths may be rejected by the HTTP parser before reaching the app.
         huge_cl = "9" * 5000
         with socket.create_connection((host, port), timeout=5) as sock:
             raw_cl_req = (
@@ -821,7 +823,7 @@ def test_non_ascii_csrf_and_overlong_content_length_rejected(tmp_path, monkeypat
             ).encode("ascii")
             sock.sendall(raw_cl_req)
             raw_cl_resp = sock.makefile("rb").read().decode("utf-8", errors="replace")
-        assert "413" in raw_cl_resp.splitlines()[0]
+        assert int(raw_cl_resp.splitlines()[0].split()[1]) in (400, 413)
 
 
 def test_autoresearch_retry_routes_csrf_and_privacy(tmp_path, monkeypatch):
@@ -1174,9 +1176,9 @@ def test_dashboard_host_allowlist_blocks_dns_rebinding_and_supports_proxied_mode
     from urllib.parse import urlencode
 
     # 1. Default loopback bind rejects DNS-rebinding Host even when Origin matches forged Host.
-    with _start_dashboard_harness(tmp_path / "loopback", monkeypatch) as (server, _, request, (_, _, meta, inbox)):
+    with _start_dashboard_harness(tmp_path / "loopback", monkeypatch) as (address, _, request, (_, _, meta, inbox)):
         _seed_meta(meta, allowed_repos=["acme/app"])
-        _, port = server.server_address
+        _, port = address
         st_get, _, cookies, body_get = request("GET", "/autoresearch")
         assert st_get == 200
         csrf = _extract_csrf(cookies, body_get.decode("utf-8"))

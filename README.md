@@ -252,17 +252,19 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-The [activity dashboard](deploy/README.md#activity-dashboard) shows the 30 most recent runs and the latest events in each, and includes an **Autoresearch** tab when state or inbox directories are configured. It refreshes every 15 seconds (or every 5 seconds on active autoresearch jobs). To view local traces and autoresearch jobs, run:
+[Panel Arondira](deploy/README.md#activity-dashboard-and-mcp-server) łączy **Activity**, **Reviews** i **Autoresearch**. Po włączeniu MCP dochodzi **MCP Sessions**. Widok aktywności pokazuje 30 ostatnich uruchomień. Aby uruchomić panel lokalnie z przygotowanymi katalogami workera, użyj polecenia
 
 ```sh
-python -m arondir.dashboard \
-  --logs /path/to/data_dir/logs \
-  --state /path/to/data_dir/autoresearch-state \
-  --meta /path/to/data_dir/meta \
-  --inbox /path/to/data_dir/inbox
+python -m arondir.web --web-dir /path/to/data_dir
 ```
 
-Then open `http://127.0.0.1:8765/` (or `/autoresearch`). Autoresearch job detail pages also display sanitized diagnostic tails, `.auto/prompt.md` research playbooks, per-experiment diagnostics, and a **Retry job** action for inbox-submitted terminal jobs. Omit `--inbox` to run the dashboard read-only.
+Otwórz [panel lokalny](http://127.0.0.1:8765/). Pełny panel wymaga katalogów `logs`, `public-state`, `autoresearch-state`, `meta`, `inbox` i `mcp-auth`. Umożliwia przekazywanie zadań i decyzji do workera. W kontenerze udostępnij wyłącznie [sześć podkatalogów](deploy/README.md#activity-dashboard-and-mcp-server).
+
+Do podglądu samych logów wystarczy `python -m arondir.web --logs /path/to/data_dir/logs`. Dawna komenda `python -m arondir.dashboard` uruchamia tę samą aplikację.
+
+Dodaj `--state /path/to/data_dir/autoresearch-state`, żeby czytać wyniki eksperymentów. Zestaw `--logs` i `--inbox` pozwala przeglądać kolejkę Autoresearch i anulować oczekujące zadania. Zlecanie nowych zadań wymaga też `--meta` z włączonym Autoresearch i listą dozwolonych repozytoriów. Jeśli używasz `--public-state` i `--inbox` do obsługi Reviews lub MCP, dodaj `--state` lub `--meta`, żeby udostępnić Autoresearch.
+
+Widok aktywności odświeża się co 15 sekund, a trwającego eksperymentu co 5 sekund. Szczegóły Autoresearch zawierają diagnostykę, plan z `.auto/prompt.md` i wyniki prób. Przycisk **Retry job** pozwala ponowić zakończone zadanie z kolejki.
 
 Worker runs write private JSON Lines traces under `data_dir/logs/`. The worker discards successful idle automatic review polls to keep the activity feed useful. The run ID correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace.
 

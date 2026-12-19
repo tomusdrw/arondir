@@ -65,6 +65,7 @@ COPY deploy/licenses/pi-autoresearch-LICENSE /usr/share/doc/pi-autoresearch/copy
 COPY --from=build /opt/pi/LICENSE /usr/share/doc/nodejs/copyright
 COPY deploy/container-entrypoint /usr/local/bin/arondir-container
 ENV HOME=/home/arondir ARONDIR_CONFIG=/etc/arondir/config.toml
+ENV ARONDIR_WEB_DIR=/var/lib/arondir-web
 USER 10001:10001
 WORKDIR /home/arondir
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/arondir-container"]

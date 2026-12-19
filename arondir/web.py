@@ -30,7 +30,7 @@ from starlette.routing import BaseRoute, Route
 from arondir import dashboard, dashboard_reviews
 from arondir.config import MCP_SCOPES
 from arondir.dashboard import DashboardApp
-from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError
+from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError, request_body_length
 from arondir.inbox import InboxClient
 from arondir.mcp_auth import ArondirOAuthProvider, ConsentError
 from arondir.mcp_server import create_mcp_server
@@ -266,7 +266,6 @@ def create_app(
 ) -> Starlette:
     """Create the unified credential-free ASGI app for dashboard, autoresearch UI/API, OAuth consent/sessions, and MCP."""
     logs_path = Path(logs_dir)
-    autoresearch_ui_enabled = state_dir is not None or meta_dir is not None
     reviews_ui_enabled = public_state_dir is not None and inbox_dir is not None
     admin_secret = admin_password if isinstance(admin_password, str) and admin_password != "" else None
     admin_key = (
@@ -281,22 +280,26 @@ def create_app(
     auth_provider: ArondirOAuthProvider | None = None
     mcp = None
     mcp_app: Starlette | None = None
-    nav = [("Activity", "/")]
-    if reviews_ui_enabled:
-        nav.append(("Reviews", "/reviews"))
-    if autoresearch_ui_enabled:
-        nav.append(("Autoresearch", "/autoresearch"))
-    if mcp_enabled:
-        nav.append(("MCP Sessions", "/mcp/sessions"))
-    nav_links = nav if len(nav) > 1 else None
+    # Reviews and MCP also use the inbox. Preserve their existing scope when
+    # the operator hasn't mounted any Autoresearch data alongside public state.
+    autoresearch_inbox = inbox_dir
+    if reviews_ui_enabled and state_dir is None and meta_dir is None:
+        autoresearch_inbox = None
     dashboard_app = DashboardApp(
         logs_path,
         state=state_dir,
         meta=meta_dir,
-        inbox=inbox_dir,
+        inbox=autoresearch_inbox,
         allowed_hosts=allowed_hosts,
-        nav_links=nav_links,
     )
+    nav = [("Activity", "/")]
+    if reviews_ui_enabled:
+        nav.append(("Reviews", "/reviews"))
+    if dashboard_app.autoresearch_enabled:
+        nav.append(("Autoresearch", "/autoresearch"))
+    if mcp_enabled:
+        nav.append(("MCP Sessions", "/mcp/sessions"))
+    dashboard_app.nav_links = nav if len(nav) > 1 else None
 
     if mcp_enabled:
         if public_state_dir is None or inbox_dir is None or mcp_auth_dir is None:
@@ -347,9 +350,11 @@ def create_app(
         exp = data.get("exp")
         return isinstance(exp, (int, float)) and exp > time.time()
 
-    def _require_admin(request: Request) -> RedirectResponse | None:
-        if admin_key is None or _is_admin_authenticated(request):
+    def _require_admin(request: Request) -> Response | None:
+        if _is_admin_authenticated(request):
             return None
+        if request.url.path.startswith("/api/"):
+            return _dashboard_error(request.url.path, 401, "Authentication required")
         target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
         next_param = quote(_safe_next_url(target), safe="")
         return RedirectResponse(
@@ -423,6 +428,7 @@ def create_app(
         return msg
 
     async def _dashboard_post_body(request: Request, headers_msg: Message) -> bytes:
+        length = request_body_length(headers_msg)
         chunks: list[bytes] = []
         total = 0
         async for chunk in request.stream():
@@ -430,10 +436,9 @@ def create_app(
             if total > MAX_BODY_BYTES:
                 raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
             chunks.append(chunk)
-        raw_body = b"".join(chunks)
-        if not headers_msg.get_all("Content-Length") and not headers_msg.get_all("Transfer-Encoding"):
-            headers_msg.add_header("Content-Length", str(len(raw_body)))
-        return raw_body
+        if total != length:
+            raise _HttpError(400, "Incorrect request body length")
+        return b"".join(chunks)
 
     async def reviews_endpoint(request: Request) -> Response:
         assert public_state_dir is not None and inbox_dir is not None
@@ -451,7 +456,7 @@ def create_app(
             token, cookie = dashboard_app._resolve_page_csrf(headers)
             body = dashboard_reviews.render(public_state_dir, token, queued=request.query_params.get("queued") == "1")
             response = _html_page(
-                title="Reviews", body_html=body, reviews_enabled=True, autoresearch_enabled=autoresearch_ui_enabled,
+                title="Reviews", body_html=body, reviews_enabled=True, autoresearch_enabled=dashboard_app.autoresearch_enabled,
                 mcp_enabled=mcp_enabled, admin_enabled=admin_secret is not None, authenticated=True,
             )
             response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
@@ -461,90 +466,43 @@ def create_app(
         except (OSError, ValueError):
             return PlainTextResponse("Review state unavailable", status_code=503, headers={"Cache-Control": "no-store"})
 
-    def _build_ar_response(status: int, content_type: str, body: bytes, extra_headers: list[tuple[str, str]]) -> Response:
+    def _dashboard_response(status: int, content_type: str, body: bytes, extra_headers: list[tuple[str, str]]) -> Response:
         resp = Response(content=body, status_code=status, media_type=content_type)
         resp.headers["X-Content-Type-Options"] = "nosniff"
-        if content_type != "image/png":
-            resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Cache-Control"] = "no-store"
         if content_type.startswith("text/html"):
             resp.headers["Content-Security-Policy"] = dashboard.STRICT_CSP
         for name, value in extra_headers:
             resp.headers.append(name, value)
         return resp
 
-    def _ar_error_response(route: str, status: int, message: str) -> Response:
+    def _dashboard_error(route: str, status: int, message: str) -> Response:
         if route.startswith("/api/"):
             body = json.dumps({"error": message}).encode("utf-8")
-            return _build_ar_response(status, "application/json; charset=utf-8", body, [])
+            return _dashboard_response(status, "application/json; charset=utf-8", body, [])
         if status in {400, 403, 404, 409, 411, 413, 415} and route.startswith("/autoresearch"):
             page = dashboard_app._render_error_page(status, message)
-            return _build_ar_response(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
+            return _dashboard_response(status, "text/html; charset=utf-8", page.encode("utf-8"), [])
         return PlainTextResponse(message, status_code=status, headers={"Cache-Control": "no-store"})
 
-    async def autoresearch_endpoint(request: Request) -> Response:
-        route = request.url.path
-        if route.startswith("/api/"):
-            if admin_key is not None and not _is_admin_authenticated(request):
-                return _build_ar_response(
-                    401,
-                    "application/json; charset=utf-8",
-                    json.dumps({"error": "Authentication required"}).encode("utf-8"),
-                    [],
-                )
-        else:
-            redirect = _require_admin(request)
-            if redirect is not None:
-                return redirect
+    async def dashboard_endpoint(request: Request) -> Response:
+        auth_error = _require_admin(request)
+        if auth_error is not None:
+            return auth_error
 
+        route = request.url.path
         headers_msg = _to_header_message(request)
         try:
-            if request.method == "GET":
+            if request.method in {"GET", "HEAD"}:
                 status, content_type, body, extra = dashboard_app.handle_get(route, headers_msg)
             else:
                 raw_body = await _dashboard_post_body(request, headers_msg)
                 status, content_type, body, extra = dashboard_app.handle_post(route, headers_msg, io.BytesIO(raw_body))
         except _HttpError as exc:
-            return _ar_error_response(route, exc.status, exc.message)
+            return _dashboard_error(route, exc.status, exc.message)
         except OSError:
             return PlainTextResponse("Internal Server Error", status_code=500)
-        return _build_ar_response(status, content_type, body, extra)
-
-    async def dashboard_index(request: Request) -> Response:
-        redirect = _require_admin(request)
-        if redirect is not None:
-            return redirect
-        try:
-            page = dashboard.render(logs_path, "/", nav_links=nav_links)
-        except OSError:
-            return PlainTextResponse("Internal Server Error", status_code=500)
-        if page is None:
-            return PlainTextResponse("Not Found", status_code=404)
-        return HTMLResponse(
-            page,
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Security-Policy": dashboard.CSP_HEADER,
-            },
-        )
-
-    async def dashboard_run(request: Request) -> Response:
-        redirect = _require_admin(request)
-        if redirect is not None:
-            return redirect
-        run_id = request.path_params.get("run_id", "")
-        try:
-            page = dashboard.render(logs_path, f"/runs/{run_id}", nav_links=nav_links)
-        except OSError:
-            return PlainTextResponse("Internal Server Error", status_code=500)
-        if page is None:
-            return PlainTextResponse("Not Found", status_code=404)
-        return HTMLResponse(
-            page,
-            headers={
-                "Cache-Control": "no-store",
-                "Content-Security-Policy": dashboard.CSP_HEADER,
-            },
-        )
+        return _dashboard_response(status, content_type, body, extra)
 
     # ---- Admin login / logout ----
 
@@ -826,7 +784,7 @@ def create_app(
             title="MCP Sessions",
             body_html=body,
             mcp_enabled=True,
-            autoresearch_enabled=autoresearch_ui_enabled,
+            autoresearch_enabled=dashboard_app.autoresearch_enabled,
             reviews_enabled=reviews_ui_enabled,
             admin_enabled=admin_secret is not None,
             authenticated=True,
@@ -891,8 +849,8 @@ def create_app(
     routes: list[BaseRoute] = [
         Route("/healthz", healthz, methods=["GET"]),
         Route("/logo.png", logo, methods=["GET"]),
-        Route("/", dashboard_index, methods=["GET"]),
-        Route("/runs/{run_id:str}", dashboard_run, methods=["GET"]),
+        Route("/", dashboard_endpoint, methods=["GET"]),
+        Route("/runs/{run_id:str}", dashboard_endpoint, methods=["GET"]),
     ]
 
     if reviews_ui_enabled:
@@ -901,18 +859,18 @@ def create_app(
     if webhook_secret and inbox_dir is not None:
         routes.append(Route("/hooks/github", review_webhook(Path(inbox_dir), webhook_secret), methods=["POST"]))
 
-    if autoresearch_ui_enabled:
+    if dashboard_app.autoresearch_enabled:
         routes.extend(
             [
-                Route("/autoresearch", autoresearch_endpoint, methods=["GET"]),
-                Route("/autoresearch/new", autoresearch_endpoint, methods=["POST"]),
-                Route("/autoresearch/{job_id:str}", autoresearch_endpoint, methods=["GET"]),
-                Route("/autoresearch/{job_id:str}/cancel", autoresearch_endpoint, methods=["POST"]),
-                Route("/autoresearch/{job_id:str}/retry", autoresearch_endpoint, methods=["POST"]),
-                Route("/api/autoresearch/jobs", autoresearch_endpoint, methods=["GET", "POST"]),
-                Route("/api/autoresearch/jobs/{job_id:str}", autoresearch_endpoint, methods=["GET"]),
-                Route("/api/autoresearch/jobs/{job_id:str}/cancel", autoresearch_endpoint, methods=["POST"]),
-                Route("/api/autoresearch/jobs/{job_id:str}/retry", autoresearch_endpoint, methods=["POST"]),
+                Route("/autoresearch", dashboard_endpoint, methods=["GET"]),
+                Route("/autoresearch/new", dashboard_endpoint, methods=["POST"]),
+                Route("/autoresearch/{job_id:str}", dashboard_endpoint, methods=["GET"]),
+                Route("/autoresearch/{job_id:str}/cancel", dashboard_endpoint, methods=["POST"]),
+                Route("/autoresearch/{job_id:str}/retry", dashboard_endpoint, methods=["POST"]),
+                Route("/api/autoresearch/jobs", dashboard_endpoint, methods=["GET", "POST"]),
+                Route("/api/autoresearch/jobs/{job_id:str}", dashboard_endpoint, methods=["GET"]),
+                Route("/api/autoresearch/jobs/{job_id:str}/cancel", dashboard_endpoint, methods=["POST"]),
+                Route("/api/autoresearch/jobs/{job_id:str}/retry", dashboard_endpoint, methods=["POST"]),
             ]
         )
 
@@ -963,14 +921,48 @@ def create_app(
     )
 
 
+_WEB_DIRS = {
+    "logs": "logs",
+    "public_state": "public-state",
+    "state": "autoresearch-state",
+    "meta": "meta",
+    "inbox": "inbox",
+    "mcp_auth": "mcp-auth",
+}
+
+
+def _web_paths(args: argparse.Namespace) -> dict[str, Path | None]:
+    paths = {name: getattr(args, name) for name in _WEB_DIRS}
+    if args.web_dir is None:
+        if paths["logs"] is None:
+            raise ValueError("Specify --web-dir for the full dashboard or --logs for explicit paths")
+        return paths
+
+    # Older Nori scripts pass the complete set explicitly. Never silently turn
+    # a limited set of paths into access to additional data or a writable inbox.
+    explicit = any(path is not None for path in paths.values())
+    for name, directory in _WEB_DIRS.items():
+        path = args.web_dir / directory
+        if explicit and paths[name] != path:
+            flag = name.replace("_", "-")
+            raise ValueError(f"Expected --{flag} {path} for the full dashboard. Check the deployment script.")
+        access = os.R_OK | os.X_OK
+        if name in {"inbox", "mcp_auth"}:
+            access |= os.W_OK
+        if path.is_symlink() or not path.is_dir() or not os.access(path, access):
+            raise ValueError(f"Missing or inaccessible dashboard directory {path}. Check the volume mounts.")
+        paths[name] = path
+    return paths
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--logs", type=Path, required=True)
-    parser.add_argument("--public-state", type=Path, default=None)
-    parser.add_argument("--state", type=Path, default=None)
-    parser.add_argument("--meta", type=Path, default=None)
-    parser.add_argument("--inbox", type=Path, default=None)
-    parser.add_argument("--mcp-auth", type=Path, default=None)
+    parser.add_argument(
+        "--web-dir", type=Path, default=os.environ.get("ARONDIR_WEB_DIR") or None,
+        help="Full dashboard directory with all six subdirectories (default: ARONDIR_WEB_DIR)",
+    )
+    for name in _WEB_DIRS:
+        parser.add_argument("--" + name.replace("_", "-"), type=Path)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--mcp-enabled", action="store_true", default=None)
@@ -1001,13 +993,14 @@ def main() -> None:
     admin_password = raw_admin_pw if raw_admin_pw else None
 
     try:
+        paths = _web_paths(args)
         app = create_app(
-            logs_dir=args.logs,
-            public_state_dir=args.public_state,
-            state_dir=args.state,
-            meta_dir=args.meta,
-            inbox_dir=args.inbox,
-            mcp_auth_dir=args.mcp_auth,
+            logs_dir=paths["logs"],
+            public_state_dir=paths["public_state"],
+            state_dir=paths["state"],
+            meta_dir=paths["meta"],
+            inbox_dir=paths["inbox"],
+            mcp_auth_dir=paths["mcp_auth"],
             mcp_enabled=mcp_enabled,
             public_url=public_url,
             admin_password=admin_password,
