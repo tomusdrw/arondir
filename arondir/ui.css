@@ -798,6 +798,9 @@ button.ui-btn-text:hover {
   padding: 4px 0;
   display: inline-block;
 }
+.ui-choice-grid + .field { margin-top: 12px; }
+.ui-card-pad > p:first-child { margin-top: 0; }
+.ui-card-pad > code.diag { margin-bottom: 16px; }
 .ui-card code.diag {
   display: block;
   font-size: 13px;
