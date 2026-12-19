@@ -1,0 +1,157 @@
+"""Shared UI design system, palette tokens, SVG assets, and HTML shell for Arondir."""
+
+from __future__ import annotations
+
+import html
+from collections.abc import Sequence
+from pathlib import Path
+
+_DIR = Path(__file__).resolve().parent
+
+PALETTE: dict[str, str] = {
+    "bg": "#f6f8f5",
+    "paper": "#ffffff",
+    "surface_subtle": "#f8faf8",
+    "ink": "#173a30",
+    "quiet": "#587067",
+    "rule": "#dce5de",
+    "rule_strong": "#d4dfd6",
+    "pine": "#196249",
+    "pine_hover": "#104c38",
+    "pine_border": "#175941",
+    "mint": "#eff8f2",
+    "mint_soft": "#edf4ef",
+    "header_bg": "#113a31",
+    "header_ink": "#fff9e9",
+    "header_nav": "#c9dcd4",
+    "accent_gold": "#e9bb71",
+    "focus": "#c08026",
+    "ok_bg": "#eaf5ee",
+    "ok_fg": "#245d45",
+    "info_bg": "#e8f1ff",
+    "info_fg": "#295e9a",
+    "warn_bg": "#fff3da",
+    "warn_fg": "#85520b",
+    "danger_bg": "#fbe8e0",
+    "danger_fg": "#983b26",
+    "muted_bg": "#e4ede6",
+    "muted_fg": "#446458",
+}
+
+STYLE: str = (_DIR / "ui.css").read_text(encoding="utf-8")
+
+LANDSCAPES: dict[str, str] = {
+    name: (_DIR / f"landscape-{name}.svg").read_text(encoding="utf-8").strip()
+    for name in ("activity", "reviews", "autoresearch", "mcp")
+}
+
+_ICONS: dict[str, str] = {
+    "pull": "M6 8v8m-3-11a3 3 0 1 0 6 0 3 3 0 0 0-6 0m0 14a3 3 0 1 0 6 0 3 3 0 0 0-6 0M18 16V9a4 4 0 0 0-4-4h-1m3-3-3 3 3 3m-1 11a3 3 0 1 0 6 0 3 3 0 0 0-6 0",
+    "external": "M6 18 18 6M7 6h11v11",
+    "arrow": "M4 12h16m-7-7 7 7-7 7",
+    "back": "M20 12H4m7-7-7 7 7 7",
+    "down": "m6 9 6 6 6-6",
+    "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
+    "delayed": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m9-5v5l3 2",
+    "reviewing": "M3 11a8 8 0 1 0 16 0 8 8 0 0 0-16 0m14 6 5 5M8 11l2 2 4-4",
+    "watching": "M2 12Q12 -3 22 12 12 27 2 12Zm7 0a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
+    "blocked": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M12 7v6m0 3v.2",
+    "ignored": "M4 4l16 16M2 12a10 10 0 0 0 14 6M8 6q8-3 14 6l-2 3",
+    "shield": "M12 2 4 5v6q0 7 8 11 8-4 8-11V5Zm-4 10 3 3 5-6",
+    "repo": "M5 19V5q0-2 2-2h12v18H7a2 2 0 1 1 0-4h12M9 7h6",
+    "activity": "M3 12h4l3-7 4 14 3-7h4",
+    "flask": "M9 3h6m-5 0v5.5L5.2 17A2.5 2.5 0 0 0 7.4 20.5h9.2a2.5 2.5 0 0 0 2.2-3.5L14 8.5V3",
+    "key": "M14.5 9.5a4.5 4.5 0 1 0-3.2 4.3L14 16.5h2.5V19H19v2h2v-2.5l-5.7-5.7a4.5 4.5 0 0 0-.8-3.3Z",
+    "link": "M10 13a5 5 0 0 0 7.5.5l2.5-2.5a5 5 0 0 0-7-7L11.5 5.5M14 11a5 5 0 0 0-7.5-.5L4 13a5 5 0 0 0 7 7l1.5-1.5",
+    "check": "M5 13l4 4L19 7",
+    "lock": "M7 11V7a5 5 0 0 1 10 0v4M5 11h14v9H5z",
+}
+
+
+def escape(value: object) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def icon(name: str, *, cls: str = "ui-icon") -> str:
+    path = _ICONS[name]
+    return (
+        f'<svg class="{escape(cls)}" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+        f'<path d="{path}"/></svg>'
+    )
+
+
+def count_badge(number: int) -> str:
+    return f'<span class="ui-count">{int(number)}</span>'
+
+
+def status_pill(label: str, variant: str = "", *, icon_name: str | None = None) -> str:
+    cls = f"pill {variant}".strip()
+    glyph = icon(icon_name) if icon_name else ""
+    return f'<span class="{escape(cls)}">{glyph}{escape(label)}</span>'
+
+
+def page_heading(
+    title: str,
+    *,
+    landscape: str | None = None,
+    meta_html: str = "",
+    back: tuple[str, str] | None = None,
+) -> str:
+    art = LANDSCAPES[landscape] if landscape else ""
+    heading_cls = "ui-heading" if art else "ui-heading ui-heading-plain"
+    back_html = (
+        f'<a class="ui-back" href="{escape(back[0])}">{icon("back")}{escape(back[1])}</a>'
+        if back
+        else ""
+    )
+    meta = f'<div class="ui-meta-strip">{meta_html}</div>' if meta_html else ""
+    return f'<div class="{heading_cls}">{art}{back_html}<h1>{escape(title)}</h1>{meta}</div>'
+
+
+def section_heading(title: str, *, count: int | None = None, action_html: str = "") -> str:
+    badge = f" {count_badge(count)}" if count is not None else ""
+    return f"<h2>{escape(title)}{badge}{action_html}</h2>"
+
+
+def render_page(
+    title: str,
+    body_html: str,
+    *,
+    nav_links: Sequence[tuple[str, str]] | None = None,
+    active_href: str | None = None,
+    refresh_seconds: int = 0,
+    show_logout: bool = False,
+    main_class: str = "",
+) -> str:
+    nav_html = ""
+    if nav_links:
+        items = []
+        for label, href in nav_links:
+            active = ' class="active" aria-current="page"' if active_href == href else ""
+            items.append(f'<a href="{escape(href)}"{active}>{escape(label)}</a>')
+        nav_html = f'<nav class="nav" aria-label="Primary">{"".join(items)}</nav>'
+
+    tools_parts: list[str] = []
+    if refresh_seconds:
+        tools_parts.append(f'<span class="header-refresh">Refreshes every {int(refresh_seconds)}s</span>')
+    if show_logout:
+        tools_parts.append(
+            '<form method="post" action="/logout"><button class="nav-logout" type="submit">Log out</button></form>'
+        )
+    tools_html = f'<div class="header-tools">{"".join(tools_parts)}</div>' if tools_parts else ""
+
+    refresh_meta = f'<meta http-equiv="refresh" content="{int(refresh_seconds)}">' if refresh_seconds else ""
+    main_attr = f' class="{escape(main_class)}"' if main_class else ""
+    brand_href = "/" if nav_links else None
+    brand_inner = '<img src="/logo.png" alt=""><span class="brand">Arondir</span>'
+    brand_html = f'<a class="brand-link" href="{brand_href}">{brand_inner}</a>' if brand_href else f'<span class="brand-link">{brand_inner}</span>'
+
+    return (
+        f'<!doctype html><html lang="en"><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width, initial-scale=1">{refresh_meta}'
+        f"<title>{escape(title)} · Arondir</title>"
+        f"<style>{STYLE}</style>"
+        f'<header><div class="wrap">{brand_html}{nav_html}{tools_html}</div></header>'
+        f"<main{main_attr}>{body_html}</main></html>"
+    )
