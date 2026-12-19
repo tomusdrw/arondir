@@ -1,11 +1,20 @@
-"""Regression tests for the unified Arondir UI system and design tokens."""
+"""Regression tests for the unified Arondir UI system, tokens, routes, and alert emails."""
 
+import json
 import re
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+from arondir import ui
+from arondir.autoresearch_store import write_state
+from arondir.email_template import render_alert
+from arondir.web import create_app
+
+_LEGACY_PARCHMENT_HEX = ("#f4f4ed", "#fffefa", "#e9e2d2", "#faf5e8", "#d8c9a6", "#ccd4c9")
 
 
 def test_palette_matches_ui_css_tokens():
-    from arondir import ui
-
     assert ui.PALETTE
     for key, value in ui.PALETTE.items():
         css_var = f"--{key.replace('_', '-')}"
@@ -17,8 +26,6 @@ def test_palette_matches_ui_css_tokens():
 
 
 def test_landscapes_share_canvas_fade_and_unique_ids():
-    from arondir import ui
-
     expected = {"activity", "reviews", "autoresearch", "mcp"}
     assert set(ui.LANDSCAPES) == expected
 
@@ -36,9 +43,12 @@ def test_landscapes_share_canvas_fade_and_unique_ids():
 
 
 def test_render_page_shell_nav_active_logout_and_escaping():
-    from arondir import ui
-
-    nav = [("Activity", "/"), ("Reviews", "/reviews"), ("Autoresearch", "/autoresearch"), ("MCP Sessions", "/mcp/sessions")]
+    nav = [
+        ("Activity", "/"),
+        ("Reviews", "/reviews"),
+        ("Autoresearch", "/autoresearch"),
+        ("MCP Sessions", "/mcp/sessions"),
+    ]
     page = ui.render_page(
         "Reviews <script>",
         ui.page_heading("Reviews <script>", landscape="reviews", back=("/", "All <runs>"))
@@ -70,3 +80,163 @@ def test_render_page_shell_nav_active_logout_and_escaping():
     assert 'action="/logout"' not in login_page
     assert "<nav" not in login_page
     assert '<main class="ui-main-narrow">' in login_page
+
+
+def _seed_full_dashboard(tmp_path: Path) -> tuple[str, str, dict[str, Path]]:
+    dirs = {
+        name: tmp_path / name
+        for name in ("logs", "public-state", "autoresearch-state", "meta", "inbox", "mcp-auth")
+    }
+    for path in dirs.values():
+        path.mkdir(parents=True, exist_ok=True)
+
+    run_id = "a" * 32
+    (dirs["logs"] / f"run-{run_id}.jsonl").write_text(
+        json.dumps({"command": "run", "event": "run.finished", "repo": "acme/app", "stage": "done", "time": "2026-12-19T12:00:00Z"})
+        + "\n",
+        encoding="utf-8",
+    )
+    (dirs["public-state"] / "reviews.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "delay_seconds": 600,
+            "requests": [
+                {"id": "b" * 32, "repo": "acme/app", "number": 42, "title": "Polish UI", "author": "alice", "status": "pending"},
+            ],
+            "trusted_repos": ["acme/docs"],
+            "configured_repos": ["acme/app"],
+        }),
+        encoding="utf-8",
+    )
+    (dirs["public-state"] / "capabilities.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "allowed_repos": ["acme/app"],
+            "supported_job_types": ["implementation", "pr_review", "pr_maintenance"],
+            "allow_auto_merge": True,
+            "max_scopes": ["jobs:read", "jobs:submit", "jobs:steer", "jobs:merge"],
+            "worker_busy": False,
+            "worker_ready": True,
+        }),
+        encoding="utf-8",
+    )
+    (dirs["meta"] / "allowed-repos.json").write_text(
+        json.dumps({"allowed_repos": ["acme/app"], "enabled": True}),
+        encoding="utf-8",
+    )
+    job_id = "1" * 32
+    write_state(
+        dirs["autoresearch-state"],
+        job_id,
+        {
+            "job_id": job_id,
+            "repo": "acme/app",
+            "goal_summary": "Reduce startup latency",
+            "status": "completed",
+            "iterations_completed": 2,
+            "max_iterations": 5,
+            "metric": {"name": "latency", "unit": "ms", "direction": "lower", "baseline": 100.0, "best": 80.0, "delta_pct": -20.0},
+            "kept_count": 1,
+            "discarded_count": 1,
+            "crashed_count": 0,
+            "experiments": [
+                {"index": 1, "status": "keep", "metric": 100.0, "commit": "abc1111", "description": "baseline", "duration_ms": 500},
+                {"index": 2, "status": "keep", "metric": 80.0, "commit": "abc2222", "description": "cache init", "duration_ms": 420},
+            ],
+        },
+    )
+    return run_id, job_id, dirs
+
+
+def _assert_unified_style(html_doc: str, route: str) -> None:
+    styles = re.findall(r"<style>(.*?)</style>", html_doc, re.S)
+    assert len(styles) == 1, f"{route} should have exactly one <style> block, found {len(styles)}"
+    assert styles[0] == ui.STYLE, f"{route} <style> block diverges from arondir/ui.css"
+    lowered = html_doc.lower()
+    for legacy in _LEGACY_PARCHMENT_HEX:
+        assert legacy not in lowered, f"{route} still contains legacy parchment color {legacy}"
+    assert "style=" not in lowered, f"{route} should not contain ad-hoc inline style attributes"
+
+
+def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
+    run_id, job_id, dirs = _seed_full_dashboard(tmp_path)
+    app = create_app(
+        logs_dir=dirs["logs"],
+        public_state_dir=dirs["public-state"],
+        state_dir=dirs["autoresearch-state"],
+        meta_dir=dirs["meta"],
+        inbox_dir=dirs["inbox"],
+        mcp_auth_dir=dirs["mcp-auth"],
+        mcp_enabled=True,
+        public_url="https://arondir.example.test",
+        admin_password="secret",
+        allowed_hosts={"testserver"},
+    )
+
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        # Unauthenticated /login uses narrow unified shell without nav links or logout
+        login_resp = client.get("/login")
+        assert login_resp.status_code == 200
+        _assert_unified_style(login_resp.text, "/login")
+        assert '<main class="ui-main-narrow">' in login_resp.text
+        assert "<nav" not in login_resp.text
+        assert 'action="/logout"' not in login_resp.text
+        assert 'class="ui-landscape"' not in login_resp.text
+
+        # Authenticate as admin
+        assert client.post("/login", data={"password": "secret", "next": "/"}).status_code == 303
+
+        # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
+        tab_specs = [
+            ("/", "activity", "Activity"),
+            ("/reviews", "reviews", "Reviews"),
+            ("/autoresearch", "autoresearch", "Autoresearch"),
+            ("/mcp/sessions", "mcp", "MCP Sessions"),
+        ]
+        for route, landscape_key, nav_label in tab_specs:
+            resp = client.get(route)
+            assert resp.status_code == 200, route
+            _assert_unified_style(resp.text, route)
+            assert f'href="{route}" class="active" aria-current="page">{nav_label}</a>' in resp.text
+            assert resp.text.count('aria-current="page"') == 1
+            assert 'action="/logout"' in resp.text
+            assert ui.LANDSCAPES[landscape_key] in resp.text
+
+        # Detail & error pages: unified shell + logout + no decorative landscape
+        for route, expected_status in [
+            (f"/runs/{run_id}", 200),
+            (f"/autoresearch/{job_id}", 200),
+            ("/autoresearch/" + "9" * 32, 404),
+            ("/oauth/consent?request=unknown", 400),
+        ]:
+            resp = client.get(route)
+            assert resp.status_code == expected_status, route
+            _assert_unified_style(resp.text, route)
+            assert 'action="/logout"' in resp.text
+            assert 'class="ui-landscape"' not in resp.text
+
+
+def test_email_alert_uses_unified_palette_and_no_legacy_parchment():
+    expected_accents = {
+        "completed": ui.PALETTE["pine"],
+        "blocked": ui.PALETTE["warn_fg"],
+        "failed": ui.PALETTE["danger_fg"],
+    }
+    for kind, accent in expected_accents.items():
+        html_doc = render_alert(
+            kind,
+            "Sample detail line",
+            "acme/app#12",
+            "acme/app",
+            "https://github.com/acme/app/pull/12",
+            "a" * 32,
+            "run.jsonl",
+        )
+        lowered = html_doc.lower()
+        assert ui.PALETTE["bg"] in lowered
+        assert ui.PALETTE["paper"] in lowered
+        assert ui.PALETTE["header_bg"] in lowered
+        assert ui.PALETTE["accent_gold"] in lowered
+        assert accent in lowered
+        for legacy in _LEGACY_PARCHMENT_HEX:
+            assert legacy not in lowered, f"Email ({kind}) still contains legacy color {legacy}"

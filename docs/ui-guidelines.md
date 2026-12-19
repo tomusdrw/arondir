@@ -1,0 +1,101 @@
+# Wytyczne UI Arondira
+
+Ten dokument jest kanonicznym przewodnikiem po systemie UI projektu Arondir. Każda nowa podstrona, modyfikacja widoku lub zmiana szablonu e-mail musi korzystać z opisanego tu wspólnego systemu — tak aby zmiany stylów i komponentów aplikowały się globalnie w całym projekcie.
+
+## 1. Jedno źródło prawdy
+
+Cały system UI opiera się na trzech elementach:
+
+- `arondir/ui.py` — jedyny shell HTML (`render_page`), słownik tokenów kolorystycznych (`PALETTE`), rejestr ikon SVG (`icon`), ładowanie ilustracji nagłówkowych (`LANDSCAPES`) oraz helpery komponentów (`page_heading`, `section_heading`, `status_pill`, `count_badge`, `escape`).
+- `arondir/ui.css` — jedyny arkusz CSS dla wszystkich podstron webowych, wstrzykiwany inline w `<style>` przez `render_page`.
+- `arondir/landscape-*.svg` — seria 4 spójnych krajobrazów SVG (`420×133`) przypisanych do głównych zakładek (`activity`, `reviews`, `autoresearch`, `mcp`).
+
+### Zasady twarde
+
+1. **Zero per-page arkuszy CSS i zero ad-hoc `style="..."` w widokach webowych.** Nowe style dopisuj wyłącznie do `arondir/ui.css`, korzystając ze zmiennych CSS w `:root`.
+2. **Zero hardcodowanych kolorów w Pythonie.** Jeśli wykres SVG lub szablon e-mail (`arondir/email_template.py`) potrzebuje koloru, importuje go z `arondir.ui.PALETTE`.
+3. **Każdy klucz w `PALETTE` ma 1:1 odpowiadającą zmienną CSS w `arondir/ui.css`** (`ok_fg` ↔ `--ok-fg`). Spójność pilnowana jest automatycznie w `tests/test_ui_consistency.py`.
+4. **Każdy widok HTML przechodzi przez `arondir.ui.render_page(...)`** (bezpośrednio lub przez cienki wrapper `_html_page` / `_page_shell` ustawiający nagłówki HTTP i CSP).
+5. **Zero JavaScriptu, zero zewnętrznych fontów i zero zewnętrznych arkuszy CSS.** Interakcje (rozwijanie szczegółów, wybór radio/checkbox z podświetleniem karty, przełączanie etykiety przycisku) realizujemy czystym HTML + CSS (`<details>`, `:has(:checked)`).
+
+## 2. Tokeny kolorystyczne (`PALETTE` / `:root`)
+
+| Zmienna CSS | Klucz `PALETTE` | Wartość | Zastosowanie |
+|---|---|---|---|
+| `--bg` | `bg` | `#f6f8f5` | Tło strony i zewnętrzne tło maili |
+| `--paper` | `paper` | `#ffffff` | Karty, formularze, kafelki statystyk |
+| `--surface-subtle` | `surface_subtle` | `#f8faf8` | Hover wierszy, nagłówki tabel, bloki kodu |
+| `--ink` | `ink` | `#173a30` | Tekst główny |
+| `--quiet` | `quiet` | `#587067` | Metadane, opisy, etykiety pomocnicze |
+| `--rule` | `rule` | `#dce5de` | Obramowania kart i separatory wierszy |
+| `--rule-strong` | `rule_strong` | `#d4dfd6` | Separator nagłówka strony, ramki inputów |
+| `--pine` | `pine` | `#196249` | Główny akcent, linki, przycisk primary |
+| `--pine-hover` | `pine_hover` | `#104c38` | Hover przycisku primary |
+| `--pine-border` | `pine_border` | `#175941` | Obramowanie przycisku primary |
+| `--mint` | `mint` | `#eff8f2` | Tło aktywnej karty wyboru i bannera sukcesu |
+| `--mint-soft` | `mint_soft` | `#edf4ef` | Tło kafelka ikony (`.ui-mark`) i inline `<code>` |
+| `--header-bg` | `header_bg` | `#113a31` | Pasek górny web i nagłówek e-maila |
+| `--header-ink` | `header_ink` | `#fff9e9` | Nazwa marki w nagłówku |
+| `--header-nav` | `header_nav` | `#c9dcd4` | Nieaktywne linki nawigacji |
+| `--accent-gold` | `accent_gold` | `#e9bb71` | Podkreślenie aktywnej zakładki i akcent maila |
+| `--focus` | `focus` | `#c08026` | Pierścień `:focus-visible` (`3px solid`) |
+| `--ok-bg` / `--ok-fg` | `ok_bg` / `ok_fg` | `#eaf5ee` / `#245d45` | Statusy pozytywne (Finished, Active, Watching, Keep) |
+| `--info-bg` / `--info-fg` | `info_bg` / `info_fg` | `#e8f1ff` / `#295e9a` | Statusy w toku (Reviewing, Researching, Queued) |
+| `--warn-bg` / `--warn-fg` | `warn_bg` / `warn_fg` | `#fff3da` / `#85520b` | Oczekiwanie / ostrzeżenie (Delayed, Decision needed) |
+| `--danger-bg` / `--danger-fg` | `danger_bg` / `danger_fg` | `#fbe8e0` / `#983b26` | Błąd / akcja destrukcyjna (Attention, Blocked, Failed) |
+| `--muted-bg` / `--muted-fg` | `muted_bg` / `muted_fg` | `#e4ede6` / `#446458` | Liczniki sekcji (`.ui-count`), statusy neutralne |
+
+## 3. Typografia i geometria
+
+- **Treść:** `14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif`.
+- **Nagłówki `h1` i marka `.brand`:** `Georgia, serif` (`h1` `41px` desktop / `36px` tablet, `letter-spacing: -1.6px`).
+- **Nagłówki sekcji `h2`:** `17px`, `font-weight: 650`, układ `flex` z licznikiem `.ui-count` i opcjonalną akcją po prawej (`.ui-refresh`).
+- **Karty `.ui-card`:** białe tło `var(--paper)`, ramka `1px solid var(--rule)`, zaokrąglenie `14px`, delikatny cień `0 2px 4px #16392f05, 0 1px 1px #16392f04`.
+- **Szerokość kontenera:** `max-width: 1020px` (standard) lub `max-width: 480px` (`main_class="ui-main-narrow"` np. dla `/login`).
+
+## 4. Katalog komponentów
+
+- **Shell i nawigacja (`render_page`)**:
+  - Aktywna zakładka dostaje `class="active" aria-current="page"`.
+  - Gdy włączona jest autoryzacja admina, na każdej zalogowanej stronie przekazuj `show_logout=True`. Na stronach niezalogowanych (`/login`) przekazuj `nav_links=None, show_logout=False`.
+- **Nagłówek strony (`page_heading`)**:
+  - Główne 4 zakładki przekazują `landscape="activity" | "reviews" | "autoresearch" | "mcp"` oraz `meta_html` (pasek z ikoną i separatorami `·`).
+  - Podstrony detali (`/runs/{id}`, `/autoresearch/{id}`), `/oauth/consent`, `/login` i strony błędów używają `page_heading` bez ilustracji (`landscape=None`) oraz opcjonalnego `back=(href, label)`.
+- **Nagłówek sekcji (`section_heading`)**: `section_heading("Jobs", count=len(jobs), action_html=refresh_link)`.
+- **Statystyki (`.ui-stats` / `.ui-stat`)**: siatka 3 kolumn (1 kolumna poniżej `680px`), opcjonalny akcent górny `.ui-stat-warn` / `.ui-stat-danger`.
+- **Listy i wiersze (`.ui-card` + `.ui-row.ui-list-row`)**: kafelek ikony `.ui-mark` (`38×38`, `border-radius: 11px`), `.ui-info` (`.ui-title` + `.ui-meta`), prawa kolumna `.ui-side` (`.pill` + czas/akcja).
+- **Pigułki statusów (`status_pill`)**: `.pill` (domyślna zielona), `.open` / `.reviewing`, `.delayed` / `.warn`, `.attention` / `.blocked`, `.muted` / `.ignored`.
+- **Karty wyboru radio/checkbox (`.ui-choice`)**: używane zarówno w decyzjach Reviews, jak i w wyborze scope/repozytoriów MCP/OAuth; wspierają `.high-privilege` i `.disabled`.
+- **Przyciski**: domyślny (`--pine`), `.ui-btn-secondary`, `.ui-btn-danger` / `.btn-danger`, `.ui-btn-text` (tekstowa akcja drugorzędna).
+- **Bannery**: `.banner.token` (sukces/kolejka/token), `.banner.notice` (ostrzeżenie), `.banner.error` (błąd z `role="alert"`).
+- **Diagnostyka i tabele**: `.diag-box` + `pre.diag`, `.exp-diag`, `.table-wrap > table`.
+- **Ikony (`icon(name)`)**: wspólny zestaw ikon stroke `24×24`, `stroke-width="1.8"`, `aria-hidden="true"`. Nowe ikony dopisuj do `_ICONS` w `arondir/ui.py`.
+
+## 5. Ilustracje krajobrazowe (`landscape-*.svg`)
+
+Dodając nową główną zakładkę, stwórz pasującą ilustrację `arondir/landscape-<slug>.svg`:
+- `viewBox="0 0 420 133"`, `class="ui-landscape"`, `aria-hidden="true"`.
+- Paleta wyłącznie z warstw lasu (`#dce8df`, `#bdd5c8`, `#9abfaf`, `#739e8c`, `#548773`, `#427965`, `#376e5d`, `#205444`, `#1d5143`, akcent `#f3d9a2`).
+- Ostatnia warstwa: prostokąt `M0 0h178v133H0Z` z gradientem z `#f6f8f5` (100%) do `#f6f8f5` (0%), aby tekst po lewej zawsze miał idealny kontrast.
+- Wszystkie `id="..."` wewnątrz `<defs>` muszą mieć unikalny prefiks pliku (np. `mcp-fade`, `mcp-pine`).
+- Zarejestruj nowy klucz w `LANDSCAPES` w `arondir/ui.py` (`pyproject.toml` obejmuje automatycznie `landscape-*.svg`).
+
+## 6. Bezpieczeństwo, CSP i dostępność
+
+- **CSP**: zachowuj `STRICT_CSP` (`default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'`) oraz `FORM_CSP_HEADER` (`+ form-action 'self'`) wszędzie poza `/oauth/consent` (gdzie POST przekierowuje 303 do zewnętrznego `redirect_uri`).
+- **Escaping**: wszystkie wartości pochodzące z GitHuba, logów workera, parametrów URL lub formularzy muszą przejść przez `arondir.ui.escape(...)`.
+- **Dostępność**: nie usuwaj `:focus-visible`, `aria-current="page"`, `role="alert"` / `role="status"` ani `aria-hidden="true"` na dekoracyjnych SVG.
+- **Responsywność**: weryfikuj widoki przynajmniej dla `1280×900` (desktop) i `390×844` (mobile) — brak poziomego scrolla strony.
+
+## 7. Alerty e-mail (`arondir/email_template.py`)
+
+Klienci pocztowi wymagają tabelowego layoutu i stylów inline, ale paleta i typografia pochodzą z `arondir.ui.PALETTE`:
+- tło zewnętrzne `bg`, karta `paper` z obramowaniem `rule`, pasek nagłówkowy `header_bg` z akcentem `accent_gold`, tekst `ink` / `quiet`, akcenty statusów `pine` / `warn_fg` / `danger_fg`.
+
+## 8. Checklista przy dodawaniu nowej podstrony lub zmianie UI
+
+1. Użyj `arondir.ui.render_page` oraz helperów `page_heading`, `section_heading`, `status_pill`, `icon`.
+2. Użyj wyłącznie klas i zmiennych z `arondir/ui.css`; nie dodawaj nowych bloków `<style>` ani hardcodowanych kolorów.
+3. Zaktualizuj lub dodaj test w `tests/test_ui_consistency.py` obejmujący nową trasę.
+4. Uruchom `uv run pytest -q`.
+5. Zweryfikuj wygląd zmienionego widoku na zrzutach desktop i mobile.
