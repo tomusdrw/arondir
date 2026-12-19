@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from functools import cached_property, lru_cache
 from pathlib import Path
+from threading import RLock
 from urllib.parse import quote
 
 import jwt
@@ -52,6 +53,8 @@ class GitHubApp:
         self.installation_id = installation_id
         self.key_file = key_file
         self.timeout = timeout
+        # The worker and the configuration editor can use this installation concurrently.
+        self._lock = RLock()
         self._login = None
         self._token = None
         self._expires_at = 0
@@ -80,6 +83,8 @@ class GitHubApp:
             if response.status not in (200, 201):
                 # Keep these distinct from HTTP errors for the actual issue or PR operation.
                 status = response.status
+                if status == 401:
+                    self.invalidate(bearer)
                 if status == 429 or (status == 403 and (
                     response.getheader("Retry-After") or response.getheader("X-RateLimit-Remaining") == "0"
                 )):
@@ -100,8 +105,12 @@ class GitHubApp:
             conn.close()
 
     def token(self):
-        if self._token and self._expires_at > time.time() + 120:
+        with self._lock:
+            if not self._token or self._expires_at <= time.time() + 120:
+                self._refresh()
             return self._token
+
+    def _refresh(self):
         bearer = self._jwt()
         app = self._request("GET", "/app", bearer)
         slug = app.get("slug")
@@ -121,14 +130,16 @@ class GitHubApp:
                 or not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token)):
             raise GitHubError("Invalid or expiring GitHub App installation token")
         self._login, self._token, self._expires_at = login, token, expiry.timestamp()
-        return token
 
     def login(self):
         self.token()
         return self._login
 
-    def invalidate(self):
-        self._token = None
+    def invalidate(self, rejected):
+        # A slow request may fail after another thread has refreshed the token.
+        with self._lock:
+            if self._token == rejected:
+                self._token = None
 
     @cached_property
     def commit_email(self):

@@ -2,7 +2,9 @@
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -119,6 +121,62 @@ def test_installation_token_reuse_refresh_and_separate_subprocess_env(app_config
     GitHub().api("user")
     assert run.call_args.kwargs["env"]["GH_TOKEN"] == "personal"
     assert KEY not in run.call_args.kwargs["env"]
+
+
+def test_worker_and_editor_share_one_token_refresh(app_config):
+    cfg, calls = app_config
+    cfg["github"]["specs"] = "app"
+    start = Barrier(2, timeout=5)
+
+    def request_token(task):
+        app = app_for(cfg, task)
+        start.wait()
+        return app.token()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tokens = list(pool.map(request_token, ["pr_review", "specs"]))
+    assert tokens == ["installation-2", "installation-2"]
+    assert len(calls) == 2
+
+
+def test_late_401_does_not_discard_a_replacement_token(app_config, monkeypatch):
+    cfg, calls = app_config
+    app = app_for(cfg, "pr_review")
+
+    def reject_old_token(argv, **kwargs):
+        assert kwargs["env"]["GH_TOKEN"] == "installation-2"
+        app._expires_at = 0
+        assert app.token() == "installation-4"
+        return subprocess.CompletedProcess(argv, 1, "", "HTTP 401")
+
+    monkeypatch.setattr(subprocess, "run", reject_old_token)
+    with pytest.raises(GitHubError, match="401"):
+        GitHub(app=app).pull("acme/lib", 1)
+    assert app.token() == "installation-4"
+    assert len(calls) == 4
+
+
+def test_bot_lookup_invalidates_rejected_installation_token(monkeypatch):
+    app = GitHubApp(42, 123, None, 90)
+    monkeypatch.setattr(app, "_jwt", lambda: "signed")
+    conn = Mock()
+    monkeypatch.setattr("http.client.HTTPSConnection", conn)
+
+    def response(status, **fields):
+        result = Mock(status=status)
+        result.read.return_value = json.dumps(fields).encode()
+        return result
+
+    def issuance(token):
+        return [response(200, id=42, slug="elf"), response(201, token=token, expires_at="2099-01-01T00:00:00Z")]
+
+    conn.return_value.getresponse.side_effect = [
+        *issuance("expired"), response(401), *issuance("fresh"), response(200, login="elf[bot]", type="Bot", id=17),
+    ]
+    with pytest.raises(GitHubError, match="401"):
+        _ = app.commit_email
+    assert app.commit_email == "17+elf[bot]@users.noreply.github.com"
+    assert conn.return_value.request.call_args.kwargs["headers"]["Authorization"] == "Bearer fresh"
 
 
 def test_invalid_key_never_uses_user_credentials(tmp_path, monkeypatch):

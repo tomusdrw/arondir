@@ -229,7 +229,7 @@ class _Git:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f"coordination git {args[0]} failed") from error
         if remote and self.app and completed.returncode and b"authentication failed" in completed.stderr.lower():
-            self.app.invalidate()
+            self.app.invalidate(env["GH_TOKEN"])
         if required and completed.returncode:
             raise self.error(args[0], completed)
         return completed

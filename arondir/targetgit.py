@@ -83,7 +83,7 @@ class TargetGit:
             raise TargetGitError(f"Git {args[0]} timed out") from None
         detail = result.stderr.decode(errors="replace")
         if remote and self.app and result.returncode and "authentication failed" in detail.lower():
-            self.app.invalidate()
+            self.app.invalidate(env["GH_TOKEN"])
         for secret in (env.get("GH_TOKEN"), env.get("GITHUB_TOKEN")):
             if secret:
                 detail = detail.replace(secret, "[redacted]")

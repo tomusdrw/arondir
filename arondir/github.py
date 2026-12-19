@@ -34,7 +34,7 @@ class GitHub:
         match = re.search(r"HTTP (\d{3})", result.stderr) if result.returncode else None
         if self.app and match and match[1] == "401":
             # Refresh on the next operation. Only the workflow may replay a write.
-            self.app.invalidate()
+            self.app.invalidate(env["GH_TOKEN"])
         self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
                   exit_status=result.returncode, **({"http_status": int(match[1])} if match else {}))
         return result
