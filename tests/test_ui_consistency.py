@@ -141,7 +141,9 @@ def _seed_full_dashboard(tmp_path: Path) -> tuple[str, str, dict[str, Path]]:
             "crashed_count": 0,
             "experiments": [
                 {"index": 1, "status": "keep", "metric": 100.0, "commit": "abc1111", "description": "baseline", "duration_ms": 500},
-                {"index": 2, "status": "keep", "metric": 80.0, "commit": "abc2222", "description": "cache init", "duration_ms": 420},
+                {"index": 2, "status": "discard", "metric": 105.0, "commit": "abc1112", "description": "slower", "duration_ms": 480},
+                {"index": 3, "status": "crash", "metric": None, "commit": "abc1113", "description": "oom", "duration_ms": 120},
+                {"index": 4, "status": "keep", "metric": 80.0, "commit": "abc2222", "description": "cache init", "duration_ms": 420},
             ],
         },
     )
@@ -202,9 +204,10 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
             assert 'action="/logout"' in resp.text
             assert ui.LANDSCAPES[landscape_key] in resp.text
 
-        # Detail & error pages: unified shell + logout + no decorative landscape
+        # Detail, form & error pages: unified shell + logout + no decorative landscape
         for route, expected_status in [
             (f"/runs/{run_id}", 200),
+            ("/autoresearch/new", 200),
             (f"/autoresearch/{job_id}", 200),
             ("/autoresearch/" + "9" * 32, 404),
             ("/oauth/consent?request=unknown", 400),
@@ -214,6 +217,13 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path):
             _assert_unified_style(resp.text, route)
             assert 'action="/logout"' in resp.text
             assert 'class="ui-landscape"' not in resp.text
+            assert '<meta http-equiv="refresh"' not in resp.text
+
+        # Experiment statuses render distinct semantic pills (not green for crash/discard)
+        detail_html = client.get(f"/autoresearch/{job_id}").text
+        assert '<span class="pill">Keep</span>' in detail_html
+        assert '<span class="pill muted">Discard</span>' in detail_html
+        assert '<span class="pill attention">Crash</span>' in detail_html
 
 
 def test_email_alert_uses_unified_palette_and_no_legacy_parchment():
@@ -238,5 +248,6 @@ def test_email_alert_uses_unified_palette_and_no_legacy_parchment():
         assert ui.PALETTE["header_bg"] in lowered
         assert ui.PALETTE["accent_gold"] in lowered
         assert accent in lowered
+        assert 'font:14px/1.45 -apple-system,blinkmacsystemfont,\'segoe ui\'' in lowered
         for legacy in _LEGACY_PARCHMENT_HEX:
             assert legacy not in lowered, f"Email ({kind}) still contains legacy color {legacy}"

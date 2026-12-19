@@ -6,7 +6,7 @@ Ten dokument jest kanonicznym przewodnikiem po systemie UI projektu Arondir. Ka�
 
 Cały system UI opiera się na trzech elementach:
 
-- `arondir/ui.py` — jedyny shell HTML (`render_page`), słownik tokenów kolorystycznych (`PALETTE`), rejestr ikon SVG (`icon`), ładowanie ilustracji nagłówkowych (`LANDSCAPES`) oraz helpery komponentów (`page_heading`, `section_heading`, `status_pill`, `count_badge`, `escape`).
+- `arondir/ui.py` — jedyny shell HTML (`render_page`), słownik tokenów kolorystycznych (`PALETTE`), rejestr ikon SVG (`icon`), ładowanie ilustracji nagłówkowych (`LANDSCAPES`), formatowanie czasów i etykiet (`format_time`, `humanize_label`) oraz helpery komponentów (`page_heading`, `section_heading`, `status_pill`, `count_badge`, `escape`).
 - `arondir/ui.css` — jedyny arkusz CSS dla wszystkich podstron webowych, wstrzykiwany inline w `<style>` przez `render_page`.
 - `arondir/landscape-*.svg` — seria 4 spójnych krajobrazów SVG (`420×133`) przypisanych do głównych zakładek (`activity`, `reviews`, `autoresearch`, `mcp`).
 
@@ -63,8 +63,10 @@ Cały system UI opiera się na trzech elementach:
   - Podstrony detali (`/runs/{id}`, `/autoresearch/{id}`), `/oauth/consent`, `/login` i strony błędów używają `page_heading` bez ilustracji (`landscape=None`) oraz opcjonalnego `back=(href, label)`.
 - **Nagłówek sekcji (`section_heading`)**: `section_heading("Jobs", count=len(jobs), action_html=refresh_link)`.
 - **Statystyki (`.ui-stats` / `.ui-stat`)**: siatka 3 kolumn (1 kolumna poniżej `680px`), opcjonalny akcent górny `.ui-stat-warn` / `.ui-stat-danger`.
-- **Listy i wiersze (`.ui-card` + `.ui-row.ui-list-row`)**: kafelek ikony `.ui-mark` (`38×38`, `border-radius: 11px`), `.ui-info` (`.ui-title` + `.ui-meta`), prawa kolumna `.ui-side` (`.pill` + czas/akcja).
-- **Pigułki statusów (`status_pill`)**: `.pill` (domyślna zielona), `.open` / `.reviewing`, `.delayed` / `.warn`, `.attention` / `.blocked`, `.muted` / `.ignored`.
+- **Listy i wiersze (`.ui-card` + `.ui-row.ui-list-row`)**: kafelek ikony `.ui-mark` (`38×38`, `border-radius: 11px`), `.ui-info` (`.ui-title` + `.ui-meta`), prawa kolumna `.ui-side` (`.pill` + czas/akcja) i opcjonalny chevron `.ui-row-chevron` (`.ui-row-nav`). Wiersze z dodatkowym linkiem bocznym używają wzorca stretched-link (`.ui-row-link` + `.ui-row-action`), aby klikalny był cały wiersz.
+- **Auto-refresh i formularze**: `<meta http-equiv="refresh">` wolno ustawiać wyłącznie na widokach czysto monitorujących w toku — nigdy na stronach zawierających formularze wejściowe (np. `/autoresearch/new`) ani na zakończonych stronach detali (żeby nie czyścić wpisywanego tekstu i nie zamykać otwartych `<details>`).
+- **Czas i etykiety**: zamiast surowych znaczników ISO i surowych enumów `snake_case` używaj `ui.format_time(...)` (`<time datetime="..." title="...">5m ago</time>`) i `ui.humanize_label(...)`.
+- **Pigułki statusów (`status_pill`)**: `.pill` (domyślna zielona), `.open` / `.reviewing`, `.delayed` / `.warn`, `.attention` / `.blocked`, `.muted` / `.ignored`. Każda dziedzina (np. statusy eksperymentów `keep`/`discard`/`crash`) musi jawnie mapować swoje stany.
 - **Karty wyboru radio/checkbox (`.ui-choice`)**: używane zarówno w decyzjach Reviews, jak i w wyborze scope/repozytoriów MCP/OAuth; wspierają `.high-privilege` i `.disabled`.
 - **Przyciski**: domyślny (`--pine`), `.ui-btn-secondary`, `.ui-btn-danger` / `.btn-danger`, `.ui-btn-text` (tekstowa akcja drugorzędna).
 - **Bannery**: `.banner.token` (sukces/kolejka/token), `.banner.notice` (ostrzeżenie), `.banner.error` (błąd z `role="alert"`).
@@ -91,6 +93,7 @@ Dodając nową główną zakładkę, stwórz pasującą ilustrację `arondir/lan
 
 Klienci pocztowi wymagają tabelowego layoutu i stylów inline, ale paleta i typografia pochodzą z `arondir.ui.PALETTE`:
 - tło zewnętrzne `bg`, karta `paper` z obramowaniem `rule`, pasek nagłówkowy `header_bg` z akcentem `accent_gold`, tekst `ink` / `quiet`, akcenty statusów `pine` / `warn_fg` / `danger_fg`.
+- Wewnątrz atrybutów `style="..."` nazwy fontów ze spacjami zapisuj w apostrofach (`'Segoe UI'`), nigdy w podwójnych cudzysłowach.
 
 ## 8. Checklista przy dodawaniu nowej podstrony lub zmianie UI
 

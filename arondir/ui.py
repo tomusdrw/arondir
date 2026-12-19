@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 _DIR = Path(__file__).resolve().parent
@@ -51,6 +52,8 @@ _ICONS: dict[str, str] = {
     "arrow": "M4 12h16m-7-7 7 7-7 7",
     "back": "M20 12H4m7-7-7 7 7 7",
     "down": "m6 9 6 6 6-6",
+    "chevron-right": "m9 6 6 6-6 6",
+    "plus": "M12 5v14M5 12h14",
     "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
     "delayed": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m9-5v5l3 2",
     "reviewing": "M3 11a8 8 0 1 0 16 0 8 8 0 0 0-16 0m14 6 5 5M8 11l2 2 4-4",
@@ -67,6 +70,15 @@ _ICONS: dict[str, str] = {
     "lock": "M7 11V7a5 5 0 0 1 10 0v4M5 11h14v9H5z",
 }
 
+_HUMAN_TOKENS = {
+    "pr": "PR",
+    "ci": "CI",
+    "mcp": "MCP",
+    "oauth": "OAuth",
+    "id": "ID",
+    "api": "API",
+}
+
 
 def escape(value: object) -> str:
     return html.escape(str(value), quote=True)
@@ -79,6 +91,52 @@ def icon(name: str, *, cls: str = "ui-icon") -> str:
         f'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
         f'<path d="{path}"/></svg>'
     )
+
+
+def humanize_label(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    words = text.replace(".", " ").replace("_", " ").replace("-", " ").split()
+    formatted = []
+    for pos, word in enumerate(words):
+        lower = word.lower()
+        if lower in _HUMAN_TOKENS:
+            formatted.append(_HUMAN_TOKENS[lower])
+        elif pos == 0:
+            formatted.append(lower.capitalize())
+        else:
+            formatted.append(lower)
+    return " ".join(formatted)
+
+
+def format_time(raw: object, *, now: datetime | None = None, empty: str = "") -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return escape(empty) if empty else ""
+    text = raw.strip()
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return f"<time>{escape(text)}</time>"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    else:
+        dt = dt.astimezone(UTC)
+    ref = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    delta = (ref - dt).total_seconds()
+    title = dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+    if -60 <= delta < 60:
+        label = "just now"
+    elif 60 <= delta < 3600:
+        label = f"{int(delta // 60)}m ago"
+    elif 3600 <= delta < 86400:
+        label = f"{int(delta // 3600)}h ago"
+    elif 86400 <= delta < 7 * 86400:
+        label = f"{int(delta // 86400)}d ago"
+    else:
+        label = dt.strftime("%d %b %H:%M UTC")
+    return f'<time datetime="{escape(text)}" title="{escape(title)}">{escape(label)}</time>'
 
 
 def count_badge(number: int) -> str:
@@ -97,6 +155,7 @@ def page_heading(
     landscape: str | None = None,
     meta_html: str = "",
     back: tuple[str, str] | None = None,
+    actions_html: str = "",
 ) -> str:
     art = LANDSCAPES[landscape] if landscape else ""
     heading_cls = "ui-heading" if art else "ui-heading ui-heading-plain"
@@ -106,7 +165,8 @@ def page_heading(
         else ""
     )
     meta = f'<div class="ui-meta-strip">{meta_html}</div>' if meta_html else ""
-    return f'<div class="{heading_cls}">{art}{back_html}<h1>{escape(title)}</h1>{meta}</div>'
+    actions = f'<div class="ui-heading-actions">{actions_html}</div>' if actions_html else ""
+    return f'<div class="{heading_cls}">{art}{back_html}<h1>{escape(title)}</h1>{meta}{actions}</div>'
 
 
 def section_heading(title: str, *, count: int | None = None, action_html: str = "") -> str:
@@ -132,20 +192,23 @@ def render_page(
             items.append(f'<a href="{escape(href)}"{active}>{escape(label)}</a>')
         nav_html = f'<nav class="nav" aria-label="Primary">{"".join(items)}</nav>'
 
-    tools_parts: list[str] = []
-    if refresh_seconds:
-        tools_parts.append(f'<span class="header-refresh">Refreshes every {int(refresh_seconds)}s</span>')
-    if show_logout:
-        tools_parts.append(
-            '<form method="post" action="/logout"><button class="nav-logout" type="submit">Log out</button></form>'
-        )
-    tools_html = f'<div class="header-tools">{"".join(tools_parts)}</div>' if tools_parts else ""
+    tools_html = (
+        '<div class="header-tools">'
+        '<form method="post" action="/logout"><button class="nav-logout" type="submit">Log out</button></form>'
+        '</div>'
+        if show_logout
+        else ""
+    )
 
     refresh_meta = f'<meta http-equiv="refresh" content="{int(refresh_seconds)}">' if refresh_seconds else ""
     main_attr = f' class="{escape(main_class)}"' if main_class else ""
     brand_href = "/" if nav_links else None
     brand_inner = '<img src="/logo.png" alt=""><span class="brand">Arondir</span>'
-    brand_html = f'<a class="brand-link" href="{brand_href}">{brand_inner}</a>' if brand_href else f'<span class="brand-link">{brand_inner}</span>'
+    brand_html = (
+        f'<a class="brand-link" href="{brand_href}">{brand_inner}</a>'
+        if brand_href
+        else f'<span class="brand-link">{brand_inner}</span>'
+    )
 
     return (
         f'<!doctype html><html lang="en"><meta charset="utf-8">'

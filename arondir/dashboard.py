@@ -3,6 +3,7 @@ import json
 import re
 import secrets
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
 
 from . import ui
@@ -12,7 +13,7 @@ from .dashboard_autoresearch import (
     escape,
     normalize_allowed_hosts,
 )
-from .ui import icon, page_heading, render_page, section_heading, status_pill
+from .ui import format_time, humanize_label, icon, page_heading, render_page, section_heading, status_pill
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
 _RUN_ROUTE = re.compile(r"/runs/([0-9a-f]{32})")
@@ -50,6 +51,43 @@ def recent_events(path):
         if isinstance(event, dict):
             records.append(event)
     return records
+
+
+def _is_recent_iso(raw: object, *, max_age_seconds: int = 1800) -> bool:
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    text = raw.strip()
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return abs((datetime.now(UTC) - dt.astimezone(UTC)).total_seconds()) <= max_age_seconds
+
+
+def _run_status(events: list[dict]) -> tuple[str, str, str]:
+    latest = events[-1] if events else {}
+    if any(
+        e.get("event") in ("job.failed", "run.failed") or e.get("blocker") or e.get("success") is False
+        for e in events
+    ):
+        return "Attention", "attention", "ui-mark ui-mark-danger"
+    if latest.get("event") == "run.finished":
+        return "Finished", "", "ui-mark"
+    label = "In progress" if _is_recent_iso(latest.get("time")) else "Incomplete"
+    return label, "open", "ui-mark ui-mark-info"
+
+
+def _run_ref(events: list[dict]) -> str:
+    for event in reversed(events):
+        for key in ("pr", "issue"):
+            val = event.get(key)
+            if val not in (None, ""):
+                text = str(val).strip()
+                return text if text.startswith("#") else f"#{text}"
+    return ""
 
 
 def _page_shell(
@@ -106,19 +144,39 @@ def render(logs, route, *, autoresearch_nav: bool = False, nav_links=None, show_
 
     rows = []
     counts = {"Finished": 0, "Attention": 0}
+    refresh_seconds = 15
     if selected:
+        run_events = runs[0][1]
+        status, color, _ = _run_status(run_events)
+        latest = run_events[-1] if run_events else {}
+        if latest.get("event") in ("run.finished", "run.failed", "job.failed") or status == "Attention":
+            refresh_seconds = 0
         title = "Run timeline"
-        for event in reversed(runs[0][1]):
+        for event in reversed(run_events):
+            ev_name = str(event.get("event") or "Event")
+            ev_cls = ""
+            if ev_name in ("job.failed", "run.failed") or event.get("blocker") or event.get("success") is False:
+                ev_cls = ' class="ev-danger"'
+            elif ev_name == "run.finished":
+                ev_cls = ' class="ev-ok"'
             details = "".join(
                 f"<div><dt>{key}</dt><dd>{escape(event[key])}</dd></div>"
                 for key in FIELDS if event.get(key) not in (None, "")
             )
             rows.append(
-                f'<article><time>{escape(event.get("time", ""))}</time>'
-                f'<strong>{escape(event.get("event", "Event"))}</strong><dl class="ui-kv">{details}</dl></article>'
+                f"<article{ev_cls}>{format_time(event.get('time'))}"
+                f"<strong>{escape(humanize_label(ev_name) or ev_name)}</strong>"
+                f'<dl class="ui-kv">{details}</dl></article>'
             )
-        meta_html = f'<span class="mono">{selected[1]}</span><span>{len(rows)} events</span>'
-        heading = page_heading(title, back=("/", "All runs"), meta_html=meta_html)
+        repo_name = next((e.get("repo") for e in reversed(run_events) if e.get("repo")), None)
+        ref = _run_ref(run_events)
+        heading_title = f"{repo_name} {ref}".strip() if repo_name else title
+        meta_parts = [
+            f'<span class="mono" title="{selected[1]}">{selected[1][:8]}</span>',
+            status_pill(status, color),
+            f"<span>{len(rows)} events</span>",
+        ]
+        heading = page_heading(heading_title, back=("/", "All runs"), meta_html="".join(meta_parts))
         content = "".join(rows) or '<p class="ui-empty">No run events yet.</p>'
         body = (
             f"{heading}"
@@ -137,35 +195,34 @@ def render(logs, route, *, autoresearch_nav: bool = False, nav_links=None, show_
                 ),
                 {},
             )
-            if any(
-                e.get("event") in ("job.failed", "run.failed") or e.get("blocker") or e.get("success") is False
-                for e in events
-            ):
-                status, color, mark_cls = "Attention", "attention", "ui-mark ui-mark-danger"
-            elif latest.get("event") == "run.finished":
-                status, color, mark_cls = "Finished", "", "ui-mark"
-            else:
-                status, color, mark_cls = "No finish recorded", "open", "ui-mark ui-mark-info"
+            blocker = next((e.get("blocker") for e in reversed(events) if e.get("blocker")), None)
+            status, color, mark_cls = _run_status(events)
             if status in counts:
                 counts[status] += 1
             command = latest.get("command", "")
-            label = {"run": "Assignment run", "monitor": "PR monitor"}.get(command, "Worker run")
+            kind_label = {"run": "Assignment", "monitor": "PR monitor"}.get(command, "Worker run")
             row_icon = "pull" if command == "monitor" else "activity"
-            meta_parts = [
-                f"<span>{escape(value)}</span>"
-                for value in (context.get("repo"), context.get("stage") or context.get("event"), run_id[:8])
-                if value
+            repo_name = context.get("repo")
+            ref = _run_ref(events)
+            row_title = f"{repo_name} {ref}".strip() if repo_name else kind_label
+            stage_or_event = context.get("stage") or context.get("event")
+            meta_values = [
+                kind_label if repo_name else None,
+                stage_or_event,
+                run_id[:8],
             ]
-            meta_spans = "".join(meta_parts)
+            meta_spans = "".join(f"<span>{escape(value)}</span>" for value in meta_values if value)
+            detail_html = f'<span class="ui-row-detail">{escape(blocker)}</span>' if blocker else ""
+            chevron = icon("chevron-right", cls="ui-icon ui-row-chevron")
             rows.append(
-                f'<a class="ui-row ui-list-row" href="/runs/{run_id}">'
+                f'<a class="ui-row ui-list-row ui-row-nav" href="/runs/{run_id}">'
                 f'<span class="{mark_cls}">{icon(row_icon)}</span>'
-                f'<span class="ui-info"><span class="ui-title">{label}</span>'
+                f'<span class="ui-info"><span class="ui-title">{escape(row_title)}</span>'
                 f'<span class="ui-meta">{meta_spans}</span></span>'
                 f'<span class="ui-side">{status_pill(status, color)}'
-                f'<time>{escape(latest.get("time", ""))}</time></span></a>'
+                f'{format_time(latest.get("time"))}</span>{chevron}{detail_html}</a>'
             )
-        attn_cls = " ui-stat-danger" if counts["Attention"] else " ui-stat-warn"
+        attn_cls = " ui-stat-danger" if counts["Attention"] else ""
         summary = (
             '<div class="ui-stats">'
             f'<div class="ui-stat"><strong>{len(runs)}</strong><span>Recent runs</span></div>'
@@ -185,7 +242,7 @@ def render(logs, route, *, autoresearch_nav: bool = False, nav_links=None, show_
     return _page_shell(
         title,
         body,
-        refresh_seconds=15,
+        refresh_seconds=refresh_seconds,
         active_nav="activity",
         show_nav=autoresearch_nav,
         nav_links=nav_links,

@@ -1,12 +1,25 @@
 """Render a self-contained field report for HTML-capable mail clients."""
 
+import re
 from html import escape
 
 from .github import SOURCE
-from .ui import PALETTE
+from .ui import PALETTE, humanize_label
 
 LOGO_CID = "arondir-logo"
-_SANS = '-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,"Liberation Sans",Arial,sans-serif'
+_SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,'Liberation Sans',Arial,sans-serif"
+_MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"
+_STATUS_LINE = re.compile(r"^(Status:\s*)([a-z0-9_]+)(?:\s*\(([a-z0-9_]+)\))?$", re.I)
+
+
+def _format_detail_line(line: str) -> str:
+    match = _STATUS_LINE.fullmatch(line.strip())
+    if not match:
+        return escape(line)
+    prefix, status, reason = match.groups()
+    status_label = humanize_label(status)
+    reason_part = f" ({humanize_label(reason).lower()})" if reason else ""
+    return f"{escape(prefix)}{escape(status_label)}{escape(reason_part)}"
 
 
 def render_alert(kind, detail, source, repo, url, run_id, log_name):
@@ -21,14 +34,25 @@ def render_alert(kind, detail, source, repo, url, run_id, log_name):
         accent, tint_bg, badge = PALETTE["danger_fg"], PALETTE["danger_bg"], "Attention"
 
     rows = []
-    for label, value in (("Repository", repo), ("Assignment", source), ("Run", run_id), ("Diagnostic log", log_name)):
+    for label, value, is_mono, shorten in (
+        ("Repository", repo, False, False),
+        ("Assignment", source, False, False),
+        ("Run", run_id, True, True),
+        ("Diagnostic log", log_name, True, False),
+    ):
         if value:
+            display = value[:8] if (shorten and len(str(value)) > 12) else value
+            title_attr = f' title="{escape(value)}"' if display != value else ""
+            val_style = (
+                f"padding:8px 0;border-top:1px solid {PALETTE['rule']};color:{PALETTE['ink']};"
+                f"overflow-wrap:anywhere;word-break:break-word;"
+                + (f"font:12px/1.4 {_MONO}" if is_mono else "")
+            )
             rows.append(
                 f'<tr><th align="left" valign="top" style="padding:8px 14px 8px 0;'
                 f'border-top:1px solid {PALETTE["rule"]};color:{PALETTE["quiet"]};font-weight:600;white-space:nowrap">'
                 f'{label}</th>'
-                f'<td style="padding:8px 0;border-top:1px solid {PALETTE["rule"]};color:{PALETTE["ink"]};'
-                f'overflow-wrap:anywhere;word-break:break-word">{escape(value)}</td></tr>'
+                f'<td style="{val_style}"{title_attr}>{escape(display)}</td></tr>'
             )
 
     target = SOURCE.fullmatch(url)
@@ -36,13 +60,13 @@ def render_alert(kind, detail, source, repo, url, run_id, log_name):
     if target:
         item = "pull request" if target["kind"] == "pull" else "issue"
         link = (
-            f'<p style="margin:0 0 18px"><a style="display:inline-block;padding:9px 15px;'
-            f'border-radius:8px;background:{PALETTE["pine"]};color:#ffffff;text-decoration:none;'
+            f'<p style="margin:0 0 18px"><a style="display:inline-block;padding:10px 16px;'
+            f'border-radius:9px;background:{PALETTE["pine"]};color:#ffffff;text-decoration:none;'
             f'font:600 14px/1.2 {_SANS}" href="{escape(url)}">'
             f'Open {item} #{target["number"]} on GitHub</a></p>'
         )
 
-    note = "<br>".join(escape(detail).splitlines())
+    note = "<br>".join(_format_detail_line(line) for line in str(detail).splitlines())
     meta_table = (
         f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" '
         f'style="border-collapse:collapse;font:13px/1.45 {_SANS}">{"".join(rows)}</table>'

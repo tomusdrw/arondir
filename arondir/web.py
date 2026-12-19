@@ -35,7 +35,7 @@ from arondir.inbox import InboxClient
 from arondir.mcp_auth import ArondirOAuthProvider, ConsentError
 from arondir.mcp_server import create_mcp_server
 from arondir.review_hook import review_webhook
-from arondir.ui import escape, icon, page_heading, render_page, section_heading, status_pill
+from arondir.ui import count_badge, escape, format_time, icon, page_heading, render_page, section_heading, status_pill
 
 ADMIN_COOKIE_NAME = "arondir_admin_session"
 CSRF_COOKIE_NAME = "arondir_csrf"
@@ -50,7 +50,7 @@ _SCOPE_DESCRIPTIONS: dict[str, str] = {
     "jobs:read": "Read capabilities, job statuses, events, artifacts, and sanitized job logs",
     "jobs:submit": "Submit implementation, PR review, and PR maintenance jobs",
     "jobs:steer": "Answer clarifications, steer active jobs, and cancel jobs",
-    "jobs:merge": "Enable auto-merge on pull requests (HIGH PRIVILEGE)",
+    "jobs:merge": "Enable auto-merge on pull requests when checks and reviews pass",
 }
 
 
@@ -131,21 +131,24 @@ def _html_page(
     )
 
 
-def _render_connection_guide(endpoint: str) -> str:
+def _render_connection_guide(endpoint: str, *, open_by_default: bool = False) -> str:
     command = shlex.join(["codex", "mcp", "add", "arondir", "--url", endpoint])
+    open_attr = " open" if open_by_default else ""
+    chevron = icon("down", cls="ui-icon ui-chevron")
     return (
-        '<section class="ui-card ui-card-pad connect">'
-        f'{section_heading("Connect an MCP client")}'
+        f'<details class="connect"{open_attr}>'
+        f'<summary>{icon("link")}Connect an MCP client{chevron}</summary>'
+        '<div class="ui-card-pad">'
         '<ol><li>In your client, add a <strong>Streamable HTTP</strong> server named '
         '<code>arondir</code> with this URL.'
         f'<code class="diag">{escape(endpoint)}</code>'
-        f'<details><summary>Use the Codex CLI {icon("down", cls="ui-icon ui-chevron")}</summary>'
+        f'<details><summary>Use the Codex CLI {chevron}</summary>'
         f'<code class="diag">{escape(command)}</code>'
         '<p class="help">If the browser doesn’t open, run <code>codex mcp login arondir</code>.</p></details></li>'
         '<li>Connect with <strong>OAuth</strong>. In the browser, keep <code>jobs:read</code> selected, '
         'choose any additional scopes and repositories, then select <strong>Approve access</strong>.</li>'
         '<li>Ask your client to run <code>arondir_capabilities</code> to check your permissions and worker status.</li>'
-        '</ol></section>'
+        '</ol></div></details>'
     )
 
 
@@ -191,11 +194,11 @@ def _render_repo_controls(allowed_repos: list[str]) -> str:
         )
     list_html = f'<div class="ui-choice-grid">{"".join(checkboxes)}</div>' if checkboxes else ""
     return (
+        '<p class="help">All server-permitted repositories are allowed unless you restrict them below.</p>'
         f'{list_html}'
         '<div class="field"><label for="custom_repos">'
         'Additional repo filter (optional, comma-separated)</label>'
-        '<input type="text" id="custom_repos" name="custom_repos" placeholder="owner/repo, owner/*">'
-        '<p class="help">Leave unchecked and empty to allow all server-permitted repositories.</p></div>'
+        '<input type="text" id="custom_repos" name="custom_repos" placeholder="owner/repo, owner/*"></div>'
     )
 
 
@@ -563,8 +566,6 @@ def create_app(
                 page_heading("Authorize MCP Client", meta_html=consent_meta)
                 + '<div class="ui-card ui-card-pad">'
                 '<dl class="meta-grid">'
-                f'<dt>Client</dt><dd>{escape(pending["client_name"])} '
-                f'<span class="mono">({escape(pending["client_id"])})</span></dd>'
                 f'<dt>Redirect URI</dt><dd class="mono">{escape(pending["redirect_uri"])}</dd>'
                 '</dl>'
                 '<form method="post" action="/oauth/consent">'
@@ -672,7 +673,8 @@ def create_app(
                 f'<span>Repos: {escape(repos_display)}</span></div></div>'
             )
 
-        session_rows: list[str] = []
+        active_rows: list[str] = []
+        revoked_rows: list[str] = []
         for sess in sessions:
             sid = str(sess.get("session_id") or "")
             label = str(sess.get("label") or sess.get("client_id") or sid)
@@ -693,22 +695,30 @@ def create_app(
                     f'<input type="hidden" name="session_id" value="{escape(sid)}">'
                     '<button type="submit" class="ui-btn-text">Revoke</button></form>'
                 )
-            session_rows.append(
+            created_disp = format_time(sess.get("created_at"))
+            last_used_raw = sess.get("last_used_at")
+            last_used_disp = format_time(last_used_raw) if last_used_raw else "never"
+            row_html = (
                 '<div class="ui-row ui-list-row">'
                 f'<span class="{mark_cls}">{icon(row_icon)}</span>'
                 '<span class="ui-info">'
                 f'<span class="ui-title">{escape(label)}</span>'
                 '<span class="ui-meta">'
-                f'<span><span class="mono">{escape(sid)}</span></span>'
-                f'<span>{escape(kind)}</span>'
-                f'<span>Scopes: {escape(scopes)}</span>'
-                f'<span>Repos: {escape(repos)}</span>'
-                f'<span>Created: {escape(sess.get("created_at") or "")}</span>'
-                f'<span>Last used: {escape(sess.get("last_used_at") or "never")}</span>'
-                '</span></span>'
+                f'<span>{escape(kind.upper() if kind == "oauth" else kind.capitalize())}</span>'
+                f'<span>{escape(scopes)}</span>'
+                f'<span>{escape(repos)}</span>'
+                f'<span>Last used {last_used_disp}</span>'
+                f'<span class="mono" title="{escape(sid)}">{escape(sid[:8])}</span>'
+                + (f'<span>Created {created_disp}</span>' if created_disp else "")
+                + '</span></span>'
                 f'<span class="ui-side">{status_pill(pill_label, pill_cls)}{revoke_form}</span></div>'
             )
-        sessions_html = "".join(session_rows) or '<p class="ui-empty">No MCP sessions yet.</p>'
+            if active:
+                active_rows.append(row_html)
+            else:
+                revoked_rows.append(row_html)
+
+        active_html = "".join(active_rows) or '<p class="ui-empty">No active MCP sessions yet.</p>'
 
         scopes_html = _render_scope_checkboxes(
             max_scopes=max_scopes,
@@ -716,17 +726,29 @@ def create_app(
             checked_scopes={"jobs:read"},
         )
         repos_html = _render_repo_controls(allowed_repos)
+        chevron = icon("down", cls="ui-icon ui-chevron")
+        refresh_link = f'<a href="/mcp/sessions" class="ui-refresh">{icon("refresh")}Refresh</a>'
+        token_open = " open" if error else ""
 
         heading_meta = (
             f'{icon("link")}<span>OAuth 2.1 &amp; static bearer tokens</span>'
-            f'<span>{active_sessions} active · {len(sessions)} total</span>'
+            f'<span>{len(active_rows)} active · {len(revoked_rows)} revoked</span>'
+        )
+        revoked_block = (
+            f'<details><summary>{icon("ignored")}Revoked sessions {count_badge(len(revoked_rows))}{chevron}</summary>'
+            f'{"".join(revoked_rows)}</details>'
+            if revoked_rows
+            else ""
         )
         body = (
             page_heading("MCP Sessions", landscape="mcp", meta_html=heading_meta)
             + "".join(banners)
-            + _render_connection_guide(str(mcp.settings.auth.resource_server_url))
-            + f'<section>{section_heading("Static token for clients without OAuth")}'
-            '<div class="ui-card ui-card-pad">'
+            + f'<section>{section_heading("Active sessions", count=len(active_rows), action_html=refresh_link)}'
+            f'<div class="ui-card">{active_html}</div></section>'
+            '<div class="ui-card ui-settings">'
+            f'{_render_connection_guide(str(mcp.settings.auth.resource_server_url), open_by_default=len(active_rows) == 0)}'
+            f'<details{token_open}><summary>{icon("key")}Static token for clients without OAuth{chevron}</summary>'
+            '<div class="ui-card-pad">'
             '<p>Keep <code>jobs:read</code> selected and create a token below. Copy it immediately. '
             'For the server URL above, set this header in your client and replace <code>&lt;token&gt;</code> '
             'with the value you copied.</p>'
@@ -741,9 +763,9 @@ def create_app(
             '<div class="field"><span class="field-label">Repository access (optional restriction)</span>'
             f'{repos_html}</div>'
             '<div class="actions"><button type="submit">Create static token</button></div>'
-            '</form></div></section>'
-            f'<section>{section_heading("Active & revoked sessions", count=len(sessions))}'
-            f'<div class="ui-card">{sessions_html}</div></section>'
+            '</form></div></details>'
+            f'{revoked_block}'
+            '</div>'
         )
         return _html_page(
             title="MCP Sessions",
@@ -826,7 +848,7 @@ def create_app(
         routes.extend(
             [
                 Route("/autoresearch", dashboard_endpoint, methods=["GET"]),
-                Route("/autoresearch/new", dashboard_endpoint, methods=["POST"]),
+                Route("/autoresearch/new", dashboard_endpoint, methods=["GET", "POST"]),
                 Route("/autoresearch/{job_id:str}", dashboard_endpoint, methods=["GET"]),
                 Route("/autoresearch/{job_id:str}/cancel", dashboard_endpoint, methods=["POST"]),
                 Route("/autoresearch/{job_id:str}/retry", dashboard_endpoint, methods=["POST"]),

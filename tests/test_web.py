@@ -737,7 +737,8 @@ def test_web_directory_serves_one_complete_dashboard(tmp_path, monkeypatch, sour
             assert page.status_code == 200
             assert 'href="/reviews"' in page.text and 'href="/autoresearch"' in page.text
             assert 'href="/mcp/sessions"' not in page.text
-        assert 'action="/autoresearch/new"' in client.get("/autoresearch").text
+        assert 'href="/autoresearch/new"' in client.get("/autoresearch").text
+        assert 'action="/autoresearch/new"' in client.get("/autoresearch/new").text
         assert client.get("/api/autoresearch/jobs").status_code == 200
         assert client.get("/mcp/sessions").status_code == 404
 

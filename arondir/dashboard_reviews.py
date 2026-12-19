@@ -130,7 +130,7 @@ def _identity(item, *, pending: bool = False):
     mark_cls = "ui-mark ui-mark-pending" if pending else "ui-mark"
     return (
         f'<span class="{mark_cls}">{icon("pull")}</span><span class="ui-info">'
-        f'<a class="ui-title" href="{escape(link)}">{title}&nbsp;{icon("external")}</a>'
+        f'<a class="ui-title" href="{escape(link)}" rel="noopener noreferrer">{title}&nbsp;{icon("external")}</a>'
         f'<span class="ui-meta"><span>{escape(repo)} <b>#{number}</b></span><span>@{author}</span>'
         + (f'<span>{verdict}</span>' if verdict else "") + '</span></span>'
     )
@@ -165,7 +165,7 @@ def _active(item, token, now):
     if isinstance(review, str) and re.fullmatch(re.escape(link) + r"#pullrequestreview-[1-9][0-9]*", review, re.I):
         count = item.get("review_round")
         prefix = f"Round {count} · " if type(count) is int and count > 0 else ""
-        latest = f'<span>{prefix}<a href="{escape(review)}">Latest review {icon("external")}</a></span>'
+        latest = f'<span>{prefix}<a href="{escape(review)}" rel="noopener noreferrer">Latest review {icon("external")}</a></span>'
     stop = _form(
         token, "id", item["id"],
         '<button name="action" value="ignore" class="ui-btn-text">Stop watching</button>',
