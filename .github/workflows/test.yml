@@ -46,16 +46,17 @@ jobs:
       - name: Exercise the packaged harness inside the container
         run: |
           sudo apparmor_parser -r deploy/apparmor-profile
+          python deploy/seccomp.py > "$RUNNER_TEMP/arondir-seccomp.json"
           mkdir -p "$RUNNER_TEMP/pytest-bundle"
           python -m pip install --no-cache-dir --target "$RUNNER_TEMP/pytest-bundle" "pytest>=8"
           chmod -R a+rX "$RUNNER_TEMP/pytest-bundle"
           docker run --rm --cap-drop ALL --security-opt no-new-privileges \
-            --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=arondir-worker \
+            --security-opt "seccomp=$RUNNER_TEMP/arondir-seccomp.json" --security-opt systempaths=unconfined --security-opt apparmor=arondir-worker \
             --env ARONDIR_REQUIRE_SANDBOX_TESTS=1 --env ARONDIR_REQUIRE_OPENCODE_TESTS=1 \
             --mount type=bind,source="$PWD/tests",target=/tests,readonly \
             --entrypoint python arondir:ci -m unittest discover -s /tests -p test_harness.py
           docker run --rm --cap-drop ALL --security-opt no-new-privileges \
-            --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=arondir-worker \
+            --security-opt "seccomp=$RUNNER_TEMP/arondir-seccomp.json" --security-opt systempaths=unconfined --security-opt apparmor=arondir-worker \
             --env ARONDIR_REQUIRE_SANDBOX_TESTS=1 --env ARONDIR_REQUIRE_PI_TESTS=1 \
             --env PYTHONPATH=/pytest-bundle \
             --mount type=bind,source="$PWD/tests",target=/tests,readonly \
