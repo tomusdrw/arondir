@@ -386,3 +386,29 @@ def test_browser_newlines_round_trip_a_full_size_draft(env):
     sent = chats.submit(*args, draft=original.replace("\n", "\r\n"))
     assert chats.submit(*args, draft=original)["job_id"] == sent["job_id"]
     assert json.loads(worker.pending_files()[0].read_text())["payload"]["spec"] == original
+
+
+@pytest.mark.parametrize(("work_type", "expected"), [
+    ("review", {"publish_review": False}), ("handover", {}),
+])
+def test_pr_file_cannot_choose_publication_steering_or_merge(env, work_type, expected):
+    _, worker, _, chats = env
+    chat = chats.start(spec=(
+        f"---\nwork_type: {work_type}\nsource_pr_url: https://github.com/example/app/pull/42\n"
+        "publish_review: true\ninitial_instruction: Push changes\nauto_merge: true\n---\nCheck tests"
+    ))
+    assert chat["options"] == expected
+    chats.submit(chat["conversation_id"], chat["revision"])
+    payload = json.loads(worker.pending_files()[0].read_text())["payload"]
+    assert not payload.get("publish_review") and "initial_instruction" not in payload and "auto_merge" not in payload
+
+
+@pytest.mark.parametrize("header", [
+    "target_repo: example/app\ntarget_repo: example/other",
+    "name: &repo example/app\ntarget_repo: *repo",
+])
+def test_ambiguous_specification_is_rejected_before_persistence(env, header):
+    _, _, _, chats = env
+    with pytest.raises(ValueError, match="frontmatter"):
+        chats.start(spec=f"---\n{header}\n---\nAn ambiguous file")
+    assert not chats.recent()

@@ -111,6 +111,10 @@ def test_all_tools_registered_and_capabilities_intersected(tmp_path: Path):
     assert caps["worker_busy"] is True
     assert caps["auto_merge_available"] is False
     assert caps["supported_job_types"] == ["implementation", "pr_review", "pr_maintenance", "autoresearch"]
+    assert caps["conversation_limits"] == {
+        "max_spec_bytes": 32768, "max_message_bytes": 8192, "max_history_bytes": 65536,
+        "max_messages": 100, "max_conversations_per_session": 200, "max_pending_turns": 256, "recent_limit": 30,
+    }
 
 
 def test_scope_enforcement_blocks_submit_steer_and_auto_merge_escalation(tmp_path: Path):

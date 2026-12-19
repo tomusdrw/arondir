@@ -13,14 +13,28 @@ from pathlib import Path
 from .cache import cache_lock
 from .config import MCP_SCOPES
 from .inbox import InboxClient, _atomic_write_json, _atomic_write_text, _fsync_dir, _now, _read_json
-from .task_specs import BODY_KEYS, checked_job_type, checked_repo, draft_text, normalize_options, prepare_task
+from .task_specs import BODY_KEYS, MAX_SPEC_BYTES, checked_job_type, checked_repo, draft_text, normalize_options, prepare_task
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _REQUEST = re.compile(r"([0-9a-f]{64})\.([0-9a-f]{32})\.request")
 MAX_MESSAGE_BYTES = 8192
 MAX_HISTORY_BYTES = 64 * 1024
+MAX_MESSAGES = 100
 MAX_CONVERSATIONS_PER_SESSION = 200
 MAX_PENDING_TURNS = 256
+RECENT_LIMIT = 30
+
+
+def conversation_limits() -> dict[str, int]:
+    return {
+        "max_spec_bytes": MAX_SPEC_BYTES,
+        "max_message_bytes": MAX_MESSAGE_BYTES,
+        "max_history_bytes": MAX_HISTORY_BYTES,
+        "max_messages": MAX_MESSAGES,
+        "max_conversations_per_session": MAX_CONVERSATIONS_PER_SESSION,
+        "max_pending_turns": MAX_PENDING_TURNS,
+        "recent_limit": RECENT_LIMIT,
+    }
 
 
 class UnknownConversation(ValueError):
@@ -65,7 +79,7 @@ def append_message(chat: dict, role: str, message: str) -> None:
     if size > MAX_MESSAGE_BYTES:
         raise ValueError("Messages can be up to 8 KiB. Use a file for a longer draft.")
     messages = chat["messages"]
-    if len(messages) >= 100 or size + sum(len(m["content"].encode()) for m in messages) > MAX_HISTORY_BYTES:
+    if len(messages) >= MAX_MESSAGES or size + sum(len(m["content"].encode()) for m in messages) > MAX_HISTORY_BYTES:
         raise ValueError("Conversation full. Submit the draft or use it to start another conversation.")
     messages.append({"role": role, "content": message.strip()})
 
@@ -199,7 +213,7 @@ class Conversations:
             recent.append({key: chat[key] for key in (
                 "conversation_id", "job_type", "target_repo", "pr_url", "updated_at", "status", "job_id",
             )} | {"summary": summary[:100]})
-            if len(recent) == 30:
+            if len(recent) == RECENT_LIMIT:
                 break
         return recent
 

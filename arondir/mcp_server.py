@@ -16,7 +16,7 @@ from pydantic import AnyHttpUrl
 
 from arondir.autoresearch_store import validate_submission as validate_autoresearch_submission
 from arondir.config import MCP_SCOPES, MERGE_METHODS
-from arondir.conversations import Conversations
+from arondir.conversations import Conversations, conversation_limits
 from arondir.coordination import SOURCE, WORK_TYPES, _source
 from arondir.inbox import InboxClient, InboxError, InboxWorker, _is_valid_id, _repo_allowed
 from arondir.mcp_auth import ArondirOAuthProvider
@@ -353,6 +353,7 @@ def create_mcp_server(
             "default_merge_method": str(caps.get("default_merge_method", "squash")),
             "merge_check_settle_seconds": int(caps.get("merge_check_settle_seconds", 60)),
             "autoresearch": dict(caps.get("autoresearch") or {}),
+            "conversation_limits": conversation_limits(),
             "worker_busy": bool(caps.get("worker_busy", False)),
             "worker_ready": bool(caps.get("worker_ready", False)),
         }
@@ -379,7 +380,8 @@ def create_mcp_server(
         """Draft a task without submitting it. Use owner/repo for implementation or autoresearch,
         or a GitHub pull URL for pr_review or pr_maintenance. Pass Markdown file contents in spec
         (up to 32 KiB, optional Arondir frontmatter), a message for the local agent, or both.
-        Poll get_conversation while waiting. Only submit_conversation queues work.
+        Requires jobs:read and jobs:submit. Poll get_conversation while waiting.
+        Only submit_conversation queues work.
         """
         with _chats(write=True) as chats:
             return chats.start(job_type, target, spec=spec, message=message)
@@ -392,7 +394,10 @@ def create_mcp_server(
 
     @mcp.tool()
     def get_conversation(conversation_id: str) -> dict[str, Any]:
-        """Read the transcript, draft, status, options and current revision in this session."""
+        """Read this session's transcript, draft, status, options and current revision.
+        For failed turns, model_http_status is present when the model returned an HTTP error.
+        Retry with a message, or edit and submit the retained draft.
+        """
         with _chats() as chats:
             return chats.get(conversation_id)
 
@@ -424,6 +429,7 @@ def create_mcp_server(
         options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Queue the confirmed draft once. Use get_job with the returned job_id.
+        Retry with the same input after a timeout. Changed submissions conflict.
         Options match the direct tools: title/base_branch/source_issue_url for implementation,
         autoresearch settings, publish_review (default false), or initial_instruction for handoff.
         Auto-merge is always off. The transcript stays private.
