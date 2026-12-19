@@ -493,7 +493,9 @@ def create_mcp_server(
         publish_review: bool = False,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Submit a pull request review job (private by default, or published to GitHub)."""
+        """Review a PR privately by default. Set publish_review=true to authorize a GitHub verdict,
+        including approval. Only a separate GitHub App can publish on a PR opened by the worker's owner.
+        """
         session, caps, effective_scopes = _load_context("jobs:submit", mutating=True)
         _check_job_type_supported("pr_review", caps)
         if type(publish_review) is not bool:

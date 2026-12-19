@@ -17,13 +17,13 @@ Automatic discovery skips PRs authored by `owner` or the reviewing account, even
 
 ## Polling and freshness
 
-The private state caches allowed search results for two minutes across restarts. A change to the worker account or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.
+The private state caches allowed search results for two minutes across restarts. A change to the owner, reviewing account, app installation or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.
 
 ## Recovering a GitHub write
 
 Save the exact review payload, marker, head and base in `local["pending"]` before submitting. If the response is lost, look for the worker's review with that marker and head before retrying. The marker must survive a restart and distinguish a later return to the same commit. A confirmed rejection can discard the payload. An uncertain result must retain it for reconciliation.
 
-[Shared configuration](../arondir/review_config.py) is read on each scan and checked again before submission. A failed read pauses automatic reviews. Policy proposals use a separate record in `config-proposals/` containing the original base and generated branch. Verify the proposed commit and open PR before reusing them. Keep credentials, proposal records and review payloads out of the dashboard projection.
+[Shared configuration](../arondir/review_config.py) is read on each scan and checked again before submission. A failed read pauses automatic reviews. Policy proposals use a separate record in `config-proposals/` containing the original base, generated branch and publishing actor. Look up this record by the stable owner, destination and proposal content. Restore the original actor to resume an interrupted proposal. A closed PR allows a new proposal under another identity. Keep credentials, proposal records and review payloads out of the dashboard projection.
 
 ## Testing locally
 

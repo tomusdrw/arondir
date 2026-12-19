@@ -63,7 +63,7 @@ private_key_file = "github-app.pem"
 
 Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitted. For **app-only** operation, set `default = "app"`, remove all overrides and keep `[github.app]`. This requires no user token. Keep `owner` as the user login for incoming assignments in either mode.
 
-**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and explicit consent for that PR. Set `publish_review: true` in a manual review file or pass `publish_review=true` to MCP `submit_review`. This authorizes a public verdict, including approval when required checks pass. Automatic reviews and queued assignments cannot authorize this exception. The publishing account can never review its own PR publicly.
+**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and [explicit publication consent for that PR](#review-a-pr-opened-by-owner). Automatic reviews and queued assignments cannot authorize this exception. The publishing account can never review its own PR publicly.
 
 | Key under `[github]` | Operations |
 | --- | --- |
@@ -140,6 +140,13 @@ Verify the round trip with a fixture from the previous file format.
 `arondir run` resumes or claims one assignment. The claim must reach the remote branch before development begins. A missing work type means implementation. `arondir monitor` revisits owned PRs and active reviews, with a configurable batch size. Repeated invocations retain job state. Merge-ready PRs await the operator.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
+
+### Review a PR opened by owner
+
+Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The following options authorize a public verdict, including approval when required checks pass. Neither requires a GitHub review request.
+
+- **Manual file.** Copy [manual-review.md](examples/manual-review.md) to `review.md`. Update `target_repo`, `source_pr_url` and the review instructions. Keep `publish_review: true` and run `arondir run ./review.md`.
+- **MCP.** Call `submit_review` with the PR URL, the review scope and `publish_review` set to `true`. Omit that flag for private findings.
 
 ## Automatic PR reviews
 
@@ -364,6 +371,7 @@ For a recovery bug, start with the action's boundary:
 | What happened | Where to look | Regression test |
 |---|---|---|
 | A claim was lost or a manual assignment stopped resuming | [Coordination store](arondir/coordination.py) | [Concurrent writers and interrupted assignments](tests/test_coordination.py) |
+| The wrong GitHub account was selected or an installation token stopped working | [Identity and recovery rules](plan/github-auth.md), [credentials](arondir/github_auth.py), [task dispatch](arondir/workflow.py) | [Mixed identities and token refresh](tests/test_github_auth.py), [polling after an account switch](tests/test_review_polling.py) |
 | GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
 | An automatic review did not start or repeated unexpectedly | [Review watcher](arondir/review_watch.py), [shared policy](arondir/review_config.py) and [approval panel](arondir/dashboard_reviews.py) | [Triggers and recovery](tests/test_review_watch.py), [webhook](tests/test_review_intake.py), [policy](tests/test_review_config.py), [project guidance](tests/test_review_rules.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |

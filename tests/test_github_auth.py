@@ -4,6 +4,7 @@ import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -253,7 +254,8 @@ def test_review_requests_use_owner_but_recovery_checks_the_actor(app_config, mon
 def test_explicit_app_review_can_publish_on_owner_pr(app_config, tmp_path, monkeypatch, source):
     cfg, _ = app_config
     cfg["mcp"]["enabled"] = True
-    url = "https://github.com/acme/lib/pull/7"
+    cfg["allowed_repos"] = ["example-org/widget"]
+    url = "https://github.com/example-org/widget/pull/42"
     pull = {"state": "open", "user": {"login": "Worker"}, "requested_reviewers": [],
             "head": {"sha": "a" * 40}, "base": {"ref": "main", "sha": "b" * 40}}
     monkeypatch.setattr(GitHub, "pull", lambda *args: pull)
@@ -273,19 +275,17 @@ def test_explicit_app_review_can_publish_on_owner_pr(app_config, tmp_path, monke
     worker = Workflow(cfg, harness, Mock(), git_factory=git)
     store = Store(cfg, Mock())
     if source == "manual":
-        path = tmp_path / "review.md"
-        path.write_text(f"---\nwork_type: pr_review\ntarget_repo: acme/lib\nsource_pr_url: {url}\n"
-                        "publish_review: true\n---\nCheck the migration.")
+        path = Path(__file__).resolve().parents[1] / "examples" / "manual-review.md"
         job = store.next_job(path, eligible=worker.eligible)
     else:
         client = InboxClient(tmp_path / "inbox", tmp_path / "public-state", tmp_path / "logs")
         client.enqueue_command("submit", job_id="explicit-review-111122223333", session_id="sess-1",
                                granted_scopes=["jobs:submit"], session_repos=None,
-                               payload={"job_type": "pr_review", "target_repo": "acme/lib", "pr_url": url,
+                               payload={"job_type": "pr_review", "target_repo": "example-org/widget", "pr_url": url,
                                         "publish_review": True})
         job = store.next_job(inbox_only=True, eligible=worker.eligible)
     worker.run(job)
-    assert posts == [("green-elf[bot]", "acme/lib", 7, "APPROVE", pull["head"]["sha"])]
+    assert posts == [("green-elf[bot]", "example-org/widget", 42, "APPROVE", pull["head"]["sha"])]
     assert job.meta["status"] == "completed"
 
 
