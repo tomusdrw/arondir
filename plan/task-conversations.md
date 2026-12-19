@@ -15,3 +15,9 @@ Verification covered Python 3.15 in the checkout and Python 3.11 from the
 installed wheel, including the sandbox, OpenCode and Pi harnesses. The chat
 integration test uses a loopback model fixture. Chromium exercised all four
 task types against a temporary inbox at 390 and 1280 pixels.
+
+The follow-up review added per-session storage and queue limits, legacy draft
+recovery, safe model HTTP diagnostics and conflict recovery for stale forms.
+Both Python environments passed 476 tests and 7 subtests. See the
+[maintenance notes](../docs/task-conversations.md) for storage, concurrency,
+submission recovery and the focused test command.

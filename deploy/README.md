@@ -31,6 +31,8 @@ The [Chat tab](../README.md#draft-a-task-in-chat) uses the existing `public-stat
 
 Enable `[mcp]` with `enabled = true` on the worker and keep `jobs:read` and `jobs:submit` in `max_scopes`. The worker handles drafting on its configured loopback model, independently of long-running jobs. The web container only handles the forms and inbox. Set `ARONDIR_MCP_ENABLED=true` only if you also want [remote MCP](#exposing-mcp-over-tailscale).
 
+Include `inbox/conversations/` in private backups. The worker preserves existing drafts across upgrades. See [conversation storage and recovery](../docs/task-conversations.md) for capacity limits, manual archiving and model errors.
+
 ### Review approvals and webhooks
 
 Enable [automatic PR reviews](../README.md#automatic-pr-reviews) in the worker TOML. Protect the dashboard with Nori authentication or set `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can authorize public reviews within the worker's `allowed_repos`. The **Reviews** tab at `/reviews` reads `public-state/reviews.json` and sends decisions through `inbox/reviews/`. Consent, delayed reviews and pending GitHub writes persist in the worker's private `review-watch.json`.

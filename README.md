@@ -70,7 +70,7 @@ Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations)
 1. Choose a task and enter a repository or a GitHub pull request URL.
 2. Upload a UTF-8 `.md`, `.markdown` or `.txt` file up to 32 KiB, write a message, or do both. **Prepare draft** opens a file directly in the editor. A message asks the worker's local model to help write the draft.
 3. Edit the draft, answer questions or save it for later. The agent sees the conversation and current draft. It has no tools or repository checkout. **Stop waiting** lets you continue manually and discards a late reply.
-4. Check the settings and use the start button to queue the task. The conversation page shows the job ID, status, blockers and available result links. A repeated submission returns the same job.
+4. Check the settings and use the start button to queue the task. The conversation page shows the job ID, status, blockers and available result links. Repeating the same submission returns the same job. If another tab changed the draft, copy your unsaved changes from the conflict page before reopening the conversation.
 
 | Task | Target | What the worker receives |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations)
 
 The [example files](examples/) use optional YAML frontmatter. Select the matching `work_type` in Chat. You can leave the target empty when the file supplies `target_repo` or `source_pr_url`. Check the imported settings before starting. Files cannot opt into publishing reviews or supplying an active handoff instruction. Chat always starts jobs with auto-merge off.
 
-The dashboard shares its conversation history among operators. MCP conversations are private to the creating authorization session (one process for stdio). Drafts and transcripts persist under `inbox/conversations/`. The task receives only the confirmed draft, target and task settings. Messages are limited to 8 KiB each and 64 KiB or 100 messages per conversation.
+The dashboard shares its conversation history among operators. MCP conversations are private to the creating authorization session (one process for stdio). The task receives only the confirmed draft, target and task settings. Messages are limited to 8 KiB each and 64 KiB or 100 messages per conversation. Each session can store 200 conversations. See [limits, recovery and private storage](docs/task-conversations.md).
 
 ## Feed an assignment
 
@@ -243,7 +243,7 @@ Run the worker with `arondir serve` (default in the container image) so inbox co
 
 ### Draft through MCP
 
-With `jobs:read` and `jobs:submit`, call `start_conversation` with the following arguments. To start from a file, send its UTF-8 contents in `spec`. The client can omit `message` to skip model drafting.
+With `jobs:read` and `jobs:submit`, check `allowed_repos`, `supported_job_types` and `conversation_limits` in `arondir_capabilities`. Call `start_conversation` with the following arguments. To start from a file, send its UTF-8 contents in `spec`. The client can omit `message` to skip model drafting.
 
 ```json
 {
@@ -253,7 +253,7 @@ With `jobs:read` and `jobs:submit`, call `start_conversation` with the following
 }
 ```
 
-- Use `get_conversation(conversation_id)` while the status is `waiting`. `list_conversations` returns the 30 most recent conversations visible to the session.
+- Use `get_conversation(conversation_id)` while the status is `waiting`. On `failed`, check `model_http_status` if present and retry or edit manually. `list_conversations` returns the 30 most recent conversations visible to the session.
 - Call `reply_to_conversation(conversation_id, revision, message)` for another turn. Pass an edited `draft` or `options` without a message to save manual changes. `stop_conversation_turn(conversation_id, revision)` stops waiting for a reply.
 - After confirmation, call `submit_conversation(conversation_id, revision)` and track the returned `job_id` with `get_job`. Always use the latest revision. An outdated edit fails instead of replacing newer work.
 
