@@ -79,6 +79,20 @@ def test_dashboard_links_to_requests_and_escapes_github_content(client):
         assert f'value="{value}"' in page.text
 
 
+def test_review_inbox_alone_does_not_expose_autoresearch(client, tmp_path):
+    from arondir.autoresearch_store import enqueue_job
+
+    job = enqueue_job(
+        tmp_path / "inbox", {"repo": "acme/app", "goal": "Reduce latency"},
+        {"enabled": True, "allowed_repos": ["acme/app"]},
+    )
+    for path in ("/", "/reviews"):
+        assert 'href="/autoresearch"' not in client.get(path).text
+    assert client.get("/autoresearch").status_code == 404
+    assert client.get("/api/autoresearch/jobs").status_code == 404
+    assert client.post(f"/api/autoresearch/jobs/{job['job_id']}/cancel", json={}).status_code == 404
+
+
 def test_approval_scope_defaults_to_one_pr_and_ignore_is_independent(client):
     html = client.get("/reviews").text
     forms = re.findall(r"<form\b.*?</form>", html, re.S)

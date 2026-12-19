@@ -266,7 +266,6 @@ def create_app(
 ) -> Starlette:
     """Create the unified credential-free ASGI app for dashboard, autoresearch UI/API, OAuth consent/sessions, and MCP."""
     logs_path = Path(logs_dir)
-    autoresearch_ui_enabled = state_dir is not None or meta_dir is not None
     reviews_ui_enabled = public_state_dir is not None and inbox_dir is not None
     admin_secret = admin_password if isinstance(admin_password, str) and admin_password != "" else None
     admin_key = (
@@ -281,22 +280,26 @@ def create_app(
     auth_provider: ArondirOAuthProvider | None = None
     mcp = None
     mcp_app: Starlette | None = None
-    nav = [("Activity", "/")]
-    if reviews_ui_enabled:
-        nav.append(("Reviews", "/reviews"))
-    if autoresearch_ui_enabled:
-        nav.append(("Autoresearch", "/autoresearch"))
-    if mcp_enabled:
-        nav.append(("MCP Sessions", "/mcp/sessions"))
-    nav_links = nav if len(nav) > 1 else None
+    # Reviews and MCP also use the inbox. Preserve their existing scope when
+    # the operator hasn't mounted any Autoresearch data alongside public state.
+    autoresearch_inbox = inbox_dir
+    if reviews_ui_enabled and state_dir is None and meta_dir is None:
+        autoresearch_inbox = None
     dashboard_app = DashboardApp(
         logs_path,
         state=state_dir,
         meta=meta_dir,
-        inbox=inbox_dir,
+        inbox=autoresearch_inbox,
         allowed_hosts=allowed_hosts,
-        nav_links=nav_links,
     )
+    nav = [("Activity", "/")]
+    if reviews_ui_enabled:
+        nav.append(("Reviews", "/reviews"))
+    if dashboard_app.autoresearch_enabled:
+        nav.append(("Autoresearch", "/autoresearch"))
+    if mcp_enabled:
+        nav.append(("MCP Sessions", "/mcp/sessions"))
+    dashboard_app.nav_links = nav if len(nav) > 1 else None
 
     if mcp_enabled:
         if public_state_dir is None or inbox_dir is None or mcp_auth_dir is None:
@@ -453,7 +456,7 @@ def create_app(
             token, cookie = dashboard_app._resolve_page_csrf(headers)
             body = dashboard_reviews.render(public_state_dir, token, queued=request.query_params.get("queued") == "1")
             response = _html_page(
-                title="Reviews", body_html=body, reviews_enabled=True, autoresearch_enabled=autoresearch_ui_enabled,
+                title="Reviews", body_html=body, reviews_enabled=True, autoresearch_enabled=dashboard_app.autoresearch_enabled,
                 mcp_enabled=mcp_enabled, admin_enabled=admin_secret is not None, authenticated=True,
             )
             response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
@@ -781,7 +784,7 @@ def create_app(
             title="MCP Sessions",
             body_html=body,
             mcp_enabled=True,
-            autoresearch_enabled=autoresearch_ui_enabled,
+            autoresearch_enabled=dashboard_app.autoresearch_enabled,
             reviews_enabled=reviews_ui_enabled,
             admin_enabled=admin_secret is not None,
             authenticated=True,
@@ -856,7 +859,7 @@ def create_app(
     if webhook_secret and inbox_dir is not None:
         routes.append(Route("/hooks/github", review_webhook(Path(inbox_dir), webhook_secret), methods=["POST"]))
 
-    if autoresearch_ui_enabled:
+    if dashboard_app.autoresearch_enabled:
         routes.extend(
             [
                 Route("/autoresearch", dashboard_endpoint, methods=["GET"]),

@@ -260,7 +260,9 @@ python -m arondir.web --web-dir /path/to/data_dir
 
 Otwórz [panel lokalny](http://127.0.0.1:8765/). Pełny panel wymaga katalogów `logs`, `public-state`, `autoresearch-state`, `meta`, `inbox` i `mcp-auth`. Umożliwia przekazywanie zadań i decyzji do workera. W kontenerze udostępnij wyłącznie [sześć podkatalogów](deploy/README.md#activity-dashboard-and-mcp-server).
 
-Do podglądu samych logów wystarczy `python -m arondir.web --logs /path/to/data_dir/logs`. Dodaj `--state /path/to/data_dir/autoresearch-state` i `--meta /path/to/data_dir/meta`, żeby czytać również wyniki eksperymentów. Bez `--inbox` nie można zlecać zadań. Dawna komenda `python -m arondir.dashboard` uruchamia tę samą aplikację.
+Do podglądu samych logów wystarczy `python -m arondir.web --logs /path/to/data_dir/logs`. Dawna komenda `python -m arondir.dashboard` uruchamia tę samą aplikację.
+
+Dodaj `--state /path/to/data_dir/autoresearch-state`, żeby czytać wyniki eksperymentów. Zestaw `--logs` i `--inbox` pozwala przeglądać kolejkę Autoresearch i anulować oczekujące zadania. Zlecanie nowych zadań wymaga też `--meta` z włączonym Autoresearch i listą dozwolonych repozytoriów. Jeśli używasz `--public-state` i `--inbox` do obsługi Reviews lub MCP, dodaj `--state` lub `--meta`, żeby udostępnić Autoresearch.
 
 Widok aktywności odświeża się co 15 sekund, a trwającego eksperymentu co 5 sekund. Szczegóły Autoresearch zawierają diagnostykę, plan z `.auto/prompt.md` i wyniki prób. Przycisk **Retry job** pozwala ponowić zakończone zadanie z kolejki.
 

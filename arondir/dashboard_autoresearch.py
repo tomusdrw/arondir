@@ -362,7 +362,7 @@ class AutoresearchDashboardMixin:
 
     @property
     def autoresearch_enabled(self) -> bool:
-        return self.state_dir is not None or self.meta_dir is not None
+        return self.state_dir is not None or self.meta_dir is not None or self.write_enabled
 
     @property
     def write_enabled(self) -> bool:

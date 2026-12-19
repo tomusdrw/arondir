@@ -711,6 +711,31 @@ def test_dashboard_logs_only_mode_remains_read_only(tmp_path, monkeypatch):
             assert status == 404
 
 
+def test_dashboard_inbox_without_metadata_can_list_and_cancel_queued_jobs(tmp_path, monkeypatch):
+    from arondir.autoresearch_store import enqueue_job, is_cancelled
+
+    inbox = tmp_path / "inbox"
+    payload = {"repo": "acme/app", "goal": "Reduce latency"}
+    job = enqueue_job(inbox, payload, {"enabled": True, "allowed_repos": ["acme/app"]})
+    job_id = job["job_id"]
+    with _start_dashboard_harness(
+        tmp_path, monkeypatch, logs_only=True, extra_argv=("--inbox", str(inbox)),
+    ) as (_, base_url, request, _):
+        assert b'href="/autoresearch"' in request("GET", "/")[3]
+        status, _, _, page = request("GET", "/autoresearch")
+        assert status == 200 and job_id.encode() in page
+        status, _, _, body = request("GET", "/api/autoresearch/jobs")
+        assert status == 200
+        assert [item["job_id"] for item in json.loads(body)["jobs"]] == [job_id]
+
+        headers = {"Content-Type": "application/json", "Origin": base_url}
+        status, _, _, body = request("POST", "/api/autoresearch/jobs", json.dumps(payload), headers)
+        assert status == 400 and json.loads(body)["error"] == "autoresearch is disabled"
+        status, _, _, _ = request("POST", f"/api/autoresearch/jobs/{job_id}/cancel", b"{}", headers)
+        assert status == 202
+        assert is_cancelled(inbox, job_id)
+
+
 def test_dashboard_state_only_mode_is_read_only(tmp_path, monkeypatch):
     with _start_dashboard_harness(tmp_path, monkeypatch, state_only=True) as (_, _, request, _):
         st_list, _, _, body_list = request("GET", "/autoresearch")

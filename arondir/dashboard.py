@@ -253,7 +253,7 @@ class DashboardApp(AutoresearchDashboardMixin):
         self.meta_dir = Path(meta) if meta is not None else None
         self.inbox_dir = Path(inbox) if inbox is not None else None
         self.allowed_hosts = normalize_allowed_hosts(allowed_hosts)
-        self._nav_links = nav_links
+        self.nav_links = nav_links
         self._csrf_key = secrets.token_bytes(32)
 
     def _page_shell(self, title: str, body_html: str, *, refresh_seconds: int = 15, active_nav: str = "activity", show_nav: bool = False) -> str:
@@ -263,13 +263,13 @@ class DashboardApp(AutoresearchDashboardMixin):
             refresh_seconds=refresh_seconds,
             active_nav=active_nav,
             show_nav=show_nav,
-            nav_links=self._nav_links,
+            nav_links=self.nav_links,
         )
 
     def handle_get(self, route: str, headers) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if route == "/" or _RUN_ROUTE.fullmatch(route):
             page = render(
-                self.logs_dir, route, autoresearch_nav=self.autoresearch_enabled, nav_links=self._nav_links,
+                self.logs_dir, route, autoresearch_nav=self.autoresearch_enabled, nav_links=self.nav_links,
             )
             if page is None:
                 raise _HttpError(404, "Not found")
