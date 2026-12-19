@@ -277,7 +277,7 @@ class MaintenanceMixin:
                 raise wf.WorkflowError("Maintenance target branch changed unexpectedly")
         elif (is_fork
               or branch != job.local.get("branch", branch)
-              or (pull.get("user") or {}).get("login", "").casefold() != self.owner.casefold()):
+              or (pull.get("user") or {}).get("login", "").casefold() != self.actor.casefold()):
             raise wf.WorkflowError("Maintenance target is not the owned implementation branch")
         observed = job.local.get("head_observed")
         if not isinstance(observed, dict) or observed.get("sha") != head:
@@ -319,12 +319,12 @@ class MaintenanceMixin:
             job.save_local()
         addressed = set(job.local.get("addressed", []))
         candidates = [item for item in inline + discussion if item["id"] not in addressed
-                      and item.get("user", {}).get("login", "").casefold() != self.owner.casefold()
+                      and item.get("user", {}).get("login", "").casefold() != self.actor.casefold()
                       and item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}]
         latest_review = {}
         for item in reviews:
             author = item.get("user", {}).get("login", "").casefold()
-            if author != self.owner.casefold() and item.get("state") != "COMMENTED":
+            if author != self.actor.casefold() and item.get("state") != "COMMENTED":
                 latest_review[author] = item
         blocking = [
             item for item in latest_review.values()
@@ -514,6 +514,7 @@ class MaintenanceMixin:
             for item in pending_steering
         ]
         job.local["maintenance_actions"] = {
+            "actor": self.actor,
             "head": sha,
             "addressed": requested,
             "replies": replies,
@@ -579,7 +580,7 @@ class MaintenanceMixin:
             return
         existing = self.github.review_comments(repo, number) if actions["replies"] else []
         for reply in actions["replies"]:
-            posted = any(item.get("user", {}).get("login", "").casefold() == self.owner.casefold()
+            posted = any(item.get("user", {}).get("login", "").casefold() == self.actor.casefold()
                          and reply["marker"] in item.get("body", "") for item in existing)
             if self._pull_head(self.github.pull(repo, number)) != head:
                 raise wf.WorkflowError("Pull request head changed before thread reply")

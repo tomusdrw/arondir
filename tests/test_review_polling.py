@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from arondir.github import GitHub
+from arondir.github_auth import GitHubApp
 from arondir.review_hook import queue_review_refresh
 from arondir.review_watch import poll_reviews
 from arondir.workflow import Workflow
@@ -129,6 +130,33 @@ def test_search_candidates_survive_batch_limit_and_recheck_scope(tmp_path):
     assert scans.pulls == [1, 2, 3, 4]
     state = json.loads((tmp_path / "review-watch.json").read_text())
     assert not state["requests"] and not state["discovery"]["pulls"]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_switching_review_accounts_refreshes_visibility_and_rechecks_authorship(tmp_path, monkeypatch, pending):
+    scans = Polls(tmp_path, 1)
+    scans.prs[1]["user"]["login"] = "elf[bot]"
+    scans.poll(0)
+    path = tmp_path / "review-watch.json"
+    if pending:
+        state = json.loads(path.read_text())
+        state["requests"]["acme/lib#1"]["local"] = {"pending": {"kind": "review", "actor": "worker"}}
+        path.write_text(json.dumps(state))
+    monkeypatch.setattr(GitHubApp, "login", lambda self: "elf[bot]")
+    monkeypatch.setattr(GitHub, "_run", scans.gh)
+    scans.config["github"] = {"pr_review": "app", "app": {"id": 42, "installation_id": 123}}
+    scans.poll(30)
+    state = json.loads(path.read_text())
+    if pending:
+        row = state["requests"]["acme/lib#1"]
+        assert row["status"] == "blocked" and row["local"]["pending"]["actor"] == "worker"
+    else:
+        assert not state["requests"]  # The bot cannot review this PR.
+    scans.config["github"]["app"]["installation_id"] = 456
+    scans.poll(60)
+    scans.poll(90)
+    assert scans.searches == [0, 30, 60]
+    assert not scans.batches
 
 
 def test_scheduled_reviews_still_run_on_time_and_new_evidence_wakes_early(tmp_path):

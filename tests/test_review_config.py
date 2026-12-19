@@ -125,7 +125,8 @@ def test_shared_policy_fails_closed_when_branch_or_file_cannot_be_verified(tmp_p
 class ProposalRemote:
     """A two-branch repository that can lose one write response after accepting it."""
 
-    def __init__(self, fail_after):
+    def __init__(self, fail_after, login="worker"):
+        self.actor = login
         self.base = "production/eu"
         self.repo = "admin/policies"
         self.branches = {self.base: {"oid": "a" * 40, "file": None}}
@@ -139,9 +140,11 @@ class ProposalRemote:
             raise TimeoutError("lost response")
 
     def login(self):
-        return "Worker"
+        return self.actor
 
-    def api(self, path, payload):
+    def api(self, path, payload=None):
+        if path == f"repos/{self.repo}/commits/" + "b" * 40:
+            return {"author": {"login": self.actor}}
         if path == f"repos/{self.repo}/git/refs":
             assert payload["ref"].startswith("refs/heads/")
             name = payload["ref"].removeprefix("refs/heads/")
@@ -163,7 +166,8 @@ class ProposalRemote:
             text = b64decode(item["contents"]).decode()
             self.branches[name] = {
                 "file": file_entry(text), "oid": "b" * 40, "changedFilesIfAvailable": 1,
-                "parents": {"nodes": [{"oid": value["expectedHeadOid"]}]}, "author": {"user": {"login": "worker"}},
+                "parents": {"nodes": [{"oid": value["expectedHeadOid"]}]},
+                "author": {"user": None if self.actor.endswith("[bot]") else {"login": self.actor}},
             }
             self._accept("commit")
             return {"data": {"createCommitOnBranch": {"commit": {"oid": "b" * 40}}}}
@@ -184,7 +188,7 @@ class ProposalRemote:
         assert head != self.base
         self.pr = {
             "html_url": f"https://github.com/{repo}/pull/{3 + self.writes.count('pull')}", "state": "open",
-            "user": {"login": "worker"}, "base": {"ref": self.base},
+            "user": {"login": self.actor}, "base": {"ref": self.base},
             "head": {"ref": head, "repo": {"full_name": repo}, "sha": self.branches[head]["oid"]},
         }
         self._accept("pull")
@@ -208,6 +212,43 @@ def test_resuming_config_proposal_after_each_github_write_is_idempotent(tmp_path
     assert source.writes == ["branch", "commit", "pull"]
     assert source.branches[source.base]["file"] is None
     assert source.branches[source.pr["head"]["ref"]]["file"] == file_entry(content)
+
+
+def test_config_proposal_recovers_bot_commit_without_graphql_user(tmp_path, monkeypatch):
+    source = ProposalRemote("commit", login="green-elf[bot]")
+    monkeypatch.setattr(review_config, "app_for", lambda config, task: source if task == "propose_config" else None)
+    config = shared_config(tmp_path)
+    file = tmp_path / "proposed.toml"
+    file.write_text("[reviews]\nenabled = false\n")
+    with pytest.raises(TimeoutError):
+        review_config.propose_reviews(config, source, file)
+    assert review_config.propose_reviews(config, source, file) == "https://github.com/admin/policies/pull/3"
+    assert source.writes == ["branch", "commit", "pull"]
+
+
+@pytest.mark.parametrize("stage", ["branch", "commit", "pull"])
+@pytest.mark.parametrize("original, replacement", [("worker", "elf[bot]"), ("elf[bot]", "worker")])
+def test_switching_accounts_does_not_duplicate_a_policy_proposal(tmp_path, monkeypatch, stage, original, replacement):
+    source = ProposalRemote(stage, login=original)
+    monkeypatch.setattr(review_config, "app_for", lambda *_: source if source.actor.endswith("[bot]") else None)
+    config = shared_config(tmp_path)
+    file = tmp_path / "proposed.toml"
+    file.write_text("[reviews]\nenabled = false\n")
+    with pytest.raises(TimeoutError):
+        review_config.propose_reviews(config, source, file)
+    writes = source.writes.copy()
+    source.fail_after = None
+    source.actor = replacement
+    with pytest.raises(GitHubError, match="previous GitHub identity"):
+        review_config.propose_reviews(config, source, file)
+    assert source.writes == writes
+
+    source.actor = original
+    assert review_config.propose_reviews(config, source, file).endswith("/pull/3")
+    assert source.writes == ["branch", "commit", "pull"]
+    source.pr["state"] = "closed"
+    source.actor = replacement
+    assert review_config.propose_reviews(config, source, file).endswith("/pull/4")
 
 
 def test_config_proposal_refuses_unrelated_commit_on_resume(tmp_path):

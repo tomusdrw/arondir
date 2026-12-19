@@ -21,6 +21,10 @@ def _table(**fields):
     return {"type": "object", "properties": fields, "additionalProperties": False}
 
 
+def _identity(description, default=None):
+    return _field("string", description, default, enum=["user", "app"])
+
+
 SCHEMA = _table(
     owner=_field("string", "GitHub login that claims work. Must match the deployed identity."),
     allowed_repos=_field("array", 'Allowed targets, e.g. ["org/app", "team/*"].', minItems=1),
@@ -41,6 +45,24 @@ SCHEMA = _table(
     checks={"type": "object", "additionalProperties": _field(
         "array", 'Verification commands in the sandbox. Use "owner/repo" or "*" as the key.', minItems=1,
     )},
+    github=_table(
+        default=_identity("Account used for tasks without an override.", "user"),
+        implementation=_identity("Implement changes and maintain the resulting PRs."),
+        pr_review=_identity("Review PRs and follow up on published reviews."),
+        pr_maintenance=_identity("Maintain existing PRs in standalone assignments."),
+        autoresearch=_identity("Publish and monitor experiments."),
+        specs=_identity("Read and update the private assignment queue."),
+        propose_config=_identity("Propose shared review policy changes."),
+        app={
+            **_table(
+                id=_field("integer", "Numeric GitHub App ID."),
+                installation_id=_field("integer", "Numeric GitHub App installation ID."),
+                private_key_file=_field("string", "Worker-only PEM path relative to the host configuration."),
+            ),
+            "required": ["id", "installation_id"],
+            "description": "Use [github.app] with id, installation_id and optional private_key_file from the host.",
+        },
+    ),
     reviews=_table(
         enabled=_field("boolean", "Watch direct GitHub review requests.", False),
         poll_seconds=_field("integer", "Seconds between review scans.", 30, maximum=86400),

@@ -197,6 +197,36 @@ def test_private_github_specs_and_fixed_source(editor, monkeypatch):
             editor.validate(editor.active_text.replace(editor.bootstrap[key], "other"))
 
 
+def test_github_task_modes_are_editable_but_app_credentials_are_host_settings(editor):
+    text = editor.active_text + (
+        '[github]\npr_review = "app"\n[github.app]\nid = 42\ninstallation_id = 123\n'
+        'private_key_file = "signing.pem"\n'
+    )
+    instance = ConfigEditor(editor.path, parse(text, editor.path))
+    assert instance.validate(text)["github"]["pr_review"] == "app"
+    changed = text.replace('pr_review = "app"', 'implementation = "app"')
+    assert instance.validate(changed)["github"]["implementation"] == "app"
+    for changed in (text.replace("installation_id = 123", "installation_id = 124"),
+                    text.replace("signing.pem", "other.pem")):
+        with pytest.raises(EditorError, match="github.app"):
+            instance.validate(changed)
+
+
+def test_config_editor_checks_privacy_as_the_specs_identity(editor, monkeypatch):
+    cfg = editor.bootstrap | {"specs_url": "https://github.com/ops/private.git",
+                              "github": {"specs": "app", "app": {"id": 42, "installation_id": 123}}}
+    seen = []
+
+    def private_check(client, repo):
+        seen.append(client.app)
+        return {"full_name": repo, "private": False}
+
+    monkeypatch.setattr(config_editor.GitHub, "repository", private_check)
+    with pytest.raises(EditorError, match="private GitHub"):
+        ConfigEditor(editor.path, cfg).start()
+    assert seen[0].installation_id == 123
+
+
 @pytest.mark.parametrize("extra", [
     "mystery = 1", "broken = [", "[reviews]\ndelay_seconds = -1", "[mcp]\nenabled = 1",
     "[email]\npassword_env = 'GH_TOKEN'", "[autoresearch]\nmax_iterations_limit = 5",

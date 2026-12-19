@@ -5,6 +5,7 @@ import platform
 import re
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .autoresearch_workflow import AutoresearchWorkflowMixin
 from .coordination import AUTORESEARCH, PR_MAINTENANCE
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
+from .github_auth import app_for
 from .harness import HarnessError
 from .inbox import is_session_revoked
 from .maintenance import MaintenanceMixin
@@ -85,14 +87,15 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         self.owner = config["owner"]
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", self.owner):
             raise WorkflowError("Invalid GitHub owner login")
-        self.github = github or GitHub(config.get("git_timeout", 90), emit=emit)
+        self._user_github = github or GitHub(config.get("git_timeout", 90), emit=emit)
+        self._app_github = ContextVar("app_github", default=None)
         self.git_factory = git_factory
         self.pi_harness = pi_harness
         self._revocation_check = revocation_check or (
             lambda sid: is_session_revoked(Path(self.config["data_dir"]) / "mcp-auth", sid)
         )
         self._now_ts = now or time.time
-        self._scan_login_verified = False
+        self._scan_login_verified = set()
         self._handlers = {}
         self.register_handler(
             "implementation",
@@ -118,6 +121,32 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             monitor_fn=self._monitor_autoresearch,
             eligible_fn=self._eligible_autoresearch,
         )
+
+    @contextmanager
+    def github_task(self, task):
+        """Bind API and Git to the same identity, including nested eligibility checks."""
+        app = app_for(self.config, task)
+        client = GitHub(self.config.get("git_timeout", 90), emit=self.emit, app=app) if app else None
+        token = self._app_github.set(client)
+        try:
+            yield
+        finally:
+            self._app_github.reset(token)
+
+    @property
+    def github(self):
+        return self._app_github.get() or self._user_github
+
+    @property
+    def github_app(self):
+        client = self._app_github.get()
+        return client.app if client else None
+
+    @property
+    def actor(self):
+        """The author of GitHub writes. Assignments and requests still target owner."""
+        app = self.github_app
+        return app.login() if app else self.owner
 
     def register_handler(self, job_type, *, run_fn, monitor_fn=None, eligible_fn=None):
         if not isinstance(job_type, str) or not job_type:
@@ -146,7 +175,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         return work_type
 
     def _is_private_mcp_review(self, job):
-        return self._is_mcp(job) and self._review(job) and not bool(job.meta.get("publish_review"))
+        return self._is_mcp(job) and self._review(job) and job.meta.get("publish_review") is not True
 
     def _attachments_dir(self, job):
         if not self._is_mcp(job):
@@ -300,8 +329,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         root = Path(self.config["data_dir"]) / "targets" / job.key
         timeout = self.config.get("git_timeout", 90)
         if self.git_factory:
-            return self.git_factory(root, repo, self.owner, timeout)
-        return TargetGit(root, repo, self.owner, timeout, emit=self.emit)
+            return self.git_factory(root, repo, self.actor, timeout)
+        return TargetGit(root, repo, self.actor, timeout, emit=self.emit, app=self.github_app)
 
     def _review(self, job):
         return job.meta.get("work_type") in {"review", "pr_review"}
@@ -310,7 +339,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         return job.meta.get("work_type") == AUTORESEARCH
 
     def _login(self):
-        if self.github.login().casefold() != self.owner.casefold():
+        login = self.github.login()
+        if not self.github_app and login.casefold() != self.owner.casefold():
             raise WorkflowError("Authenticated GitHub account does not match the configured owner")
 
     def _assert_current(self, job):
@@ -337,7 +367,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
 
     def _own_question(self, item):
         return ("<!-- arondir-question:" in (item.get("body") or "")
-                and (item.get("user") or {}).get("login", "").casefold() == self.owner.casefold())
+                and (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold())
 
     def _issue_context(self, job):
         issue = self._live_issue(job)
@@ -395,16 +425,16 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
 
     def eligible(self, job):
         self._repo(job)
-        if not self._scan_login_verified:
-            self._login()
-            self._scan_login_verified = True
-        handler = self._handlers.get(self._job_type(job))
+        job_type = self._job_type(job)
+        handler = self._handlers.get(job_type)
         if handler is None:
             return False
-        eligible_fn = handler.get("eligible")
-        if eligible_fn is None:
-            return True
-        return bool(eligible_fn(job))
+        with self.github_task(job_type):
+            if self.actor not in self._scan_login_verified:
+                self._login()
+                self._scan_login_verified.add(self.actor)
+            eligible_fn = handler.get("eligible")
+            return eligible_fn is None or bool(eligible_fn(job))
 
     def _eligible_autoresearch(self, job):
         if self._is_mcp(job) and not self._mcp_authorized(job):
@@ -430,7 +460,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             raise
         if job.meta.get("status") != "ready_for_implementation":
             return True
-        problem = self._review_permission(job, repo, number, pull)
+        problem = self._review_permission(job, repo, number, pull, allow_private=True)
         return problem in {None, "self-review is blocked"}
 
     def _eligible_pr_maintenance(self, job):
@@ -515,8 +545,12 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                     raise WorkflowError("Target content copies private assignment prose")
 
     def _intent(self, job, kind, **fields):
-        job.local["pending"] = {"kind": kind, **fields}
+        job.local["pending"] = {"kind": kind, "actor": self.actor, **fields}
         job.save_local()
+
+    def _owns_intent(self, pending):
+        # Legacy pending writes were always issued by the configured user.
+        return pending.get("actor", self.owner).casefold() == self.actor.casefold()
 
     def _clear(self, job):
         job.local.pop("pending", None)
@@ -530,7 +564,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         pull_base = pull.get("base") or {}
         sha = self._pull_head(pull)
         if (found_repo.casefold() != repo.casefold() or found_number != number
-                or (pull.get("user") or {}).get("login", "").casefold() != self.owner.casefold()
+                or (pull.get("user") or {}).get("login", "").casefold() != self.actor.casefold()
                 or pull.get("state") != "open"
                 or (head.get("repo") or {}).get("full_name", "").casefold() != repo.casefold()
                 or (pull_base.get("repo") or {}).get("full_name", "").casefold() != repo.casefold()
@@ -554,7 +588,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         source_repo, issue_number, _ = public_source(source, "issues")
         owned = {}
         for item in self.github.closing_pulls(source_repo, issue_number):
-            if item.get("state") != "OPEN" or (item.get("author") or {}).get("login", "").casefold() != self.owner.casefold():
+            if item.get("state") != "OPEN" or (item.get("author") or {}).get("login", "").casefold() != self.actor.casefold():
                 continue
             candidate_repo, number, _ = public_source(item.get("url"), "pull")
             if candidate_repo.casefold() == repo.casefold():
@@ -614,9 +648,9 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             self._assert_current(job)
             existing = self.github.create_pull(repo, {"head": branch, "base": base, "title": title, "body": body})
         pull_head = existing.get("head") or {}
-        author = (existing.get("user") or {}).get("login", self.owner)
+        author = (existing.get("user") or {}).get("login", "")
         if (pull_head.get("ref", branch) != branch or existing.get("base", {}).get("ref", base) != base
-                or author.casefold() != self.owner.casefold()
+                or author.casefold() != self.actor.casefold()
                 or (job.local.get("head") and pull_head.get("sha") != job.local["head"])):
             raise WorkflowError("Existing pull request does not match the owned branch and base")
         url = existing["html_url"]
@@ -760,7 +794,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             job.save_local()
             job.update(status="needs_clarification", implementation_status="blocked", blocker=pending["question"])
         if not any(pending["marker"] in item.get("body", "") and
-                   item.get("user", {}).get("login", "").casefold() == self.owner.casefold()
+                   item.get("user", {}).get("login", "").casefold() == self.actor.casefold()
                    for item in self.github.comments(repo, number)):
             self._login()
             self._assert_current(job)
@@ -1014,18 +1048,21 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         if job.meta.get("implementation_pr"):
             self._maintain(job)
 
-    def run(self, job):
+    def _dispatch(self, job, action):
         job_type = self._job_type(job)
         handler = self._handlers.get(job_type)
         if handler is None:
             raise WorkflowError(f"Unsupported job type: {job_type}")
-        return handler["run"](job)
+        if fn := handler.get(action):
+            with self.github_task(job_type):
+                for key in ("pending", "maintenance_actions"):
+                    pending = job.local.get(key)
+                    if pending and not self._owns_intent(pending):
+                        raise WorkflowError("Restore the previous GitHub identity to reconcile pending writes")
+                return fn(job)
+
+    def run(self, job):
+        return self._dispatch(job, "run")
 
     def monitor(self, job):
-        job_type = self._job_type(job)
-        handler = self._handlers.get(job_type)
-        if handler is None:
-            raise WorkflowError(f"Unsupported job type: {job_type}")
-        monitor_fn = handler.get("monitor")
-        if monitor_fn is not None:
-            return monitor_fn(job)
+        return self._dispatch(job, "monitor")

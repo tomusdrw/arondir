@@ -24,7 +24,7 @@ from .email_template import LOGO_CID, render_alert
 
 _SENSITIVE = re.compile(r"password|passwd|secret|token|api[_-]?key|authorization|cookie", re.IGNORECASE)
 _RAW = {"prompt", "body", "spec", "messages", "diff", "environment", "env"}
-_TOKEN = re.compile(r"(?:github_pat_|gh[pousr]_|sk-)[a-zA-Z0-9_-]{8,}")
+_TOKEN = re.compile(r"(?:github_pat_|gh[pousr]_|sk-)[a-zA-Z0-9_.-]{8,}")
 _AUTH = re.compile(r"(?i)(bearer\s+|(?:https?|ssh)://)[^\s/@]+(?=@)|(?i:bearer)\s+[^\s,;]+")
 _ASSIGNMENT = re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*)[^\s,;]+")
 
