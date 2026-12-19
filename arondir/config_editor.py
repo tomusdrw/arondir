@@ -22,6 +22,7 @@ from .sandbox import _endpoint
 CONFIG_PATH = "arondir/config.toml"
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_MESSAGE_CHARS = 4000
+CHAT_HISTORY_PAIRS = 5
 _MAX_REPLY_BYTES = 512 * 1024
 _CONFLICT = "The repository changed. Copy your draft before reloading the saved file."
 _PROMPT = """Help the operator edit Arondir TOML. Reply in the user's language.
@@ -58,6 +59,16 @@ def _error_line(text, message):
             if (section + "." if section else "") + match[1] == field:
                 return line
     return None
+
+
+def _smtp_settings(email):
+    security = email.get("security", "starttls")
+    return {
+        "username": email.get("username"),
+        "host": email.get("host"),
+        "security": security,
+        "port": email.get("port", 465 if security == "tls" else 587),
+    }
 
 
 def _complete(active, messages):
@@ -127,7 +138,8 @@ class ConfigEditor:
         self.directory = Path(bootstrap["data_dir"]) / "worker-config"
         self.mirror = self.directory / f"{self.scope}.toml"
         self.chat = EditorChat(self.directory / "conversation.sqlite", self.scope)
-        self.lock = threading.RLock()
+        self.git_lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.pending = None
         self.active = bootstrap
         self.active_text = ""
@@ -162,12 +174,13 @@ class ConfigEditor:
             # A change in the repository must never redirect an existing host secret.
             email = draft["email"]
             original = self.bootstrap["email"]
-            for key, default in (("password_env", "ARONDIR_SMTP_PASSWORD"), ("resend_api_key_env", "RESEND_API_KEY")):
-                if key in email and email[key] != original.get(key, default):
+            for key, default in (("password_env", None), ("resend_api_key_env", "RESEND_API_KEY")):
+                if email.get(key, default) != original.get(key, default):
                     raise ValueError(f"email.{key} must match the deployment")
-            if email.get("username") and email.get("backend", "smtp") == "smtp":
-                for key in ("host", "port", "security", "username"):
-                    if email.get(key) != original.get(key):
+            if original.get("username") or email.get("username"):
+                deployed = _smtp_settings(original)
+                for key, value in _smtp_settings(email).items():
+                    if value != deployed[key]:
                         raise ValueError(f"email.{key} for authenticated SMTP must match the deployment")
             return draft
         except (ValueError, TypeError, RuntimeError, OSError) as exc:
@@ -234,7 +247,7 @@ class ConfigEditor:
         return self.active
 
     def status(self):
-        with self.lock:
+        with self.state_lock:
             return {"active": hashlib.sha256(self.active_text.encode()).hexdigest(), "pending": self.pending is not None}
 
     def inspect(self, body):
@@ -250,8 +263,18 @@ class ConfigEditor:
             "digest": hashlib.sha256(text.encode()).hexdigest(),
         }
 
+    @contextmanager
+    def _git_operation(self):
+        # Never queue slow Git requests behind each other or hold the worker state lock across I/O.
+        if not self.git_lock.acquire(blocking=False):
+            raise EditorError(409, "Another configuration operation is in progress. Try again.")
+        try:
+            yield
+        finally:
+            self.git_lock.release()
+
     def read(self):
-        with self.lock, self._repository() as git:
+        with self._git_operation(), self._repository() as git:
             saved = self._snapshot(git)
             return saved | self.source | self.status() | {"digest": hashlib.sha256(saved["text"].encode()).hexdigest()}
 
@@ -283,8 +306,8 @@ class ConfigEditor:
         self.validate(text)
         if not isinstance(body.get("revision"), str):
             raise EditorError(400, "Missing configuration revision.")
-        with self.lock:
-            if self.pending:
+        with self._git_operation():
+            if self.status()["pending"]:
                 raise EditorError(409, "Wait for the worker to finish applying the configuration.")
             with self._repository() as git:
                 head = self._commit(git, text, body["revision"])
@@ -296,31 +319,39 @@ class ConfigEditor:
                     "digest": hashlib.sha256(text.encode()).hexdigest(), **self.status()}
 
     def apply(self, body):
-        with self.lock:
+        with self._git_operation():
             with self._repository() as git:
                 saved = self._snapshot(git)
-            if saved["initial"] or self.pending or body.get("revision") != saved["revision"]:
+            if saved["initial"] or self.status()["pending"] or body.get("revision") != saved["revision"]:
                 raise EditorError(409, _CONFLICT)
             if "text" in body and body["text"] != saved["text"]:
                 raise EditorError(409, "Save your edits before applying the configuration.")
             draft = self.validate(saved["text"])
             self._store(saved["text"])
-            self.pending = (draft, saved["text"])
+            with self.state_lock:
+                self.pending = (draft, saved["text"])
             return self.status()
 
     def activate(self):
         """Called only by the supervisor between passes, never by a request thread."""
-        with self.lock:
+        with self.state_lock:
             self.active, self.active_text = self.pending
             self.pending = None
             return self.active
 
     def prepare_chat(self, body):
+        if not isinstance(body, dict):
+            raise EditorError(400, "Expected a configuration request.")
         text = body.get("text")
         self._check_text(text)
-        messages = body["messages"]
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not 1 <= len(messages) <= 2 * CHAT_HISTORY_PAIRS + 1:
+            raise EditorError(400, "Invalid configuration conversation length.")
         for turn in messages:
-            value = turn["content"]
+            if (not isinstance(turn, dict) or set(turn) != {"role", "content"}
+                    or turn.get("role") not in ("user", "assistant")):
+                raise EditorError(400, "Invalid configuration message.")
+            value = turn.get("content")
             if not isinstance(value, str) or not value.strip() or len(value) > MAX_MESSAGE_CHARS:
                 raise EditorError(400, "Enter a message of up to 4,000 characters.")
             self._check_text(value)
@@ -335,7 +366,8 @@ class ConfigEditor:
         prompt = {"request": messages[-1]["content"], "draft": text, "repair": repair, "validation_error": error}
         turns = [{"role": "system", "content": _PROMPT}, *messages[:-1],
                  {"role": "user", "content": json.dumps(prompt)}]
-        active = self.active
+        with self.state_lock:
+            active = self.active
 
         def finish():
             reply, proposal = _complete(active, turns)

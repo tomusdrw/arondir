@@ -629,22 +629,27 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     try:
         while not stop.is_set():
             now = time.monotonic()
-            if initialize or (editor is not None and editor.pending):
-                if not initialize:
-                    config = editor.activate()
-                write_meta(root, config)
-                inbox.write_capabilities(config, _supported_job_types(config), worker_busy=False)
-                mcp_interval = config.get("mcp", {}).get("monitor_interval_seconds", 60)
-                next_full = now
-                next_mcp = now + mcp_interval
-                reviews = config.get("reviews", {})
-                next_review = now if reviews.get("enabled") else math.inf
-                if not reviews.get("enabled") and (root / "public-state/reviews.json").exists():
-                    _run_pass("reviews", config, root, inbox=inbox)
-                previous_review_messages = set()
-                initialize = False
             force_backoff = False
             try:
+                pending = editor.pending if editor is not None else None
+                if initialize or pending:
+                    # Only publish the active revision after all initialization steps succeed.
+                    # The supervisor is the sole consumer of the queued configuration.
+                    candidate = pending[0] if pending else config
+                    write_meta(root, candidate)
+                    inbox.write_capabilities(candidate, _supported_job_types(candidate), worker_busy=False)
+                    mcp_interval = candidate.get("mcp", {}).get("monitor_interval_seconds", 60)
+                    next_full = now
+                    next_mcp = now + mcp_interval
+                    reviews = candidate.get("reviews", {})
+                    next_review = now if reviews.get("enabled") else math.inf
+                    if not reviews.get("enabled") and (root / "public-state/reviews.json").exists():
+                        if _run_pass("reviews", candidate, root, inbox=inbox):
+                            raise RuntimeError("Could not publish the disabled review policy")
+                    if pending:
+                        config = editor.activate()
+                    previous_review_messages = set()
+                    initialize = False
                 if reviews.get("enabled"):
                     if now >= next_review:
                         _run_pass("reviews", config, root, inbox=inbox)

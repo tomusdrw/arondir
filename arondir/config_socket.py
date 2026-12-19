@@ -3,9 +3,10 @@
 import asyncio
 import fcntl
 import json
+import os
 import socketserver
 from contextlib import contextmanager
-from threading import Thread
+from threading import BoundedSemaphore, Thread
 
 from .autoresearch_store import _ensure_dir
 from .config_editor import EditorError
@@ -54,7 +55,40 @@ class _Handler(socketserver.StreamRequestHandler):
             response = [400, {"error": "Invalid configuration request."}]
         except Exception:
             response = [503, {"error": "Worker configuration unavailable."}]
-        self.wfile.write(json.dumps(response, ensure_ascii=False).encode())
+        try:
+            self.wfile.write(json.dumps(response, ensure_ascii=False).encode())
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            # A disconnected dashboard can recover a completed save by revision.
+            pass
+
+
+class _EditorServer(socketserver.ThreadingUnixStreamServer):
+    """Keep status and chat responsive while Git is busy. Drain active handlers on close."""
+
+    def server_bind(self):
+        # Bind before starting the serving thread. Unix socket permissions apply at connect time.
+        self.slots = BoundedSemaphore(12)
+        previous = os.umask(0o177)
+        try:
+            super().server_bind()
+        finally:
+            os.umask(previous)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 @contextmanager
@@ -65,8 +99,7 @@ def serve_editor(root, editor):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if path.is_socket():
             path.unlink()
-        with socketserver.UnixStreamServer(str(path), _Handler) as server:
-            path.chmod(0o600)
+        with _EditorServer(str(path), _Handler) as server:
             server.editor = editor
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
             thread.start()

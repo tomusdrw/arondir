@@ -9,7 +9,7 @@ from difflib import SequenceMatcher
 from http import HTTPStatus
 from threading import Lock, Thread
 
-from .config_editor import EditorError
+from .config_editor import CHAT_HISTORY_PAIRS, EditorError
 
 CHAT_PAGE_SIZE = 10
 CHAT_SCHEMA = """
@@ -106,6 +106,12 @@ class EditorChat:
 
     def submit(self, editor, body):
         scope = self.scope
+        after = body.get("after", 0)
+        if type(after) is not int or not 0 <= after < 2**63:
+            raise EditorError(400, "Invalid conversation cursor.")
+        revision = body.get("revision")
+        if revision is not None and (not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{64}", revision)):
+            raise EditorError(400, "Invalid configuration revision.")
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if conn.execute(
@@ -116,7 +122,7 @@ class EditorChat:
             latest = conn.execute(
                 "SELECT coalesce(MAX(id), 0) FROM editor_chat WHERE scope=?", (scope,)
             ).fetchone()
-            if body.get("after", 0) != latest[0]:
+            if after != latest[0]:
                 raise EditorError(
                     HTTPStatus.CONFLICT, "The conversation changed. Review the latest messages."
                 )
@@ -125,8 +131,8 @@ class EditorChat:
                 return {"turns": []}
             rows = conn.execute(
                 "SELECT message, result FROM editor_chat WHERE scope=? AND result IS NOT NULL "
-                "ORDER BY id DESC LIMIT 5",
-                (scope,),
+                "ORDER BY id DESC LIMIT ?",
+                (scope, CHAT_HISTORY_PAIRS),
             ).fetchall()
             messages = []
             for row in reversed(rows):
@@ -142,7 +148,7 @@ class EditorChat:
             complete = editor.prepare_chat({**body, "messages": messages})
             turn = conn.execute(
                 "INSERT INTO editor_chat(scope,message,draft,revision) VALUES(?,?,?,?)",
-                (scope, message, body.get("text"), body.get("revision")),
+                (scope, message, body.get("text"), revision),
             ).lastrowid
         Thread(target=self._finish, args=(turn, complete), daemon=True).start()
         return self.read() | {"submitted": turn}

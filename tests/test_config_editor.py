@@ -522,3 +522,162 @@ def test_config_form_accepts_urlencoded_64k_toml_and_preserves_line_endings(edit
         assert client.post("/config", data=data, headers=headers).status_code == 200
         assert editor.read()["text"] == text
         assert client.post("/config", data=data | {"text": "x" * 525000}, headers=headers).status_code == 413
+
+
+def test_editor_socket_is_private_at_bind_and_restores_umask(tmp_path, monkeypatch):
+    import os
+    import socketserver
+
+    path = tmp_path / "config-editor/worker.sock"
+    bind = socketserver.UnixStreamServer.server_bind
+    modes = []
+
+    def observe(server):
+        bind(server)
+        modes.append(path.stat().st_mode & 0o777)
+
+    monkeypatch.setattr(socketserver.UnixStreamServer, "server_bind", observe)
+    previous = os.umask(0)
+    try:
+        with serve_editor(tmp_path, None):
+            assert modes == [0o600]
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            assert os.umask(0) == 0
+        assert not path.exists()
+
+        def fail(server):
+            raise OSError("bind failed")
+
+        monkeypatch.setattr(socketserver.UnixStreamServer, "server_bind", fail)
+        with pytest.raises(OSError, match="bind failed"), serve_editor(tmp_path, None):
+            pytest.fail("unexpectedly bound")
+        assert os.umask(0) == 0
+    finally:
+        os.umask(previous)
+
+
+def test_git_save_does_not_block_status_or_chat(editor, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    release = threading.Event()
+    commit = editor._commit
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(5)
+        return commit(*args)
+
+    monkeypatch.setattr(editor, "_commit", slow)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    with serve_editor(tmp_path, editor), TestClient(app) as client, ThreadPoolExecutor(3) as pool:
+        csrf = _fields(client.get("/config"))["_csrf"]
+        headers = {"origin": "http://testserver", "x-arondir-csrf": csrf}
+        draft = editor.read()
+        draft["text"] += "# slow save\n"
+        saving = pool.submit(client.post, "/api/config/save", json=draft, headers=headers)
+        try:
+            assert entered.wait(3)
+            status = pool.submit(client.get, "/api/config/status")
+            chat = pool.submit(client.get, "/api/config/conversation")
+            assert status.result(timeout=2).json()["pending"] is False
+            assert chat.result(timeout=2).json()["turns"] == []
+            assert not saving.done()
+        finally:
+            release.set()
+        assert saving.result(timeout=5).status_code == 200
+        assert editor.mirror.read_text() == draft["text"]
+
+
+def test_authenticated_email_and_secret_names_cannot_be_removed_or_redirected(editor):
+    email = '''
+[email]
+enabled = true
+from = "worker@example.org"
+to = ["ops@example.org"]
+host = "mail.example.org"
+username = "worker"
+password_env = "CUSTOM_SMTP"
+resend_api_key_env = "CUSTOM_RESEND"
+'''
+    text = editor.active_text + email
+    deployed = ConfigEditor(editor.path, parse(text, editor.path))
+    deployed.validate(text + 'security = "starttls"\nport = 587\n')
+    for key in ("username", "password_env", "resend_api_key_env"):
+        stripped = re.sub(rf"^{key} = .*\n", "", text, flags=re.M)
+        with pytest.raises(EditorError, match=key):
+            deployed.validate(stripped)
+    for changed in (
+        text.replace('username = "worker"', 'username = ""').replace("mail.example.org", "other.example.org"),
+        text.replace("mail.example.org", "other.example.org"),
+        text + 'security = "tls"\n',
+        text + "port = 465\n",
+        editor.active_text,
+    ):
+        with pytest.raises(EditorError, match="email"):
+            deployed.validate(changed)
+    with pytest.raises(EditorError, match="email"):
+        editor.validate(text.replace("CUSTOM_SMTP", "ARONDIR_SMTP_PASSWORD").replace("CUSTOM_RESEND", "RESEND_API_KEY"))
+
+
+def test_chat_rejects_malformed_or_oversized_context_before_calling_model(editor):
+    turn = {"role": "user", "content": "question"}
+    for messages in [None, "hello", [], [{}], [None], [turn] * 12,
+                     [turn | {"content": 1}], [turn | {"content": "x" * 4001}],
+                     [turn | {"role": "system"}], [turn | {"content": "   "}]]:
+        with pytest.raises(EditorError) as error:
+            editor.prepare_chat({"text": editor.active_text, "messages": messages})
+        assert error.value.status == 400
+    with pytest.raises(EditorError) as error:
+        editor.prepare_chat({"text": editor.active_text})
+    assert error.value.status == 400
+
+
+@pytest.mark.parametrize("failure", ["initial", "metadata", "capabilities", "cleanup", "activate"])
+def test_worker_retries_initialization_and_activation_with_backoff(editor, monkeypatch, capsys, failure):
+    root = Path(editor.active["data_dir"])
+    (root / "public-state").mkdir(exist_ok=True)
+    (root / "public-state/reviews.json").write_text("{}")
+    snapshot = editor.read()
+    new = snapshot | {"text": snapshot["text"].replace("timeout = 110", "timeout = 230")}
+    saved = editor.save(new)
+    runs, waits, errors = [], [], []
+
+    class Stop:
+        def is_set(self):
+            return 230 in runs or len(waits) > 5
+
+        def wait(self, timeout):
+            waits.append(timeout)
+
+    def maybe_fail(stage):
+        if failure == stage and not errors:
+            errors.append(stage)
+            raise OSError("transient initialization error")
+
+    def record(command, config, *args, **kwargs):
+        if command == "reviews" and config["timeout"] == 230:
+            maybe_fail("cleanup")
+        if command == "run":
+            runs.append(config["timeout"])
+            if len(runs) == 1:
+                editor.apply(saved)
+
+    def activate():
+        maybe_fail("activate")
+        return original_activate()
+
+    def write_caps(self, config, *args, **kwargs):
+        if config["timeout"] == 230:
+            maybe_fail("capabilities")
+
+    original_activate = editor.activate
+    monkeypatch.setattr(cli, "_run_pass", record)
+    monkeypatch.setattr(editor, "activate", activate)
+    monkeypatch.setattr(cli, "write_meta", lambda root, cfg: maybe_fail("initial" if cfg["timeout"] == 110 else "metadata"))
+    monkeypatch.setattr(cli.InboxWorker, "write_capabilities", write_caps)
+    assert cli.serve(editor.active, root, stop_event=Stop(), editor=editor, inbox_interval=0.25) == 0
+    assert errors == [failure]
+    assert runs == [110, 230] and not editor.pending
+    assert waits == [0.25, 0.25]
+    assert "transient initialization error" in capsys.readouterr().err
