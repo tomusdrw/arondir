@@ -13,6 +13,8 @@ See [setup and troubleshooting](../README.md#automatic-pr-reviews) for operator 
 
 The `pr_review` setting in the [local GitHub configuration](../README.md#choose-an-identity-per-task) selects the credentials for discovery, policy reads, checkouts, reviews and follow-up. Direct requests and withdrawals always target the `owner` user. A bot review can leave that request open. The same request, head and discussion must remain idle after a confirmed submission. Check the publishing actor when reconciling a pending review or filtering earlier comments. A change of publishing identity must never cause a pending write to be sent again under the new login.
 
+Automatic discovery skips PRs authored by `owner` or the reviewing account, even in trusted repositories. A GitHub App can review an owner-authored PR through a manual or MCP assignment with explicit publication consent.
+
 ## Polling and freshness
 
 The private state caches allowed search results for two minutes across restarts. A change to the worker account or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.

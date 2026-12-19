@@ -7,6 +7,6 @@
 
 ## Status
 
-The worker supports one GitHub.com installation and the existing user login. The [configuration example](../config.example.toml) selects the app for reviews. The public self-review guard covers both the request recipient and the reviewer.
+The worker supports one GitHub.com installation and the existing user login. The [configuration example](../config.example.toml) selects the app for reviews. The app can publicly review PRs opened by the owner only for manual or authorized MCP assignments with `publish_review` set to true. The publishing account cannot review its own PR publicly. Automated reviews and queued tasks retain both exclusions.
 
 Tests use a temporary signing key, simulated GitHub responses and a local Git repository. They exercise restarts after GitHub has accepted a PR, a review or a configuration proposal. A live installation still needs an operator-provided key and access to the selected repositories.

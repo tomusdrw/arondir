@@ -61,7 +61,9 @@ private_key_file = "github-app.pem"
 2. Store the app's private PEM file outside repositories, shared volumes and sandbox mounts. Keep it readable only by the worker. Relative paths start at the TOML directory. To use a secret store, omit `private_key_file` and supply the PEM in `ARONDIR_GITHUB_APP_PRIVATE_KEY`. Actual line breaks and literal `\n` separators both work.
 3. Grant each identity access to its repositories and operations. For reviews, allow reading contents, issues, checks and commit statuses, and writing pull requests. Add contents write access for pushes and Actions access for reading logs or rerunning jobs. Give the queue identity read/write access to the specs repository. Check the [GitHub App permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) for the endpoints you use.
 
-Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitted. For **app-only** operation, set `default = "app"`, remove all overrides and keep `[github.app]`. This requires no user token. Keep `owner` as the user login for incoming assignments in either mode. Arondir blocks public reviews of PRs opened by `owner` or by the account selected for review.
+Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitted. For **app-only** operation, set `default = "app"`, remove all overrides and keep `[github.app]`. This requires no user token. Keep `owner` as the user login for incoming assignments in either mode.
+
+**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and explicit consent for that PR. Set `publish_review: true` in a manual review file or pass `publish_review=true` to MCP `submit_review`. This authorizes a public verdict, including approval when required checks pass. Automatic reviews and queued assignments cannot authorize this exception. The publishing account can never review its own PR publicly.
 
 | Key under `[github]` | Operations |
 | --- | --- |

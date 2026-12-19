@@ -16,6 +16,7 @@ from arondir.config import load
 from arondir.coordination import Store
 from arondir.github import GitHub, GitHubError
 from arondir.github_auth import GitHubApp, _installation, app_for
+from arondir.inbox import InboxClient
 from arondir.review_watch import poll_reviews
 from arondir.targetgit import TargetGitError
 from arondir.workflow import Workflow, WorkflowError
@@ -188,13 +189,85 @@ def test_review_requests_use_owner_but_recovery_checks_the_actor(app_config, mon
     Workflow(cfg, None, Mock()).monitor(job)
     assert job.update.call_args.kwargs["review_url"].endswith("review-2")
     submit.assert_not_called()
-    job.source = "manual"
-    job.meta["publish_review"] = True
-    for login in ("worker", "green-elf[bot]"):
-        pull["user"]["login"] = login
-        job.update.reset_mock()
-        worker.run(job)
-        assert job.update.call_args.kwargs["blocker"] == "self-review is blocked"
+
+
+@pytest.mark.parametrize("source", ["manual", "mcp"])
+def test_explicit_app_review_can_publish_on_owner_pr(app_config, tmp_path, monkeypatch, source):
+    cfg, _ = app_config
+    cfg["mcp"]["enabled"] = True
+    url = "https://github.com/acme/lib/pull/7"
+    pull = {"state": "open", "user": {"login": "Worker"}, "requested_reviewers": [],
+            "head": {"sha": "a" * 40}, "base": {"ref": "main", "sha": "b" * 40}}
+    monkeypatch.setattr(GitHub, "pull", lambda *args: pull)
+    for method in ("reviews", "checks", "required_checks", "comments", "review_comments", "review_threads"):
+        monkeypatch.setattr(GitHub, method, lambda *args: [])
+    posts = []
+
+    def submit(client, repo, number, payload):
+        posts.append((client.login(), repo, number, payload["event"], payload["commit_id"]))
+        return {"user": {"login": client.login()}, "state": "APPROVED", "commit_id": payload["commit_id"],
+                "html_url": url + "#pullrequestreview-1"}
+
+    monkeypatch.setattr(GitHub, "review", submit)
+    harness, git = Mock(), Mock()
+    harness.ask.return_value = '{"verdict":"APPROVE","body":"Looks good."}'
+    git.return_value.text.return_value = "diff"
+    worker = Workflow(cfg, harness, Mock(), git_factory=git)
+    store = Store(cfg, Mock())
+    if source == "manual":
+        path = tmp_path / "review.md"
+        path.write_text(f"---\nwork_type: pr_review\ntarget_repo: acme/lib\nsource_pr_url: {url}\n"
+                        "publish_review: true\n---\nCheck the migration.")
+        job = store.next_job(path, eligible=worker.eligible)
+    else:
+        client = InboxClient(tmp_path / "inbox", tmp_path / "public-state", tmp_path / "logs")
+        client.enqueue_command("submit", job_id="explicit-review-111122223333", session_id="sess-1",
+                               granted_scopes=["jobs:submit"], session_repos=None,
+                               payload={"job_type": "pr_review", "target_repo": "acme/lib", "pr_url": url,
+                                        "publish_review": True})
+        job = store.next_job(inbox_only=True, eligible=worker.eligible)
+    worker.run(job)
+    assert posts == [("green-elf[bot]", "acme/lib", 7, "APPROVE", pull["head"]["sha"])]
+    assert job.meta["status"] == "completed"
+
+
+@pytest.mark.parametrize("mode, source, publish, author", [
+    ("user", "manual", True, "worker"),
+    ("app", "manual", True, "green-elf[bot]"),
+    ("app", "manual", False, "worker"),
+    ("app", "queue", True, "worker"),
+    ("app", "github_review", True, "worker"),
+])
+def test_public_self_review_guard(app_config, mode, source, publish, author):
+    cfg, _ = app_config
+    cfg["github"]["pr_review"] = mode
+    worker = Workflow(cfg, None, Mock())
+    job = SimpleNamespace(source=source, meta={"work_type": "pr_review", "publish_review": publish})
+    pull = {"state": "open", "user": {"login": author}, "requested_reviewers": [{"login": "worker"}]}
+    with worker.github_task("pr_review"):
+        assert worker._review_permission(job, "acme/lib", 7, pull) == "self-review is blocked"
+
+
+def test_explicit_app_review_rechecks_mcp_consent_before_publication(app_config, monkeypatch):
+    cfg, _ = app_config
+    cfg["mcp"]["enabled"] = True
+    revoked = Mock(return_value=False)
+    worker = Workflow(cfg, None, Mock(), revocation_check=revoked)
+    job = SimpleNamespace(is_mcp=True, key="k", record={"mcp": {"session_id": "id", "granted_scopes": ["jobs:submit"]}},
+                          meta={"work_type": "pr_review", "publish_review": True}, local={}, save_local=Mock())
+    job.update = job.meta.update
+    job.assert_current = lambda: setattr(revoked, "return_value", True)
+    pull = {"state": "open", "user": {"login": "worker"}, "head": {"sha": "a" * 40},
+            "base": {"ref": "main", "sha": "b" * 40}}
+    monkeypatch.setattr(GitHub, "pull", lambda *args: pull)
+    submit = Mock()
+    monkeypatch.setattr(GitHub, "review", submit)
+    with worker.github_task("pr_review"):
+        worker._intent(job, "review", sha=pull["head"]["sha"], base=pull["base"], outcome="commented", payload={})
+        worker._submit_review(job, "acme/lib", 7, [])
+    assert job.meta["blocker"] == "MCP session is no longer authorized"
+    assert "pending" not in job.local
+    submit.assert_not_called()
 
 
 def test_target_git_only_passes_selected_credentials_to_remote_operations(app_config, monkeypatch):

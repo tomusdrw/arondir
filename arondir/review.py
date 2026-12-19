@@ -28,19 +28,22 @@ class ReviewMixin:
             return "pull request is closed or merged"
         if self._is_mcp(job) and not self._mcp_authorized(job):
             return "MCP session is no longer authorized"
-        if self._is_private_mcp_review(job):
-            if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
-                return "review assignment explicitly withdrawn"
-            return None
-        if (pull.get("user") or {}).get("login", "").casefold() in {self.owner.casefold(), self.actor.casefold()}:
-            return "self-review is blocked"
         if job.meta.get("status") in {"withdrawn", "cancelled", "canceled"} or job.meta.get("withdrawn") is True:
             return "review assignment explicitly withdrawn"
-        if _automatic(job):
-            return job.permission(pull)
-        manual = getattr(job, "source", None) == "manual" or getattr(job, "is_manual", False)
+        if self._is_private_mcp_review(job):
+            return None
+        # A distinct app may review the owner's PR only with explicit publication consent.
+        author = (pull.get("user") or {}).get("login", "").casefold()
+        if author == self.actor.casefold():
+            return "self-review is blocked"
+        source = getattr(job, "source", None)
+        manual = source == "manual" or (source is None and getattr(job, "is_manual", False))
         if (manual or self._is_mcp(job)) and job.meta.get("publish_review") is True:
             return None
+        if author == self.owner.casefold():
+            return "self-review is blocked"
+        if _automatic(job):
+            return job.permission(pull)
         request = job.meta.get("review_request_url")
         if job.meta.get("review_request_kind") == "comment" or (request or "").find("#issuecomment-") >= 0:
             request_repo, request_number, anchor = _wf().public_source(request or job.meta.get("source_pr_url"), "pull")
