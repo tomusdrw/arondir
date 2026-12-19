@@ -5,7 +5,15 @@ set -euo pipefail
 : "${ENV_FILE:?Nori service environment is required}" "${ARONDIR_CONFIG_PATH:?Set a host config path}"
 [[ "$TARGET_IMAGE" == *@sha256:* ]] || { echo "Expected Nori's digest-pinned image" >&2; exit 2; }
 
-docker pull "$TARGET_IMAGE"
+profile=${ARONDIR_SECCOMP_PROFILE:-/config/arondir-seccomp.json}
+if [[ -z "${ARONDIR_SECCOMP_PROFILE:-}" && ! -e "$profile" && ! -L "$profile" ]]; then
+  echo "Warning: $profile is absent. The worker will run with seccomp=unconfined." >&2
+  profile=unconfined
+fi
+if [[ "$profile" == /config/* && ! -f "$profile" ]]; then
+  echo "Missing seccomp profile at $profile." >&2
+  exit 1
+fi
 
 engine=(docker)
 flags=()
@@ -36,22 +44,12 @@ case "$engine_mode" in
     ;;
 esac
 
-profile=${ARONDIR_SECCOMP_PROFILE:-}
-if [[ -z "$profile" ]]; then
-  if [[ -f /config/arondir-seccomp.json ]]; then
-    profile=/config/arondir-seccomp.json
-  else
-    profile=unconfined
-  fi
-fi
-
 if [[ "$podman_mode" == true ]]; then
   # Docker CLI rejects --userns=keep-id before contacting the engine.
   # Use the native remote client on the same socket Nori already manages.
   engine=("$podman_remote" --url "$url")
   flags=(--pull=never "--userns=keep-id:uid=10001,gid=10001" --user=10001:10001)
   if [[ "$profile" == /config/* ]]; then
-    [[ -f "$profile" ]] || { echo "Missing seccomp profile at $profile." >&2; exit 1; }
     # Podman resolves seccomp profiles on the daemon host.
     config_source=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}' "$HOSTNAME")
     [[ -n "$config_source" ]] || { echo "Missing host /config mount source for seccomp profile." >&2; exit 1; }
@@ -59,6 +57,7 @@ if [[ "$podman_mode" == true ]]; then
   fi
 fi
 
+docker pull "$TARGET_IMAGE"
 docker volume create "${SERVICE}-state" >/dev/null
 options=(
   --network host --cap-drop ALL --security-opt no-new-privileges
