@@ -694,6 +694,65 @@ def test_sessions_ui_creates_and_revokes_static_token(tmp_path):
         assert rejected.status_code == 401
 
 
+@pytest.mark.parametrize("source", ["image", "nori", "local", "legacy-command"])
+def test_web_directory_serves_one_complete_dashboard(tmp_path, monkeypatch, source):
+    from arondir import dashboard, web
+
+    for subdir in ("logs", "public-state", "autoresearch-state", "meta", "inbox", "mcp-auth"):
+        (tmp_path / subdir).mkdir()
+    module = dashboard if source == "legacy-command" else web
+    argv = [module.__name__]
+    if source in {"local", "legacy-command"}:
+        argv.extend(["--web-dir", str(tmp_path)])
+    else:
+        monkeypatch.setenv("ARONDIR_WEB_DIR", str(tmp_path))
+    if source == "nori":
+        # Existing installations pass paths explicitly so older images can still be rolled back.
+        argv.extend([
+            "--logs", str(tmp_path / "logs"), "--public-state", str(tmp_path / "public-state"),
+            "--state", str(tmp_path / "autoresearch-state"), "--meta", str(tmp_path / "meta"),
+            "--inbox", str(tmp_path / "inbox"), "--mcp-auth", str(tmp_path / "mcp-auth"),
+        ])
+    monkeypatch.setattr("sys.argv", argv)
+    apps = []
+    monkeypatch.setattr(web.uvicorn, "run", lambda app, **kwargs: apps.append(app))
+    module.main()
+    with TestClient(apps[0]) as client:
+        assert client.get("/healthz").json() == {"ok": True}
+        for path in ("/", "/reviews", "/autoresearch"):
+            page = client.get(path)
+            assert page.status_code == 200
+            assert 'href="/reviews"' in page.text and 'href="/autoresearch"' in page.text
+            assert 'href="/mcp/sessions"' not in page.text
+        assert 'action="/autoresearch/new"' in client.get("/autoresearch").text
+        assert client.get("/api/autoresearch/jobs").status_code == 200
+        assert client.get("/mcp/sessions").status_code == 404
+
+
+@pytest.mark.parametrize("problem", ["legacy-logs-only", "partial", "missing", "symlink"])
+def test_web_image_rejects_incomplete_deployment_before_startup(tmp_path, monkeypatch, capsys, problem):
+    from arondir import dashboard, web
+
+    for subdir in ("logs", "public-state", "meta", "inbox", "mcp-auth"):
+        (tmp_path / subdir).mkdir()
+    argv = ["arondir.dashboard"]
+    if problem == "legacy-logs-only":
+        argv.extend(["--logs", "/logs"])
+    if problem == "partial":
+        (tmp_path / "autoresearch-state").mkdir()
+        argv.extend(["--logs", str(tmp_path / "logs")])
+    if problem == "symlink":
+        (tmp_path / "autoresearch-state").symlink_to(tmp_path / "logs")
+    monkeypatch.setenv("ARONDIR_WEB_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr(web.uvicorn, "run", lambda *a, **k: pytest.fail("partial panel started"))
+    with pytest.raises(SystemExit) as exc:
+        dashboard.main()
+    assert exc.value.code == 2
+    expected = {"legacy-logs-only": "--logs", "partial": "--public-state"}.get(problem, "autoresearch-state")
+    assert expected in capsys.readouterr().err.split("error:")[-1]
+
+
 def test_cli_main_reads_env_and_disables_proxy_headers(tmp_path, monkeypatch):
     from arondir import web
 

@@ -308,7 +308,7 @@ def _media_type(headers) -> str:
     return raw.split(";", 1)[0].strip().lower()
 
 
-def _read_request_body(headers, rfile) -> bytes:
+def request_body_length(headers) -> int:
     if headers.get_all("Transfer-Encoding"):
         raise _HttpError(411, "Transfer-Encoding is not supported; Content-Length is required")
     cl_values = headers.get_all("Content-Length") or []
@@ -324,6 +324,11 @@ def _read_request_body(headers, rfile) -> bytes:
     length = int(raw_len)
     if length > MAX_BODY_BYTES:
         raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
+    return length
+
+
+def _read_request_body(headers, rfile) -> bytes:
+    length = request_body_length(headers)
     data = rfile.read(length) if length > 0 else b""
     if len(data) != length:
         raise _HttpError(400, "Incomplete request body")
@@ -357,7 +362,7 @@ class AutoresearchDashboardMixin:
 
     @property
     def autoresearch_enabled(self) -> bool:
-        return self.state_dir is not None or self.inbox_dir is not None
+        return self.state_dir is not None or self.meta_dir is not None
 
     @property
     def write_enabled(self) -> bool:

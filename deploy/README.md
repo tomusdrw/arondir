@@ -15,6 +15,14 @@ For a local build use `docker build -t arondir:local .`. The Dockerfile selects 
 
 ## Activity dashboard and MCP server
 
+Arondir ma jeden panel pod jednym adresem. Proces `arondir.web` obsługuje wszystkie zakładki, logowanie i API. Osobny proces workera wykonuje zadania i ma dostęp do tokenu GitHuba oraz prywatnych kopii repozytoriów. Panel przekazuje mu polecenia przez `inbox`.
+
+Obraz ustawia `ARONDIR_WEB_DIR=/var/lib/arondir-web`. Przy starcie aplikacja sprawdza sześć podkatalogów i możliwość zapisu w `inbox` oraz `mcp-auth`. Brak któregoś z nich zatrzymuje start przed podmianą działającej wersji. Skrypt Nori przekazuje te same ścieżki jawnie, żeby można było wrócić do wcześniejszego obrazu.
+
+**Aktualizacja istniejącej usługi.** Jeżeli skrypt uruchamia `arondir.web` i podłącza wszystkie sześć podkatalogów, wystarczy aktualizacja obrazu. Jeżeli uruchamia `arondir.dashboard --logs /logs` lub brakuje podkatalogów, jednorazowo zastąp go [aktualnym skryptem](nori-deploy.sh), zachowaj lokalne ustawienia i wdróż usługę. Nori przechowuje własną kopię skryptu. Nowe widoki korzystające z obecnych danych nie wymagają jej zmiany. Zmiany montowań, uprawnień lub przekazywanych zmiennych mogą wymagać aktualizacji tej kopii.
+
+Do celowego podglądu samych logów w kontenerze wyczyść `ARONDIR_WEB_DIR` wyłącznie w procesie panelu i przekaż `--logs`. Nie udostępniaj panelowi całego wolumenu workera.
+
 Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
 ### Review approvals and webhooks
