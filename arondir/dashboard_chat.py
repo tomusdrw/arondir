@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -122,9 +123,13 @@ def error_page(exc: Exception, cid: str | None) -> tuple[str, int]:
         status, message = exc.status, exc.message
     elif isinstance(exc, OSError):
         status, message = 503, "Conversation storage is unavailable."
-    else:
+    elif type(exc) is ValueError or isinstance(exc, (UnknownConversation, Conflict)):
         status = 404 if isinstance(exc, UnknownConversation) else 409 if isinstance(exc, Conflict) else 400
         message = str(exc)
+    else:
+        # Exception messages may contain paths, payloads or private task data.
+        print(f"Chat request failed ({type(exc).__name__})", file=sys.stderr)
+        status, message = 500, "Chat could not handle this request. Reload the page and try again."
     back = ("/chat", "Back to Chat")
     if cid and re.fullmatch(r"[0-9a-f]{32}", cid) and status != 404:
         back = (f"/chat/{cid}", "Back to conversation")
@@ -326,8 +331,14 @@ def _editor(chat, caps, token, *, message=""):
         )
     notice = ""
     if chat["status"] == "failed":
+        code = chat.get("model_http_status")
+        problem = "The agent could not finish this reply."
+        if type(code) is int:
+            problem = f"The local model returned HTTP {code}."
+            if code == 429:
+                problem += " Wait before retrying."
         notice = (
-            '<div class="banner error" role="alert">The agent could not finish this reply. '
+            f'<div class="banner error" role="alert">{problem} '
             'Send another message or edit the draft directly.</div>'
         )
     note = {

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from starlette.testclient import TestClient
 
-from arondir import cli
+from arondir import cli, dashboard_chat, draft_agent
 from arondir.coordination import Store, WORK_TYPES
 from arondir.inbox import InboxWorker
 from arondir.web import FORM_CSP_HEADER, create_app
@@ -74,6 +74,51 @@ def test_file_preview_save_stale_tab_and_dispatch(env):
     assert store.ingest_inbox() == 1
     job = next(store._mcp_jobs())
     assert job.body == "# Final edit" and job.meta["base_branch"] == "next"
+
+
+def test_unexpected_error_is_redacted_in_page_and_logs(env, monkeypatch, capsys):
+    _, _, client, _ = env
+
+    def broken_projection(*args, **kwargs):
+        raise KeyError("private task details")
+
+    monkeypatch.setattr(dashboard_chat, "render", broken_projection)
+    response = client.get("/chat")
+    assert response.status_code == 500 and 'role="alert"' in response.text
+    log = capsys.readouterr().err
+    assert "KeyError" in log
+    assert "private task details" not in response.text + log
+
+
+def test_model_http_failure_is_actionable_without_recording_the_body(env, capsys):
+    config, worker, client, token = env
+
+    class BusyModel(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(429)
+            self.end_headers()
+            self.wfile.write(b"private provider response")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), BusyModel) as model:
+        config.update(model="test", endpoint=f"http://127.0.0.1:{model.server_port}/v1", timeout=5)
+        server = threading.Thread(target=model.handle_request, daemon=True)
+        server.start()
+        response = client.post("/chat", headers=ORIGIN, data={
+            "_csrf": token, "target_repo": "acme/app", "message": "A private prompt", "spec_file": "Keep me",
+        })
+        path = response.headers["location"]
+        assert draft_agent.process_turn(config)
+        server.join(timeout=3)
+    log = capsys.readouterr().err
+    page = client.get(path).text
+    assert "HTTP 429" in log and "HTTP 429" in page and "Keep me" in page
+    assert "private prompt" not in log and "private provider response" not in page + log
+    assert not worker.pending_files()
+    retry = client.post(path, headers=ORIGIN, data={
+        "_csrf": token, "revision": "2", "action": "reply", "message": "Try again",
+    })
+    assert retry.status_code == 303 and "HTTP 429" not in client.get(path).text
 
 
 def test_reject_unsafe_forms_files_and_disallowed_settings(env):

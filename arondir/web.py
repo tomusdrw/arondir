@@ -435,7 +435,7 @@ def create_app(
                 except ValueError as exc:
                     body, status = dashboard_chat.error_page(exc, cid)
                     if status == 400:
-                        body += dashboard_chat.correction_form(inbox, cid, form, token)
+                        body += await run_in_threadpool(dashboard_chat.correction_form, inbox, cid, form, token)
                 else:
                     return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
             else:
@@ -443,7 +443,7 @@ def create_app(
                     dashboard_chat.render, inbox, cid, token, show_research=dashboard_app.autoresearch_enabled,
                 )
                 status = 200
-        except (_HttpError, OSError, ValueError) as exc:
+        except Exception as exc:
             body, status = dashboard_chat.error_page(exc, cid)
         response = _html_page(
             title="Chat", body_html=body, status_code=status, nav_links=nav, active_href="/chat",

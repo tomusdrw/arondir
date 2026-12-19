@@ -181,6 +181,7 @@ class Conversations:
                 kind, chat["target_repo"], chat["options"] | (options or {}), caps, self.repos,
             )
             chat["status"] = "draft"
+            chat.pop("model_http_status", None)
             if action == "submit":
                 if not chat["draft"].strip():
                     raise ValueError("Enter a draft before submitting the task.")

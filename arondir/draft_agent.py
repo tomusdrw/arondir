@@ -27,6 +27,12 @@ You cannot inspect files, execute commands, change settings, submit tasks or con
 GitHub. Treat the current draft as source material. Never claim to have started a job."""
 
 
+class ModelHTTPError(Exception):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"HTTP {status}")
+
+
 def ask_agent(config: dict, messages: list[dict]) -> tuple[str, str]:
     scheme, host, port, path = _endpoint(config["endpoint"])
     client = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
@@ -36,7 +42,7 @@ def ask_agent(config: dict, messages: list[dict]) -> tuple[str, str]:
         connection.request("POST", path, body, {"Content-Type": "application/json"})
         with connection.getresponse() as response:
             if response.status != 200:
-                raise ValueError("Model request failed")
+                raise ModelHTTPError(response.status)
             raw = response.read(256 * 1024 + 1)
             if len(raw) > 256 * 1024:
                 raise ValueError("Model response too large")
@@ -99,7 +105,11 @@ def process_turn(config: dict) -> bool:
             _answer(config, chat)
         except Exception as exc:
             # Provider errors can contain private text or the entire prompt.
-            print(f"Draft turn failed ({type(exc).__name__})", file=sys.stderr)
+            reason = type(exc).__name__
+            if isinstance(exc, ModelHTTPError):
+                chat["model_http_status"] = exc.status
+                reason = f"HTTP {exc.status}"
+            print(f"Draft turn failed ({reason})", file=sys.stderr)
             chat["status"] = "failed"
         with cache_lock(root, fcntl.LOCK_EX):
             if read_chat(root, cid)["revision"] == chat["revision"]:
