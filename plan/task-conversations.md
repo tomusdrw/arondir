@@ -18,6 +18,8 @@ task types against a temporary inbox at 390 and 1280 pixels.
 
 The follow-up review added per-session storage and queue limits, legacy draft
 recovery, safe model HTTP diagnostics and conflict recovery for stale forms.
-Both Python environments passed 476 tests and 7 subtests. See the
+Chat and Config share a bounded loopback client. Task turns pick up the
+model and permissions activated between worker passes. After integrating
+Config, both Python environments passed 519 tests and 7 subtests. See the
 [maintenance notes](../docs/task-conversations.md) for storage, concurrency,
 submission recovery and the focused test command.
