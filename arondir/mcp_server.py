@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import re
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -16,67 +16,21 @@ from pydantic import AnyHttpUrl
 
 from arondir.autoresearch_store import validate_submission as validate_autoresearch_submission
 from arondir.config import MCP_SCOPES, MERGE_METHODS
-from arondir.coordination import WORK_TYPES
+from arondir.conversations import Conversations, conversation_limits
+from arondir.coordination import SOURCE, WORK_TYPES, _source
 from arondir.inbox import InboxClient, InboxError, InboxWorker, _is_valid_id, _repo_allowed
 from arondir.mcp_auth import ArondirOAuthProvider
+from arondir.task_specs import _intersect_repo_patterns, checked_job_type, checked_repo
 
-_REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\Z", re.ASCII)
-_GITHUB_URL_RE = re.compile(
-    r"^https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)/?\Z",
-    re.IGNORECASE | re.ASCII,
-)
 _TERMINAL_STATUSES = {"completed", "failed", "merged", "reviewed", "cancelled", "canceled", "withdrawn", "rejected"}
-_JOB_TYPE_ALIASES = {
-    "review": "pr_review",
-    "handoff_pr": "pr_maintenance",
-}
-
-
-def _normalize_repo(value: object) -> str:
-    if not isinstance(value, str) or not _REPO_RE.fullmatch(value) or value.split("/")[1] in {".", ".."}:
-        raise ToolError("expected a GitHub owner/repository")
-    return value.lower()
 
 
 def _canonical_github_url(value: object, expected_kind: str) -> tuple[str, str]:
-    match = _GITHUB_URL_RE.fullmatch(value) if isinstance(value, str) else None
-    if not match or match.group(2).lower() != expected_kind:
-        raise ToolError(f"expected a canonical GitHub {expected_kind} URL")
-    repo = _normalize_repo(match.group(1))
-    return f"https://github.com/{repo}/{expected_kind}/{match.group(3)}", repo
-
-
-def _pattern_within(pattern: str, allowed_patterns: list[str]) -> bool:
-    if not isinstance(pattern, str) or "/" not in pattern:
-        return False
-    pat_low = pattern.lower()
-    if pat_low.endswith("/*"):
-        owner = pat_low[:-2]
-        return any(
-            isinstance(allowed, str) and allowed.lower() == f"{owner}/*"
-            for allowed in allowed_patterns
-        )
-    return _repo_allowed(pat_low, allowed_patterns)
-
-
-def _intersect_repo_patterns(
-    server_repos: list[str],
-    session_repos: list[str] | None,
-) -> list[str]:
-    if session_repos is None:
-        return list(server_repos)
-    effective: list[str] = []
-    seen: set[str] = set()
-    for pat in (*session_repos, *server_repos):
-        if not isinstance(pat, str):
-            continue
-        low = pat.lower()
-        if low in seen:
-            continue
-        if _pattern_within(pat, server_repos) and _pattern_within(pat, session_repos):
-            seen.add(low)
-            effective.append(pat)
-    return effective
+    try:
+        url = _source(value, expected_kind)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    return url, SOURCE.fullmatch(url)[1]
 
 
 def _intersect_scopes(
@@ -137,7 +91,7 @@ def create_mcp_server(
     public_url: str | None = None,
     fixed_session: dict[str, Any] | None = None,
 ) -> MCPServer:
-    """Create and configure the Arondir MCP server with all 11 tools."""
+    """Create and configure the Arondir MCP server with Arondir's job and conversation tools."""
     validated_fixed = _validate_fixed_session(fixed_session) if fixed_session is not None else None
 
     if auth_provider is not None and not public_url:
@@ -201,14 +155,10 @@ def create_mcp_server(
         raise ToolError(f"missing required scope: {scope}")
 
     def _check_repo(repo: object, session: dict[str, Any], caps: dict[str, Any], role: str = "target") -> str:
-        norm_repo = _normalize_repo(repo)
-        server_repos = list(caps.get("allowed_repos", []))
-        if not _repo_allowed(norm_repo, server_repos):
-            raise ToolError(f"{role} repository {norm_repo} is not in allowed_repos")
-        session_repos = session.get("repos")
-        if session_repos is not None and not _repo_allowed(norm_repo, session_repos):
-            raise ToolError(f"{role} repository {norm_repo} is outside session repository scope")
-        return norm_repo
+        try:
+            return checked_repo(repo, session.get("repos"), caps, role)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
     def _validate_merge_options(
         auto_merge: object,
@@ -231,18 +181,10 @@ def create_mcp_server(
         return auto_merge, merge_method
 
     def _check_job_type_supported(job_type: str, caps: dict[str, Any]) -> str:
-        if not isinstance(job_type, str) or not job_type.strip():
-            raise ToolError("job_type must be a non-empty string")
-        normalized = _JOB_TYPE_ALIASES.get(job_type, job_type)
-        if normalized == "pr_maintenance" and not caps.get("allow_pr_maintenance", True):
-            raise ToolError("pr_maintenance is disabled by server policy")
-        ar_caps = caps.get("autoresearch") if isinstance(caps.get("autoresearch"), dict) else {}
-        if normalized == "autoresearch" and ar_caps.get("enabled") is False:
-            raise ToolError("autoresearch is disabled by server policy")
-        supported = list(caps.get("supported_job_types", []))
-        if caps.get("worker_ready") and normalized not in supported:
-            raise ToolError(f"unsupported job_type: {job_type}")
-        return normalized
+        try:
+            return checked_job_type(job_type, caps)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
     def _validate_autoresearch_payload(
         raw_payload: dict[str, Any],
@@ -378,9 +320,89 @@ def create_mcp_server(
             "default_merge_method": str(caps.get("default_merge_method", "squash")),
             "merge_check_settle_seconds": int(caps.get("merge_check_settle_seconds", 60)),
             "autoresearch": dict(caps.get("autoresearch") or {}),
+            "conversation_limits": conversation_limits(),
             "worker_busy": bool(caps.get("worker_busy", False)),
             "worker_ready": bool(caps.get("worker_ready", False)),
         }
+
+    @contextmanager
+    def _chats(*, write: bool = False):
+        session, caps, scopes = _load_context("jobs:read", mutating=write)
+        if write:
+            _require_scope("jobs:submit", scopes, session["scopes"], caps)
+        try:
+            yield Conversations(inbox, session["session_id"], session.get("repos"))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        except OSError as exc:
+            raise RuntimeError("conversation storage unavailable") from exc
+
+    @mcp.tool()
+    def start_conversation(
+        message: str = "",
+        spec: str = "",
+        target: str = "",
+        job_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Start with a goal (message), file contents (spec, up to 32 KiB), or both.
+        Leave job_type and target unset for the agent to ask questions and propose any
+        mix of tasks. An optional target provides repository or PR context.
+        Only set job_type for a fixed single-task draft. Requires jobs:read and jobs:submit.
+        Poll get_conversation while waiting. No work starts until submit_conversation.
+        """
+        with _chats(write=True) as chats:
+            return chats.start(job_type, target, spec=spec, message=message)
+
+    @mcp.tool()
+    def list_conversations() -> dict[str, Any]:
+        """List up to 30 recent conversations owned by this session."""
+        with _chats() as chats:
+            return {"conversations": chats.recent()}
+
+    @mcp.tool()
+    def get_conversation(conversation_id: str) -> dict[str, Any]:
+        """Read the transcript, revision, proposed tasks and submitted batches with job stages.
+        An empty tasks list can mean the agent needs more information. Read its reply.
+        Failed turns may include model_http_status. Retry by sending another message.
+        """
+        with _chats() as chats:
+            return chats.get(conversation_id)
+
+    @mcp.tool()
+    def reply_to_conversation(
+        conversation_id: str,
+        revision: int,
+        message: str = "",
+        draft: str | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Answer a question, revise proposed tasks or request follow-up work after submission.
+        Send a message with the latest revision. Only fixed single-task drafts accept manual
+        draft and options edits.
+        """
+        with _chats(write=True) as chats:
+            return chats.reply(conversation_id, revision, message, draft=draft, options=options)
+
+    @mcp.tool()
+    def stop_conversation_turn(conversation_id: str, revision: int) -> dict[str, Any]:
+        """Stop waiting for a draft reply and keep the current draft. Does not cancel a job."""
+        with _chats(write=True) as chats:
+            return chats.stop(conversation_id, revision)
+
+    @mcp.tool()
+    def submit_conversation(
+        conversation_id: str,
+        revision: int,
+        draft: str | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """After user confirmation queue the entire current proposal once.
+        Pass conversation_id and revision. Submitted batches contain the job IDs and
+        dependencies. Use get_job with each job_id. Auto-merge is off. Retry a timeout
+        with the same revision. Only fixed single-task drafts accept draft and options.
+        """
+        with _chats(write=True) as chats:
+            return chats.submit(conversation_id, revision, draft=draft, options=options)
 
     @mcp.tool()
     def submit_implementation(

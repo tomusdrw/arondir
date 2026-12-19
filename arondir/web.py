@@ -24,11 +24,12 @@ from urllib.parse import parse_qs, quote, urlsplit
 import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from arondir import dashboard, dashboard_config, dashboard_reviews
+from arondir import dashboard, dashboard_chat, dashboard_config, dashboard_reviews
 from arondir.config import MCP_SCOPES
 from arondir.config_socket import MAX_REQUEST_BYTES, request_editor
 from arondir.dashboard import DashboardApp
@@ -40,7 +41,8 @@ from arondir.review_hook import review_webhook
 from arondir.ui import count_badge, escape, format_time, icon, page_heading, render_page, section_heading, status_pill
 
 ADMIN_COOKIE_NAME = "arondir_admin_session"
-CSRF_COOKIE_NAME = "arondir_csrf"
+# OAuth and session management use a different token format and SameSite policy from dashboard forms.
+CSRF_COOKIE_NAME = "arondir_mcp_csrf"
 ADMIN_SESSION_TTL_SECONDS = 12 * 3600
 
 FORM_CSP_HEADER = (
@@ -50,7 +52,7 @@ FORM_CSP_HEADER = (
 
 _SCOPE_DESCRIPTIONS: dict[str, str] = {
     "jobs:read": "Read capabilities, job statuses, events, artifacts, and sanitized job logs",
-    "jobs:submit": "Submit implementation, PR review, and PR maintenance jobs",
+    "jobs:submit": "Draft tasks with the agent and submit implementation, autoresearch, review and PR maintenance jobs",
     "jobs:steer": "Answer clarifications, steer active jobs, and cancel jobs",
     "jobs:merge": "Enable auto-merge on pull requests when checks and reviews pass",
 }
@@ -226,7 +228,7 @@ def create_app(
 ) -> Starlette:
     """Create the unified credential-free ASGI app for dashboard, autoresearch UI/API, OAuth consent/sessions, and MCP."""
     logs_path = Path(logs_dir)
-    reviews_ui_enabled = public_state_dir is not None and inbox_dir is not None
+    inbox_ui_enabled = public_state_dir is not None and inbox_dir is not None
     admin_secret = admin_password if isinstance(admin_password, str) and admin_password != "" else None
     if config_socket is not None and not (admin_secret or config_trust_proxy):
         raise ValueError("Config requires an admin password or an explicitly trusted authentication proxy")
@@ -245,7 +247,7 @@ def create_app(
     # Reviews and MCP also use the inbox. Preserve their existing scope when
     # the operator hasn't mounted any Autoresearch data alongside public state.
     autoresearch_inbox = inbox_dir
-    if reviews_ui_enabled and state_dir is None and meta_dir is None:
+    if inbox_ui_enabled and state_dir is None and meta_dir is None:
         autoresearch_inbox = None
     dashboard_app = DashboardApp(
         logs_path,
@@ -256,7 +258,9 @@ def create_app(
         show_logout=admin_secret is not None,
     )
     nav = [("Activity", "/")]
-    if reviews_ui_enabled:
+    if inbox_ui_enabled:
+        inbox = InboxClient(Path(inbox_dir), Path(public_state_dir), logs_path)
+        nav.append(("Chat", "/chat"))
         nav.append(("Reviews", "/reviews"))
     if dashboard_app.autoresearch_enabled:
         nav.append(("Autoresearch", "/autoresearch"))
@@ -271,7 +275,7 @@ def create_app(
             raise ValueError("public_state_dir, inbox_dir, and mcp_auth_dir are required when mcp_enabled=True")
         if not isinstance(public_url, str) or not public_url.strip():
             raise ValueError("public_url is required when mcp_enabled=True")
-        inbox = InboxClient(Path(inbox_dir), Path(public_state_dir), logs_path)
+        assert inbox is not None
         auth_provider = ArondirOAuthProvider(Path(mcp_auth_dir))
         mcp = create_mcp_server(
             inbox=inbox,
@@ -418,6 +422,45 @@ def create_app(
         if total != length:
             raise _HttpError(400, "Incorrect request body length")
         return b"".join(chunks)
+
+    async def chat_endpoint(request: Request) -> Response:
+        assert inbox is not None
+        redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
+        headers = _to_header_message(request)
+        cid = request.path_params.get("conversation_id")
+        token, cookie = dashboard_app._resolve_page_csrf(headers)
+        refresh = 0
+        try:
+            if request.method == "POST":
+                dashboard_app._check_html_same_origin(headers)
+                raw = await _dashboard_post_body(request, headers)
+                form = await dashboard_chat.parse_form(request, raw)
+                dashboard_app._verify_csrf(headers, form.get("_csrf"))
+                try:
+                    location = await run_in_threadpool(dashboard_chat.post, inbox, cid, form)
+                except ValueError as exc:
+                    body, status = dashboard_chat.error_page(exc, cid)
+                    if status == 400:
+                        body += await run_in_threadpool(dashboard_chat.correction_form, inbox, cid, form, token)
+                    elif status == 409:
+                        body += dashboard_chat.unsaved_edits(form)
+                else:
+                    return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+            else:
+                body, refresh = await run_in_threadpool(
+                    dashboard_chat.render, inbox, cid, token, show_research=dashboard_app.autoresearch_enabled,
+                )
+                status = 200
+        except Exception as exc:
+            body, status = dashboard_chat.error_page(exc, cid)
+        response = _html_page(
+            title="Chat", body_html=body, status_code=status, nav_links=nav, active_href="/chat",
+            show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request), refresh_seconds=refresh,
+        )
+        response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
+        return response
 
     async def config_page(request: Request) -> Response:
         redirect = _require_admin(request)
@@ -978,7 +1021,9 @@ def create_app(
         Route("/runs/{run_id:str}", dashboard_endpoint, methods=["GET"]),
     ]
 
-    if reviews_ui_enabled:
+    if inbox_ui_enabled:
+        routes.append(Route("/chat", chat_endpoint, methods=["GET", "POST"]))
+        routes.append(Route("/chat/{conversation_id:str}", chat_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/reviews", reviews_endpoint, methods=["GET", "POST"]))
 
     if config_socket is not None:
@@ -1108,7 +1153,7 @@ def main() -> None:
         "--allowed-host",
         action="append",
         default=None,
-        help="Allowed Host header hostname for mutating autoresearch and review routes (repeatable; defaults to loopback when --bind is loopback)",
+        help="Allowed Host header hostname for mutating dashboard routes (repeatable; defaults to loopback when --bind is loopback)",
     )
     args = parser.parse_args()
 

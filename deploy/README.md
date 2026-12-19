@@ -25,6 +25,14 @@ Do celowego podglądu samych logów w kontenerze wyczyść `ARONDIR_WEB_DIR` wy�
 
 Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, `ARONDIR_GITHUB_APP_PRIVATE_KEY`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
+### Task conversations
+
+The [Chat tab](../README.md#draft-a-task-in-chat) uses the existing `public-state` and `inbox` mounts. Protect the dashboard with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can read dashboard conversations and submit work within the worker's repository policy.
+
+Enable `[mcp]` with `enabled = true` on the worker and keep `jobs:read` and `jobs:submit` in `max_scopes`. The worker uses its configured loopback model to plan tasks independently of long-running jobs. Upgrade the worker before the web container so it can consume grouped submissions from `inbox/pending/plan-<id>/`. The web container only handles the forms and inbox. Set `ARONDIR_MCP_ENABLED=true` only if you also want [remote MCP](#exposing-mcp-over-tailscale).
+
+Include `inbox/conversations/` in private backups. The worker preserves existing drafts across upgrades. See [conversation storage and recovery](../docs/task-conversations.md) for capacity limits, manual archiving and model errors.
+
 ### Configuration editor
 
 Optional configuration sync requires an existing branch in a private specs repository with direct push access. On GitHub the worker verifies repository privacy. **Restrict write access to trusted operators.** Anyone with access to the editor or write access to `arondir/config.toml` on this branch can change the repository allowlist, MCP permissions and review policy.

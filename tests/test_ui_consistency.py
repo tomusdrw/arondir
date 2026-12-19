@@ -26,7 +26,7 @@ def test_palette_matches_ui_css_tokens():
 
 
 def test_landscapes_share_canvas_fade_and_unique_ids():
-    expected = {"activity", "reviews", "autoresearch", "mcp", "config"}
+    expected = {"activity", "chat", "reviews", "autoresearch", "mcp", "config"}
     assert set(ui.LANDSCAPES) == expected
 
     seen_ids: dict[str, str] = {}
@@ -204,6 +204,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
         tab_specs = [
             ("/", "activity", "Activity"),
+            ("/chat", "chat", "Chat"),
             ("/reviews", "reviews", "Reviews"),
             ("/autoresearch", "autoresearch", "Autoresearch"),
             ("/mcp/sessions", "mcp", "MCP Sessions"),
@@ -226,9 +227,27 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
                 assert '<meta http-equiv="refresh"' not in resp.text
                 assert "script-src" not in resp.headers["content-security-policy"]
 
+        token = re.search(r'name="_csrf" value="([^"]+)"', client.get("/chat").text)[1]
+        created = client.post(
+            "/chat", data={"_csrf": token},
+            files={"spec_file": ("task.md", b"# Feature")}, headers={"Origin": "https://testserver"},
+        )
+        assert created.status_code == 303
+        chat_url = created.headers["location"]
+        waiting = client.get(chat_url)
+        _assert_unified_style(waiting.text, chat_url)
+        assert '<meta http-equiv="refresh"' in waiting.text and 'name="message"' not in waiting.text
+        stopped = client.post(
+            chat_url, data={"_csrf": token, "revision": "1", "action": "stop"},
+            headers={"Origin": "https://testserver"},
+        )
+        assert stopped.status_code == 303 and 'name="message"' in client.get(chat_url).text
+
         # Detail, form & error pages: unified shell + logout + no decorative landscape
         for route, expected_status in [
             (f"/runs/{run_id}", 200),
+            (chat_url, 200),
+            ("/chat/unknown", 404),
             ("/autoresearch/new", 200),
             (f"/autoresearch/{job_id}", 200),
             ("/autoresearch/" + "9" * 32, 404),

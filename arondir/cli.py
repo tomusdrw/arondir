@@ -36,6 +36,7 @@ from .cache import prune
 from .config import MCP_SCOPES, REPO_NAME, load
 from .coordination import WORK_TYPES
 from .discovery import PreparationBlocked
+from .draft_agent import serve_drafts
 from .github import GitHub
 from .github_auth import APP_KEY_ENV, app_for
 from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker
@@ -621,6 +622,8 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     ar_backoff = DEFER_BASE_SECONDS
     next_ar_attempt = 0.0
     last_unclaimed_ar_sig: frozenset[tuple[str, int, int]] = frozenset()
+    draft_stop = threading.Event()
+    draft_thread = None
     try:
         while not stop.is_set():
             now = time.monotonic()
@@ -643,6 +646,10 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                             raise RuntimeError("Could not publish the disabled review policy")
                     if pending:
                         config = editor.activate()
+                    if draft_thread is None and config.get("mcp", {}).get("enabled"):
+                        # Take a fresh snapshot of the active configuration at each turn.
+                        draft_thread = threading.Thread(target=serve_drafts, args=(lambda: config, draft_stop), daemon=True)
+                        draft_thread.start()
                     previous_review_messages = set()
                     initialize = False
                 if reviews.get("enabled"):
@@ -729,6 +736,7 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                 delay = max(0.0, wake_at - now_sleep)
             stop.wait(timeout=delay)
     finally:
+        draft_stop.set()
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
     return 0

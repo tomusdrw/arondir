@@ -43,7 +43,7 @@ STYLE: str = (_DIR / "ui.css").read_text(encoding="utf-8")
 
 LANDSCAPES: dict[str, str] = {
     name: (_DIR / f"landscape-{name}.svg").read_text(encoding="utf-8").strip()
-    for name in ("activity", "reviews", "autoresearch", "mcp", "config")
+    for name in ("activity", "chat", "reviews", "autoresearch", "mcp", "config")
 }
 
 _ICONS: dict[str, str] = {

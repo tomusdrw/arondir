@@ -715,3 +715,51 @@ def test_worker_retries_initialization_and_activation_with_backoff(editor, monke
     assert runs == [110, 230] and not editor.pending
     assert waits == [0.25, 0.25]
     assert "transient initialization error" in capsys.readouterr().err
+
+
+def test_task_chat_follows_activated_model_and_permissions(editor, monkeypatch):
+    from queue import Queue
+
+    from arondir import draft_agent
+    from arondir.conversations import Conversations
+    from arondir.inbox import InboxClient
+
+    root = Path(editor.active["data_dir"])
+    inbox = InboxClient(root / "inbox", root / "public-state", root / "logs")
+    chats = Conversations(inbox, "dashboard")
+    seen = Queue()
+    stop = threading.Event()
+
+    def respond(config, messages, **kwargs):
+        seen.put((config["model"], config["mcp"]["allow_pr_maintenance"]))
+        return {"reply": "Updated", "tasks": []}
+
+    def activate(text):
+        editor.apply(editor.save({**editor.read(), "text": text}))
+        deadline = time.monotonic() + 5
+        while editor.pending:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    monkeypatch.setattr(cli, "_run_pass", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(draft_agent, "request_json", respond)
+    supervisor = threading.Thread(
+        target=cli.serve, args=(editor.active, root),
+        kwargs={"editor": editor, "stop_event": stop, "inbox_interval": 0.02},
+    )
+    supervisor.start()
+    try:
+        # Initially disabled. An operator can enable drafting without a process restart.
+        enabled = editor.active_text + "\n[mcp]\nenabled = true\n"
+        activate(enabled)
+        chats.start(target="ops/app", message="First task")
+        assert seen.get(timeout=4) == ("local", True)
+        activate(enabled.replace('model = "local"', 'model = "updated"') + "allow_pr_maintenance = false\n")
+        chats.start(target="ops/app", message="Second task")
+        assert seen.get(timeout=4) == ("updated", False)
+        with pytest.raises(ValueError, match="disabled"):
+            chats.start("handover", "https://github.com/ops/app/pull/42")
+    finally:
+        stop.set()
+        supervisor.join(timeout=3)
+    assert not supervisor.is_alive()

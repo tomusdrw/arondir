@@ -96,6 +96,8 @@ notify_on_complete = true
 resume_on_restart = false
 
 # Optional MCP server policy settings (run stdio MCP via `arondir mcp` and worker via `arondir serve`).
+# Chat also uses this worker inbox. Enable it with jobs:read and jobs:submit
+# to draft and start tasks without exposing an HTTP MCP endpoint.
 # [mcp]
 # enabled = false
 # allow_auto_merge = false
