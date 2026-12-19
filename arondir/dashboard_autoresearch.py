@@ -320,7 +320,7 @@ def _media_type(headers) -> str:
     return raw.split(";", 1)[0].strip().lower()
 
 
-def request_body_length(headers) -> int:
+def request_body_length(headers, *, limit=MAX_BODY_BYTES) -> int:
     if headers.get_all("Transfer-Encoding"):
         raise _HttpError(411, "Transfer-Encoding is not supported; Content-Length is required")
     cl_values = headers.get_all("Content-Length") or []
@@ -332,10 +332,10 @@ def request_body_length(headers) -> int:
     if not re.fullmatch(r"[0-9]+", raw_len):
         raise _HttpError(411, "Invalid Content-Length header")
     if len(raw_len) > 10:
-        raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
+        raise _HttpError(413, f"Request body exceeds {limit} byte limit")
     length = int(raw_len)
-    if length > MAX_BODY_BYTES:
-        raise _HttpError(413, f"Request body exceeds {MAX_BODY_BYTES} byte limit")
+    if length > limit:
+        raise _HttpError(413, f"Request body exceeds {limit} byte limit")
     return length
 
 

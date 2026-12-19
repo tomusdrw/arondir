@@ -598,7 +598,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                     print(f"Failed to clear worker busy state: {exc}", file=sys.stderr)
 
 
-def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None):
+def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None, editor=None):
     """Run the worker supervision loop with fast inbox wakeups, MCP monitoring, and full polling."""
     if type(poll_seconds) is not int or poll_seconds < 1:
         raise ValueError("poll_seconds must be a positive integer")
@@ -612,8 +612,6 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
 
     inbox = InboxWorker(root)
     inbox.ensure_dirs()
-    write_meta(root, config)
-    inbox.write_capabilities(config, _supported_job_types(config), worker_busy=False)
 
     stop = stop_event or threading.Event()
     previous_handlers = {}
@@ -624,21 +622,27 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
             previous_handlers[sig] = signal.getsignal(sig)
             signal.signal(sig, _handle_signal)
 
-    mcp_interval = config.get("mcp", {}).get("monitor_interval_seconds", 60)
-    now = time.monotonic()
-    next_full = now
-    next_mcp = now + mcp_interval
-    reviews = config.get("reviews", {})
-    next_review = now if reviews.get("enabled") else math.inf
-    if not reviews.get("enabled") and (root / "public-state/reviews.json").exists():
-        _run_pass("reviews", config, root, inbox=inbox)
-    previous_review_messages = set()
+    initialize = True
     ar_backoff = DEFER_BASE_SECONDS
     next_ar_attempt = 0.0
     last_unclaimed_ar_sig: frozenset[tuple[str, int, int]] = frozenset()
     try:
         while not stop.is_set():
             now = time.monotonic()
+            if initialize or (editor is not None and editor.pending):
+                if not initialize:
+                    config = editor.activate()
+                write_meta(root, config)
+                inbox.write_capabilities(config, _supported_job_types(config), worker_busy=False)
+                mcp_interval = config.get("mcp", {}).get("monitor_interval_seconds", 60)
+                next_full = now
+                next_mcp = now + mcp_interval
+                reviews = config.get("reviews", {})
+                next_review = now if reviews.get("enabled") else math.inf
+                if not reviews.get("enabled") and (root / "public-state/reviews.json").exists():
+                    _run_pass("reviews", config, root, inbox=inbox)
+                previous_review_messages = set()
+                initialize = False
             force_backoff = False
             try:
                 if reviews.get("enabled"):
@@ -687,7 +691,7 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                         force_backoff = True
                     else:
                         # Drain any additional batch-submitted runnable MCP jobs while making progress.
-                        while not stop.is_set():
+                        while not stop.is_set() and not (editor is not None and editor.pending):
                             before = _runnable_mcp_snapshot(inbox)
                             if not before:
                                 break
@@ -885,6 +889,13 @@ def main(argv=None):
     try:
         config = load(args.config)
         root = Path(config["data_dir"])
+        editor = None
+        if os.environ.get("ARONDIR_CONFIG_SYNC") == "1" and args.command != "logs":
+            from .config_editor import ConfigEditor
+
+            _ensure_private_dir(root, create=True)
+            editor = ConfigEditor(args.config, config)
+            config = editor.start(persist=args.command == "serve")
         if args.command == "logs":
             show_logs(root, args.run_id)
             return 0
@@ -924,6 +935,11 @@ def main(argv=None):
                     raw_poll = int(env_poll)
                 except ValueError as exc:
                     raise ValueError("ARONDIR_POLL_SECONDS must be a positive integer") from exc
+            if editor:
+                from .config_socket import serve_editor
+
+                with serve_editor(root, editor):
+                    return serve(config, root, poll_seconds=raw_poll, inbox_interval=args.inbox_interval, editor=editor)
             return serve(config, root, poll_seconds=raw_poll, inbox_interval=args.inbox_interval)
         return _run_pass(args.command, config, root, file=getattr(args, "file", None))
     except (ValueError, OSError, TypeError) as exc:
