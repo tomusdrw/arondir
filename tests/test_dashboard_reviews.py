@@ -286,6 +286,16 @@ def test_busy_worker_and_cached_scan_explain_a_missing_request(client, ledger, m
     assert "Worker busy" not in html and "Scan overdue" in html and run_id not in html
 
 
+@pytest.mark.parametrize("command", ["reviews", "review-events"])
+def test_scanning_links_to_the_active_run(client, ledger, command):
+    run_id = "d" * 32
+    worker = ledger.parent / "worker-status.json"
+    worker.write_text(json.dumps({"worker_busy": True, "command": command, "run_id": run_id}))
+    html = client.get("/reviews").text
+    assert "Scanning" in html and f'href="/runs/{run_id}"' in html
+    assert "Worker busy" not in html and "Scan overdue" not in html
+
+
 def test_ledger_keeps_failures_visible_and_does_not_invent_a_success(client, ledger):
     state = json.loads(ledger.read_text())
     state["ledger"].update(last_search_at=None, scans=[

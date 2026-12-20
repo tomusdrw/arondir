@@ -268,7 +268,7 @@ def _worker_notice(public_state, scan, poll, now):
     if isinstance(worker, dict) and worker.get("worker_busy") is True:
         task = worker.get("work_type")
         if worker.get("command") in ("reviews", "review-events") and not task:
-            return status_pill("Scanning", "reviewing", icon_name="refresh")
+            return status_pill("Scanning", "reviewing", icon_name="refresh") + _run_link(worker)
         description = ui.humanize_label(task) if task in (
             "implementation", "autoresearch", "pr_review", "pr_maintenance",
         ) else "Current run"

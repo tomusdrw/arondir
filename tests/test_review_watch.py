@@ -247,12 +247,24 @@ def test_public_review_progress_shows_only_confirmed_results_and_current_work(ca
     assert {"review_round", "review_outcome", "review_after"}.isdisjoint(item)
 
 
-def test_completed_review_no_longer_appears_active_while_other_prs_are_scanned(case):
+def test_completed_review_no_longer_appears_active_while_other_prs_are_scanned(case, monkeypatch):
+    from types import SimpleNamespace
+
+    from arondir import cli
+
+    inbox = cli.InboxWorker(case.root)
+    inbox.ensure_dirs()
+    status = case.root / "public-state/worker-status.json"
+    trace = cli.Trace(case.root, "reviews")
+    worker = Workflow(case.config, case, trace.emit, github=case.github, git_factory=lambda *a: Checkout())
+    monkeypatch.setattr(cli, "components", lambda *a: (None, worker))
     case.github.review_requests = lambda login: [f"https://github.com/acme/lib/pull/{n}" for n in (7, 8)]
     live = case.github.pull
+    seen = []
 
     def pull(repo, number):
         if number == 8:
+            seen.append(json.loads(status.read_text()))
             item, = case.state()["requests"]
             assert item["status"] == "watching"
             assert item["review_outcome"] == "approved"
@@ -260,7 +272,11 @@ def test_completed_review_no_longer_appears_active_while_other_prs_are_scanned(c
         return live(repo, number)
 
     case.github.pull = pull
-    case.poll()
+    args = SimpleNamespace(command="reviews", inbox=inbox, scheduled_review=True)
+    assert cli.supervise(args, case.config, trace, cli.Alerts(case.root, {}, trace), trace.emit)
+    scanning, = seen
+    assert scanning["worker_busy"] and scanning["command"] == "reviews" and scanning["run_id"] == trace.run_id
+    assert "repo" not in scanning and "work_type" not in scanning
 
 
 def test_rerequest_and_authorized_comments_trigger_immediately_even_on_identical_head(case):

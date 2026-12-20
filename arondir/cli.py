@@ -293,7 +293,8 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
 
 def supervise(args, config, trace, alerts, events):
     def process(job, action, *, notify=True):
-        if inbox := getattr(args, "inbox", None):
+        inbox = getattr(args, "inbox", None)
+        if inbox is not None:
             repo = job.meta.get("target_repo")
             work_type = job.meta.get("work_type", "implementation")
             inbox.set_worker_busy(
@@ -301,7 +302,12 @@ def supervise(args, config, trace, alerts, events):
                 work_type=work_type if work_type in WORK_TYPES else None,
                 repo=repo if _repo_allowed(repo, config["allowed_repos"]) and REPO_NAME.fullmatch(repo) else None,
             )
-        return process_job(job, action, trace, alerts, config=config, notify=notify)
+        try:
+            return process_job(job, action, trace, alerts, config=config, notify=notify)
+        finally:
+            if inbox is not None:
+                # The pass may still be scanning other PRs after this job finishes.
+                inbox.set_worker_busy(True, command=args.command, run_id=trace.run_id)
 
     if args.command == "propose-config":
         from .review_config import propose_reviews
