@@ -9,9 +9,10 @@
 3. **Dashboard** — Activity opens the latest entries with a two-second
    refresh, pause and history controls. Autoresearch previews the current
    job and keeps the original session link through subsequent PR checks.
-   Show one line per entry. Opening a live row pins the current page by
-   ID so new arrivals cannot displace the entry. Paused and completed
-   sessions allow several entries to stay open together.
+   Show assistant replies inline as they arrive, preserving line breaks.
+   Keep other entries and job previews to one line. Opening a live summary
+   pins the current page by ID so new arrivals cannot displace the entry.
+   Paused and completed sessions allow several entries to stay open together.
    Keep blockers visible above the session. Show worker events on demand
    as timestamped text lines with selected fields. Open the log by default
    without a session.

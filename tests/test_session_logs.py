@@ -334,30 +334,32 @@ def test_fresh_in_place_update_keeps_a_quiet_run_live_until_it_finishes(tmp_path
         assert "Live log" not in client.get("/").text
 
 
-def test_session_rows_preview_one_line_and_keep_the_selected_entry_during_live_updates(tmp_path):
+def test_session_shows_assistant_text_inline_and_pins_selected_tools_during_live_updates(tmp_path):
     trace = Trace(tmp_path, "run")
     trace.emit("sandbox_started", stage="planning")
-    message = trace.session.record("planning", "message", "Assistant", "First <step>\n\n  second step")
-    for i in range(38):
-        trace.session.record("planning", "message", "Assistant", f"Observation {i}")
     tool = trace.session.tool(
         "planning", "bash", {"command": "pytest -q"}, "collecting…\n12 passed\n",
         status="completed", duration_ms=1500,
     )
+    for i in range(38):
+        trace.session.record("planning", "stage", f"Step {i}")
+    text = "First <step>\n\n  second step " + "x" * 200 + " final words"
+    message = trace.session.record("planning", "message", "Assistant", text)
     path = f"/runs/{trace.run_id}"
     with TestClient(create_app(logs_dir=trace.path.parent)) as client:
         live = client.get(path).text
-        assert "First &lt;step&gt; second step" in live
+        assert live.count(html.escape(text)) == 1 and "<step>" not in live
+        assert f'open=entry-{message}#' not in live
         assert "12 passed" in live and "collecting…" not in live
-        url = f"{path}?before={tool + 1}&open=entry-{message}#entry-{message}"
+        url = f"{path}?before={message + 1}&open=entry-{tool}#entry-{tool}"
         assert f'href="{html.escape(url)}"' in live
         trace.session.record("planning", "message", "Assistant", "Newer entry")
         paused = client.get(url).text
         assert "Newer entry" not in paused and "Resume live" in paused
         assert 'http-equiv="refresh"' not in paused
-        assert paused.count('<details class="session-entry">') == 39
-        assert f'<details class="session-entry" open><summary class="session-line" id="entry-{message}">' in paused
-        assert "First &lt;step&gt;\n\n  second step" in paused
+        assert paused.count('<details class="session-entry">') == 38
+        assert f'<details class="session-entry" open><summary class="session-line" id="entry-{tool}">' in paused
+        assert paused.count(html.escape(text)) == 1
         assert "collecting…\n12 passed" in paused and "1.5s" in paused
 
 
@@ -401,9 +403,27 @@ def test_dashboard_live_pause_history_and_finished_session(tmp_path):
         finished = client.get(path).text
         assert "Second update" in finished and 'http-equiv="refresh"' not in finished
         assert "Pause" not in finished
-        assert finished.count('<details class="session-entry">') == 40
+        assert finished.count('<details class="session-entry">') == 2
+        assert finished.count('class="session-line session-message"') == 38
         assert '<details class="diag-box"><summary>' in finished
         assert 'id="event-log"' in finished and "run.finished" in finished
+
+
+def test_pi_text_replaces_collapsed_thinking_inline_and_preserves_status(tmp_path):
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="autoresearch")
+    message = trace.session.record("autoresearch", "message", "Thinking", status="running")
+    path = f"/runs/{trace.run_id}"
+    with TestClient(create_app(logs_dir=trace.path.parent)) as client:
+        assert f"open=entry-{message}#" in client.get(path).text
+        trace.session.record("autoresearch", "message", "Assistant", "Starting now", status="running", replace=message)
+        live = client.get(path).text
+        assert f'open=entry-{message}#' not in live
+        assert "Starting now" in live and "Thinking" not in live and ">Running</span>" in live
+        trace.session.record("autoresearch", "message", "Assistant", "Unable to finish", status="error", replace=message)
+        paused = client.get(path + "?paused=1").text
+        assert "Unable to finish" in paused and ">Failed</span>" in paused
+        assert paused.count('<details class="session-entry">') == 1
 
 
 def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
@@ -411,7 +431,8 @@ def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
     job_id = "f" * 32
     with trace.scope(research_id=job_id):
         trace.emit("sandbox_started", stage="autoresearch")
-        message = trace.session.record("autoresearch", "message", "Assistant", "Collecting samples")
+        text = "Collecting samples " + "x" * 200 + " from the full dataset"
+        message = trace.session.record("autoresearch", "message", "Assistant", text)
     with trace.scope(research_id="e" * 32):
         trace.session.record("autoresearch", "message", "Assistant", "Unrelated task")
     state = tmp_path / "autoresearch-state"
@@ -420,9 +441,12 @@ def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
     })
     with TestClient(create_app(logs_dir=trace.path.parent, state_dir=state)) as client:
         page = client.get(f"/autoresearch/{job_id}").text
-        assert "Collecting samples" in page and "Unrelated task" not in page
+        assert "Collecting samples" in page and "Unrelated task" not in page and "full dataset" not in page
         assert "Pi" in page and f'href="/runs/{trace.run_id}"' in page
         assert f'href="/runs/{trace.run_id}?before={message + 1}&amp;open=entry-{message}#entry-{message}"' in page
+        pinned = client.get(f"/runs/{trace.run_id}?before={message + 1}&open=entry-{message}").text
+        assert f'id="entry-{message}"' in pinned and pinned.count(text) == 1
+        assert '<details class="session-entry" open>' not in pinned
         assert f'href="/autoresearch/{job_id}"' in client.get(f"/runs/{trace.run_id}").text
         api = client.get(f"/api/autoresearch/jobs/{job_id}")
         assert api.status_code == 200 and "Collecting samples" not in api.text

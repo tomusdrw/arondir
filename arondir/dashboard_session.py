@@ -44,20 +44,26 @@ def _entry(row, *, multiple_repos, preview, page_link, open_target):
     if isinstance(duration, (int, float)):
         meta.append(f"{duration / 1000:.1f}s" if duration >= 1000 else f"{duration:.0f}ms")
     context = escape(" · ".join(meta))
+    clock = format_time(row["time"], clock=True)
+    target = f'entry-{row["id"]}'
+    body = row["body"]
+    if not preview and row["kind"] == "message" and row["title"] == "Assistant" and body:
+        return (
+            f'<div class="session-line session-message" id="{escape(target)}">'
+            f'{icon(mark)}<span class="session-prose"><strong title="{context}">Assistant</strong>'
+            f'{badge} {escape(body)}</span>{clock}</div>'
+        )
     excerpt = _excerpt(row)
     snippet = f' <span class="session-excerpt">{escape(excerpt)}</span>' if excerpt else ""
-    clock = format_time(row["time"], clock=True)
     chevron = icon("chevron-right" if preview else "down", cls="ui-icon ui-chevron")
     line = (
         f'{icon(mark)}<span class="session-text"><strong>{escape(row["title"])}</strong>{snippet}</span>'
         f'{badge}{clock}{chevron}'
     )
-    target = f'entry-{row["id"]}'
     if page_link:
         href = f"{page_link}&open={target}#{target}"
         action = "View in session log" if preview else "Pause updates and expand"
         return f'<a class="session-line" href="{escape(href)}" title="{action} · {context}">{line}</a>'
-    body = row["body"]
     output = f'<pre class="session-output mono">{escape(body)}</pre>' if body else ""
     open_attr = " open" if open_target == target else ""
     return (

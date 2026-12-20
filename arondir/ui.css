@@ -1379,7 +1379,7 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
   text-decoration: none;
   font-size: 13px;
 }
-.session-line + .session-line, .session-older { border-top: 1px solid var(--rule); }
+.session-log .ui-card > * + * { border-top: 1px solid var(--rule); }
 .session-log .session-line { border-radius: 0; }
 a.session-line:hover { background: var(--surface-subtle); }
 .session-line > .ui-icon:first-child { color: var(--pine); }
@@ -1398,6 +1398,20 @@ a.session-line:hover { background: var(--surface-subtle); }
   text-overflow: ellipsis;
 }
 .session-excerpt { margin-left: 5px; color: var(--quiet); }
+.session-message {
+  align-items: flex-start;
+  padding-block: 9px;
+  background: var(--mint);
+}
+.session-message > .ui-icon { margin-top: 2px; }
+.session-message time { margin: 2px 25px 0 0; }
+.session-prose {
+  flex: 1;
+  font-size: 14px;
+  white-space: pre-wrap;
+}
+.session-prose strong { color: var(--pine); margin-right: 5px; font-size: 13px; }
+.session-prose .pill { float: right; margin-left: 10px; }
 .session-entry[open] .session-text { white-space: pre-wrap; }
 .session-entry[open] .session-excerpt { display: none; }
 .session-detail {
