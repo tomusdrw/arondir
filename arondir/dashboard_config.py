@@ -145,13 +145,13 @@ def _heading(info):
 def _render(csrf, draft, info, history, *, message="", notice="", error=None, validated=False):
     text = draft["text"]
     if info["initial"]:
-        help_text = "First save creates this file in the specs repository."
+        help_text = "Creates the file in Git and applies it to the worker."
     elif info["pending"]:
         help_text = "Waiting for the current worker pass to finish."
     elif info["saved"] and info["active"] != info["digest"]:
-        help_text = "Saved in Git. Apply after the current pass."
+        help_text = "Saved in Git. The worker is using a different version."
     else:
-        help_text = "Save to the specs repository, then apply to the worker."
+        help_text = "Saves to Git and updates the worker after its current pass."
     banner = f'<div class="banner token" role="status">{escape(notice)}</div>' if notice else ""
     if validated:
         banner = (f'<div class="ui-card ui-settings config-validation"><details open>'
@@ -164,7 +164,6 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
         preview = _preview(text, line) if line else ""
         banner = f'<div class="banner error" role="alert">{location}{escape(error["error"])} {repair}{preview}</div>'
     disabled = " disabled" if info["pending"] else ""
-    apply_disabled = " disabled" if disabled or not info["saved"] or info["active"] == info["digest"] else ""
     clear = ('<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text">Clear</button>'
              if history["turns"] else "")
     eol = "crlf" if "\r\n" in text else "lf"
@@ -188,8 +187,7 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
         <p class="help" id="config-help">{escape(help_text)}</p>
         <div class="section-actions">
           <button name="action" value="check" class="ui-btn-secondary btn-sm">Validate</button>
-          <button name="action" value="apply" id="config-apply" class="ui-btn-secondary btn-sm"{apply_disabled}>Apply to worker</button>
-          <button name="action" value="save" id="config-save" class="btn-sm"{disabled}>Save</button>
+          <button name="action" value="save_apply" id="config-save" class="btn-sm"{disabled}>Save &amp; apply</button>
         </div>
       </div>
     </div>
@@ -265,7 +263,7 @@ async def page(socket, csrf, form, query, render):
                 draft = {"text": turn["draft"], "revision": turn["revision"]}
             else:
                 if "applying" in query and (await call("status"))["pending"]:
-                    return _progress(render, "Applying configuration", "Waiting for the current pass to finish.", until)
+                    return _progress(render, "Applying configuration", "Saved in Git. Waiting for the current pass to finish.", until)
                 saved = await call("read")
                 draft = {"text": saved["text"], "revision": saved["revision"]}
         else:
@@ -277,12 +275,8 @@ async def page(socket, csrf, form, query, render):
             draft = {"text": text, "revision": form["revision"]}
             message = form.get("message", "")
             action = form["action"]
-            if action == "save":
-                saved = await call("save", **draft)
-                draft["revision"] = saved["revision"]
-                notice = f'Saved to the specs repository at {saved["head"][:8]}.'
-            elif action == "apply":
-                await call("apply", **draft)
+            if action == "save_apply":
+                await call("save_apply", **draft)
                 return _wait_for("applying=1")
             elif action == "check":
                 await call("inspect", **draft, validate=True)

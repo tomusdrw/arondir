@@ -275,11 +275,11 @@ class ConfigEditor:
                 # A lost response can mean the server accepted the push. Read back before reporting failure.
                 git.fetch()
                 failure = EditorError(502, "Git did not confirm the save. Check branch permissions.")
-        raise EditorError(409, "The queue is changing rapidly. Retry Save with the same draft.")
+        raise EditorError(409, "The queue is changing rapidly. Try again with the same draft.")
 
-    def save(self, body):
+    def save(self, body, *, apply=False):
         text = body.get("text")
-        self.validate(text)
+        draft = self.validate(text)
         if not isinstance(body.get("revision"), str):
             raise EditorError(400, "Missing configuration revision.")
         with self._git_operation():
@@ -290,7 +290,10 @@ class ConfigEditor:
             try:
                 self._store(text)
             except OSError:
-                raise EditorError(503, "Saved in Git. Local copy failed. Retry Save to synchronize.") from None
+                raise EditorError(503, "Saved in Git. Local copy failed. Try again with the same draft.") from None
+            # Queue exactly the validated text while this save still holds the Git lock.
+            if apply and text != self.active_text:
+                self._queue(draft, text)
             return {"revision": self._revision(text), "head": head,
                     "digest": hashlib.sha256(text.encode()).hexdigest(), **self.status()}
 
@@ -304,9 +307,12 @@ class ConfigEditor:
                 raise EditorError(409, "Save your edits before applying the configuration.")
             draft = self.validate(saved["text"])
             self._store(saved["text"])
-            with self.state_lock:
-                self.pending = (draft, saved["text"])
+            self._queue(draft, saved["text"])
             return self.status()
+
+    def _queue(self, draft, text):
+        with self.state_lock:
+            self.pending = (draft, text)
 
     def activate(self):
         """Called only by the supervisor between passes, never by a request thread."""
