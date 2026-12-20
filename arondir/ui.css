@@ -393,8 +393,7 @@ main h2,
 .ui-card > .ui-list-row + .ui-list-row,
 .ui-card > details + details,
 .ui-settings .ui-row,
-.ui-repo,
-.ui-timeline article + article {
+.ui-repo {
   border-top: 1px solid var(--rule);
 }
 a.ui-list-row:hover,
@@ -502,49 +501,6 @@ a.ui-list-row:focus-visible {
   text-transform: uppercase;
   letter-spacing: .02em;
 }
-
-/* Timeline */
-.ui-timeline article {
-  padding: 15px 20px 15px 40px;
-  position: relative;
-}
-.ui-timeline article::before {
-  content: "";
-  position: absolute;
-  left: 19px;
-  top: 23px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--pine);
-}
-.ui-timeline article.ev-ok::before { background: var(--ok-fg); }
-.ui-timeline article.ev-danger::before { background: var(--danger-fg); }
-.ui-timeline article.ev-info::before { background: var(--info-fg); }
-.ui-timeline article time {
-  display: block;
-  color: var(--quiet);
-  font-size: 12px;
-}
-.ui-timeline article strong {
-  display: block;
-  margin-top: 2px;
-  font-size: 14px;
-  color: var(--ink);
-}
-dl.ui-kv {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  margin: 6px 0 0;
-}
-dl.ui-kv div {
-  display: flex;
-  gap: 5px;
-  font-size: 13px;
-}
-dl.ui-kv dt { color: var(--quiet); font-weight: 500; }
-dl.ui-kv dd { margin: 0; color: var(--ink); }
 
 .meta-grid {
   display: grid;
@@ -925,7 +881,8 @@ button.ui-btn-text:hover {
   margin-top: 12px;
   box-shadow: 0 2px 4px #16392f05, 0 1px 1px #16392f04;
 }
-.diag-box summary {
+.diag-box summary,
+.event-log-link {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -959,6 +916,26 @@ button.ui-btn-text:hover {
   white-space: pre-wrap;
   overflow-x: auto;
   max-height: 360px;
+}
+.event-log-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.event-log-link {
+  flex-wrap: wrap;
+  gap: 6px;
+  text-decoration: none;
+}
+.event-log-link > span:last-child {
+  color: var(--pine);
+  font-size: 13px;
+}
+.event-log-link:hover > span:last-child { text-decoration: underline; }
+.event-log {
+  max-height: 240px;
+  white-space: pre;
+  overflow: auto;
 }
 .exp-diag { margin-top: 6px; }
 .exp-diag summary {

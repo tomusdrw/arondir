@@ -9,6 +9,8 @@
 3. **Dashboard** — Activity opens the latest entries with a two-second
    refresh, pause and history controls. Autoresearch previews the current
    job and keeps the original session link through subsequent PR checks.
+   Keep blockers visible above the session. Show worker events on demand
+   as filtered JSON Lines, or open the log by default without a session.
 4. **Verification** — Exercise real Pi and OpenCode with synthetic model
    responses. Check redaction, pagination, cancellation and retention in
    [session tests](../tests/test_session_logs.py). Verify pause, resume and

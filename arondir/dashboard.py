@@ -16,7 +16,7 @@ from .dashboard_autoresearch import (
 )
 from .dashboard_session import run_session
 from .session_log import latest_session_time
-from .ui import format_time, humanize_label, icon, page_heading, render_page, section_heading, status_pill
+from .ui import format_time, icon, page_heading, render_page, section_heading, status_pill
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
 _RUN_ROUTE = re.compile(r"/runs/([0-9a-f]{32})")
@@ -25,7 +25,8 @@ _TERMINAL_EVENTS = ("run.finished", "run.failed", "job.failed")
 STRICT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
 CSP_HEADER = STRICT_CSP
 STYLE = ui.STYLE
-FIELDS = ("repo", "job", "stage", "outcome", "issue", "pr", "blocker", "next", "success")
+_EVENT_FIELDS = ("time", "stage", "outcome", "success", "blocker", "next", "issue", "pr", "repo", "job")
+_AGENT_FIELDS = ("kind", "tool", "tool_status", "stop_reason", "duration_ms", "is_error")
 
 _NAV_HREF = {
     "activity": "/",
@@ -94,6 +95,38 @@ def _run_ref(events: list[dict]) -> str:
     return ""
 
 
+def _run_blocker(events: list[dict]):
+    return next((e["blocker"] for e in reversed(events) if e.get("blocker")), None)
+
+
+def _event_line(event: dict) -> str:
+    # Private traces contain more fields than the dashboard may display.
+    keys = _EVENT_FIELDS
+    if event.get("event") in ("pi_event", "harness_event"):
+        keys = _AGENT_FIELDS + keys
+    record = {key: event[key] for key in ("event", *keys) if event.get(key) not in (None, "")}
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+
+
+def _event_log(events: list[dict], *, has_session: bool, refreshing: bool) -> str:
+    if not events:
+        return "" if has_session else '<div class="ui-empty-plain">No run events yet.</div>'
+    label = f'<span class="event-log-label">Latest events {ui.count_badge(len(events))}</span>'
+    if has_session and refreshing:
+        # Target the log inside <details> so the browser reveals it on the paused page.
+        return (
+            f'<a class="diag-box event-log-link" href="?paused=1#event-log">{label}'
+            '<span>Pause updates &amp; view log</span></a>'
+        )
+    lines = "\n".join(_event_line(event) for event in reversed(events))
+    open_attr = "" if has_session else " open"
+    return (
+        f'<details class="diag-box"{open_attr}><summary>{label}</summary>'
+        '<pre class="diag event-log" id="event-log" tabindex="0" role="region" aria-label="Worker event log">'
+        f'{escape(lines)}</pre></details>'
+    )
+
+
 def _page_shell(
     title: str,
     body_html: str,
@@ -158,8 +191,6 @@ def render(
             continue
         runs.append((RUN.fullmatch(path.name)[1], events))
 
-    rows = []
-    counts = {"Finished": 0, "Attention": 0}
     refresh_seconds = 15
     if selected:
         run_events = runs[0][1]
@@ -175,25 +206,6 @@ def render(
         elif session:
             refresh_seconds = 2 if active else 0
         title = "Run timeline"
-        for event in reversed(run_events):
-            ev_name = str(event.get("event") or "Event")
-            ev_cls = ""
-            if ev_name in ("job.failed", "run.failed") or event.get("blocker") or event.get("success") is False:
-                ev_cls = ' class="ev-danger"'
-            elif ev_name == "run.finished":
-                ev_cls = ' class="ev-ok"'
-            keys = FIELDS
-            if ev_name in ("pi_event", "harness_event"):
-                keys += ("kind", "tool", "tool_status", "stop_reason", "duration_ms", "is_error")
-            details = "".join(
-                f"<div><dt>{key}</dt><dd>{escape(event[key])}</dd></div>"
-                for key in keys if event.get(key) not in (None, "")
-            )
-            rows.append(
-                f"<article{ev_cls}>{format_time(event.get('time'))}"
-                f"<strong>{escape(humanize_label(ev_name) or ev_name)}</strong>"
-                f'<dl class="ui-kv">{details}</dl></article>'
-            )
         repo_name = next((e.get("repo") for e in reversed(run_events) if e.get("repo")), None)
         ref = _run_ref(run_events)
         heading_title = f"{repo_name} {ref}".strip() if repo_name else title
@@ -205,16 +217,16 @@ def render(
         if autoresearch_nav and isinstance(research, str) and JOB_ID_RE.fullmatch(research):
             meta_parts.append(f'<a href="/autoresearch/{research}">{icon("flask")} View experiments</a>')
         else:
-            meta_parts.append(f"<span>{len(rows)} worker events</span>")
+            meta_parts.append(f"<span>{len(run_events)} worker events</span>")
         heading = page_heading(heading_title, back=("/", "All runs"), meta_html="".join(meta_parts))
-        content = "".join(rows) or '<p class="ui-empty">No run events yet.</p>'
-        body = (
-            f"{heading}{session}"
-            f'<section>{section_heading("Latest events", count=len(rows))}'
-            f'<div class="ui-card ui-timeline">{content}</div></section>'
-        )
+        blocker = _run_blocker(run_events)
+        notice = f'<div class="banner notice">{escape(blocker)}</div>' if blocker else ""
+        log = _event_log(run_events, has_session=bool(session), refreshing=bool(refresh_seconds))
+        body = f"{heading}{notice}{session}{log}"
     else:
         title = "Worker activity"
+        counts = {"Finished": 0, "Attention": 0}
+        rows = []
         for run_id, events in runs:
             latest = events[-1] if events else {}
             context = next(
@@ -225,7 +237,7 @@ def render(
                 ),
                 {},
             )
-            blocker = next((e.get("blocker") for e in reversed(events) if e.get("blocker")), None)
+            blocker = _run_blocker(events)
             session_time = None if latest.get("event") in _TERMINAL_EVENTS else latest_session_time(logs, run_id)
             updated = latest.get("time")
             if not _is_recent_iso(updated) and _is_recent_iso(session_time):

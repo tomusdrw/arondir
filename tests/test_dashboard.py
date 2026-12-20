@@ -1,4 +1,6 @@
+import html
 import json
+import re
 
 from arondir.dashboard import render
 
@@ -17,6 +19,30 @@ def test_run_views(tmp_path):
     path.unlink()
     assert render(tmp_path, f"/runs/{run_id}") is None
     assert "No run events" in render(tmp_path, "/")
+
+
+def test_run_without_session_shows_latest_events_as_filtered_json_lines(tmp_path):
+    run_id = "a" * 32
+    records = [
+        {"event": "workflow", "stage": "verify"},
+        {"event": "harness_event", "kind": "tool_use", "tool_status": "completed"},
+        {
+            "event": "pi_event", "kind": "tool_execution_end", "tool": "read",
+            "duration_ms": 0, "is_error": False, "time": "2026-12-19T15:40:00Z",
+        },
+        {"event": "job.finished", "repo": "example/service", "blocker": "Needs\n</pre><script>input</script>"},
+    ]
+    trace = [dict(record, detail="private", secret="private") for record in records]
+    trace[0].update(kind="private", tool="private")
+    path = tmp_path / f"run-{run_id}.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in trace))
+    page = render(tmp_path, f"/runs/{run_id}")
+    assert '<details class="diag-box" open>' in page
+    assert 'Latest events <span class="ui-count">4</span>' in page
+    assert "private" not in page and "<script>" not in page
+    log = re.search(r'<pre [^>]*id="event-log"[^>]*>(.*?)</pre>', page, re.S)
+    assert log
+    assert [json.loads(html.unescape(line)) for line in log[1].splitlines()] == records[::-1]
 
 
 def test_http_errors_and_recovery(tmp_path, monkeypatch):
@@ -39,7 +65,8 @@ def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
     overview = render(tmp_path, "/")
     assert "example/service" in overview
     assert '<span class="pill attention">Attention</span>' in overview
-    assert "Needs input" in render(tmp_path, f"/runs/{run_id}")
+    detail = render(tmp_path, f"/runs/{run_id}")
+    assert "Needs input" in detail.split("<details", 1)[0]
 
 
 def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running(tmp_path):
@@ -164,8 +191,6 @@ def _seed_meta(meta_dir, *, allowed_repos=None, max_iterations_limit=50, max_min
 
 
 def _extract_csrf(set_cookies, html_body):
-    import re
-
     cookie_match = None
     for header in set_cookies:
         m = re.search(r"arondir_csrf=([^;]+)", header)

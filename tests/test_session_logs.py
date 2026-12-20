@@ -354,8 +354,10 @@ def test_dashboard_live_pause_history_and_finished_session(tmp_path):
         assert "First observation" not in live.text
         assert live.text.index("Observation #44.") < live.text.index("Observation #43.")
         assert f'href="{path}?paused=1"' in live.text
+        assert 'href="?paused=1#event-log"' in live.text
         paused = client.get(path + "?paused=1").text
         assert 'http-equiv="refresh"' not in paused and "Resume" in paused
+        assert 'id="event-log"' in paused and "sandbox_started" in paused
         cursor = re.search(r'href="([^"]+\?before=\d+)"', live.text)[1]
         trace.session.record("planning", "message", "Assistant", "Second update")
         older = client.get(cursor).text
@@ -366,6 +368,8 @@ def test_dashboard_live_pause_history_and_finished_session(tmp_path):
         finished = client.get(path).text
         assert "Second update" in finished and 'http-equiv="refresh"' not in finished
         assert "Pause" not in finished
+        assert '<details class="diag-box"><summary>' in finished
+        assert 'id="event-log"' in finished and "run.finished" in finished
 
 
 def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
