@@ -1201,3 +1201,27 @@ def test_cli_serve_backs_off_on_unclaimable_autoresearch_inbox_job(tmp_path, mon
     with pytest.raises(ValueError, match="inbox_interval"):
         cli.serve(config, root, poll_seconds=60, inbox_interval=float("nan"))
 
+
+
+def test_busy_worker_reports_the_active_job_and_run_without_private_fields(tmp_path, monkeypatch):
+    cfg = cli.load(configuration(tmp_path))
+    root = tmp_path / "state"
+    inbox = cli.InboxWorker(root)
+    inbox.ensure_dirs()
+    status = root / "public-state/worker-status.json"
+    job = SimpleNamespace(key="job", meta={
+        "target_repo": "example/demo", "work_type": "autoresearch", "instructions": "private prompt",
+    })
+    seen = []
+    worker = SimpleNamespace(eligible=lambda j: True, run=lambda j: seen.append(json.loads(status.read_text())))
+    store = SimpleNamespace(next_job=lambda *args, **kwargs: job)
+    monkeypatch.setattr(cli, "components", lambda config, emit: (store, worker))
+
+    assert cli._run_pass("run", cfg, root, inbox=inbox) == 0
+    busy, = seen
+    assert busy["worker_busy"] and busy["command"] == "run"
+    assert busy["repo"] == "example/demo" and busy["work_type"] == "autoresearch"
+    assert (root / "logs" / f"run-{busy['run_id']}.jsonl").is_file()
+    assert "private prompt" not in json.dumps(busy)
+    idle = json.loads(status.read_text())
+    assert not idle["worker_busy"] and not {"repo", "work_type", "run_id", "command"}.intersection(idle)

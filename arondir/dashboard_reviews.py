@@ -8,6 +8,7 @@ from time import time
 
 from . import ui
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
+from .config import LOGIN, REPO_NAME
 from .dashboard_autoresearch import _HttpError
 from .github import REPO
 from .inbox import _read_json
@@ -23,6 +24,21 @@ _STATUS = {
     "ignored": "Ignored",
 }
 _OUTCOME = {"approved": "Approved", "changes_requested": "Changes requested", "commented": "Commented"}
+_EVENTS = {
+    **_OUTCOME, "pending": "Waiting for approval", "grant": "Allowed for this PR", "trust": "Repository trusted",
+    "revoke": "Trust revoked", "ignored": "Ignored by operator", "draft": "Waiting for draft to be ready",
+    "reviewing": "Review started", "submitted": "Review submitted", "checks": "Waiting for required checks",
+    "delayed": "Waiting after push", "closed": "Closed or merged", "withdrawn": "Request withdrawn",
+    "self_review": "Skipped self-review", "invalid": "PR identity mismatch", "gone": "PR removed",
+    "not_requested": "No direct request", "unavailable": "PR unavailable · Check GitHub access",
+    "identity_changed": "Waiting for previous GitHub identity", "read_failed": "GitHub read failed",
+    "failed": "Review failed · Retry scheduled", "stopped": "Review stopped before publication",
+    "interrupted": "Review interrupted", "unconfirmed": "Submission unconfirmed · Checking GitHub",
+}
+_SOURCES = {
+    "github": "GitHub search", "cache": "Cached results", "inbox": "Inbox refresh",
+    "search_failed": "GitHub search failed", "login_failed": "GitHub login failed",
+}
 
 
 def _repo(value):
@@ -103,7 +119,7 @@ def _heading(delay):
     meta_html = ""
     if type(delay) is int and 0 <= delay <= 86400:
         wait = f"{_duration(delay)} after a push" if delay else "Immediate after a push"
-        meta_html = f'{icon("delayed")}<span>{wait}</span><span>Instant on comments and re‑requests</span>'
+        meta_html = f'{icon("delayed")}<span>{wait}</span><span>Comments and re‑requests skip the delay</span>'
     return page_heading("Reviews", landscape="reviews", meta_html=meta_html)
 
 
@@ -189,7 +205,137 @@ def _trusted(repo, token, *, configured):
     return f'<div class="ui-repo">{icon("repo")}<strong>{escape(repo)}</strong>{control}</div>'
 
 
-def render(public_state: Path, token: str, *, queued: bool) -> str:
+def _stamp(value):
+    if type(value) in (float, int) and 0 <= value <= 253402300799:
+        return datetime.fromtimestamp(value, UTC).isoformat(timespec="seconds")
+    return ""
+
+
+def _run_link(item):
+    run = item.get("run_id")
+    if isinstance(run, str) and re.fullmatch(r"[a-f0-9]{32}", run):
+        return f'<a href="/runs/{run}" class="ui-refresh">View run {icon("arrow")}</a>'
+    return ""
+
+
+def _history_row(item, label, detail, now):
+    stamp = _stamp(item["at"])
+    dt = datetime.fromisoformat(stamp)
+    date = ""
+    if dt.date() != now.date():
+        date = dt.strftime("%d %b" if dt.year == now.year else "%d %b %Y") + "<br>"
+    return (
+        f'<li><span>{date}{ui.format_time(stamp, clock=True)}</span>'
+        f'<strong>{label}</strong><span>{detail}{_run_link(item)}</span></li>'
+    )
+
+
+def _pr_event(item, now):
+    if not isinstance(item, dict) or not _stamp(item.get("at")) or not _repo(item.get("repo")):
+        return ""
+    repo, number = item["repo"], item.get("number")
+    kind = item.get("kind")
+    if not isinstance(kind, str) or kind not in _EVENTS:
+        return ""
+    if kind == "revoke":
+        label = escape(repo)
+    elif type(number) is int and number > 0:
+        label = f'<a href="https://github.com/{escape(repo)}/pull/{number}">{escape(repo)} #{number}</a>'
+    else:
+        return ""
+    return _history_row(item, label, _EVENTS[kind], now)
+
+
+def _scan_result(scan):
+    counts = []
+    if all(type(scan.get(k)) is int for k in ("found", "excluded")):
+        if scan["found"] or scan["excluded"]:
+            counts.append(f'{scan["found"]} matched')
+            if scan["excluded"]:
+                counts.append(f'{scan["excluded"]} excluded by repository rules')
+        else:
+            counts.append("No open requests found")
+    if all(type(scan.get(k)) is int for k in ("selected", "total")) and scan["total"]:
+        counts.append("1 PR selected" if scan["total"] == 1 else f'{scan["selected"]} of {scan["total"]} PRs selected')
+    elif scan.get("source") == "inbox":
+        counts.append("No PRs queued")
+    if type(scan.get("errors")) is int and scan["errors"]:
+        counts.append(f'{scan["errors"]} failed')
+    return " · ".join(counts)
+
+
+def _scan_time(scan):
+    finished = scan.get("finished_at")
+    return finished if _stamp(finished) else scan["at"]
+
+
+def _worker_notice(public_state, scan, poll, now):
+    worker = _read_json(public_state / "worker-status.json", max_bytes=4096)
+    if isinstance(worker, dict) and worker.get("worker_busy") is True:
+        task = worker.get("work_type")
+        if worker.get("command") in ("reviews", "review-events") and not task:
+            return status_pill("Scanning", "reviewing", icon_name="refresh") + _run_link(worker)
+        description = ui.humanize_label(task) if task in (
+            "implementation", "autoresearch", "pr_review", "pr_maintenance",
+        ) else "Current run"
+        if _repo(worker.get("repo")):
+            description += f' · {escape(worker["repo"])}'
+        start = ui.format_time(worker.get("updated_at"), now=now)
+        timing = f"Started {start} · " if start else ""
+        return (
+            f'{status_pill("Worker busy", "warn", icon_name="delayed")}'
+            f'<span>{description}<small>{timing}Scans resume after this run.</small></span>{_run_link(worker)}'
+        )
+    if scan["source"] in ("login_failed", "search_failed") or scan.get("errors"):
+        link = _run_link(scan) or '<a class="ui-refresh" href="/">View activity</a>'
+        return (status_pill("Scan failed", "attention", icon_name="blocked")
+                + f'<span>Check the worker log for details.</span>{link}')
+    if now.timestamp() - _scan_time(scan) > max(60, 2 * poll):
+        return (status_pill("Scan overdue", "warn", icon_name="delayed")
+                + '<span>Check whether the worker is running.</span>')
+    return ""
+
+
+def _ledger(public_state, data, now, webhook_enabled, refresh):
+    # Older workers have no ledger. Diagnostics must never prevent an approval.
+    if not isinstance(data, dict) or not isinstance(data.get("scans"), list):
+        return ""
+    scans = [s for s in data["scans"][:30] if isinstance(s, dict) and _stamp(s.get("at"))
+             and isinstance(s.get("source"), str) and s["source"] in _SOURCES]
+    owner, poll, cache = data.get("owner"), data.get("poll_seconds"), data.get("cache_seconds")
+    if (not scans or not isinstance(owner, str) or not LOGIN.fullmatch(owner)
+            or not all(type(v) is int and 0 < v <= 86400 for v in (poll, cache))
+            or not isinstance(data.get("events"), list) or not isinstance(data.get("allowed_repos"), list)):
+        return ""
+    last = scans[0]
+    ref = datetime.fromtimestamp(now, UTC)
+    notice = _worker_notice(public_state, last, poll, ref)
+    webhook = "Webhook enabled" if webhook_enabled else "Webhook off"
+    search = ui.format_time(_stamp(data.get("last_search_at")), now=ref, empty="No successful search")
+    last_scan = ui.format_time(_stamp(_scan_time(last)), now=ref)
+    events = [row for item in data["events"][:100] if (row := _pr_event(item, ref))]
+    sources = "".join(_history_row(s, _SOURCES[s["source"]], _scan_result(s), ref) for s in scans)
+    repos = ", ".join(escape(r) for r in data["allowed_repos"] if isinstance(r, str) and REPO_NAME.fullmatch(r))
+    arrow = icon("down", cls="ui-icon ui-chevron")
+    return (
+        f'<section>{section_heading("Review ledger", action_html=refresh)}<div class="ui-card rv-ledger">'
+        + (f'<div class="rv-notice">{notice}</div>' if notice else "")
+        + '<div class="rv-facts">'
+        + f'<div>{icon("pull")}<span>Direct requests</span><strong>@{escape(owner)}</strong><small>{webhook}</small></div>'
+        + f'<div>{icon("reviewing")}<span>Last GitHub search</span><strong>{search}</strong>'
+        + f'<small>Results cached for {_duration(cache)}</small></div>'
+        + f'<div>{icon("activity")}<span>Last scan</span><strong>{last_scan}</strong>'
+        + f'<small>{_SOURCES[last["source"]]} · Poll every {_duration(poll)}</small></div></div>'
+        + f'<details><summary>{icon("branch")}PR history {count_badge(len(events))}{arrow}</summary>'
+        + (f'<ol>{"".join(events)}</ol>' if events else '<div class="ui-empty">No PR events recorded yet.</div>')
+        + f'</details><details><summary>{icon("refresh")}Scan history {count_badge(len(scans))}'
+        + f'<small>{_scan_result(last)}</small>{arrow}</summary>'
+        + f'<p>Allowed repositories · <strong>{repos}</strong></p>'
+        + f'<ol>{sources}</ol></details></div></section>'
+    )
+
+
+def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False) -> str:
     state = _snapshot(public_state)
     heading = _heading(state.get("delay_seconds"))
     if state.get("error"):
@@ -221,12 +367,15 @@ def render(public_state: Path, token: str, *, queued: bool) -> str:
             '<a href="/reviews">Refresh</a> to see the worker’s update.</div>'
         )
     refresh_link = f'<a href="/reviews" class="ui-refresh">{icon("refresh")}Refresh</a>'
+    ledger = _ledger(public_state, state.get("ledger"), now, webhook_enabled, "" if pending else refresh_link)
+    approval_heading = section_heading("Needs approval", count=len(pending),
+                                       action_html=refresh_link if pending or not ledger else "")
+    approvals = "".join(pending) or '<div class="ui-empty-plain">No requests waiting for approval.</div>'
+    approvals = f'<section>{approval_heading}{approvals}</section>'
     chevron = icon("down", cls="ui-icon ui-chevron")
     return (
-        heading
-        + f'<section>{section_heading("Needs approval", count=len(pending), action_html=refresh_link)}'
-        + ("".join(pending) or '<div class="ui-empty-plain">No requests waiting for approval.</div>')
-        + f'</section><section>{section_heading("In progress", count=len(active))}'
+        heading + (approvals + ledger if pending else ledger + approvals)
+        + f'<section>{section_heading("In progress", count=len(active))}'
         + (f'<div class="ui-card">{"".join(active)}</div>' if active else
            '<div class="ui-empty-plain">No pull requests under review.</div>')
         + '</section><div class="ui-card ui-settings"><details>'

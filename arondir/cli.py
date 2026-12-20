@@ -39,7 +39,7 @@ from .discovery import PreparationBlocked
 from .draft_agent import serve_drafts
 from .github import GitHub
 from .github_auth import APP_KEY_ENV, app_for
-from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker
+from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker, _repo_allowed
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
 from .telemetry import Alerts, Trace
@@ -292,6 +292,23 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
 
 
 def supervise(args, config, trace, alerts, events):
+    def process(job, action, *, notify=True):
+        inbox = getattr(args, "inbox", None)
+        if inbox is not None:
+            repo = job.meta.get("target_repo")
+            work_type = job.meta.get("work_type", "implementation")
+            inbox.set_worker_busy(
+                True, command=args.command, run_id=trace.run_id,
+                work_type=work_type if work_type in WORK_TYPES else None,
+                repo=repo if _repo_allowed(repo, config["allowed_repos"]) and REPO_NAME.fullmatch(repo) else None,
+            )
+        try:
+            return process_job(job, action, trace, alerts, config=config, notify=notify)
+        finally:
+            if inbox is not None:
+                # The pass may still be scanning other PRs after this job finishes.
+                inbox.set_worker_busy(True, command=args.command, run_id=trace.run_id)
+
     if args.command == "propose-config":
         from .review_config import propose_reviews
 
@@ -303,7 +320,8 @@ def supervise(args, config, trace, alerts, events):
         from .review_watch import poll_reviews
 
         return poll_reviews(
-            config, worker, lambda job: process_job(job, worker.monitor, trace, alerts, config=config, notify=False),
+            config, worker, lambda job: process(job, worker.monitor, notify=False),
+            run_id=trace.run_id,
             wake_only=args.command == "review-events",
             force_scan=args.command == "reviews" and not getattr(args, "scheduled_review", False),
         )
@@ -312,7 +330,7 @@ def supervise(args, config, trace, alerts, events):
         print(record["job_id"])
         job = store.claim_inbox_job(record["job_id"], eligible=worker.eligible)
         if job is not None:
-            return process_job(job, worker.run, trace, alerts, config=config)
+            return process(job, worker.run)
         print("Autoresearch job is not eligible to run.")
         return False
     if args.command == "run":
@@ -322,7 +340,7 @@ def supervise(args, config, trace, alerts, events):
         else:
             job = store.next_job(args.file, eligible=worker.eligible)
         if job is not None:
-            return process_job(job, worker.run, trace, alerts, config=config)
+            return process(job, worker.run)
         if not args.file and not inbox_only and config["specs_url"]:
             missing_intake(config, store, trace)
         trace.emit("queue.idle")
@@ -346,7 +364,7 @@ def supervise(args, config, trace, alerts, events):
     trace.emit("monitor.selected", eligible=len(jobs), selected=len(selected))
     success = True
     for job in selected:
-        if not process_job(job, worker.monitor, trace, alerts, config=config, notify=False):
+        if not process(job, worker.monitor, notify=False):
             success = False
         tmp = cursor.with_suffix(".tmp")
         tmp.write_text(job.key)
@@ -536,12 +554,12 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             print("Another Arondir invocation holds the worker lock.")
             return 1 if command == "propose-config" else 0
         write_meta(root, config)
-        if inbox is not None:
-            inbox.set_worker_busy(True)
         try:
             trace = Trace(root, command, config["retention_days"],
                           [config["email"].get("password_env"), config["email"].get("resend_api_key_env"),
                            APP_KEY_ENV])
+            if inbox is not None:
+                inbox.set_worker_busy(True, command=command, run_id=trace.run_id)
             alerts = Alerts(root, config["email"], trace)
             trace.emit("run.started")
             scheduled_review = inbox is not None and command in {"reviews", "review-events"}
@@ -551,6 +569,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                 events = QueueEvents(trace, alerts)
                 run_args = pass_args if pass_args is not None else SimpleNamespace(
                     command=command,
+                    inbox=inbox,
                     scheduled_review=scheduled_review,
                     file=file,
                     inbox_only=inbox_only,

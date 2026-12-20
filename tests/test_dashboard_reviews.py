@@ -239,3 +239,123 @@ def test_dashboard_proxy_mode_and_approval_inbox_symlink(controller, tmp_path):
         response = browser.post("/reviews", data={"_csrf": token, "action": "trust", "id": PENDING}, headers=ORIGIN)
         assert response.status_code == 503
         assert not list(other.iterdir())
+
+
+@pytest.fixture
+def ledger(tmp_path, controller):
+    path = tmp_path / "public-state/reviews.json"
+    state = json.loads(path.read_text())
+    state["ledger"] = {
+        "owner": "worker", "allowed_repos": ["acme/*"], "poll_seconds": 30, "cache_seconds": 120,
+        "last_search_at": 1_800_000_000,
+        "scans": [
+            {"at": 1_800_000_060, "source": "cache", "found": 2, "excluded": 3, "selected": 1, "total": 2},
+            {"at": 1_800_000_000, "source": "github", "found": 2, "excluded": 3, "selected": 1, "total": 2},
+        ],
+        "events": [
+            {"at": 1_800_000_060, "repo": "acme/lib", "number": 7, "kind": "withdrawn"},
+            {"at": 1_800_000_000, "repo": "acme/lib", "number": 7, "kind": "pending"},
+        ],
+    }
+    path.write_text(json.dumps(state))
+    return path
+
+
+def test_busy_worker_and_cached_scan_explain_a_missing_request(client, ledger, monkeypatch):
+    monkeypatch.setattr("arondir.dashboard_reviews.time", lambda: 1_800_000_480)
+    run_id = "d" * 32
+    worker = ledger.parent / "worker-status.json"
+    worker.write_text(json.dumps({
+        "worker_busy": True, "updated_at": "2027-01-15T08:01:05Z", "command": "run",
+        "run_id": run_id, "work_type": "autoresearch", "repo": "acme/tools",
+    }))
+    before = ledger.read_bytes()
+    html = client.get("/reviews").text
+    assert "<h2>Review ledger" in html and "Worker busy" in html
+    assert "Autoresearch" in html and "acme/tools" in html and f'href="/runs/{run_id}"' in html
+    assert "Last GitHub search" in html and "8m ago" in html and "7m ago" in html
+    assert "Cached results" in html and "@worker" in html and "acme/*" in html
+    assert "Webhook off" in html and "30 sec" in html and "2 min" in html
+    assert "3 excluded" in html and "1 of 2" in html
+    assert 'href="https://github.com/acme/lib/pull/7"' in html
+    assert html.index("Request withdrawn") < html.index("Waiting for approval")
+    assert ledger.read_bytes() == before
+    assert not (ledger.parent.parent / "inbox/reviews").exists()
+    worker.write_text('{"worker_busy": false}')
+    html = client.get("/reviews").text
+    assert "Worker busy" not in html and "Scan overdue" in html and run_id not in html
+
+
+@pytest.mark.parametrize("command", ["reviews", "review-events"])
+def test_scanning_links_to_the_active_run(client, ledger, command):
+    run_id = "d" * 32
+    worker = ledger.parent / "worker-status.json"
+    worker.write_text(json.dumps({"worker_busy": True, "command": command, "run_id": run_id}))
+    html = client.get("/reviews").text
+    assert "Scanning" in html and f'href="/runs/{run_id}"' in html
+    assert "Worker busy" not in html and "Scan overdue" not in html
+
+
+def test_overdue_timer_runs_from_scan_completion(client, ledger, monkeypatch):
+    state = json.loads(ledger.read_text())
+    scan = state["ledger"]["scans"][0]
+    scan["finished_at"] = 1_800_000_480
+    ledger.write_text(json.dumps(state))
+    now = scan["finished_at"] + 60
+    monkeypatch.setattr("arondir.dashboard_reviews.time", lambda: now)
+    html = client.get("/reviews").text
+    assert "Scan overdue" not in html and "1m ago" in html
+    now += 1
+    assert "Scan overdue" in client.get("/reviews").text
+
+
+def test_interrupted_review_links_to_its_log_without_promising_a_retry(client, ledger):
+    state = json.loads(ledger.read_text())
+    run_id = "e" * 32
+    state["ledger"]["scans"][0].update(errors=1, run_id=run_id)
+    state["ledger"]["events"][0].update(kind="interrupted", run_id=run_id)
+    ledger.write_text(json.dumps(state))
+    html = client.get("/reviews").text
+    assert "Scan failed" in html and "Review interrupted" in html
+    assert f'href="/runs/{run_id}"' in html and "Retry scheduled" not in html
+
+
+def test_ledger_keeps_failures_visible_and_does_not_invent_a_success(client, ledger):
+    state = json.loads(ledger.read_text())
+    state["ledger"].update(last_search_at=None, scans=[
+        {"at": 1_800_000_030, "source": "search_failed"},
+        {"at": 1_800_000_000, "source": "login_failed"},
+    ])
+    ledger.write_text(json.dumps(state))
+    html = client.get("/reviews").text
+    assert "GitHub search failed" in html and "GitHub login failed" in html
+    assert "No successful search" in html and "Review PR" in html
+
+
+def test_untrusted_ledger_data_cannot_inject_links_or_break_consent(client, ledger):
+    state = json.loads(ledger.read_text())
+    state["ledger"]["events"] += [
+        {"at": 1, "repo": 'a/b"><script>', "number": 8, "kind": "pending"},
+        {"at": 1, "repo": "acme/lib", "number": -1, "kind": "pending"},
+        {"at": 10**80, "repo": "acme/lib", "number": 7, "kind": "<script>"},
+        {"at": 2, "kind": []}, None,
+    ]
+    state["ledger"]["scans"] += [{"source": [], "at": 4}, {"source": "cache", "at": 10**80}]
+    ledger.write_text(json.dumps(state))
+    (ledger.parent / "worker-status.json").write_text(json.dumps({
+        "worker_busy": True, "run_id": 'bad"><script>', "repo": "<script>", "work_type": "<script>",
+    }))
+    html = client.get("/reviews").text
+    assert "<script>" not in html and "/pull/-1" not in html and "/runs/bad" not in html
+    assert "Request withdrawn" in html and "Review PR" in html
+    state["ledger"] = {"scans": "invalid", "events": None}
+    ledger.write_text(json.dumps(state))
+    assert _token(client)
+
+
+def test_approval_is_reachable_before_the_ledger_and_older_events_show_the_date(client, ledger, monkeypatch):
+    monkeypatch.setattr("arondir.dashboard_reviews.time", lambda: 1_800_086_400)
+    html = client.get("/reviews").text
+    assert html.index("Review PR") < html.index("<h2>Review ledger")
+    assert "15 Jan" in html and "08:01:00 UTC" in html
+    assert html.count('class="ui-refresh"') == 1

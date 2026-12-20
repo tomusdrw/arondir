@@ -190,3 +190,34 @@ def test_scheduled_reviews_still_run_on_time_and_new_evidence_wakes_early(tmp_pa
     scans.comments[0]["body"] = "Edited message"
     scans.poll(454)
     assert len(scans.jobs) == 5
+
+
+def test_ledger_counts_candidates_beyond_batch_limit_without_logging_excluded_names(tmp_path):
+    scans = Polls(tmp_path, 105)
+    scans.config["monitor_limit"] = 60
+    scans.poll(100)
+    ledger = json.loads((tmp_path / "public-state/reviews.json").read_text())["ledger"]
+    first = ledger["scans"][0]
+    assert (first["total"], first["selected"], first["excluded"]) == (105, 60, 1)
+    scans.poll(130)
+    ledger = json.loads((tmp_path / "public-state/reviews.json").read_text())["ledger"]
+    assert len(ledger["events"]) == 100
+    assert {e["at"] for e in ledger["events"]} == {100, 130}
+    assert "outside/repo" not in json.dumps(ledger)
+
+
+def test_full_refresh_does_not_repeat_pending_events_evicted_from_history(tmp_path):
+    scans = Polls(tmp_path, 105)
+    scans.config["monitor_limit"] = 60
+    path = tmp_path / "public-state/reviews.json"
+    scans.poll(100)
+    scans.poll(130)
+    events = json.loads(path.read_text())["ledger"]["events"]
+    scans.poll(430)
+    scans.poll(460)
+    assert json.loads(path.read_text())["ledger"]["events"] == events
+
+    scans.config["allowed_repos"] = ["acme/lib"]
+    scans.poll(490)
+    refreshed = json.loads(path.read_text())["ledger"]["events"]
+    assert len(refreshed) == 60 and all(event["at"] == 490 for event in refreshed)

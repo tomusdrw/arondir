@@ -199,12 +199,20 @@ Without a webhook, the worker checks known PRs every `poll_seconds` using batche
 
 ### If a review appears stuck
 
+Open **Reviews → Review ledger** and compare **Last GitHub search** with the time you requested review. **Last scan** can be more recent because the worker also checks known PRs using cached results or processes inbox updates. **Refresh** reloads the snapshot. It does not force a GitHub search.
+
+- **Worker busy** identifies the task occupying the worker. **Scanning** means the worker is checking requests. Use **View run** in either state to inspect the live log. A successful scan with no work discards its log.
+- **Scan history** lists the start times of the last 30 scans, the repository rules and how many candidates were selected. Excluded requests appear as counts only. **Scan overdue** appears when the worker is idle and the last scan finished more than two polling intervals or a minute ago, whichever is longer.
+- **PR history** shows the last 100 changes, including approval decisions, skipped requests, CI waits, verdicts and closures. Failed scans and individual review problems link to their run logs while retained. Times are in UTC. History starts with the first scan by the updated worker, survives restarts and resets when the owner, repository scope or GitHub installation changes.
+
 | What you see in Reviews | What to check |
 | --- | --- |
-| A request is missing | Check the worker's GitHub login, the direct reviewer assignment and `allowed_repos`. Allow two minutes for the next search at default settings. A busy installation may need several scans. |
+| A request is missing | Check the direct reviewer, allowed repositories and last successful search in **Review ledger**. Allow two minutes for the next search at default settings. A busy installation may need several scans. |
 | Paused by the shared policy | Check `enabled` on the configured GitHub branch. If the panel reports an error instead, check the worker logs, file contents and read access. |
 | Waiting for required checks | Arondir retries after 30 seconds, doubling the interval up to five minutes. A new review request or eligible comment skips this wait. |
-| Blocked after a submission failure | Check the worker logs. Arondir looks for an accepted review before retrying an uncertain submission after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |
+| Review stopped before publication | Check whether the request was withdrawn or the PR changed. If the PR reports a permission denial (HTTP 403), check write access for the account submitting reviews. |
+| Submission unconfirmed | Arondir checks GitHub for an accepted review before retrying after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |
+| Review interrupted or scan failed | Open **View run**. Check **PR history** for a confirmed verdict before requesting another review. The worker can fail after GitHub has accepted a submission. |
 | PR unavailable | Check that the account still has access. A temporary GitHub 404 preserves the watch and any decision to ignore the PR. |
 
 ### Project rules and review depth
@@ -417,6 +425,7 @@ For a recovery bug, start with the action's boundary:
 | The wrong GitHub account was selected or an installation token stopped working | [Identity and recovery rules](plan/github-auth.md), [credentials](arondir/github_auth.py), [task dispatch](arondir/workflow.py) | [Mixed identities and token refresh](tests/test_github_auth.py), [polling after an account switch](tests/test_review_polling.py) |
 | GitHub accepted a write before the controller recorded the result | [Workflow](arondir/workflow.py), [PR review](arondir/review.py), [PR maintenance](arondir/maintenance.py), and [GitHub adapter](arondir/github.py) | [Delivery and restart](tests/test_delivery.py), [review lifecycle](tests/test_workflow.py) |
 | An automatic review did not start or repeated unexpectedly | [Review watcher](arondir/review_watch.py), [shared policy](arondir/review_config.py) and [approval panel](arondir/dashboard_reviews.py) | [Triggers and recovery](tests/test_review_watch.py), [webhook](tests/test_review_intake.py), [policy](tests/test_review_config.py), [project guidance](tests/test_review_rules.py) |
+| The review ledger shows stale activity or an unexpected decision | [Ledger state and timing](plan/review-ledger.md), [worker status](arondir/cli.py) and [review dashboard](arondir/dashboard_reviews.py) | [Rotation and cache](tests/test_review_polling.py), [dashboard and run links](tests/test_dashboard_reviews.py) |
 | Project preparation stopped before planning or during verification | [Manifest discovery](arondir/discovery.py), [download worker](arondir/prepare_worker.py), [runtime and store cache](arondir/provision.py) | [Recipe discovery](tests/test_discovery.py), [offline store preparation](tests/test_provision.py), [repair and resume](tests/test_delivery.py) |
 | A model or verification command failed inside the checkout | [Sandbox and model bridge](arondir/harness.py) and [Pi harness](arondir/pi_harness.py) | [Sandbox integration](tests/test_harness.py), [Pi harness and disposable git](tests/test_pi_harness.py) |
 | W zadaniu brakuje globalnych reguł | [Ścieżka `rules_file`](arondir/config.py) i [zapis `assignment.md` na hoście w `Harness.ask()`](arondir/harness.py) | [Zawartość zadania](tests/test_agent_rules.py) i [wiadomość odebrana przez model](tests/test_harness.py) |
