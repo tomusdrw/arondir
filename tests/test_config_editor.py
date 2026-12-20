@@ -365,6 +365,9 @@ def test_web_editor_channel_access_and_save(editor, tmp_path):
             result = client.post("/api/config/save", headers=headers, json=draft)
             assert result.status_code == 200 and result.json()["head"] == head(editor)
             assert editor.read()["text"] == draft["text"]
+            assert not editor.pending
+            changed = result.json() | {"text": draft["text"] + "# unsaved\n"}
+            assert client.post("/api/config/apply", headers=headers, json=changed).status_code == 409
             assert client.post("/api/config/apply", headers=headers, json=result.json()).json()["pending"]
             editor.activate()
             assert client.get("/api/config/status").json()["active"] == result.json()["digest"]
@@ -468,7 +471,7 @@ def _fields(response):
     return dict(re.findall('type="hidden" name="([^"]+)" value="([^"]*)"', response.text))
 
 
-def test_config_forms_preserve_drafts_and_require_explicit_save(editor, tmp_path, monkeypatch):
+def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, monkeypatch):
     draft = editor.active_text + '# <unsafe> & "quotes"\n'
     proposed = draft.replace("timeout = 110", "timeout = 120")
     release = threading.Event()
@@ -517,28 +520,58 @@ def test_config_forms_preserve_drafts_and_require_explicit_save(editor, tmp_path
         chosen = client.post("/config", data=accept, headers=headers)
         assert "Proposal copied" in chosen.text
         assert head(editor) == base
-        saving = _fields(chosen) | {"text": proposed, "action": "save"}
+        assert 'value="save_apply"' in chosen.text and ">Save &amp; apply</button>" in chosen.text
+        assert "Apply to worker" not in chosen.text
+        saving = _fields(chosen) | {"text": proposed, "action": "save_apply"}
         valid = client.post("/config", data=saving | {"action": "check"}, headers=headers)
         assert valid.status_code == 200 and '<pre class="config-preview"' in valid.text
         assert "<b>timeout </b>= 120" in valid.text and "<unsafe>" not in valid.text
         invalid = client.post("/config", data=saving | {"text": "broken = ["}, headers=headers)
         assert invalid.status_code == 422 and "Line 1" in invalid.text and "Ask agent to repair" in invalid.text
         assert "<mark><b>broken </b>= [</mark>" in invalid.text
-        assert head(editor) == base
-        saved = client.post("/config", data=saving, headers=headers)
-        assert saved.status_code == 200 and editor.read()["text"] == proposed
-        apply = _fields(saved) | {"text": proposed, "action": "apply"}
-        assert client.post("/config", data=apply | {"text": draft}, headers=headers).status_code == 409
-        applying = client.post("/config", data=apply, headers=headers)
+        assert head(editor) == base and not editor.pending
+        applying = client.post("/config", data=saving, headers=headers)
         assert applying.status_code == 303 and editor.pending
-        assert "Applying configuration" in client.get(applying.headers["location"]).text
+        assert editor.read()["text"] == proposed and editor.active["timeout"] == 110
+        progress = client.get(applying.headers["location"])
+        assert "Applying configuration" in progress.text and 'http-equiv="refresh"' in progress.text
+        assert "<textarea" not in progress.text
+        assert client.post("/config", data=saving, headers=headers).status_code == 409
         editor.activate()
-        assert 'http-equiv="refresh"' not in client.get(applying.headers["location"]).text
+        active = client.get(applying.headers["location"])
+        assert 'http-equiv="refresh"' not in active.text and "Active" in active.text
         assert editor.active["timeout"] == 120
         publish(tmp_path / "writer", CONFIG_PATH, proposed + "# external\n")
         old_draft = client.get(url)
         assert _fields(old_draft)["revision"] == data["revision"]
         assert client.post("/config", data=_fields(old_draft) | saving, headers=headers).status_code == 409
+        assert not editor.pending
+
+
+def test_save_and_apply_retries_a_saved_change_without_another_commit(initial, tmp_path, monkeypatch):
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    text = initial.active_text.replace('["ops/*"]', '["ops/app", "ops/web"]')
+
+    def fail(_text):
+        raise OSError("disk full")
+
+    with serve_editor(tmp_path, initial), TestClient(app, follow_redirects=False) as client:
+        data = _fields(client.get("/config")) | {"action": "save_apply", "text": text}
+        with monkeypatch.context() as patch:
+            patch.setattr(initial, "_store", fail)
+            error = client.post("/config", data=data, headers=headers)
+        assert error.status_code == 503 and "Saved in Git" in error.text
+        assert not initial.pending and initial.active["allowed_repos"] == ["ops/*"]
+        saved = initial.read()
+        assert saved["text"] == text
+
+        retry = client.post("/config", data=data, headers=headers)
+        assert retry.status_code == 303 and initial.pending
+        assert head(initial) == saved["head"]
+        assert initial.activate()["allowed_repos"] == ["ops/app", "ops/web"]
+        assert client.post("/config", data=data, headers=headers).status_code == 303
+        assert head(initial) == saved["head"] and not initial.pending
 
 
 def test_config_form_accepts_urlencoded_64k_toml_and_preserves_line_endings(editor, tmp_path):
@@ -551,10 +584,10 @@ def test_config_form_accepts_urlencoded_64k_toml_and_preserves_line_endings(edit
         assert form["eol"] == "crlf"
         text = snapshot["text"] + "#"
         text += "+" * (65536 - len(text.encode()))
-        data = form | {"action": "save", "text": text}
+        data = form | {"action": "save_apply", "text": text}
         headers = {"origin": "http://testserver"}
         assert client.post("/config", data=data, headers=headers).status_code == 200
-        assert editor.read()["text"] == text
+        assert editor.read()["text"] == text and editor.pending
         assert client.post("/config", data=data | {"text": "x" * 525000}, headers=headers).status_code == 413
 
 

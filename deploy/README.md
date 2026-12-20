@@ -63,7 +63,7 @@ Optional configuration sync requires an existing branch in a private specs repos
 
 1. Check `specs_url` and `specs_branch` (default `main`) in the file at `ARONDIR_CONFIG_PATH`. The worker reuses the assignment queue's Git credentials. Keep passwords and API keys in the service environment. The host file remains mounted read-only.
 2. Set `ARONDIR_CONFIG_SYNC=1` and protect the dashboard with `ARONDIR_ADMIN_PASSWORD`. If the dashboard is accessible exclusively through Nori's proxy with **Require authentication** enabled, you can use `ARONDIR_CONFIG_TRUST_PROXY=1` instead of a password. This grants operator access to everyone admitted by the proxy.
-3. Enable dashboard publishing and update the [deployment script](nori-deploy.sh) in Nori, preserving local paths. After deployment open [Config](../README.md#editing-configuration-in-the-dashboard). The first **Save** creates the file if missing.
+3. Enable dashboard publishing and update the [deployment script](nori-deploy.sh) in Nori, preserving local paths. After deployment open [Config](../README.md#editing-configuration-in-the-dashboard). **Save & apply** creates the file if missing and queues changes for the worker.
 
 The dashboard gets an additional read-only `config-editor/` mount with the worker's Unix socket. The worker handles Git and model requests. Chat history, drafts submitted to the assistant and the local TOML copy stay in the private `data_dir/worker-config/` directory. The file limit is 64 KiB of UTF-8. The assistant has no tool or environment access.
 

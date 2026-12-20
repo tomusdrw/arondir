@@ -83,9 +83,9 @@ The **Config** tab at `/config` uses the worker's existing private specs reposit
 1. [Enable sync in Nori](deploy/README.md#configuration-editor) or set `ARONDIR_CONFIG_SYNC=1` for `arondir serve`. When running the dashboard separately, pass `--config-socket <data_dir>/config-editor/worker.sock` to `python -m arondir.web` and configure admin authentication.
 2. Open **Config**. If the file is absent in Git, the editor starts with the deployment's TOML. Check the draft before the first save. Nothing is published at startup.
 3. Edit the TOML or ask the **Configuration agent** about your draft. Review the proposed changes and choose **Apply to editor**. The agent uses the active local model, the draft, the schema and recent chat history. **Validate** checks the draft without saving and shows a numbered preview. If validation fails, **Ask agent to repair** requests a fix. **Configuration reference** lists fields, types and defaults and links to the JSON Schema.
-4. **Save** validates the file, commits it to the specs branch and writes a private copy to the state volume. **Apply to worker** loads the saved version between passes. **Reload file** discards your edits and fetches changes made in Git. The worker also reads Git on startup.
+4. **Save & apply** validates the file, commits changes to the specs branch and writes a private copy to the state volume. The worker applies the saved settings after its current pass. The status changes from **Applying** to **Active** when the worker starts using them. **Reload file** discards your edits and fetches changes made in Git. The worker also reads Git on startup.
 
-Concurrent changes to assignments are preserved. An edit to the same TOML stops the save. Copy your draft before reloading. If the connection drops during a save, retry **Save** with the same draft. The worker checks whether the commit already reached Git.
+Concurrent changes to assignments are preserved. An edit to the same TOML stops the save. Copy your draft before reloading. If the connection drops during a save, retry **Save & apply** with the same draft. The worker reuses the existing commit if the file already matches.
 
 ### Globalne reguły zadań OpenCode
 
@@ -113,7 +113,7 @@ i wykonanie zadania bez reguł. Pusty plik jest pomijany bez ostrzeżenia.
 
 Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations). Run `arondir serve` with `enabled = true` under `[mcp]` and allow `jobs:read` and `jobs:submit` in `max_scopes`. Chat uses this worker inbox policy even when the HTTP MCP endpoint is off.
 
-With the optional **Config** tab, choose **Apply to worker** after saving a configuration change. Chat uses the newly active model and worker policy on subsequent turns.
+After **Save & apply** in **Config**, wait for **Active**. Chat uses the new model and worker policy on subsequent turns.
 
 1. Describe what you want, attach a UTF-8 Markdown or text file up to 32 KiB, or do both. A message such as “Add CSV export to acme/shop and review the resulting PR” is enough to start. Choose **Send**.
 2. Answer any questions. Arondir works out which tasks are needed, their targets and the order in which to run them. Ask for changes in the same conversation. **Stop waiting** discards a late reply.
