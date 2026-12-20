@@ -18,6 +18,7 @@ can produce more tasks. Explicitly typed drafts retain their single-task editor.
 - [x] Give the planner and single-task editor three chances to recover after invalid replies
       or timeouts. Cap each request at two minutes, respect the configured total timeout,
       carry validation feedback across attempts and honor cancellation.
+- [x] Request high reasoning effort on every task chat attempt without changing the configuration assistant.
 
 Chromium checked six conversation states at five widths from 320 to 1280
 pixels. At 390 and 1280 pixels a file upload led to a question, approval of an

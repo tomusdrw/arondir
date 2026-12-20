@@ -120,8 +120,14 @@ def _complete_pr_link(tasks, links: set[str]):
     return tasks, recovered
 
 
+def _chat_completion(config: dict, messages: list[dict]) -> dict:
+    return request_json(
+        config, messages, timeout_limit=_ATTEMPT_TIMEOUT, max_bytes=256 * 1024, reasoning_effort="high",
+    )
+
+
 def _proposal(config, messages, links, repos, caps):
-    answer = request_json(config, messages, timeout_limit=config["timeout"], max_bytes=256 * 1024)
+    answer = _chat_completion(config, messages)
     reply = answer["reply"]
     try:
         tasks, recovered = _complete_pr_link(answer.get("tasks", []), links)
@@ -162,7 +168,7 @@ def _plan_messages(config: dict, chat: dict, caps: dict, links: set[str]) -> lis
 
 
 def ask_agent(config: dict, messages: list[dict]) -> tuple[str, str]:
-    answer = request_json(config, messages, timeout_limit=_ATTEMPT_TIMEOUT, max_bytes=256 * 1024)
+    answer = _chat_completion(config, messages)
     # A clarification can leave the user's current draft unchanged.
     try:
         draft = draft_text(answer.get("draft", ""))

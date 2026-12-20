@@ -14,7 +14,7 @@ from arondir.local_model import ModelHTTPError, request_json
 def model():
     class Model(BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            self.server.payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.send_response(self.server.code)
             self.end_headers()
             self.wfile.write(self.server.reply)
@@ -40,6 +40,16 @@ def test_diagnostics_keep_only_http_status(model):
     with pytest.raises(config_editor.EditorError) as error:
         config_editor._complete(config, [])
     assert error.value.status == 502 and str(error.value) == "The local model returned HTTP 503."
+
+
+def test_task_chat_requests_high_reasoning_without_changing_the_config_editor(model):
+    config, server = model
+    message = {"content": json.dumps({"reply": "Ready", "draft": "Task", "text": None})}
+    server.reply = json.dumps({"choices": [{"message": message}]}).encode()
+    assert draft_agent.ask_agent(config, []) == ("Ready", "Task")
+    assert server.payload["reasoning_effort"] == "high"
+    assert config_editor._complete(config, []) == ("Ready", None)
+    assert "reasoning_effort" not in server.payload
 
 
 def test_complete_fenced_json_is_accepted_only_within_the_byte_limit(model):

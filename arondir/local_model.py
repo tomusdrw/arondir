@@ -13,7 +13,9 @@ class ModelHTTPError(Exception):
         super().__init__(f"HTTP {status}")
 
 
-def request_json(active: dict, messages: list[dict], *, timeout_limit: int, max_bytes: int) -> dict:
+def request_json(
+    active: dict, messages: list[dict], *, timeout_limit: int, max_bytes: int, reasoning_effort: str | None = None,
+) -> dict:
     """Use only the active loopback endpoint. Never forward credentials or follow redirects."""
     scheme, host, port, path = _endpoint(active["endpoint"])
     connection = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
@@ -21,6 +23,8 @@ def request_json(active: dict, messages: list[dict], *, timeout_limit: int, max_
     deadline = time.monotonic() + timeout
     client = connection(host, port=port, timeout=timeout)
     payload = {"model": active["model"], "messages": messages, "stream": False}
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
     try:
         client.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
         with client.getresponse() as response:

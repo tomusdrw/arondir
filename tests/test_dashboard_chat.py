@@ -297,6 +297,7 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
             assert "Review &lt;CSV&gt;" in page and "PR from task 1" in page
             assert 'name="draft"' not in page
             assert "Last week" in requests[1][1]["messages"][-1]["content"]
+            assert all(payload["reasoning_effort"] == "high" for _, payload in requests)
             assert not worker.pending_files()
             data = {"_csrf": token, "revision": "4", "action": "submit"}
             assert client.post(path, headers=ORIGIN, data=data | {"message": "Unsaved"}).status_code == 400
