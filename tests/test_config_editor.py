@@ -746,7 +746,7 @@ def test_worker_retries_initialization_and_activation_with_backoff(editor, monke
     assert cli.serve(editor.active, root, stop_event=Stop(), editor=editor, inbox_interval=0.25) == 0
     assert errors == [failure]
     assert runs == [110, 230] and not editor.pending
-    assert waits == [0.25, 0.25]
+    assert waits == pytest.approx([0.25, 0.25], abs=1e-9)
     assert "transient initialization error" in capsys.readouterr().err
 
 
