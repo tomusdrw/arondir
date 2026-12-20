@@ -363,7 +363,8 @@ def create_mcp_server(
     def get_conversation(conversation_id: str) -> dict[str, Any]:
         """Read the transcript, revision, proposed tasks and submitted batches with job stages.
         An empty tasks list can mean the agent needs more information. Read its reply.
-        Failed turns may include model_http_status. Retry by sending another message.
+        For a failed turn, read the assistant's explanation and any model_http_status.
+        Send corrections in this conversation. Only a draft proposal can be approved.
         """
         with _chats() as chats:
             return chats.get(conversation_id)

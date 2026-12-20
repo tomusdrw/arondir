@@ -132,6 +132,145 @@ def test_bad_proposal_fails_as_a_whole(env, invalid):
     assert not worker.pending_files()
 
 
+@pytest.mark.parametrize("kind", ["pr_maintenance", "pr_review"])
+def test_missing_pr_field_uses_only_the_current_message_and_needs_approval(env, kind):
+    _, worker, chats, turn, _ = env
+    old = "https://github.com/example/app/pull/40"
+    first = turn(chats.start(message=f"Watch {old}"), [], "Which PR?")
+    url = HANDOFF["pr_url"]
+    task = dict(job_type=kind, title="Watch CI", target_repo="example/app", draft=f"Check {url}.")
+    request = chats.reply(first["conversation_id"], first["revision"], f"Watch [this PR]({url}) instead.")
+    chat = turn(request, [task], "I already merged it.")
+    assert chat["status"] == "draft" and chat["tasks"][0]["pr_url"] == url
+    assert chat["messages"][-1]["role"] == "assistant"
+    reply = chat["messages"][-1]["content"]
+    assert "link" in reply and "#42" in reply and "already merged" not in reply
+    assert not worker.pending_files()
+    chats.submit(chat["conversation_id"], chat["revision"])
+    job = json.loads(worker.pending_files()[0].read_text())
+    assert job["payload"]["pr_url"] == url and not job["payload"].get("auto_merge")
+
+
+@pytest.mark.parametrize("message", [
+    "Follow this PR", "Check https://github.com/example/app/pull/42/files",
+    "Check https://github.com/example/app/pull/42 and https://github.com/example/app/pull/43",
+    "Check https://github.com/example/app/pull/43",
+])
+def test_missing_pr_field_never_guesses_from_previous_turns_or_model_text(env, message):
+    _, worker, chats, turn, _ = env
+    first = turn(chats.start(message=HANDOFF["pr_url"]), [], "Which PR?")
+    task = dict(job_type="pr_maintenance", title="Watch CI", draft=f"Monitor {HANDOFF['pr_url']}.")
+    chat = turn(chats.reply(first["conversation_id"], first["revision"], message), [task])
+    assert chat["status"] == "failed" and not chat["tasks"]
+    assert chat["messages"][-1]["role"] == "assistant"
+    assert "pull request" in chat["messages"][-1]["content"]
+    assert not worker.pending_files()
+
+
+@pytest.mark.parametrize(("repo", "hint"), [("private/app", "allowed_repos"), ("example/other", "session")])
+def test_recovered_link_must_still_pass_worker_and_session_policy(env, repo, hint, capsys):
+    _, worker, chats, turn, _ = env
+    task = dict(job_type="pr_maintenance", title="Watch CI", draft="Private proposal")
+    chat = turn(chats.start(message=f"Watch https://github.com/{repo}/pull/42"), [task], "Starting now")
+    assert chat["status"] == "failed" and not chat["tasks"] and not worker.pending_files()
+    assert chat["messages"][-1]["role"] == "assistant"
+    assert hint in chat["messages"][-1]["content"] and "Starting now" not in str(chat)
+    log = capsys.readouterr().err
+    assert repo not in log and "Private proposal" not in log + str(chat)
+
+
+@pytest.mark.parametrize("fields", [
+    {"pr_url": "https://github.com/example/app/pull/40"},
+    {"title": "Monitor PR #40"},
+    {"draft": "Watch pull request #40 and fix CI."},
+])
+def test_current_pr_link_cannot_be_substituted_for_a_conflicting_target(env, fields):
+    _, worker, chats, turn, _ = env
+    task = dict(job_type="pr_maintenance", title="Watch CI", draft="Check CI.") | fields
+    result = turn(chats.start(message=f"Watch {HANDOFF['pr_url']}"), [task])
+    assert result["status"] == "failed" and not result["tasks"] and not worker.pending_files()
+    assert "pull request" in result["messages"][-1]["content"]
+
+
+def test_repair_rebuilds_invalid_proposal_once_without_publishing_or_saving_bad_output(env, monkeypatch):
+    cfg, worker, chats, _, _ = env
+    chat = chats.start(message="Plan the CSV export")
+    calls = []
+
+    def answer(config, messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {"reply": "Private invalid reply", "tasks": [IMPLEMENT | {"depends_on": [1]}]}
+        return {"reply": "Ready for review.", "tasks": [IMPLEMENT]}
+
+    monkeypatch.setattr(draft_agent, "request_json", answer)
+    assert draft_agent.process_turn(cfg)
+    result = chats.get(chat["conversation_id"])
+    assert len(calls) == 2
+    assert "Task dependencies" in calls[1][0]["content"] and "Task dependencies" not in calls[0][0]["content"]
+    assert "Plan the CSV export" in calls[1][-1]["content"]
+    assert result["status"] == "draft" and result["tasks"][0]["title"] == "Add CSV"
+    assert [m["role"] for m in result["messages"]] == ["user", "assistant"]
+    assert "Private invalid reply" not in str(result) and not worker.pending_files()
+
+
+def test_failed_repair_explains_the_issue_and_retains_the_last_valid_plan(env, monkeypatch, capsys):
+    cfg, worker, chats, turn, _ = env
+    previous = turn(chats.start(message="Build CSV"), [IMPLEMENT])
+    cid = previous["conversation_id"]
+    chats.reply(cid, previous["revision"], "Change it")
+    attempts = []
+
+    def malformed(*args, **kwargs):
+        attempts.append(True)
+        raise json.JSONDecodeError("private response", "private body", 0)
+
+    monkeypatch.setattr(draft_agent, "request_json", malformed)
+    assert draft_agent.process_turn(cfg)
+    chat = chats.get(cid)
+    assert len(attempts) == 2 and chat["status"] == "failed" and chat["tasks"] == previous["tasks"]
+    assert chat["messages"][-1]["role"] == "assistant" and "JSON" in chat["messages"][-1]["content"]
+    assert "private" not in str(chat) + capsys.readouterr().err
+    with pytest.raises(ValueError):
+        chats.submit(cid, chat["revision"])
+    assert not worker.pending_files()
+    followup = turn(chats.reply(cid, chat["revision"], "Why did that fail?"), [], "The reply was incomplete.")
+    assert chat["messages"][-1] in turn.messages and followup["status"] == "draft"
+
+
+def test_stopping_during_inference_prevents_a_repair_request(env, monkeypatch):
+    cfg, _, chats, _, _ = env
+    chat = chats.start(message="Check CI")
+    cid = chat["conversation_id"]
+    attempts = []
+
+    def stop(*args, **kwargs):
+        attempts.append(True)
+        chats.stop(cid, chat["revision"])
+        return {"reply": "Late", "tasks": [IMPLEMENT | {"depends_on": [1]}]}
+
+    monkeypatch.setattr(draft_agent, "request_json", stop)
+    assert draft_agent.process_turn(cfg)
+    assert len(attempts) == 1 and chats.get(cid)["messages"] == chat["messages"]
+
+
+def test_revoking_during_inference_prevents_a_repair_request(env, monkeypatch):
+    cfg, worker, chats, _, _ = env
+    chat = chats.start(message="Plan a change")
+    attempts = []
+
+    def revoke(*args, **kwargs):
+        attempts.append(True)
+        (worker.mcp_auth_dir / "revoked.json").write_text(json.dumps({"revoked_sessions": ["owner"]}))
+        return {"reply": "Bad", "tasks": [IMPLEMENT | {"depends_on": [1]}]}
+
+    monkeypatch.setattr(draft_agent, "request_json", revoke)
+    assert draft_agent.process_turn(cfg)
+    result = chats.get(chat["conversation_id"])
+    assert len(attempts) == 1 and result["status"] == "failed"
+    assert "revoked" in result["messages"][-1]["content"] and not worker.pending_files()
+
+
 def test_recheck_all_tasks_before_enqueuing(env):
     cfg, worker, chats, turn, _ = env
     chat = turn(chats.start(message="Plan"), [IMPLEMENT, HANDOFF])

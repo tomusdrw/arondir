@@ -116,7 +116,7 @@ Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations)
 After **Save & apply** in **Config**, wait for **Active**. Chat uses the new model and worker policy on subsequent turns.
 
 1. Describe what you want, attach a UTF-8 Markdown or text file up to 32 KiB, or do both. A message such as “Add CSV export to acme/shop and review the resulting PR” is enough to start. Choose **Send**.
-2. Answer any questions. Arondir works out which tasks are needed, their targets and the order in which to run them. Ask for changes in the same conversation. **Stop waiting** discards a late reply.
+2. Answer any questions. Arondir works out which tasks are needed, their targets and the order in which to run them. If a proposal fails validation, Arondir tries to repair it or explains what needs attention in the conversation. Send a clarification or choose **Retry reply** to repeat the last request. **Stop waiting** discards a late reply.
 3. Expand any proposed task to inspect its brief and settings. Choose **Start tasks** to approve the whole proposal. Arondir queues nothing before confirmation. If the conversation has changed in another tab, reopen it to see the latest proposal.
 4. Use **View progress** for job status, results and available PR links. Keep the conversation open for follow-up work. Each new confirmation starts only the tasks in the new proposal.
 

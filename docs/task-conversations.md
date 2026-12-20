@@ -10,12 +10,14 @@ The agent returns a conversational `reply` and a complete list of `tasks`. It ca
 
 ## Recovery
 
+If a proposal for a single existing PR lacks its link, the worker can fill it in from one unambiguous GitHub pull request URL in the latest user message. It checks the full proposal against the worker and session policy. Conflicting links require clarification. The worker can ask the local model once to correct malformed output within the original time limit. A repair never starts a task.
+
 | What you see | What to do |
 | --- | --- |
 | The Chat tab is missing | Check the [dashboard mounts](../deploy/README.md#task-conversations). A logs-only dashboard cannot submit work. |
 | Worker settings unavailable or submissions disabled | Start `arondir serve` with `[mcp]` enabled and both `jobs:read` and `jobs:submit` permitted. Check the target against `allowed_repos`. |
 | Waiting for Arondir | The worker processes one model turn at a time. Use **Stop waiting** to send a new message. The in-flight model request may finish later. Its answer cannot replace your edits. |
-| Failed reply | The draft survives. HTTP 429 means wait before retrying. For HTTP 404, check the loopback endpoint and model name. The worker appends `/chat/completions` to the configured base URL. Send another message to retry. |
+| Failed reply | Read Arondir's explanation and reply in the same conversation. **Retry reply** reuses the last message without duplicating it, including for failures from older workers. For HTTP 429, wait before retrying. For HTTP 404, check the loopback endpoint and model name. The worker appends `/chat/completions` to the configured base URL. |
 | Stale revision | Copy the edits shown on the conflict page, open the current version and reconcile the changes. MCP clients should read `get_conversation` again before editing. |
 | Timeout during submission | Reopen the conversation. Check the IDs of submitted tasks. If the proposal is still editable, check it and submit with the current revision. |
 

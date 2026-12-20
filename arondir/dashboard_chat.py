@@ -15,7 +15,8 @@ from .conversations import Conflict, Conversations, UnknownConversation, check_a
 from .coordination import AUTORESEARCH, PR_MAINTENANCE, REVIEW
 from .dashboard_autoresearch import _HttpError
 from .inbox import InboxClient, _repo_from_pr_url
-from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES
+from .task_plans import PlanError
+from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, TaskPolicyError
 from .ui import escape, format_time, humanize_label, icon, page_heading, section_heading, status_pill
 
 
@@ -104,6 +105,10 @@ def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
     revision = int(form["revision"])
     if action == "stop":
         chats.stop(cid, revision)
+    elif action == "retry":
+        if message:
+            raise ValueError("Send or clear the unsent message before retrying.")
+        chats.retry(cid, revision, draft=form.get("draft"), options=_options(form))
     elif action == "reply":
         if not message:
             raise ValueError("Enter a message to send to Arondir.")
@@ -123,7 +128,7 @@ def error_page(exc: Exception, cid: str | None) -> tuple[str, int]:
         status, message = exc.status, exc.message
     elif isinstance(exc, OSError):
         status, message = 503, "Conversation storage is unavailable."
-    elif type(exc) is ValueError or isinstance(exc, (UnknownConversation, Conflict)):
+    elif type(exc) is ValueError or isinstance(exc, (UnknownConversation, Conflict, PlanError, TaskPolicyError)):
         status = 404 if isinstance(exc, UnknownConversation) else 409 if isinstance(exc, Conflict) else 400
         message = str(exc)
     else:
@@ -295,12 +300,23 @@ def _edit_options(chat, caps):
 
 def _transcript(chat):
     rows = []
-    for msg in chat["messages"]:
+    messages = chat["messages"]
+    failed = chat["status"] == "failed"
+    if failed and messages and messages[-1]["role"] == "user":
+        # Older workers saved the request without an assistant explanation.
+        code = chat.get("model_http_status")
+        problem = f"The local model returned HTTP {code}." if type(code) is int else "I couldn't finish this reply."
+        messages = [*messages, {"role": "assistant", "content": problem + " You can retry your last message here."}]
+    for index, msg in enumerate(messages):
         agent = msg["role"] == "assistant"
+        retry = failed and index == len(messages) - 1
+        alert = ' role="alert"' if retry else ""
+        button = ('<button name="action" value="retry" class="ui-btn-secondary btn-sm chat-retry">'
+                  f'{icon("refresh")}Retry reply</button>') if retry else ""
         rows.append(
             f'<article class="chat-turn{" chat-agent" if agent else ""}">'
             f'<strong>{"Arondir" if agent else "You"}</strong>'
-            f'<div class="chat-text">{escape(msg["content"])}</div></article>'
+            f'<div class="chat-text"{alert}>{escape(msg["content"])}</div>{button}</article>'
         )
     if "tasks" in chat and chat["draft"]:
         rows[0] = rows[0].removesuffix("</article>") + (
@@ -328,26 +344,10 @@ def _waiting(chat, token):
     )
 
 
-def _notice(chat):
-    if chat["status"] == "failed":
-        code = chat.get("model_http_status")
-        problem = "The agent could not finish this reply."
-        if type(code) is int:
-            problem = f"The local model returned HTTP {code}."
-            if code == 429:
-                problem += " Wait before retrying."
-        return (
-            f'<div class="banner error" role="alert">{problem} '
-            'Your conversation is saved. Send another message to try again.</div>'
-        )
-    return ""
-
-
 def _editor(chat, caps, token, *, message=""):
     task = _task(chat["job_type"])
     if chat["status"] == "waiting":
         return section_heading("Conversation") + _waiting(chat, token)
-    notice = _notice(chat)
     note = {
         "implementation": "Arondir can open a pull request for this change.",
         PR_MAINTENANCE: "Arondir can push fixes to this PR. Auto-merge is off.",
@@ -355,7 +355,7 @@ def _editor(chat, caps, token, *, message=""):
         AUTORESEARCH: "The worker stops when it reaches either limit.",
     }.get(chat["job_type"], "Only the draft and settings go to the worker.")
     return (
-        notice + '<form class="chat-layout" method="post" enctype="multipart/form-data">'
+        '<form class="chat-layout" method="post" enctype="multipart/form-data">'
         + _hidden(token, chat["revision"])
         + '<div>' + section_heading("Conversation")
         + f'<div class="ui-card">{_transcript(chat)}'
@@ -499,7 +499,7 @@ def _conversation(chat, token, *, message=""):
         )
     secondary = ' class="ui-btn-secondary"' if tasks else ""
     return (
-        _notice(chat) + '<form class="ui-card chat-thread" method="post" enctype="multipart/form-data">'
+        '<form class="ui-card chat-thread" method="post" enctype="multipart/form-data">'
         + _hidden(token, chat["revision"]) + _transcript(chat) + proposal
         + '<div class="ui-card-pad chat-compose"><div class="field"><label for="message">Message to Arondir</label>'
         '<textarea id="message" name="message" rows="2" placeholder="Reply or ask for a change.">'

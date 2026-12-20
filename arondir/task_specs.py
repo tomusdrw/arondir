@@ -23,6 +23,14 @@ OPTIONS = {
 }
 
 
+class TaskPolicyError(ValueError):
+    """Keep model-supplied names out of the advice we add to a conversation."""
+
+    def __init__(self, message, advice):
+        super().__init__(message)
+        self.advice = advice
+
+
 def _pattern_within(pattern: str, allowed_patterns: list[str]) -> bool:
     if not isinstance(pattern, str) or "/" not in pattern:
         return False
@@ -61,9 +69,11 @@ def checked_job_type(job_type: str, caps: dict) -> str:
         raise ValueError("job_type must be a non-empty string")
     kind = ALIASES.get(job_type, job_type)
     if kind == PR_MAINTENANCE and not caps.get("allow_pr_maintenance", True):
-        raise ValueError("pr_maintenance is disabled by server policy")
+        raise TaskPolicyError("pr_maintenance is disabled by server policy",
+                              "PR maintenance is disabled. Check allow_pr_maintenance in the worker settings.")
     if kind == AUTORESEARCH and caps.get("autoresearch", {}).get("enabled") is False:
-        raise ValueError("autoresearch is disabled by server policy")
+        raise TaskPolicyError("autoresearch is disabled by server policy",
+                              "Autoresearch is disabled. Check the worker's autoresearch settings.")
     if caps.get("worker_ready") and kind not in caps.get("supported_job_types", []):
         raise ValueError(f"unsupported job_type: {job_type}")
     return kind
@@ -72,9 +82,16 @@ def checked_job_type(job_type: str, caps: dict) -> str:
 def checked_repo(repo: str, repos: list[str] | None, caps: dict, role: str = "target") -> str:
     name = _repo(repo).lower()
     if not _repo_allowed(name, caps.get("allowed_repos", [])):
-        raise ValueError(f"{role} repository {name} is not in allowed_repos")
+        raise TaskPolicyError(
+            f"{role} repository {name} is not in allowed_repos",
+            "The repository is outside the worker's allowed_repos. Check the repository name or use "
+            "Save & apply in Config if the repository should be allowed. Then retry here.",
+        )
     if repos is not None and not _repo_allowed(name, repos):
-        raise ValueError(f"{role} repository {name} is outside session repository scope")
+        raise TaskPolicyError(
+            f"{role} repository {name} is outside session repository scope",
+            "This session cannot access the repository. Which repository in your session should I use?",
+        )
     return name
 
 
