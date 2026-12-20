@@ -88,31 +88,36 @@ def _complete_pr_link(tasks, links: set[str]):
     """Recover a missing field only for one unambiguous user-supplied target."""
     if not isinstance(tasks, list) or len(tasks) > MAX_PLAN_TASKS:
         return tasks, None
-    for task in tasks:
+    targets = []
+    for index, task in enumerate(tasks):
         if not isinstance(task, dict) or task.get("pr_from") is not None:
             continue
         kind = task.get("job_type")
-        if ALIASES.get(kind, kind) not in PR_TYPES:
-            continue
-        missing = task.get("pr_url") in (None, "")
-        if len(tasks) != 1 or len(links) != 1:
-            if missing:
-                raise _Clarification(
-                    "I couldn't match the task to one pull request. Please send the exact GitHub pull request "
-                    "link for each task here, for example https://github.com/owner/repo/pull/42."
-                )
-            continue
-        url = next(iter(links))
-        if not missing:
-            if _source(task["pr_url"], "pull") != url:
-                raise _Clarification("My proposal targeted a different pull request. Which PR link should I use?")
-            continue
+        if ALIASES.get(kind, kind) in PR_TYPES:
+            targets.append(index)
+
+    missing = [i for i in targets if tasks[i].get("pr_url") in (None, "")]
+    recovered = None
+    if missing:
+        if len(missing) != 1 or len(links) != 1:
+            raise _Clarification(
+                "I couldn't match the task to one pull request. Please send the exact GitHub pull request "
+                "link for each task here, for example https://github.com/owner/repo/pull/42."
+            )
+        recovered = next(iter(links))
+        tasks = tasks.copy()
+        tasks[missing[0]] = tasks[missing[0]] | {"pr_url": recovered}
+
+    for index in targets:
+        task = tasks[index]
+        url = _source(task["pr_url"], "pull")
+        if links and url not in links:
+            raise _Clarification("My proposal targeted a different pull request. Which PR link should I use?")
         brief = task.get("title", "") + "\n" + task.get("draft", "")
-        numbers = set(re.findall(r"\b(?:PR|pull request)\s*#([0-9]+)\b", brief, re.I))
-        if _pr_links(brief) - links or numbers - {url.rsplit("/", 1)[1]}:
+        numbers = set(re.findall(r"(?:#|\b(?:PR|pull request)\s+)([0-9]+)\b", brief, re.I))
+        if _pr_links(brief) - {url} or numbers - {url.rsplit("/", 1)[1]}:
             raise _Clarification("The draft and your link refer to different pull requests. Which PR should I use?")
-        return [task | {"pr_url": url}], url
-    return tasks, None
+    return tasks, recovered
 
 
 def _proposal(config, messages, links, repos, caps):
@@ -127,7 +132,7 @@ def _proposal(config, messages, links, repos, caps):
         raise PlanError("Each task needs a supported type, repository, title, brief and valid settings.") from None
     if recovered:
         reply = (f"I filled in the missing PR link from your latest message. The proposal targets "
-                 f"{plan[0]['target_repo']} #{recovered.rsplit('/', 1)[1]}. Nothing has started yet.")
+                 f"{_repo_from_pr_url(recovered)} #{recovered.rsplit('/', 1)[1]}. Nothing has started yet.")
     return reply, plan
 
 

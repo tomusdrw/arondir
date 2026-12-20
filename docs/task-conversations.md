@@ -10,7 +10,7 @@ The agent returns a conversational `reply` and a complete list of `tasks`. It ca
 
 ## Recovery
 
-If a proposal for a single existing PR lacks its link, the worker can fill it in from one unambiguous GitHub pull request URL in the latest user message. It checks the full proposal against the worker and session policy. Conflicting links require clarification.
+If exactly one task lacks a link to an existing PR, the worker can fill it in from one unambiguous GitHub pull request URL in the latest user message. This also works when the proposal includes other tasks. The worker checks each PR against links in the request and references in that task's title and brief. Conflicting targets require clarification. The full proposal must pass worker and session policy checks.
 
 For malformed replies, proposals and single-task drafts, the model gets up to three corrections after its first attempt. Each correction includes the original request and the validation errors from every previous attempt. Only the final reply or explanation appears in the conversation. Each attempt has up to 120 seconds. A timeout counts as a failed attempt and can be retried. All four attempts share the configured timeout, capped at eight minutes. Stopping the turn, revoking the session, a policy denial, an HTTP error or a refused connection prevents further attempts. A repair never starts a task.
 
