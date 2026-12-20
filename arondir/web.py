@@ -547,7 +547,10 @@ def create_app(
                 return RedirectResponse("/reviews?queued=1", status_code=303, headers={"Cache-Control": "no-store"})
 
             token, cookie = dashboard_app._resolve_page_csrf(headers)
-            body = dashboard_reviews.render(public_state_dir, token, queued=request.query_params.get("queued") == "1")
+            body = dashboard_reviews.render(
+                public_state_dir, token, queued=request.query_params.get("queued") == "1",
+                webhook_enabled=bool(webhook_secret),
+            )
             response = _html_page(
                 title="Reviews",
                 body_html=body,

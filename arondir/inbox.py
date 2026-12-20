@@ -850,15 +850,17 @@ class InboxWorker:
         _atomic_write_json(self.public_state_dir / "capabilities.json", caps)
         self.set_worker_busy(worker_busy)
 
-    def set_worker_busy(self, busy: bool) -> None:
+    def set_worker_busy(self, busy: bool, *, command=None, run_id=None, work_type=None, repo=None) -> None:
         """Atomically update public-state/worker-status.json."""
         _mkdir_private(self.public_state_dir)
+        details = {"command": command, "run_id": run_id, "work_type": work_type, "repo": repo}
         _atomic_write_json(
             self.public_state_dir / "worker-status.json",
             {
                 "schema_version": SCHEMA_VERSION,
                 "worker_busy": bool(busy),
                 "updated_at": _now(),
+                **{k: v for k, v in details.items() if busy and v},
             },
         )
 

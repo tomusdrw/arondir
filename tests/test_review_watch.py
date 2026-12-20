@@ -786,3 +786,133 @@ def test_wakeups_do_not_reset_the_periodic_cursor(case):
         case.poll(120 + i, wake_only=True)
         case.poll(120 + i)
     assert [r["commit_id"] for r in case.github.submissions] == ["b" * 40, "c" * 40]
+
+
+def test_ledger_distinguishes_search_cache_and_inbox_across_restarts(case):
+    case.config["reviews"]["trusted_repos"] = []
+    case.poll(100)
+    case.poll(130)
+    case.poll(135, wake_only=True)
+    ledger = case.state()["ledger"]
+    assert ledger["owner"] == "worker"
+    assert ledger["allowed_repos"] == ["acme/*"]
+    assert ledger["last_search_at"] == 100
+    wake, cached, search = ledger["scans"]
+    assert [s["source"] for s in (wake, cached, search)] == ["inbox", "cache", "github"]
+    assert search["found"] == 1 and search["excluded"] == 1
+    assert cached["selected"] == cached["total"] == 1
+    assert wake["selected"] == wake["total"] == 0
+    assert ledger["events"] == [{"at": 100, "kind": "pending", "repo": "acme/lib", "number": 7}]
+    for private in ("random/lib", "Fix 1", "Examine overflow", "request-", "private_sources"):
+        assert private not in json.dumps(ledger)
+
+
+def test_ledger_records_consent_checks_and_closure_after_the_pr_leaves_the_queue(case):
+    case.config["reviews"]["trusted_repos"] = []
+    case.poll(100)
+    case.command("approve")
+    case.github.fail_ci = True
+    case.poll(101, wake_only=True)
+    case.github.fail_ci = False
+    case.poll(132)
+    case.github.data["state"] = "closed"
+    case.poll(140)
+    assert not case.state()["requests"]
+    events = case.state()["ledger"]["events"]
+    assert [e["kind"] for e in events] == [
+        "closed", "approved", "reviewing", "checks", "reviewing", "grant", "pending",
+    ]
+    assert {e["number"] for e in events} == {7}
+    case.config["allowed_repos"] = ["other/*"]
+    case.poll(141)
+    assert "acme/lib" not in json.dumps(case.state()["ledger"])
+    assert len(case.state()["ledger"]["scans"]) == 1
+
+
+@pytest.mark.parametrize(("change", "kind"), [
+    ({"user": {"login": "worker"}}, "self_review"),
+    ({"draft": True}, "draft"),
+    ({"requested_reviewers": []}, "not_requested"),
+    ({"state": "closed"}, "closed"),
+])
+def test_ledger_explains_why_a_candidate_did_not_start_a_review(case, change, kind):
+    case.github.data.update(change)
+    case.poll(100)
+    case.poll(130)
+    assert not case.prompts
+    assert [e["kind"] for e in case.state()["ledger"]["events"]] == [kind]
+
+
+def test_ledger_reports_failed_search_and_identity_without_raw_errors(case):
+    case.poll(100)
+
+    def fail(*args):
+        raise GitHubError("sensitive exception")
+
+    case.github.review_requests = fail
+    assert not case.poll(220)
+    ledger = case.state()["ledger"]
+    assert ledger["last_search_at"] == 100
+    assert ledger["scans"][0]["source"] == "search_failed"
+    assert "sensitive" not in json.dumps(case.state())
+    case.github.login = fail
+    with pytest.raises(GitHubError):
+        case.poll(250)
+    ledger = case.state()["ledger"]
+    assert ledger["scans"][0]["source"] == "login_failed"
+    assert ledger["last_search_at"] == 100
+    assert "sensitive" not in json.dumps(case.state())
+
+
+def test_ledger_keeps_pr_history_when_the_worker_is_quiet(case):
+    case.config["reviews"]["trusted_repos"] = []
+    for now in range(100, 145):
+        case.poll(now)
+    ledger = case.state()["ledger"]
+    assert len(ledger["scans"]) == 30
+    assert ledger["scans"][0]["at"] == 144
+    assert [event["kind"] for event in ledger["events"]] == ["pending"]
+
+
+def test_ledger_tracks_trust_revoke_ignore_and_delayed_followup(case):
+    case.config["reviews"]["trusted_repos"] = []
+    case.poll(100)
+    case.command("trust")
+    case.poll(101)
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(110)
+    case.command("revoke", repo="acme/lib")
+    case.github.request()
+    case.poll(120)
+    case.command("ignore")
+    case.poll(130)
+    assert [e["kind"] for e in case.state()["ledger"]["events"]] == [
+        "ignored", "pending", "revoke", "delayed", "approved", "reviewing", "trust", "pending",
+    ]
+
+
+def test_ledger_distinguishes_withdrawal_from_missing_access_and_failed_reads(case):
+    case.config["reviews"]["trusted_repos"] = []
+    case.poll(100)
+    case.github.request(remove=True)
+    case.poll(110)
+    assert not case.state()["requests"]
+    error = "HTTP 404"
+
+    def fail(*args):
+        raise GitHubError(error)
+
+    case.github.pull = fail
+    case.poll(120)
+    error = "HTTP 503 secret detail"
+    assert not case.poll(130)
+    ledger = case.state()["ledger"]
+    assert [e["kind"] for e in ledger["events"]] == ["read_failed", "unavailable", "withdrawn", "pending"]
+    assert ledger["scans"][0]["errors"] == 1
+    assert "secret detail" not in json.dumps(ledger)
+
+
+def test_failed_review_does_not_log_a_verdict(case):
+    case.ask = lambda *a: "not JSON"
+    assert not case.poll(100, supervised=True)
+    assert [e["kind"] for e in case.state()["ledger"]["events"]] == ["failed", "reviewing"]

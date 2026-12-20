@@ -15,6 +15,8 @@ from .workflow import digest
 _RETRY_SECONDS = 300
 _DISCOVERY_SECONDS = 120
 _REFRESH_SECONDS = 300
+_SCAN_HISTORY = 30
+_PR_HISTORY = 100
 
 
 def _requested(pull, owner):
@@ -82,6 +84,9 @@ class ReviewJob:
     def update(self, **fields):
         self.meta.update(fields)
         if fields.get("review_url"):
+            outcome = fields.get("review_outcome")
+            self.watch.record(outcome if outcome in {"approved", "commented", "changes_requested"} else "submitted",
+                              self.row["repo"], self.row["number"])
             self.row["handled"] = self.local["review_event"]
             self.row.pop("changed_diff", None)
             self.local.pop("ci_waiting", None)
@@ -123,7 +128,8 @@ class ReviewWatch:
         self.worker = worker
         self.github = worker.github
         self.owner = config["owner"].lower()
-        self.now = now
+        self.clock = time.time if now is None else lambda: now
+        self.now = self.clock()
         self.state = _read_json_file(self.root / "review-watch.json", missing_ok=True) or {}
         if self.state.get("owner") != self.owner:
             for key in list(self.state.get("requests", {})):
@@ -137,6 +143,7 @@ class ReviewWatch:
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
             self.state.pop("discovery", None)
+            self.state.pop("ledger", None)
             for row in self.rows.values():
                 row.pop("idle", None)
                 row.pop("change", None)
@@ -146,6 +153,22 @@ class ReviewWatch:
         for repo in list(self.trusted):
             if not self.allowed(repo):
                 del self.trusted[repo]
+        self.ledger = self.state.setdefault("ledger", {"scans": [], "events": []})
+
+    def record(self, kind, repo, number=None):
+        """Only record transitions. Never copy PR content, exception text or job state into history."""
+        events = self.ledger["events"]
+        previous = next((e for e in events if e["repo"] == repo and e["number"] == number), None)
+        if previous and previous["kind"] == kind:
+            return
+        events.insert(0, {"at": self.clock(), "kind": kind, "repo": repo, "number": number})
+        del events[_PR_HISTORY:]
+
+    def begin_scan(self, source):
+        self.scan = {"at": self.now, "source": source, "total": 0, "selected": 0, "errors": 0}
+        scans = self.ledger["scans"]
+        scans.insert(0, self.scan)
+        del scans[_SCAN_HISTORY:]
 
     def remove(self, key):
         row = self.state["requests"].pop(key, None)
@@ -195,6 +218,11 @@ class ReviewWatch:
         _atomic_write_json(self.root / "public-state", "reviews.json", {
             "enabled": self.policy["enabled"], "requests": requests,
             "delay_seconds": self.policy["delay_seconds"],
+            "ledger": {
+                **self.ledger, "owner": self.owner, "allowed_repos": self.config["allowed_repos"],
+                "poll_seconds": self.policy["poll_seconds"], "cache_seconds": _DISCOVERY_SECONDS,
+                "last_search_at": self.state.get("discovery", {}).get("at"),
+            },
             "paused_by_policy": not self.policy["enabled"] and self.config.get("reviews", {}).get("enabled", False),
             "trusted_repos": sorted(self.trusted), "configured_repos": self.policy["trusted_repos"],
         })
@@ -206,12 +234,14 @@ class ReviewWatch:
             if isinstance(data, dict):
                 action = data.get("action")
                 if action == "revoke" and isinstance(data.get("repo"), str):
-                    self.trusted.pop(data["repo"], None)
+                    if self.trusted.pop(data["repo"], None) is not None:
+                        self.record("revoke", data["repo"])
                 elif isinstance(data.get("id"), str) and action in ("approve", "trust", "ignore"):
                     for row in self.rows.values():
                         if row["id"] != data["id"]:
                             continue
                         if action == "ignore":
+                            self.record("ignored", row["repo"], row["number"])
                             row["ignored"] = True
                             row.pop("approved", None)
                         elif not row.get("ignored") and not self.authorized(row):
@@ -219,6 +249,7 @@ class ReviewWatch:
                                 row["approved"] = True
                             else:
                                 self.trusted[row["repo"]] = row["repo_id"]
+                            self.record("grant" if action == "approve" else "trust", row["repo"], row["number"])
                             # The current batch may be full or already reviewing a different PR.
                             queue_review_refresh(self.root / "inbox", row["repo"], row["number"])
                         break
@@ -231,12 +262,19 @@ class ReviewWatch:
         if force or not cache or not 0 <= self.now - cache["at"] < _DISCOVERY_SECONDS:
             urls = self.github.review_requests(self.config["owner"])
             found = {}
+            excluded = 0
             for url in urls:
                 match = SOURCE.fullmatch(url)
-                if match and match["kind"] == "pull" and self.allowed(match["repo"]):
-                    repo, number = match["repo"].lower(), int(match["number"])
-                    found[f"{repo}#{number}"] = [repo, number]
-            cache = self.state["discovery"] = {"at": self.now, "pulls": found}
+                if not match or match["kind"] != "pull":
+                    continue
+                if not self.allowed(match["repo"]):
+                    excluded += 1
+                    continue
+                repo, number = match["repo"].lower(), int(match["number"])
+                found[f"{repo}#{number}"] = [repo, number]
+            cache = self.state["discovery"] = {"at": self.now, "pulls": found, "excluded": excluded}
+            self.scan["source"] = "github"
+        self.scan.update(found=len(cache["pulls"]), excluded=cache.get("excluded", 0))
         return cache["pulls"]
 
     def idle(self, key):
@@ -272,11 +310,13 @@ class ReviewWatch:
         except GitHubError as exc:
             if "HTTP 404" in str(exc):
                 # Loss of visibility does not prove closure. In particular, keep an operator's stop.
+                self.record("unavailable", repo, number)
                 if key in self.rows:
                     self.rows[key].update(status="blocked", detail="PR unavailable. Check GitHub access.")
                 return
             if "HTTP 410" not in str(exc):
                 raise
+            self.record("gone", repo, number)
             self.remove(key)
             return
         # Switching to the PR author must not erase a different account's pending review.
@@ -284,9 +324,17 @@ class ReviewWatch:
         pending = row and row.get("local", {}).get("pending")
         if (pending and pull.get("state") == "open" and pull.get("id") == row["pull_id"]
                 and not self.worker._owns_intent(pending)):
+            self.record("identity_changed", repo, number)
             row.update(status="blocked", detail="Restore the previous GitHub identity to reconcile the pending review.")
             return
         if not _valid_pull(pull, repo, number, self.owner, self.worker.actor):
+            if pull.get("state") == "closed" or pull.get("merged"):
+                kind = "closed"
+            elif (pull.get("user") or {}).get("login", "").lower() in {self.owner, self.worker.actor.lower()}:
+                kind = "self_review"
+            else:
+                kind = "invalid"
+            self.record(kind, repo, number)
             self.remove(key)
             return
         job = self._inspect_pull(key, repo, number, pull, force)
@@ -314,6 +362,7 @@ class ReviewWatch:
             row = None
         if not row:
             if not requested:
+                self.record("not_requested", repo, number)
                 return
             row = self.rows[key] = {"id": uuid4().hex, "pull_id": pull["id"], "repo_id": repo_id,
                                     "repo": repo, "number": number}
@@ -321,12 +370,15 @@ class ReviewWatch:
         if row.get("ignored"):
             return
         if not requested and not row.get("handled") and not row.get("local", {}).get("pending"):
+            self.record("withdrawn", repo, number)
             self.remove(key)
             return
         if not self.authorized(row):
+            self.record("pending", repo, number)
             return
         row.update(status="watching", detail="")
         if pull.get("draft"):
+            self.record("draft", repo, number)
             row["detail"] = "Waiting for the draft to be ready"
             return
         job = ReviewJob(self, row)
@@ -342,6 +394,7 @@ class ReviewWatch:
         if force or row.get("change") != change or self.now >= row.get("refresh_at", 0):
             event = _request_event(self.github, repo, number, self.owner)
             if not requested and event.get("event") == "review_request_removed":
+                self.record("withdrawn", repo, number)
                 self.remove(key)
                 return
             row["discussion"] = _discussion(
@@ -374,6 +427,7 @@ class ReviewWatch:
             if row.get("changed_diff") != diff:
                 row.update(changed_diff=diff, changed_at=self.now)
             if self.now < self._review_after(row):
+                self.record("delayed", row["repo"], row["number"])
                 row["status"] = "delayed"
                 return
             reason = "Inspect the latest push and verify previous findings"
@@ -405,13 +459,13 @@ def _messages(root, name):
                   key=lambda p: p.lstat().st_mtime_ns)
 
 
-def poll_reviews(config, worker, process, *, now=None, wake_only=False, force_scan=False):
+def poll_reviews(config, worker, process, *, now=None, wake_only=False, force_scan=False, run_id=None):
     """A webhook only requests a live refresh. It cannot grant consent or supply review data."""
     with worker.github_task("pr_review"):
-        return _poll_reviews(config, worker, process, now, wake_only, force_scan)
+        return _poll_reviews(config, worker, process, now, wake_only, force_scan, run_id)
 
 
-def _poll_reviews(config, worker, process, now, wake_only, force_scan):
+def _poll_reviews(config, worker, process, now, wake_only, force_scan, run_id):
     root = Path(config["data_dir"])
     try:
         policy = effective_reviews(config, worker.github)
@@ -421,12 +475,19 @@ def _poll_reviews(config, worker, process, now, wake_only, force_scan):
             "error": "Automatic reviews paused. Check the shared configuration and worker logs.",
         })
         raise
-    watch = ReviewWatch(config, worker, policy, time.time() if now is None else now)
+    watch = ReviewWatch(config, worker, policy, now)
     if not policy["enabled"]:
         watch.save()
         watch.publish()
         return True
-    worker._login()
+    watch.begin_scan("inbox" if wake_only else "cache")
+    try:
+        worker._login()
+    except Exception:
+        watch.scan.update(source="login_failed", run_id=run_id)
+        watch.save()
+        watch.publish()
+        raise
     watch.decisions()
     candidates = {} if wake_only else {key: (row["repo"], row["number"]) for key, row in watch.rows.items()}
     hints = {}
@@ -445,12 +506,14 @@ def _poll_reviews(config, worker, process, now, wake_only, force_scan):
         try:
             candidates.update(watch.discover(force=force_scan))
         except GitHubError as exc:
+            watch.scan["source"] = "search_failed"
             worker.emit("review_discovery_failed", reason=str(exc))
             success = False
     # Frequent deliveries for one PR must not displace quiet PRs from the regular rotation.
     cursor_key = "wake_cursor" if wake_only else "cursor"
     cursor = watch.state.get(cursor_key, "")
     keys = sorted(candidates, key=lambda key: (key <= cursor, key))[:config["monitor_limit"]]
+    watch.scan.update(total=len(candidates), selected=len(keys))
     unchanged = set() if force_scan else watch.unchanged(keys, hints)
     try:
         for key in keys:
@@ -466,26 +529,37 @@ def _poll_reviews(config, worker, process, now, wake_only, force_scan):
             try:
                 job = watch.inspect(*candidates[key], force=force_scan or key in hints)
             except GitHubError as exc:
+                watch.scan["errors"] += 1
+                watch.record("read_failed", *candidates[key])
                 worker.emit("review_scan_failed", pull=key, reason=str(exc))
                 success = False
                 continue
             if job:
+                watch.record("reviewing", *candidates[key])
                 watch.save()
                 watch.publish(reviewing=job.row)
                 if not process(job):
+                    watch.record("failed", *candidates[key])
+                    watch.scan["errors"] += 1
                     job.row.update(status="blocked", detail="Review failed. Check the worker logs.",
                                    retry_at=(time.time() if now is None else now) + _RETRY_SECONDS)
                     success = False
                 elif job.local.get("ci_waiting"):
+                    watch.record("checks", *candidates[key])
                     delay = min(300, job.row.get("ci_delay", 15) * 2)
                     job.row.update(ci_delay=delay, ci_retry_at=watch.now + delay)
                     job.row["detail"] = "Waiting for required checks"
                 else:
+                    if job.meta.get("implementation_status") in {"blocked", "review_not_needed"}:
+                        watch.record("stopped", *candidates[key])
                     job.row.pop("retry_at", None)
                 if key != keys[-1]:
                     # Clear the in-flight status before the next network lookup.
                     watch.publish()
     finally:
+        # Successful idle scans discard their traces. Only link retained failures.
+        if not success:
+            watch.scan["run_id"] = run_id
         watch.save()
         watch.publish()
     return success

@@ -101,6 +101,11 @@ def _seed_full_dashboard(tmp_path: Path) -> tuple[str, str, dict[str, Path]]:
         json.dumps({
             "enabled": True,
             "delay_seconds": 600,
+            "ledger": {
+                "owner": "worker", "allowed_repos": ["acme/app"], "poll_seconds": 30, "cache_seconds": 120,
+                "last_search_at": 1_800_000_000, "scans": [{"source": "github", "at": 1_800_000_000}],
+                "events": [{"repo": "acme/app", "number": 42, "kind": "pending", "at": 1_800_000_000}],
+            },
             "requests": [
                 {"id": "b" * 32, "repo": "acme/app", "number": 42, "title": "Polish UI", "author": "alice", "status": "pending"},
             ],
@@ -226,6 +231,9 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             assert ui.LANDSCAPES[landscape_key] in resp.text
             assert 'href="/config"' in resp.text
             assert '<script' not in resp.text
+            if route == "/reviews":
+                assert "PR history" in resp.text and "Scan history" in resp.text
+                assert '<meta http-equiv="refresh"' not in resp.text
             if route == "/config":
                 assert '<meta http-equiv="refresh"' not in resp.text
                 assert "script-src" not in resp.headers["content-security-policy"]

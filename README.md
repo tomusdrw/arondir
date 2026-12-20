@@ -199,9 +199,15 @@ Without a webhook, the worker checks known PRs every `poll_seconds` using batche
 
 ### If a review appears stuck
 
+Open **Reviews → Review ledger** and compare **Last GitHub search** with the time you requested review. **Last scan** can be more recent because the worker also checks known PRs using cached results or processes inbox updates. **Refresh** reloads the snapshot. It does not force a GitHub search.
+
+- **Worker busy** shows the current task and links to its run. New scans wait until the worker finishes. **Scan overdue** means an idle worker has missed two polling intervals or a minute, whichever is longer.
+- **Scan history** shows the last 30 scans, the active repository rules and how many candidates the worker selected from new requests, watched PRs and inbox updates. Searches count excluded results without naming their repositories. Failed scans link to their run logs while retained.
+- **PR history** shows the last 100 changes, including approvals to start work, skipped requests, CI waits, submitted verdicts and closures. Times are in UTC. History starts when the updated worker scans, survives restarts and resets when the owner, repository scope or GitHub installation changes.
+
 | What you see in Reviews | What to check |
 | --- | --- |
-| A request is missing | Check the worker's GitHub login, the direct reviewer assignment and `allowed_repos`. Allow two minutes for the next search at default settings. A busy installation may need several scans. |
+| A request is missing | Check the direct reviewer, allowed repositories and last successful search in **Review ledger**. Allow two minutes for the next search at default settings. A busy installation may need several scans. |
 | Paused by the shared policy | Check `enabled` on the configured GitHub branch. If the panel reports an error instead, check the worker logs, file contents and read access. |
 | Waiting for required checks | Arondir retries after 30 seconds, doubling the interval up to five minutes. A new review request or eligible comment skips this wait. |
 | Blocked after a submission failure | Check the worker logs. Arondir looks for an accepted review before retrying an uncertain submission after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |

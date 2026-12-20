@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -230,3 +231,32 @@ def test_idle_review_scans_do_not_bury_worker_activity(tmp_path, monkeypatch):
     assert cli._run_pass("reviews", cfg, root) == 0
     assert searches == ["worker", "worker"]
     assert len(list((root / "logs").glob("run-*.jsonl"))) == 1
+
+
+def test_review_diagnostic_links_to_the_saved_failure_trace_only(tmp_path, monkeypatch):
+    from arondir.github import GitHubError
+
+    cfg = cli.load(config_file(tmp_path))
+    root = tmp_path / "state"
+    inbox = cli.InboxWorker(root)
+    inbox.ensure_dirs()
+    monkeypatch.setattr(GitHub, "login", lambda self: "worker")
+
+    def fail(*args):
+        raise GitHubError("private diagnostic detail")
+
+    monkeypatch.setattr(GitHub, "review_requests", fail)
+    assert cli._run_pass("reviews", cfg, root, inbox=inbox) == 1
+    trace, = (root / "logs").glob("run-*.jsonl")
+    run_id = trace.stem.removeprefix("run-")
+    with hook_client(root, "hook-secret") as client:
+        client.post("/login", data={"password": "admin-only", "next": "/reviews"})
+        html = client.get("/reviews").text
+        assert f'href="/runs/{run_id}"' in html and "GitHub search failed" in html
+        assert "Webhook enabled" in html
+        assert "private diagnostic detail" not in html and "hook-secret" not in html
+        monkeypatch.setattr(GitHub, "review_requests", lambda *args: [])
+        assert cli._run_pass("reviews", cfg, root, inbox=inbox) == 0
+        html = client.get("/reviews").text
+        assert f'href="/runs/{run_id}"' in html and "No open requests" in html
+        assert not re.search(r'href="/runs/(?!' + run_id + r')', html)
