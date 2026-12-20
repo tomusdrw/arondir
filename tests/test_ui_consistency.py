@@ -9,6 +9,7 @@ from starlette.testclient import TestClient
 from arondir import ui
 from arondir.autoresearch_store import write_state
 from arondir.email_template import render_alert
+from arondir.telemetry import Trace
 from arondir.web import create_app
 
 _LEGACY_PARCHMENT_HEX = ("#f4f4ed", "#fffefa", "#e9e2d2", "#faf5e8", "#d8c9a6", "#ccd4c9")
@@ -174,6 +175,8 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
 
     monkeypatch.setattr("arondir.dashboard_config.request_editor", editor_request)
     run_id, job_id, dirs = _seed_full_dashboard(tmp_path)
+    live = Trace(tmp_path, "run")
+    live.emit("sandbox_started", stage="planning")
     app = create_app(
         logs_dir=dirs["logs"],
         public_state_dir=dirs["public-state"],
@@ -246,6 +249,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         # Detail, form & error pages: unified shell + logout + no decorative landscape
         for route, expected_status in [
             (f"/runs/{run_id}", 200),
+            (f"/runs/{live.run_id}?paused=1", 200),
             (chat_url, 200),
             ("/chat/unknown", 404),
             ("/autoresearch/new", 200),

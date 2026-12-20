@@ -21,6 +21,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from .email_template import LOGO_CID, render_alert
+from .session_log import SessionLog
 
 _SENSITIVE = re.compile(r"password|passwd|secret|token|api[_-]?key|authorization|cookie", re.IGNORECASE)
 _RAW = {"prompt", "body", "spec", "messages", "diff", "environment", "env"}
@@ -40,6 +41,9 @@ class Trace:
         cutoff = time.time() - retention_days * 86400
         for old in logs.glob("run-*.jsonl"):
             if old.stat().st_mtime < cutoff:
+                session = logs / f"session-{old.stem[4:]}.sqlite3"
+                session.unlink(missing_ok=True)
+                session.with_suffix(".sqlite3-journal").unlink(missing_ok=True)
                 old.unlink(missing_ok=True)
         self.run_id = uuid.uuid4().hex
         self.path = logs / f"run-{self.run_id}.jsonl"
@@ -48,6 +52,7 @@ class Trace:
         self.context = {}
         self.last_stage = {}
         self.started = time.monotonic()
+        self.session = SessionLog(self)
         self.secrets = sorted(
             {value for key, value in os.environ.items()
              if value and (_SENSITIVE.search(key) or key in secret_names)}, key=len, reverse=True,
@@ -89,6 +94,14 @@ class Trace:
             self.last_stage = record
         with self.path.open("a", encoding="utf-8") as out:
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if event == "sandbox_started":
+            self.session.record(record["stage"], "stage", "Started")
+        elif event == "sandbox_finished":
+            status = record.get("status")
+            label = "Finished" if status == 0 else f"Stopped ({status})"
+            outcome = {0: "ok", "cancelled": "cancelled", "timeout": "timeout"}.get(status, "error")
+            self.session.record(record["stage"], "stage", label, status=outcome,
+                                duration_ms=record.get("duration_ms"), finished=True)
 
 
 class Alerts:

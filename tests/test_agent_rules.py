@@ -26,12 +26,13 @@ def worker(tmp_path, monkeypatch):
         harness = Harness(load(config), lambda event, **fields: events.append((event, fields)))
         assignments = []
 
-        def capture(stage, checkout, mounts, command, *, limit, readonly):
+        def capture(stage, checkout, mounts, command, *, limit, readonly, on_line):
             source = Path(mounts[mounts.index("/model/assignment.md") - 1])
             assignments.append(source.read_bytes())
             assert readonly == (stage in {"review", "reviewing"})
             assert not any(str(tmp_path) in arg for arg in mounts)
-            return '{"type":"text","part":{"text":"ok"}}\n{"type":"step_finish","part":{"reason":"stop"}}'
+            on_line('{"type":"text","part":{"text":"ok"}}')
+            on_line('{"type":"step_finish","part":{"reason":"stop"}}')
 
         monkeypatch.setattr(harness, "_run", capture)
 

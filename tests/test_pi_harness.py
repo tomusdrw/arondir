@@ -15,7 +15,9 @@ import pytest
 
 from arondir.harness import Harness, HarnessError
 from arondir.pi_harness import PiHarness, PiRunResult
+from arondir.session_log import read_session
 from arondir.targetgit import TargetGit, TargetGitError
+from arondir.telemetry import Trace
 
 
 def _git(directory: Path, *args: str) -> str:
@@ -1149,7 +1151,8 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
             config["autoresearch"] = autoresearch_cfg
 
         emit = lambda event, **fields: events.append((event, fields))
-        harness = Harness(config, emit)
+        trace = Trace(tmp_path / "state", "run")
+        harness = Harness(config, emit, session=trace.session)
         pi_harness = PiHarness(config, harness, emit, poll_interval=0.05)
 
         try:
@@ -1179,6 +1182,11 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     }
     assert seen_models and set(seen_models) == {"fixture-model"}
     assert "experiment_set" in seen_tools and "experiment" in seen_tools
+    log = read_session(trace.path.parent, trace.run_id)
+    measurements = [row for row in log if row["kind"] == "experiment"]
+    assert len(measurements) == 2 and "6ms" in measurements[0]["title"]
+    assert any("measure.sh" in row["title"] for row in log)
+    assert "Optimize app.py latency" not in str(log)
     assert progress_snapshots and progress_snapshots[-1]["kept_count"] == 2
     assert not (checkout / "pwned-by-pi-ext").exists()
     assert (checkout / "app.py").read_text(encoding="utf-8") == "value = 2\n"

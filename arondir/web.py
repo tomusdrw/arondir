@@ -593,7 +593,7 @@ def create_app(
         try:
             if request.method in {"GET", "HEAD"}:
                 status, content_type, body, extra = dashboard_app.handle_get(
-                    route, headers_msg, logout_csrf=logout_csrf,
+                    route, headers_msg, logout_csrf=logout_csrf, query=request.query_params,
                 )
             else:
                 raw_body = await _dashboard_post_body(request, headers_msg)

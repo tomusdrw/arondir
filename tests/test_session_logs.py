@@ -1,0 +1,325 @@
+"""Worker-to-dashboard session activity with disposable model processes."""
+
+import json
+import os
+import re
+import sqlite3
+import sys
+
+import pytest
+from starlette.testclient import TestClient
+
+from arondir import session_log
+from arondir.autoresearch_store import write_state
+from arondir.cli import QueueEvents, components
+from arondir.harness import Harness, HarnessError, _OpenCodeAnswer
+from arondir.pi_harness import PiHarness
+from arondir.session_log import read_session
+from arondir.telemetry import Trace
+from arondir.web import create_app
+
+
+def test_opencode_publishes_complete_lines_before_process_exit(tmp_path, monkeypatch):
+    # The child cannot finish until the parent has handled the first tool call.
+    # A parser that waits for EOF deadlocks until the child gives up.
+    ack = tmp_path / "ack"
+    script = tmp_path / "agent"
+    script.write_text(r'''
+import pathlib, sys, time
+out = sys.stdout.buffer
+out.write(b'{"type":"step_start"}\r\n{"type":"tool_use","part":{"tool":"read"}}\n')
+out.flush()
+for _ in range(300):
+    if pathlib.Path(sys.argv[1]).exists():
+        break
+    time.sleep(.01)
+else:
+    sys.exit(12)
+out.write(b'{"type":"text","part":{"text":"caf\xc3')
+out.flush()
+time.sleep(.02)
+out.write(b'\xa9"}}\n{"type":"step_finish","part":{"reason":"stop"}}')
+''')
+    monkeypatch.setattr("arondir.harness.build_base_bwrap", lambda *a, **k: (
+        [sys.executable, str(script), str(ack)], [],
+    ))
+    monkeypatch.setattr("arondir.harness.shutil.which", lambda name: "/unused")
+    events = []
+
+    def emit(event, **fields):
+        events.append((event, fields))
+        if fields.get("tool") == "read":
+            ack.touch()
+
+    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=8, rules_file=""), emit)
+    assert harness.ask("planning", tmp_path, "test") == "café"
+    assert [row["kind"] for event, row in events if event == "harness_event"] == [
+        "step_start", "tool_use", "text", "step_finish",
+    ]
+    assert "café" not in json.dumps(events, ensure_ascii=False)
+    assert events[-1][0] == "sandbox_finished"
+
+
+def test_pi_progress_is_visible_without_putting_transcripts_in_job_logs(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODEL_TOKEN", "opaque-value")
+    trace = Trace(tmp_path, "run")
+    emit = QueueEvents(trace, None)
+    config = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=8, data_dir=str(tmp_path),
+                  owner="bot", allowed_repos=["acme/*"])
+    _, workflow = components(config, emit)
+    pi = PiHarness(config, workflow.harness, emit)
+    state = {}
+
+    def send(kind, **fields):
+        pi._handle_rpc_line(json.dumps(dict(type=kind, **fields)).encode(), None, state)
+
+    def history():
+        from arondir.session_log import read_session
+        return read_session(tmp_path / "logs", trace.run_id)
+
+    with trace.scope(job="job-1", repo="acme/app", research_id="e" * 32):
+        emit("sandbox_started", stage="autoresearch")
+        send("message_end", message={"role": "user", "content": "private assignment"})
+        send("message_update", assistantMessageEvent={"type": "text_delta", "delta": "Measuring parser"})
+        assert "Measuring parser" in str(history())
+        send("message_update", assistantMessageEvent={"type": "text_delta", "delta": " speed"})
+        send("message_end", message={"role": "assistant", "content": [
+            {"type": "text", "text": "Measuring parser speed"},
+            {"type": "toolCall", "arguments": {"content": "private edits"}},
+        ]})
+        send("tool_execution_start", toolCallId="a", toolName="bash",
+             args={"command": "pytest -q", "env": {"test": "private env"}})
+        send("tool_execution_update", toolCallId="a", toolName="bash",
+             partialResult={"content": [{"type": "text", "text": "Collecting tests"}]})
+        assert "Collecting tests" in str(history())
+        send("tool_execution_end", toolCallId="a", toolName="bash", durationMs=15,
+             result={"content": [{"type": "text", "text": "\x1b[31m5 passed\x1b[0m opaque-value token=abc123"}]})
+        send("tool_execution_start", toolCallId="b", toolName="read", args={"path": "app.py"})
+        send("tool_execution_end", toolCallId="b", toolName="read",
+             result={"content": [{"type": "text", "text": "private contents"}]})
+        emit("sandbox_finished", stage="autoresearch", status=0)
+    saved = str(history())
+    assert saved.count("Measuring parser speed") == 1
+    assert saved.count("pytest -q") == 1 and "5 passed" in saved and "app.py" in saved
+    assert "Collecting tests" not in saved and "31m" not in saved
+    assert "opaque-value" not in saved and "abc123" not in saved and "private" not in saved
+    assert "Measuring parser" not in trace.path.read_text() and "pytest" not in trace.path.read_text()
+
+
+def test_session_history_is_separate_private_bounded_and_expires(tmp_path, monkeypatch):
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="planning")
+    logs = trace.path.parent
+    files = list(logs.glob("session-*"))
+    assert len(files) == 1
+    assert files[0].stat().st_mode & 0o077 == 0
+    monkeypatch.setattr(session_log, "MAX_ENTRIES", 3)
+    for i in range(5):
+        trace.session.record("planning", "message", "Assistant", f"reply {i}")
+    newest = read_session(logs, trace.run_id, limit=2)
+    assert [row["body"] for row in newest] == ["reply 4", "reply 3"]
+    older = read_session(logs, trace.run_id, before=newest[-1]["id"])
+    assert [row["body"] for row in older] == ["reply 2"]
+    assert read_session(logs, "a" * 32) == []
+    os.utime(trace.path, (0, 0))
+    Trace(tmp_path, "run")
+    assert not files[0].exists()
+
+
+def test_opencode_outputs_are_redacted_and_replace_neither_answer_nor_trace(tmp_path):
+    trace = Trace(tmp_path, "run")
+    answer = _OpenCodeAnswer(trace.emit, session=trace.session, stage="planning")
+    for event in [
+        {"type": "step_start"},
+        {"type": "tool_use", "part": {"tool": "bash", "state": {
+            "status": "completed", "input": {"command": "pytest -q", "private": "do not log"},
+            "output": "3 passed\nAPI_KEY=not_public",
+        }}},
+        {"type": "tool_use", "part": {"tool": "edit", "state": {
+            "input": {"filePath": "parser.py", "newString": "do not log"},
+            "output": "do not log",
+        }}},
+        {"type": "text", "part": {"text": "Next step\nBearer ABCDEFGH"}},
+        {"type": "step_finish", "part": {"reason": "stop"}},
+    ]:
+        answer.consume(json.dumps(event))
+    assert answer.finish() == "Next step\nBearer ABCDEFGH"
+    saved = str(read_session(trace.path.parent, trace.run_id))
+    assert "Next step" in saved and "3 passed" in saved and "parser.py" in saved
+    assert "ABCDEFGH" not in saved and "not_public" not in saved and "do not log" not in saved
+    assert "Next step" not in trace.path.read_text() and "3 passed" not in trace.path.read_text()
+
+
+def test_autoresearch_records_each_measurement_once_as_it_arrives(tmp_path):
+    trace = Trace(tmp_path, "run")
+    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
+    work = tmp_path / "work"
+    (work / ".auto").mkdir(parents=True)
+    log = work / ".auto" / "log.jsonl"
+    log.write_text('{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+                   '{"metric":120,"description":"baseline","status":"keep"}\n')
+    sig, _ = pi._poll_progress(work, None, None)
+    first = read_session(trace.path.parent, trace.run_id)
+    assert len(first) == 1 and "120ms" in first[0]["title"]
+    with log.open("a") as stream:
+        stream.write('{"metric":125,"description":"more threads","status":"discard"}\n')
+    pi._poll_progress(work, sig, None)
+    saved = read_session(trace.path.parent, trace.run_id)
+    assert [row["status"] for row in saved] == ["discard", "keep"]
+    assert "125ms" in saved[0]["title"] and "more threads" in saved[0]["body"]
+
+
+def test_dashboard_live_pause_history_and_finished_session(tmp_path):
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="planning")
+    trace.session.record("planning", "message", "Assistant", "First observation")
+    for idx in range(45):
+        trace.session.record("planning", "message", "Assistant", f"Observation #{idx}.")
+    trace.session.tool("planning", "bash", {"command": "pytest -q"}, "<script>unsafe</script>")
+    path = f"/runs/{trace.run_id}"
+    app = create_app(logs_dir=trace.path.parent, admin_password="password")
+    with TestClient(app, follow_redirects=False) as client:
+        assert client.get(path).status_code == 303
+        assert client.post("/login", data={"password": "password", "next": "/"}).status_code == 303
+        live = client.get(path)
+        assert live.status_code == 200 and live.headers["cache-control"] == "no-store"
+        assert "OpenCode" in live.text and "pytest -q" in live.text
+        assert "Live log" in client.get("/").text
+        assert "&lt;script&gt;unsafe&lt;/script&gt;" in live.text and "<script" not in live.text
+        assert '<meta http-equiv="refresh" content="2">' in live.text
+        assert "First observation" not in live.text
+        assert live.text.index("Observation #44.") < live.text.index("Observation #43.")
+        assert f'href="{path}?paused=1"' in live.text
+        paused = client.get(path + "?paused=1").text
+        assert 'http-equiv="refresh"' not in paused and "Resume" in paused
+        cursor = re.search(r'href="([^"]+\?before=\d+)"', live.text)[1]
+        trace.session.record("planning", "message", "Assistant", "Second update")
+        older = client.get(cursor).text
+        assert "First observation" in older and "Second update" not in older
+        assert 'http-equiv="refresh"' not in older
+        trace.emit("sandbox_finished", stage="planning", status=0)
+        trace.emit("run.finished", success=True)
+        finished = client.get(path).text
+        assert "Second update" in finished and 'http-equiv="refresh"' not in finished
+        assert "Pause" not in finished
+
+
+def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
+    trace = Trace(tmp_path, "run")
+    job_id = "f" * 32
+    with trace.scope(research_id=job_id):
+        trace.emit("sandbox_started", stage="autoresearch")
+        trace.session.record("autoresearch", "message", "Assistant", "Collecting samples")
+    with trace.scope(research_id="e" * 32):
+        trace.session.record("autoresearch", "message", "Assistant", "Unrelated task")
+    state = tmp_path / "autoresearch-state"
+    write_state(state, job_id, {
+        "job_id": job_id, "repo": "acme/app", "status": "researching", "run_id": trace.run_id,
+    })
+    with TestClient(create_app(logs_dir=trace.path.parent, state_dir=state)) as client:
+        page = client.get(f"/autoresearch/{job_id}").text
+        assert "Collecting samples" in page and "Unrelated task" not in page
+        assert "Pi" in page and f'href="/runs/{trace.run_id}"' in page
+        assert f'href="/autoresearch/{job_id}"' in client.get(f"/runs/{trace.run_id}").text
+        api = client.get(f"/api/autoresearch/jobs/{job_id}")
+        assert api.status_code == 200 and "Collecting samples" not in api.text
+
+
+def test_unfinished_tool_is_interrupted_and_missing_session_does_not_break_worker(tmp_path):
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="autoresearch")
+    trace.session.tool("autoresearch", "bash", {"command": "./measure.sh"}, status="running")
+    trace.emit("sandbox_finished", stage="autoresearch", status="cancelled")
+    entries = read_session(trace.path.parent, trace.run_id)
+    assert entries[1]["status"] == "interrupted"
+    assert entries[0]["status"] == "cancelled"
+
+    other = Trace(tmp_path, "run")
+    other.session.path.symlink_to(trace.session.path)
+    other.emit("sandbox_started", stage="planning")
+    assert read_session(trace.path.parent, other.run_id) == []
+    assert read_session(trace.path.parent, trace.run_id) == entries
+
+
+def test_incompatible_session_database_leaves_the_run_timeline_readable(tmp_path):
+    trace = Trace(tmp_path, "run")
+    trace.emit("run.finished", success=True)
+    with sqlite3.connect(trace.session.path) as db:
+        db.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, research_id TEXT)")
+        db.execute("INSERT INTO entries VALUES (1, NULL)")
+    db.close()
+    with TestClient(create_app(logs_dir=trace.path.parent)) as client:
+        page = client.get(f"/runs/{trace.run_id}")
+        assert page.status_code == 200 and "Latest events" in page.text
+        assert "Session log" not in page.text
+
+
+def test_pi_treats_excessive_json_nesting_as_a_malformed_event(tmp_path):
+    trace = Trace(tmp_path, "run")
+    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
+    pi._handle_rpc_line(b"[" * 5000 + b"]" * 5000, None, {})
+    assert json.loads(trace.path.read_text())["kind"] == "malformed"
+
+
+def test_previews_redact_credential_flags_long_text_and_suppress_prompt_output(tmp_path):
+    trace = Trace(tmp_path, "run")
+    trace.session.tool("planning", "bash", {"command": "tool --api-key do_not_show"}, "done")
+    trace.session.tool("planning", "bash", {"command": "cat /model/assignment.md"}, "private prompt")
+    trace.session.record("planning", "message", "Assistant", '{"apiKey": "another-secret"}')
+    trace.session.record("planning", "message", "Assistant", "discarded head" + "x" * 8000
+                         + " https://www:do_not_show@example.org tail")
+    rows = read_session(trace.path.parent, trace.run_id)
+    assert all(text not in str(rows) for text in ("do_not_show", "private prompt", "another-secret", "discarded head"))
+    assert rows[0]["body"].endswith("tail") and len(rows[0]["body"]) <= 4000
+
+
+def test_malformed_stream_keeps_the_last_successful_event_and_marks_sandbox_failed(tmp_path, monkeypatch):
+    script = tmp_path / "agent"
+    script.write_text("""print('{"type":"text","part":{"text":"First step"}}')
+print('invalid event containing a private value')
+""")
+    monkeypatch.setattr("arondir.harness.build_base_bwrap", lambda *a, **k: ([sys.executable, str(script)], []))
+    monkeypatch.setattr("arondir.harness.shutil.which", lambda name: "/unused")
+    trace = Trace(tmp_path, "run")
+    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5, rules_file=""),
+                      trace.emit, session=trace.session)
+    with pytest.raises(HarnessError, match="malformed"):
+        harness.ask("reviewing", tmp_path, "test")
+    entries = read_session(trace.path.parent, trace.run_id)
+    assert entries[0]["status"] == "error" and "First step" in str(entries)
+    assert "private value" not in str(entries) + trace.path.read_text()
+
+
+def test_pi_deltas_do_not_reveal_raw_thinking_partial_secrets_or_file_edits(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODEL_TOKEN", "opaque_value_12345")
+    trace = Trace(tmp_path, "run")
+    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
+    state = {}
+    for kind, delta in [
+        ("thinking_delta", "private reasoning"),
+        ("toolcall_delta", "private edit"),
+        ("text_delta", "Starting checks opaque_value"),
+    ]:
+        event = {"type": "message_update", "assistantMessageEvent": {"type": kind, "delta": delta}}
+        pi._handle_rpc_line(json.dumps(event).encode(), None, state)
+    saved = str(read_session(trace.path.parent, trace.run_id))
+    assert "Starting checks" in saved
+    assert "private" not in saved and "opaque" not in saved
+
+
+def test_pi_text_end_flushes_a_fast_burst_without_waiting_for_the_turn(tmp_path):
+    trace = Trace(tmp_path, "run")
+    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit, clock=lambda: 1)
+    state = {}
+    for update in [
+        {"type": "text_delta", "delta": "Running "},
+        {"type": "text_delta", "delta": "tests"},
+        {"type": "text_end", "content": "Running tests now"},
+    ]:
+        event = {"type": "message_update", "assistantMessageEvent": update}
+        pi._handle_rpc_line(json.dumps(event).encode(), None, state)
+    assert [r["body"] for r in read_session(trace.path.parent, trace.run_id)] == ["Running tests now"]

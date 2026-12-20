@@ -1,0 +1,126 @@
+"""Private, bounded agent activity shared by the worker and read-only dashboard."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
+
+from .autoresearch_store import JOB_ID_RE, sanitize_diagnostic_text
+
+MAX_ENTRIES = 4000
+MAX_BODY = 4000
+MAX_SOURCE = 128 * 1024
+# Tool output can contain shell assignments, quoted JSON fields and incomplete
+# credentials while streaming. Scrub before clipping to a display-sized tail.
+_SENSITIVE_NAME = r"(?:password|passwd|secret|token|api[_-]?key|authorization|cookie)"
+_CREDENTIAL = re.compile(
+    rf"""(?i)(?:(?<![\w-])[\w-]*{_SENSITIVE_NAME}["']?[ \t]*[:=]|--[\w-]{{0,64}}{_SENSITIVE_NAME}[ \t]+"""
+    r"""|\b(?:bearer|basic)[ \t]+|\b(?:gh[pousr]_|github_pat_|sk-))[^\n]*"""
+)
+_COMMAND_TOOLS = {"bash", "shell", "experiment", "experiment_set"}
+
+
+def _text(value):
+    return value if isinstance(value, str) else ""
+
+
+def visible_text(value):
+    if isinstance(value, dict):
+        value = value.get("content", value.get("output"))
+    if isinstance(value, list):
+        return "\n".join(_text(part.get("text")) for part in value
+                         if isinstance(part, dict) and part.get("type") == "text")
+    return _text(value)
+
+
+class SessionLog:
+    """One optional database per run. Never send message bodies through Trace.emit."""
+
+    def __init__(self, trace):
+        self.trace = trace
+        self.path = trace.path.with_name(f"session-{trace.run_id}.sqlite3")
+        self.started = False
+
+    def _clean(self, value, limit, *, streaming=False):
+        text = _text(value)
+        if len(text) > MAX_SOURCE:
+            return "[large output omitted]"
+        if "PRIVATE KEY" in text:
+            return "[key material omitted]"
+        text = sanitize_diagnostic_text(text, max_chars=len(text) * 2 + 100)
+        if streaming and (tail := re.search(r"(?<![\w./+=-])[\w./+=-]+\Z", text)):
+            # A delta may end halfway through a known credential.
+            if any(secret.startswith(tail[0]) for secret in self.trace.secrets):
+                text = text[:tail.start()] + "[redacted]"
+        text = self.trace.clean(_CREDENTIAL.sub("[redacted]", text))
+        return "…" + text[1 - limit:] if len(text) > limit else text
+
+    def record(self, stage, kind, title, body="", *, status="", duration_ms=None, replace=None, finished=False):
+        """Update an active entry in place. A logging failure must not stop a job."""
+        try:
+            if not self.started:
+                self.path.touch(mode=0o600, exist_ok=False)
+                self.started = True
+            elif self.path.is_symlink() or not self.path.is_file():
+                return replace
+            context = self.trace.context
+            values = (
+                datetime.now(UTC).isoformat(timespec="milliseconds"),
+                self._clean(context.get("repo"), 200), context.get("research_id"),
+                stage, kind, self._clean(title, 500), self._clean(body, MAX_BODY, streaming=status == "running"),
+                self._clean(status, 64), duration_ms,
+            )
+            with closing(sqlite3.connect(self.path, timeout=0.1)) as db, db:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS entries (
+                        id INTEGER PRIMARY KEY, time TEXT, repo TEXT, research_id TEXT,
+                        stage TEXT, kind TEXT, title TEXT, body TEXT, status TEXT, duration_ms INTEGER
+                    )
+                """)
+                if finished:
+                    db.execute("UPDATE entries SET status = 'interrupted' WHERE status = 'running'")
+                row = db.execute("INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                 (replace, *values)).lastrowid
+                if replace is None and row > MAX_ENTRIES:
+                    db.execute("DELETE FROM entries WHERE id <= ?", (row - MAX_ENTRIES,))
+                return row
+        except (OSError, sqlite3.Error, UnicodeError, OverflowError):
+            return replace
+
+    def tool(self, stage, name, args, output="", **fields):
+        # Never serialize raw arguments, file bodies, attachments or edit diffs.
+        args = args if isinstance(args, dict) else {}
+        if name in _COMMAND_TOOLS:
+            summary = _text(args.get("command")) or _text(args.get("description"))
+            if not summary or "/model/" in summary or "<<" in summary:
+                summary = ""
+                output = ""
+        else:
+            summary = _text(args.get("filePath")) or _text(args.get("path"))
+            output = ""
+        title = f"{name} · {summary}" if summary else name
+        return self.record(stage, "tool", title, visible_text(output), **fields)
+
+
+def read_session(logs, run_id, *, before=None, limit=40, research_id=None):
+    """Keyset pagination stays stable while the worker appends new events."""
+    if not isinstance(run_id, str) or not JOB_ID_RE.fullmatch(run_id):
+        return []
+    path = logs / f"session-{run_id}.sqlite3"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return []
+        uri = path.absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """SELECT id, time, repo, research_id, stage, kind, title, body, status, duration_ms
+                   FROM entries WHERE id < ? AND (? IS NULL OR research_id = ?)
+                   ORDER BY id DESC LIMIT ?""",
+                (before if before is not None else 2**63 - 1, research_id, research_id, limit),
+            )
+            return [dict(row) for row in rows]
+    except (OSError, sqlite3.Error, OverflowError):
+        return []

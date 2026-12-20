@@ -7,12 +7,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import ui
+from .autoresearch_store import JOB_ID_RE
 from .dashboard_autoresearch import (
     AutoresearchDashboardMixin,
     _HttpError,
     escape,
     normalize_allowed_hosts,
 )
+from .dashboard_session import run_session
+from .session_log import read_session
 from .ui import format_time, humanize_label, icon, page_heading, render_page, section_heading, status_pill
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
@@ -123,6 +126,8 @@ def render(
     nav_links=None,
     show_logout: bool = False,
     logout_csrf: str = "",
+    paused: bool = False,
+    before: int | None = None,
 ):
     selected = _RUN_ROUTE.fullmatch(route)
     if route != "/" and not selected:
@@ -160,8 +165,12 @@ def render(
         status, color, _ = _run_status(run_events)
         latest = run_events[-1] if run_events else {}
         terminal = latest.get("event") in ("run.finished", "run.failed", "job.failed")
-        if terminal or (status == "Attention" and not _is_recent_iso(latest.get("time"))):
+        active = not terminal and _is_recent_iso(latest.get("time"))
+        session = run_session(logs, selected[1], active=active, paused=paused, before=before)
+        if paused or before or terminal or (not active and status == "Attention"):
             refresh_seconds = 0
+        elif session:
+            refresh_seconds = 2 if active else 0
         title = "Run timeline"
         for event in reversed(run_events):
             ev_name = str(event.get("event") or "Event")
@@ -170,9 +179,12 @@ def render(
                 ev_cls = ' class="ev-danger"'
             elif ev_name == "run.finished":
                 ev_cls = ' class="ev-ok"'
+            keys = FIELDS
+            if ev_name in ("pi_event", "harness_event"):
+                keys += ("kind", "tool", "tool_status", "stop_reason", "duration_ms", "is_error")
             details = "".join(
                 f"<div><dt>{key}</dt><dd>{escape(event[key])}</dd></div>"
-                for key in FIELDS if event.get(key) not in (None, "")
+                for key in keys if event.get(key) not in (None, "")
             )
             rows.append(
                 f"<article{ev_cls}>{format_time(event.get('time'))}"
@@ -185,12 +197,16 @@ def render(
         meta_parts = [
             f'<span class="mono" title="{selected[1]}">{selected[1][:8]}</span>',
             status_pill(status, color),
-            f"<span>{len(rows)} events</span>",
         ]
+        research = next((e.get("research_id") for e in reversed(run_events) if e.get("research_id")), None)
+        if autoresearch_nav and isinstance(research, str) and JOB_ID_RE.fullmatch(research):
+            meta_parts.append(f'<a href="/autoresearch/{research}">{icon("flask")} View experiments</a>')
+        else:
+            meta_parts.append(f"<span>{len(rows)} worker events</span>")
         heading = page_heading(heading_title, back=("/", "All runs"), meta_html="".join(meta_parts))
         content = "".join(rows) or '<p class="ui-empty">No run events yet.</p>'
         body = (
-            f"{heading}"
+            f"{heading}{session}"
             f'<section>{section_heading("Latest events", count=len(rows))}'
             f'<div class="ui-card ui-timeline">{content}</div></section>'
         )
@@ -213,6 +229,9 @@ def render(
             command = latest.get("command", "")
             kind_label = {"run": "Assignment", "monitor": "PR monitor"}.get(command, "Worker run")
             row_icon = "pull" if command == "monitor" else "activity"
+            if status == "In progress" and read_session(logs, run_id, limit=1):
+                kind_label = "Live log"
+                row_icon = "terminal"
             repo_name = context.get("repo")
             ref = _run_ref(events)
             row_title = f"{repo_name} {ref}".strip() if repo_name else kind_label
@@ -312,8 +331,11 @@ class DashboardApp(AutoresearchDashboardMixin):
         headers,
         *,
         logout_csrf: str = "",
+        query=None,
     ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if route == "/" or _RUN_ROUTE.fullmatch(route):
+            query = query or {}
+            cursor = query.get("before", "")
             page = render(
                 self.logs_dir,
                 route,
@@ -321,6 +343,8 @@ class DashboardApp(AutoresearchDashboardMixin):
                 nav_links=self.nav_links,
                 show_logout=self._show_logout,
                 logout_csrf=logout_csrf,
+                paused=query.get("paused") == "1",
+                before=int(cursor) if re.fullmatch(r"[1-9][0-9]{0,17}", cursor) else None,
             )
             if page is None:
                 raise _HttpError(404, "Not found")
