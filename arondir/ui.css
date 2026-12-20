@@ -623,7 +623,8 @@ dl.ui-kv dd { margin: 0; color: var(--ink); }
   max-height: min(52vh, 30rem);
   overflow: auto;
 }
-.rv-ledger li .ui-refresh { margin-left: 8px; padding: 0; min-height: 0; }
+.rv-ledger li > span:last-child { display: flex; align-items: baseline; gap: 8px; }
+.rv-ledger li .ui-refresh { flex-shrink: 0; padding: 0; min-height: 0; }
 .rv-ledger li {
   display: grid;
   grid-template-columns: 110px minmax(0, 1fr) minmax(0, 1.25fr);
@@ -1383,7 +1384,7 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
   .form-grid { grid-template-columns: 1fr; }
   .ui-card-pad { padding: 16px; }
   .rv-notice, .rv-ledger summary { flex-wrap: wrap; gap: 8px; padding: 13px 15px; }
-  .rv-notice span:has(small), .rv-ledger summary small { flex-basis: 100%; order: 1; }
+  .rv-notice > span:not(.pill), .rv-ledger summary small { flex-basis: 100%; order: 1; }
   .rv-notice .ui-refresh { min-height: 0; padding: 4px; }
   .rv-facts { grid-template-columns: 1fr; gap: 12px; padding: 14px 0; }
   .rv-facts > div { grid-template-columns: auto 1fr auto; padding: 0 15px; gap: 1px 8px; }
