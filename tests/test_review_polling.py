@@ -204,3 +204,20 @@ def test_ledger_counts_candidates_beyond_batch_limit_without_logging_excluded_na
     assert len(ledger["events"]) == 100
     assert {e["at"] for e in ledger["events"]} == {100, 130}
     assert "outside/repo" not in json.dumps(ledger)
+
+
+def test_full_refresh_does_not_repeat_pending_events_evicted_from_history(tmp_path):
+    scans = Polls(tmp_path, 105)
+    scans.config["monitor_limit"] = 60
+    path = tmp_path / "public-state/reviews.json"
+    scans.poll(100)
+    scans.poll(130)
+    events = json.loads(path.read_text())["ledger"]["events"]
+    scans.poll(430)
+    scans.poll(460)
+    assert json.loads(path.read_text())["ledger"]["events"] == events
+
+    scans.config["allowed_repos"] = ["acme/lib"]
+    scans.poll(490)
+    refreshed = json.loads(path.read_text())["ledger"]["events"]
+    assert len(refreshed) == 60 and all(event["at"] == 490 for event in refreshed)

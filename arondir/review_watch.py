@@ -184,6 +184,7 @@ class ReviewWatch:
             for row in self.rows.values():
                 row.pop("idle", None)
                 row.pop("change", None)
+                row.pop("last_event", None)
         for key, row in list(self.rows.items()):
             if not self.allowed(row["repo"]):
                 self.remove(key)
@@ -195,8 +196,14 @@ class ReviewWatch:
     def record(self, kind, repo, number=None):
         """Only record transitions. Never copy PR content, exception text or job state into history."""
         events = self.ledger["events"]
-        previous = next((e for e in events if e["repo"] == repo and e["number"] == number), None)
-        if previous and previous["kind"] == kind:
+        # A watched PR can outlive its entry in the bounded history.
+        row = self.rows.get(f"{repo}#{number}")
+        if row is not None:
+            previous = row.get("last_event")
+            row["last_event"] = kind
+        else:
+            previous = next((e["kind"] for e in events if e["repo"] == repo and e["number"] == number), None)
+        if previous == kind:
             return
         event = {"at": self.clock(), "kind": kind, "repo": repo, "number": number}
         if self.run_id and kind in {"failed", "read_failed", "stopped", "unconfirmed", "interrupted"}:
