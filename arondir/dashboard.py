@@ -15,11 +15,12 @@ from .dashboard_autoresearch import (
     normalize_allowed_hosts,
 )
 from .dashboard_session import run_session
-from .session_log import read_session
+from .session_log import latest_session_time
 from .ui import format_time, humanize_label, icon, page_heading, render_page, section_heading, status_pill
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
 _RUN_ROUTE = re.compile(r"/runs/([0-9a-f]{32})")
+_TERMINAL_EVENTS = ("run.finished", "run.failed", "job.failed")
 
 STRICT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
 CSP_HEADER = STRICT_CSP
@@ -70,7 +71,7 @@ def _is_recent_iso(raw: object, *, max_age_seconds: int = 1800) -> bool:
     return abs((datetime.now(UTC) - dt.astimezone(UTC)).total_seconds()) <= max_age_seconds
 
 
-def _run_status(events: list[dict]) -> tuple[str, str, str]:
+def _run_status(events: list[dict], *, active: bool) -> tuple[str, str, str]:
     latest = events[-1] if events else {}
     if any(
         e.get("event") in ("job.failed", "run.failed") or e.get("blocker") or e.get("success") is False
@@ -79,7 +80,7 @@ def _run_status(events: list[dict]) -> tuple[str, str, str]:
         return "Attention", "attention", "ui-mark ui-mark-danger"
     if latest.get("event") == "run.finished":
         return "Finished", "", "ui-mark"
-    label = "In progress" if _is_recent_iso(latest.get("time")) else "Incomplete"
+    label = "In progress" if active else "Incomplete"
     return label, "open", "ui-mark ui-mark-info"
 
 
@@ -162,10 +163,12 @@ def render(
     refresh_seconds = 15
     if selected:
         run_events = runs[0][1]
-        status, color, _ = _run_status(run_events)
         latest = run_events[-1] if run_events else {}
-        terminal = latest.get("event") in ("run.finished", "run.failed", "job.failed")
-        active = not terminal and _is_recent_iso(latest.get("time"))
+        terminal = latest.get("event") in _TERMINAL_EVENTS
+        active = not terminal and (
+            _is_recent_iso(latest.get("time")) or _is_recent_iso(latest_session_time(logs, selected[1]))
+        )
+        status, color, _ = _run_status(run_events, active=active)
         session = run_session(logs, selected[1], active=active, paused=paused, before=before)
         if paused or before or terminal or (not active and status == "Attention"):
             refresh_seconds = 0
@@ -223,13 +226,17 @@ def render(
                 {},
             )
             blocker = next((e.get("blocker") for e in reversed(events) if e.get("blocker")), None)
-            status, color, mark_cls = _run_status(events)
+            session_time = None if latest.get("event") in _TERMINAL_EVENTS else latest_session_time(logs, run_id)
+            updated = latest.get("time")
+            if not _is_recent_iso(updated) and _is_recent_iso(session_time):
+                updated = session_time
+            status, color, mark_cls = _run_status(events, active=_is_recent_iso(updated))
             if status in counts:
                 counts[status] += 1
             command = latest.get("command", "")
             kind_label = {"run": "Assignment", "monitor": "PR monitor"}.get(command, "Worker run")
             row_icon = "pull" if command == "monitor" else "activity"
-            if status == "In progress" and read_session(logs, run_id, limit=1):
+            if status == "In progress" and session_time:
                 kind_label = "Live log"
                 row_icon = "terminal"
             repo_name = context.get("repo")
@@ -250,7 +257,7 @@ def render(
                 f'<span class="ui-info"><span class="ui-title">{escape(row_title)}</span>'
                 f'<span class="ui-meta">{meta_spans}</span></span>'
                 f'<span class="ui-side">{status_pill(status, color)}'
-                f'{format_time(latest.get("time"))}</span>{chevron}{detail_html}</a>'
+                f'{format_time(updated)}</span>{chevron}{detail_html}</a>'
             )
         attn_cls = " ui-stat-danger" if counts["Attention"] else ""
         summary = (

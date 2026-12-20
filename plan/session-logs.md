@@ -13,3 +13,15 @@
    responses. Check redaction, pagination, cancellation and retention in
    [session tests](../tests/test_session_logs.py). Verify pause, resume and
    completion in Chromium at desktop and mobile widths.
+
+## Follow-up to #22
+
+- Pi tracks up to 64 simultaneous calls. Further calls get one completion
+  summary so they cannot leave a permanent running entry.
+- Experiment history follows byte offsets across the bounded log window.
+  Read identity and data from one descriptor. Keep the cursor across a
+  missing poll and verify the previous window before reusing its offsets.
+- The dashboard checks recent session writes when the worker trace goes
+  quiet. Terminal events and paused pages still stop automatic refresh.
+- Reject invalid pagination before opening SQLite and scrub partial
+  credentials throughout titles and bodies, including quoted values.

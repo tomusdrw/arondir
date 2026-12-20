@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import math
 import os
@@ -11,6 +12,8 @@ import stat
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -224,23 +227,54 @@ def _read_json_file(path: Path, *, missing_ok: bool = False) -> dict | None:
     return data
 
 
-def _read_bounded_fd(fd: int, max_bytes: int | None = None) -> str:
-    limit = _MAX_LOG_BYTES if max_bytes is None else max_bytes
-    with os.fdopen(fd, "rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size <= limit:
-            return stream.read(limit).decode("utf-8", errors="replace")
-        # Preserve an initial config header line (if any) plus the bounded tail.
-        header_line = stream.readline(4096)
-        stream.seek(max(0, size - limit))
-        stream.readline()  # discard partial line at seek boundary
-        tail = stream.read(limit)
-        if header_line and header_line.endswith(b"\n"):
-            return (header_line + tail).decode("utf-8", errors="replace")
-        return tail.decode("utf-8", errors="replace")
+@dataclass
+class ExperimentLogCursor:
+    """Source identity and session numbering for one observed log generation."""
+
+    source: tuple[int, int]
+    mtime_ns: int
+    ctime_ns: int
+    size: int
+    fingerprint: bytes
+    offset: int = -1
+    count: int = 0
+
+
+@dataclass(frozen=True)
+class _LogWindow:
+    header: bytes
+    offset: int
+    tail: bytes
+
+    def lines(self) -> Iterator[tuple[int, str]]:
+        if self.header:
+            yield 0, self.header.decode("utf-8", errors="replace")
+        offset = self.offset
+        for raw in self.tail.splitlines(keepends=True):
+            yield offset, raw.decode("utf-8", errors="replace")
+            offset += len(raw)
+
+    def fingerprint(self) -> bytes:
+        digest = hashlib.sha256(self.header)
+        digest.update(self.tail)
+        return digest.digest()
+
+
+def _read_log_window(fd: int, size: int) -> _LogWindow:
+    """Read the bounded header and tail at a fixed end position on the same file."""
+    if size <= _MAX_LOG_BYTES:
+        return _LogWindow(b"", 0, os.pread(fd, size, 0))
+    header, sep, _ = os.pread(fd, min(size, 4096), 0).partition(b"\n")
+    # Start one byte earlier so a line exactly at the boundary survives.
+    start = size - _MAX_LOG_BYTES - 1
+    raw = os.pread(fd, _MAX_LOG_BYTES + 1, start)
+    newline = raw.find(b"\n")
+    offset = newline + 1 if newline >= 0 else len(raw)
+    return _LogWindow(header + sep if sep else b"", start + offset, raw[offset:])
 
 
 def _open_experiment_log_fd(root: Path) -> int | None:
+    _check_not_symlink(root)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     auto_dir = root / ".auto"
     _check_not_symlink(auto_dir)
@@ -627,12 +661,59 @@ def _extract_metric_value(
     return num, norm_name, norm_unit, direction
 
 
-def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None) -> dict:
-    """Parse .auto/log.jsonl (falling back to autoresearch.jsonl) tolerantly."""
-    root = Path(work_dir)
-    _check_not_symlink(root)
-    log_fd = _open_experiment_log_fd(root)
+def parse_experiment_log(
+    work_dir: Path, *, default_direction: str | None = None, source_offsets: list[int] | None = None,
+) -> dict:
+    """Optionally collect each experiment's byte offset outside the public snapshot."""
+    fd = _open_experiment_log_fd(Path(work_dir))
+    window = None
+    if fd is not None:
+        try:
+            window = _read_log_window(fd, os.fstat(fd).st_size)
+        finally:
+            os.close(fd)
+    return _parse_log_window(window, default_direction, source_offsets)
 
+
+def poll_experiment_log(
+    work_dir: Path, previous: ExperimentLogCursor | None, *,
+    default_direction: str | None = None, source_offsets: list[int] | None = None,
+) -> tuple[ExperimentLogCursor | None, dict | None]:
+    """Keep the cursor and the parsed bytes tied to one open file."""
+    fd = _open_experiment_log_fd(Path(work_dir))
+    if fd is None:
+        return previous, None
+    try:
+        st = os.fstat(fd)
+        source = (st.st_dev, st.st_ino)
+        if previous is not None and (previous.source != source or previous.size > st.st_size):
+            previous = None
+        if (previous is not None and previous.size == st.st_size
+                and previous.mtime_ns == st.st_mtime_ns and previous.ctime_ns == st.st_ctime_ns):
+            return previous, None
+        window = _read_log_window(fd, st.st_size)
+        cursor = ExperimentLogCursor(source, st.st_mtime_ns, st.st_ctime_ns, st.st_size, window.fingerprint())
+        if previous is not None:
+            # A truncate-and-rewrite can grow past the last size between polls.
+            # Verify only the bytes visible in the previous bounded window.
+            if st.st_size == previous.size:
+                prefix = cursor.fingerprint
+            elif window.offset == 0:
+                prefix = hashlib.sha256(memoryview(window.tail)[:previous.size]).digest()
+            else:
+                prefix = _read_log_window(fd, previous.size).fingerprint()
+            if prefix == previous.fingerprint:
+                cursor.offset, cursor.count = previous.offset, previous.count
+                if st.st_size == previous.size:
+                    return cursor, None
+    finally:
+        os.close(fd)
+    return cursor, _parse_log_window(window, default_direction, source_offsets)
+
+
+def _parse_log_window(
+    window: _LogWindow | None, default_direction: str | None, source_offsets: list[int] | None,
+) -> dict:
     metric_name: str | None = None
     metric_unit: str | None = None
     direction: str | None = None
@@ -641,9 +722,8 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
     discarded_count = 0
     crashed_count = 0
 
-    if log_fd is not None:
-        raw_text = _read_bounded_fd(log_fd)
-        for line in raw_text.splitlines():
+    if window is not None:
+        for offset, line in window.lines():
             stripped = line.strip()
             if not stripped:
                 continue
@@ -698,6 +778,8 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
                         diagnostic = cleaned_diag
                         break
 
+            if source_offsets is not None:
+                source_offsets.append(offset)
             experiments.append(
                 {
                     "index": len(experiments) + 1,
