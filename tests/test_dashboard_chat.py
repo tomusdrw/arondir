@@ -125,9 +125,48 @@ def test_model_http_failure_is_actionable_without_recording_the_body(env, capsys
     assert "private prompt" not in log and "private provider response" not in page + log
     assert not worker.pending_files()
     retry = client.post(path, headers=ORIGIN, data={
-        "_csrf": token, "revision": "2", "action": "reply", "message": "Try again",
+        "_csrf": token, "revision": "2", "action": "retry",
     })
     assert retry.status_code == 303 and "HTTP 429" not in client.get(path).text
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_retry_in_place_preserves_the_request_without_duplicate_messages(env, monkeypatch, legacy):
+    config, worker, client, token = env
+    message = "Watch https://github.com/acme/app/pull/42"
+    path = client.post("/chat", headers=ORIGIN, data={"_csrf": token, "message": message}).headers["location"]
+
+    def offline(*args, **kwargs):
+        raise TimeoutError("private provider response")
+
+    monkeypatch.setattr(draft_agent, "request_json", offline)
+    assert draft_agent.process_turn(config)
+    if legacy:
+        # Older workers wrote only a failed status and the original user message.
+        record = next(worker.inbox_dir.glob("conversations/*/*.json"))
+        chat = json.loads(record.read_text())
+        chat["messages"] = chat["messages"][:1]
+        record.write_text(json.dumps(chat))
+    page = client.get(path).text
+    assert 'value="retry"' in page and 'value="submit"' not in page
+    assert "private provider response" not in page
+    if not legacy:
+        assert "timed out" in page and "chat-agent" in page.partition("</style>")[2]
+    fields = {"_csrf": token, "revision": "2", "action": "retry"}
+    assert client.post(path, headers=ORIGIN, data=fields | {"message": "Keep me"}).status_code == 400
+    assert client.post(path, headers=ORIGIN, data=fields).status_code == 303
+    assert client.post(path, headers=ORIGIN, data=fields).status_code == 409
+    waiting = client.get(path).text
+    assert 'http-equiv="refresh"' in waiting and waiting.count(message) == 1
+    monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {
+        "reply": "Ready", "tasks": [{"title": "Monitor CI", "draft": "Watch checks", "job_type": "pr_maintenance"}],
+    })
+    assert draft_agent.process_turn(config)
+    page = client.get(path).text
+    assert "acme/app #42" in page and "Start task" in page
+    assert page.count(message) == 1 and 'value="retry"' not in page and "timed out" not in page
+    assert client.post(path, headers=ORIGIN, data=fields | {"revision": "4"}).status_code == 409
+    assert not worker.pending_files()
 
 
 def test_reject_unsafe_forms_files_and_disallowed_settings(env):
@@ -258,6 +297,7 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
             assert "Review &lt;CSV&gt;" in page and "PR from task 1" in page
             assert 'name="draft"' not in page
             assert "Last week" in requests[1][1]["messages"][-1]["content"]
+            assert all(payload["reasoning_effort"] == "high" for _, payload in requests)
             assert not worker.pending_files()
             data = {"_csrf": token, "revision": "4", "action": "submit"}
             assert client.post(path, headers=ORIGIN, data=data | {"message": "Unsaved"}).status_code == 400

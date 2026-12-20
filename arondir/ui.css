@@ -1098,6 +1098,7 @@ thead th:last-child { border-radius: 0 13px 0 0; }
 .chat-turn strong { color: var(--pine); font-size: 13px; }
 .chat-agent { background: var(--mint); }
 .chat-text { white-space: pre-wrap; margin-top: 5px; }
+.chat-retry { margin-top: 12px; }
 .chat-previous summary {
   padding: 12px 20px;
   color: var(--quiet);

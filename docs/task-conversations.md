@@ -6,16 +6,22 @@ Use [Chat](../README.md#draft-a-task-in-chat) or [the MCP conversation tools](..
 
 The agent returns a conversational `reply` and a complete list of `tasks`. It can ask questions without proposing work. Each task carries a title, type, target, Markdown brief and validated settings. Ask for revisions in the conversation. Approval queues the displayed list once. Subsequent turns include summaries of earlier tasks and their current stages.
 
+Task conversations request `reasoning_effort: "high"` from the local model on every attempt, including corrections and single-task edits. The endpoint controls how it handles this setting. The separate configuration assistant uses the endpoint's default.
+
 `depends_on` contains one-based indices of earlier tasks in this proposal. A dependent task waits for completion, review, merge or an open PR. For a review of a new PR, `pr_from` names an earlier implementation or PR-producing research task. The worker takes the URL from that job and checks the repository again. References never cross submissions. An existing PR can be referenced by URL in a later turn.
 
 ## Recovery
+
+If exactly one task lacks a link to an existing PR, the worker can fill it in from one unambiguous GitHub pull request URL in the latest user message. This also works when the proposal includes other tasks. The worker checks each PR against links in the request and references in that task's title and brief. Conflicting targets require clarification. The full proposal must pass worker and session policy checks.
+
+For malformed replies, proposals and single-task drafts, the model gets up to three corrections after its first attempt. Each correction includes the original request and the validation errors from every previous attempt. Only the final reply or explanation appears in the conversation. Each attempt has up to 120 seconds. A timeout counts as a failed attempt and can be retried. All four attempts share the configured timeout, capped at eight minutes. Stopping the turn, revoking the session, a policy denial, an HTTP error or a refused connection prevents further attempts. A repair never starts a task.
 
 | What you see | What to do |
 | --- | --- |
 | The Chat tab is missing | Check the [dashboard mounts](../deploy/README.md#task-conversations). A logs-only dashboard cannot submit work. |
 | Worker settings unavailable or submissions disabled | Start `arondir serve` with `[mcp]` enabled and both `jobs:read` and `jobs:submit` permitted. Check the target against `allowed_repos`. |
 | Waiting for Arondir | The worker processes one model turn at a time. Use **Stop waiting** to send a new message. The in-flight model request may finish later. Its answer cannot replace your edits. |
-| Failed reply | The draft survives. HTTP 429 means wait before retrying. For HTTP 404, check the loopback endpoint and model name. The worker appends `/chat/completions` to the configured base URL. Send another message to retry. |
+| Failed reply | Read Arondir's explanation and reply in the same conversation. **Retry reply** reuses the last message without duplicating it, including for failures from older workers. For HTTP 429, wait before retrying. For HTTP 404, check the loopback endpoint and model name. The worker appends `/chat/completions` to the configured base URL. |
 | Stale revision | Copy the edits shown on the conflict page, open the current version and reconcile the changes. MCP clients should read `get_conversation` again before editing. |
 | Timeout during submission | Reopen the conversation. Check the IDs of submitted tasks. If the proposal is still editable, check it and submit with the current revision. |
 

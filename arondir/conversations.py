@@ -312,6 +312,10 @@ class Conversations:
     def stop(self, cid: str, revision: int) -> dict:
         return self._change(cid, revision, "stop")
 
+    def retry(self, cid: str, revision: int, *, draft=None, options=None) -> dict:
+        """Repeat the last failed request without duplicating its user message."""
+        return self._change(cid, revision, "retry", draft=draft, options=options)
+
     def submit(self, cid: str, revision: int, *, draft=None, options=None) -> dict:
         return self._change(cid, revision, "submit", draft=draft, options=options)
 
@@ -370,8 +374,9 @@ class Conversations:
             chat["status"] = "draft"
         elif chat["status"] == "waiting":
             raise Conflict("Still waiting for the agent.")
-        elif action == "reply":
-            append_message(chat, "user", message)
+        elif action in {"reply", "retry"}:
+            if action == "reply":
+                append_message(chat, "user", message)
             chat.update(status="waiting", session_repos=self.repos, job_id=None)
             chat.pop("model_http_status", None)
         elif action == "submit":
@@ -384,6 +389,15 @@ class Conversations:
             caps = self.inbox.capabilities()
             check_access(caps, write=True)
             chat = self._load(cid, caps)
+            if action == "retry":
+                if chat["status"] != "failed" or chat["revision"] != revision:
+                    raise Conflict("Only the latest failed reply can be retried.")
+                # Legacy failures end at the user message. New ones also have an explanation.
+                turns = chat["messages"]
+                if turns and turns[-1]["role"] == "assistant":
+                    turns.pop()
+                if not turns or turns[-1]["role"] != "user":
+                    raise Conflict("There is no message to retry.")
             if "tasks" in chat:
                 return self._change_plan(chat, revision, action, message, draft, options, caps)
             if chat["status"] == "submitted":
@@ -410,6 +424,8 @@ class Conversations:
                 if not chat["draft"].strip():
                     raise ValueError("Enter a draft before submitting the task.")
                 self._enqueue(chat)
+            elif action == "retry":
+                chat["status"] = "waiting"
             elif action == "reply" and message.strip():
                 append_message(chat, "user", message)
                 chat["status"] = "waiting"
