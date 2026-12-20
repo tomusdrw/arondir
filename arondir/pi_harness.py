@@ -17,7 +17,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .autoresearch_store import format_metric_number, parse_experiment_log, sanitize_diagnostic_text
+from .autoresearch_store import (
+    ExperimentLogCursor,
+    format_metric_number,
+    parse_experiment_log,
+    poll_experiment_log,
+    sanitize_diagnostic_text,
+)
 from .harness import Harness
 from .sandbox import (
     _LAUNCH,
@@ -36,15 +42,6 @@ _DEFAULT_EXTENSION_PATH = Path("/opt/pi/pi-autoresearch")
 _MAX_LINE_BYTES = 16 * 1024 * 1024
 _MAX_STDERR_BYTES = 64 * 1024
 _UI_DIALOG_METHODS = frozenset({"select", "confirm", "input", "editor"})
-
-
-@dataclass
-class _LogCursor:
-    source: tuple[int, int]
-    mtime_ns: int
-    size: int
-    offset: int = -1
-    count: int = 0
 
 
 @dataclass
@@ -377,46 +374,29 @@ class PiHarness:
         config_path.write_text(json.dumps(existing_cfg, indent=2) + "\n", encoding="utf-8")
 
     @staticmethod
-    def _log_signature(checkout: Path) -> _LogCursor | None:
-        auto_dir = checkout / ".auto"
-        if auto_dir.is_symlink():
-            raise HarnessError("Refusing symbolic link at .auto")
-        if auto_dir.exists() and not auto_dir.is_dir():
-            raise HarnessError("Expected directory at .auto")
-        for candidate in (auto_dir / "log.jsonl", checkout / "autoresearch.jsonl"):
-            if candidate.is_symlink():
-                raise HarnessError(f"Refusing symbolic link at experiment log: {candidate.name}")
-            if candidate.is_file():
-                st = candidate.stat(follow_symlinks=False)
-                return _LogCursor((st.st_dev, st.st_ino), st.st_mtime_ns, st.st_size)
-        return None
-
-    @staticmethod
-    def _parse_log(
-        checkout: Path, *, default_direction: str | None = None, source_offsets: list[int] | None = None,
-    ) -> dict:
+    def _parse_log(checkout: Path, *, default_direction: str | None = None) -> dict:
         try:
-            return parse_experiment_log(checkout, default_direction=default_direction, source_offsets=source_offsets)
+            return parse_experiment_log(checkout, default_direction=default_direction)
         except ValueError as exc:
             raise HarnessError(str(exc)) from exc
 
     def _poll_progress(
         self,
         checkout: Path,
-        last_sig: _LogCursor | None,
+        last_sig: ExperimentLogCursor | None,
         on_progress: Callable[[dict], None] | None,
         *,
         default_direction: str | None = None,
-    ) -> tuple[_LogCursor | None, dict | None]:
-        sig = self._log_signature(checkout)
-        if sig is None:
-            return None, None
-        if last_sig and sig.source == last_sig.source and sig.size >= last_sig.size:
-            if sig.size == last_sig.size and sig.mtime_ns == last_sig.mtime_ns:
-                return last_sig, None
-            sig.offset, sig.count = last_sig.offset, last_sig.count
+    ) -> tuple[ExperimentLogCursor | None, dict | None]:
         offsets = [] if self.harness.session else None
-        parsed = self._parse_log(checkout, default_direction=default_direction, source_offsets=offsets)
+        try:
+            sig, parsed = poll_experiment_log(
+                checkout, last_sig, default_direction=default_direction, source_offsets=offsets,
+            )
+        except ValueError as exc:
+            raise HarnessError(str(exc)) from exc
+        if sig is None or parsed is None:
+            return sig, None
         if on_progress is not None:
             on_progress(parsed)
         if offsets:
@@ -678,9 +658,9 @@ class PiHarness:
         state: dict,
         *,
         default_direction: str | None = None,
-    ) -> tuple[int | None, bytes, _LogCursor | None]:
+    ) -> tuple[int | None, bytes, ExperimentLogCursor | None]:
         assert process.stdout is not None and process.stderr is not None
-        last_sig: _LogCursor | None = None
+        last_sig: ExperimentLogCursor | None = None
         stderr_buf = bytearray()
         stdout_buf = bytearray()
         status: int | None = None

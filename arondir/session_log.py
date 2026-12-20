@@ -19,6 +19,7 @@ _CREDENTIAL = re.compile(
     rf"""(?i)(?:(?<![\w-])[\w-]*{_SENSITIVE_NAME}["']?[ \t]*[:=]|--[\w-]{{0,64}}{_SENSITIVE_NAME}[ \t]+"""
     r"""|\b(?:bearer|basic)[ \t]+|\b(?:gh[pousr]_|github_pat_|sk-))[^\n]*"""
 )
+_TOKEN = re.compile(r"[\w./+-]+={0,2}")
 _COMMAND_TOOLS = {"bash", "shell", "experiment", "experiment_set"}
 
 
@@ -50,11 +51,17 @@ class SessionLog:
         if "PRIVATE KEY" in text:
             return "[key material omitted]"
         text = sanitize_diagnostic_text(text, max_chars=len(text) * 2 + 100)
-        if redact_partial and (tail := re.search(r"(?<![\w./+=-])[\w./+=-]+\Z", text)):
-            # Commands and final replacements can end at the same partial token as a delta.
-            if any(secret.startswith(tail[0]) for secret in self.trace.secrets):
-                text = text[:tail.start()] + "[redacted]"
+        # Remove whole credentials before matching fragments across punctuation.
         text = self.trace.clean(_CREDENTIAL.sub("[redacted]", text))
+        if redact_partial and self.trace.secrets:
+            def scrub_prefix(match):
+                token = match[0]
+                prefix = token.rstrip(".") or token
+                if any(secret.startswith(prefix) for secret in self.trace.secrets):
+                    return "[redacted]" + token[len(prefix):]
+                return token
+
+            text = _TOKEN.sub(scrub_prefix, text)
         return "…" + text[1 - limit:] if len(text) > limit else text
 
     def record(self, stage, kind, title, body="", *, status="", duration_ms=None, replace=None, finished=False):

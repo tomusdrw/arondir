@@ -245,6 +245,70 @@ def test_experiments_follow_byte_offsets_when_the_log_window_moves(tmp_path, mon
     assert [r["title"] for r in entries[:2]] == ["Experiment #1 · latency 130ms", "Experiment #1 · latency 120ms"]
 
 
+@pytest.fixture
+def pi_log(tmp_path):
+    trace = Trace(tmp_path, "run")
+    config = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    pi = PiHarness(config, Harness(config, trace.emit, session=trace.session), trace.emit)
+    work = tmp_path / "work"
+    (work / ".auto").mkdir(parents=True)
+    log = work / ".auto" / "log.jsonl"
+    log.write_text('{"metric":11,"description":"initial"}\n')
+    return pi, trace, work, log
+
+
+def test_experiment_cursor_describes_the_file_actually_opened(pi_log, monkeypatch):
+    pi, trace, work, log = pi_log
+    replacement = work / "replacement"
+    replacement.write_text('{"metric":22,"description":"replacement"}\n')
+    original_open = autoresearch_store._open_experiment_log_fd
+
+    def replace_before_open(root):
+        if replacement.exists():
+            replacement.replace(log)
+        return original_open(root)
+
+    monkeypatch.setattr(autoresearch_store, "_open_experiment_log_fd", replace_before_open)
+    progress = []
+    cursor, _ = pi._poll_progress(work, None, progress.append)
+    pi._poll_progress(work, cursor, progress.append)
+    assert [s["experiments"][0]["metric"] for s in progress] == [22]
+    assert [r["body"] for r in read_session(trace.path.parent, trace.run_id)] == ["replacement"]
+
+
+def test_experiment_cursor_resets_when_rewritten_log_regrows_between_polls(pi_log):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    log.write_text(header + log.read_text())
+    cursor, _ = pi._poll_progress(work, None, None)
+    log.write_text(header + '{"metric":22,"description":"restarted"}\n{"metric":33}\n')
+    cursor, _ = pi._poll_progress(work, cursor, None)
+    with log.open("a") as out:
+        out.write('{"metric":44}\n')
+    pi._poll_progress(work, cursor, None)
+    assert [r["title"] for r in read_session(trace.path.parent, trace.run_id)] == [
+        "Experiment #3 · latency 44ms", "Experiment #2 · latency 33ms",
+        "Experiment #1 · latency 22ms", "Experiment #1 · latency 11ms",
+    ]
+
+
+def test_experiment_cursor_survives_temporary_disappearance(pi_log):
+    pi, trace, work, log = pi_log
+    cursor, _ = pi._poll_progress(work, None, None)
+    parked = log.rename(work / "parked")
+    cursor, snapshot = pi._poll_progress(work, cursor, None)
+    assert snapshot is None
+    parked.rename(log)
+    cursor, snapshot = pi._poll_progress(work, cursor, None)
+    assert snapshot is None
+    with log.open("a") as out:
+        out.write('{"metric":22,"description":"resumed"}\n')
+    pi._poll_progress(work, cursor, None)
+    rows = read_session(trace.path.parent, trace.run_id)
+    assert [r["body"] for r in rows] == ["resumed", "initial"]
+    assert rows[0]["title"].startswith("Experiment #2 ")
+
+
 def test_fresh_in_place_update_keeps_a_quiet_run_live_until_it_finishes(tmp_path):
     trace = Trace(tmp_path, "run")
     trace.path.write_text('{"event":"pi_event","time":"2000-01-01T00:00:00Z"}\n')
@@ -432,6 +496,19 @@ def test_pi_final_messages_and_tool_rows_keep_partial_credentials_redacted(tmp_p
     send("tool_execution_update", **tool, partialResult="printed opaque_value")
     end = send("tool_execution_end", **tool, result="printed opaque_value")
     assert end["body"] == "printed [redacted]" and end["id"] == start["id"]
+
+
+def test_secret_prefixes_are_scrubbed_inside_messages_commands_and_tool_output(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODEL_TOKEN", "opaque_value_12345")
+    monkeypatch.setenv("OTHER_SECRET", "complex-prefix:full-credential")
+    trace = Trace(tmp_path, "run")
+    trace.session.record("autoresearch", "message", "Assistant", 'Checking "opaque_value" and opaque_value.')
+    trace.session.tool("autoresearch", "bash", {"command": "echo 'opaque_value' | wc"},
+                       "result [opaque_value] and complex-prefix:full-credential")
+    tool, message = read_session(trace.path.parent, trace.run_id)
+    assert message["body"] == 'Checking "[redacted]" and [redacted].'
+    assert tool["title"] == "bash · echo '[redacted]' | wc"
+    assert tool["body"] == "result [[redacted]] and [redacted]"
 
 
 def test_pi_text_end_flushes_a_fast_burst_without_waiting_for_the_turn(tmp_path):
