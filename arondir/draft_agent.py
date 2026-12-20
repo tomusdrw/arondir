@@ -15,13 +15,17 @@ from pathlib import Path
 from .cache import cache_lock
 from .config import MCP_SCOPES
 from .conversations import (
-    append_message, check_repositories, pending_turn, read_chat, save_chat, submitted_tasks, upgrade_layout,
+    MAX_MESSAGE_BYTES, append_message, check_repositories, pending_turn, read_chat, save_chat, submitted_tasks,
+    upgrade_layout,
 )
 from .coordination import WORK_TYPES, _source
 from .inbox import InboxClient, _repo_from_pr_url, is_session_revoked
 from .local_model import ModelHTTPError, request_json
 from .task_plans import MAX_PLAN_TASKS, PlanError, planning_context, validate_plan
 from .task_specs import ALIASES, PR_TYPES, TaskPolicyError, checked_job_type, draft_text
+
+_MAX_ATTEMPTS = 4
+_TURN_TIMEOUT = 120
 
 _INSTRUCTIONS = """You help the user draft a task for Arondir. Use the user's language.
 Return only a JSON object with two string fields: "reply" (a short answer and, if needed,
@@ -111,14 +115,9 @@ def _complete_pr_link(tasks, links: set[str]):
     return tasks, None
 
 
-def _proposal(config, messages, timeout, links, repos, caps):
-    try:
-        answer = request_json(config, messages, timeout_limit=timeout, max_bytes=256 * 1024)
-        reply = answer["reply"]
-        if not isinstance(reply, str) or not reply.strip() or "\x00" in reply:
-            raise ValueError
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
-        raise PlanError("The model didn't return a complete JSON reply.") from None
+def _proposal(config, messages, links, repos, caps):
+    answer = request_json(config, messages, timeout_limit=config["timeout"], max_bytes=256 * 1024)
+    reply = answer["reply"]
     try:
         tasks, recovered = _complete_pr_link(answer.get("tasks", []), links)
         plan = validate_plan(tasks, repos, caps)
@@ -132,7 +131,7 @@ def _proposal(config, messages, timeout, links, repos, caps):
     return reply, plan
 
 
-def _propose(config: dict, chat: dict, caps: dict, root: Path) -> None:
+def _plan_messages(config: dict, chat: dict, caps: dict, links: set[str]) -> list[dict]:
     repos = chat["session_repos"]
     data = Path(config["data_dir"])
     inbox = InboxClient(data / "inbox", data / "public-state", data / "logs")
@@ -144,7 +143,6 @@ def _propose(config: dict, chat: dict, caps: dict, root: Path) -> None:
             "stage": entry.get("stage"), "pr_url": entry.get("pr_url") or task["pr_url"],
         })
     settings = planning_context(caps, repos) | {"max_tasks": MAX_PLAN_TASKS}
-    links = _pr_links(chat["messages"][-1]["content"])
     context = {
         "attachment": chat["draft"],
         "target_hint": next(iter(links)) if len(links) == 1 else chat["pr_url"] or chat["target_repo"],
@@ -155,31 +153,41 @@ def _propose(config: dict, chat: dict, caps: dict, root: Path) -> None:
         "role": "user", "content": f'Conversation data:\n{json.dumps(context, ensure_ascii=False)}'
         f'\n\nUser message:\n{chat["messages"][-1]["content"]}',
     })
-    deadline = time.monotonic() + min(config.get("timeout", 120), 120)
-    try:
-        reply, tasks = _proposal(config, messages, 120, links, repos, caps)
-    except PlanError as exc:
-        # One correction within the original time budget. Never replay unvalidated model output.
-        if read_chat(root, chat["conversation_id"])["revision"] != chat["revision"]:
-            return
-        if is_session_revoked(data / "mcp-auth", chat["session_id"]):
-            raise _Clarification("This session was revoked. Check your session access before retrying.") from None
-        remaining = int(deadline - time.monotonic())
-        if remaining < 1:
-            raise
-        instruction = (f"\nYour previous proposal failed validation. {exc} "
-                       "Rebuild it from the user's request. Keep the same scope and targets. "
-                       "If you need clarification, explain the problem and ask one question with tasks set to [].")
-        correction = [dict(role="system", content=messages[0]["content"] + instruction), *messages[1:]]
-        reply, tasks = _proposal(config, correction, remaining, links, repos, caps)
-    append_message(chat, "assistant", reply)
-    chat.update(tasks=tasks, status="draft")
+    return messages
 
 
 def ask_agent(config: dict, messages: list[dict]) -> tuple[str, str]:
-    answer = request_json(config, messages, timeout_limit=120, max_bytes=256 * 1024)
+    answer = request_json(config, messages, timeout_limit=_TURN_TIMEOUT, max_bytes=256 * 1024)
     # A clarification can leave the user's current draft unchanged.
-    return answer["reply"], draft_text(answer.get("draft", ""))
+    try:
+        draft = draft_text(answer.get("draft", ""))
+    except ValueError:
+        raise PlanError("Return the draft as a Markdown string of at most 32 KiB without NUL bytes.") from None
+    return answer["reply"], draft
+
+
+def _draft_messages(chat: dict) -> list[dict]:
+    context = json.dumps({key: chat[key] for key in ("job_type", "target_repo", "pr_url", "draft")})
+    messages = [{"role": "system", "content": _INSTRUCTIONS}]
+    messages.extend({"role": item["role"], "content": item["content"]} for item in chat["messages"])
+    # Uploaded text belongs to the user role even when revising an existing draft.
+    messages[-1]["content"] = f'Current task data:\n{context}\n\nUser message:\n{messages[-1]["content"]}'
+    return messages
+
+
+def _attempt(config, messages, chat, caps, links):
+    try:
+        if "tasks" in chat:
+            reply, result = _proposal(config, messages, links, chat["session_repos"], caps)
+        else:
+            reply, result = ask_agent(config, messages)
+        if not isinstance(reply, str) or not reply.strip() or "\x00" in reply or len(reply.encode()) > MAX_MESSAGE_BYTES:
+            raise PlanError("Return a short, non-empty reply of at most 8 KiB without NUL bytes.")
+        return reply, result
+    except (TaskPolicyError, PlanError):
+        raise
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
+        raise PlanError("The model didn't return a complete JSON reply.") from None
 
 
 def _answer(config: dict, chat: dict, root: Path) -> None:
@@ -196,18 +204,45 @@ def _answer(config: dict, chat: dict, root: Path) -> None:
     }
     check_repositories(chat, chat.get("session_repos"), caps)
     if "tasks" in chat:
-        _propose(config, chat, caps, root)
-        return
-    checked_job_type(chat["job_type"], caps)
-    context = json.dumps({key: chat[key] for key in ("job_type", "target_repo", "pr_url", "draft")})
-    messages = [{"role": "system", "content": _INSTRUCTIONS}]
-    messages.extend({"role": item["role"], "content": item["content"]} for item in chat["messages"])
-    # Uploaded text belongs to the user role even when revising an existing draft.
-    messages[-1]["content"] = f'Current task data:\n{context}\n\nUser message:\n{messages[-1]["content"]}'
-    reply, draft = ask_agent(config, messages)
+        links = _pr_links(chat["messages"][-1]["content"])
+        messages = _plan_messages(config, chat, caps, links)
+    else:
+        checked_job_type(chat["job_type"], caps)
+        links = set()
+        messages = _draft_messages(chat)
+
+    remaining = min(config.get("timeout", _TURN_TIMEOUT), _TURN_TIMEOUT)
+    deadline = time.monotonic() + remaining
+    instructions = messages[0]["content"]
+    errors = []
+    while True:
+        try:
+            reply, result = _attempt(config | {"timeout": remaining}, messages, chat, caps, links)
+            break
+        except PlanError as exc:
+            errors.append(str(exc))
+            if len(errors) >= _MAX_ATTEMPTS:
+                raise
+            if read_chat(root, chat["conversation_id"])["revision"] != chat["revision"]:
+                return
+            if is_session_revoked(Path(config["data_dir"]) / "mcp-auth", chat["session_id"]):
+                raise _Clarification("This session was revoked. Check your session access before retrying.") from None
+            remaining = int(deadline - time.monotonic())
+            if remaining < 1:
+                raise
+            # Carry all validation feedback forward, never unvalidated provider output.
+            feedback = "\n".join(f"Attempt {i}: {error}" for i, error in enumerate(errors, 1))
+            prompt = (f"{instructions}\nEarlier replies failed validation.\n{feedback}\n"
+                      f"Attempt {len(errors) + 1} of {_MAX_ATTEMPTS}. Correct all of these errors. "
+                      "Keep the user's scope and targets. If you need clarification, explain the problem "
+                      "and ask one question without proposing new work.")
+            messages = [{"role": "system", "content": prompt}, *messages[1:]]
+
     append_message(chat, "assistant", reply)
-    if draft.strip():
-        chat["draft"] = draft
+    if "tasks" in chat:
+        chat["tasks"] = result
+    elif result.strip():
+        chat["draft"] = result
     chat["status"] = "draft"
 
 

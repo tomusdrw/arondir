@@ -10,7 +10,9 @@ The agent returns a conversational `reply` and a complete list of `tasks`. It ca
 
 ## Recovery
 
-If a proposal for a single existing PR lacks its link, the worker can fill it in from one unambiguous GitHub pull request URL in the latest user message. It checks the full proposal against the worker and session policy. Conflicting links require clarification. The worker can ask the local model once to correct malformed output within the original time limit. A repair never starts a task.
+If a proposal for a single existing PR lacks its link, the worker can fill it in from one unambiguous GitHub pull request URL in the latest user message. It checks the full proposal against the worker and session policy. Conflicting links require clarification.
+
+For malformed replies, proposals and single-task drafts, the model gets up to three corrections after its first attempt. Each correction includes the original request and the validation errors from every previous attempt. Only the final reply or explanation appears in the conversation. All four attempts share the configured timeout, capped at 120 seconds. Stopping the turn, revoking the session, a policy denial or a model connection error prevents further attempts. A repair never starts a task.
 
 | What you see | What to do |
 | --- | --- |

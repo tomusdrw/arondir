@@ -1,6 +1,7 @@
 """A single conversation can ask, revise, queue related jobs and continue."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -192,7 +193,7 @@ def test_current_pr_link_cannot_be_substituted_for_a_conflicting_target(env, fie
     assert "pull request" in result["messages"][-1]["content"]
 
 
-def test_repair_rebuilds_invalid_proposal_once_without_publishing_or_saving_bad_output(env, monkeypatch):
+def test_repairs_use_all_validation_feedback_and_publish_only_the_final_reply(env, monkeypatch):
     cfg, worker, chats, _, _ = env
     chat = chats.start(message="Plan the CSV export")
     calls = []
@@ -201,17 +202,67 @@ def test_repair_rebuilds_invalid_proposal_once_without_publishing_or_saving_bad_
         calls.append(messages)
         if len(calls) == 1:
             return {"reply": "Private invalid reply", "tasks": [IMPLEMENT | {"depends_on": [1]}]}
+        if len(calls) == 2:
+            return {"reply": "Private second reply", "tasks": [IMPLEMENT | {"draft": ""}]}
+        if len(calls) == 3:
+            raise json.JSONDecodeError("private response", "private body", 0)
         return {"reply": "Ready for review.", "tasks": [IMPLEMENT]}
 
     monkeypatch.setattr(draft_agent, "request_json", answer)
     assert draft_agent.process_turn(cfg)
     result = chats.get(chat["conversation_id"])
-    assert len(calls) == 2
+    assert len(calls) == 4
     assert "Task dependencies" in calls[1][0]["content"] and "Task dependencies" not in calls[0][0]["content"]
-    assert "Plan the CSV export" in calls[1][-1]["content"]
+    assert "Each task needs a brief" in calls[2][0]["content"]
+    assert all(reason in calls[3][0]["content"] for reason in ("Task dependencies", "Each task needs a brief", "JSON"))
+    assert all("Plan the CSV export" in call[-1]["content"] for call in calls)
+    assert all(text not in str(calls) for text in ("Private invalid reply", "Private second reply", "private body"))
     assert result["status"] == "draft" and result["tasks"][0]["title"] == "Add CSV"
     assert [m["role"] for m in result["messages"]] == ["user", "assistant"]
-    assert "Private invalid reply" not in str(result) and not worker.pending_files()
+    assert "Private" not in str(result) and not worker.pending_files()
+
+
+def test_repairs_share_the_original_turn_deadline(env, monkeypatch):
+    cfg, worker, chats, _, _ = env
+    cfg["timeout"] = 20
+    chat = chats.start(message="Plan the CSV export")
+    clock = SimpleNamespace(now=500)
+    monkeypatch.setattr(draft_agent, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    budgets = []
+
+    def malformed(config, messages, *, timeout_limit, **kwargs):
+        budgets.append(min(config["timeout"], timeout_limit))
+        clock.now += 10
+        return {"reply": "Invalid", "tasks": [IMPLEMENT | {"draft": ""}]}
+
+    monkeypatch.setattr(draft_agent, "request_json", malformed)
+    assert draft_agent.process_turn(cfg)
+    result = chats.get(chat["conversation_id"])
+    assert budgets == [20, 10] and cfg["timeout"] == 20
+    assert result["status"] == "failed" and "brief" in result["messages"][-1]["content"]
+    assert not worker.pending_files()
+
+
+def test_typed_draft_can_correct_multiple_model_errors_in_one_turn(env, monkeypatch):
+    cfg, worker, chats, _, _ = env
+    chat = chats.start("implementation", "example/app", message="Edit this", spec="Original")
+    calls = []
+
+    def answer(config, messages, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {"reply": "Invalid draft", "draft": ["oops"]}
+        if len(calls) == 2:
+            return {"reply": " ", "draft": "Invalid reply"}
+        return {"reply": "Ready", "draft": "Corrected"}
+
+    monkeypatch.setattr(draft_agent, "request_json", answer)
+    assert draft_agent.process_turn(cfg)
+    result = chats.get(chat["conversation_id"])
+    assert len(calls) == 3 and all("Original" in call[-1]["content"] for call in calls)
+    assert result["status"] == "draft" and result["draft"] == "Corrected"
+    assert [m["content"] for m in result["messages"]] == ["Edit this", "Ready"]
+    assert not worker.pending_files()
 
 
 def test_failed_repair_explains_the_issue_and_retains_the_last_valid_plan(env, monkeypatch, capsys):
@@ -228,7 +279,7 @@ def test_failed_repair_explains_the_issue_and_retains_the_last_valid_plan(env, m
     monkeypatch.setattr(draft_agent, "request_json", malformed)
     assert draft_agent.process_turn(cfg)
     chat = chats.get(cid)
-    assert len(attempts) == 2 and chat["status"] == "failed" and chat["tasks"] == previous["tasks"]
+    assert len(attempts) == 4 and chat["status"] == "failed" and chat["tasks"] == previous["tasks"]
     assert chat["messages"][-1]["role"] == "assistant" and "JSON" in chat["messages"][-1]["content"]
     assert "private" not in str(chat) + capsys.readouterr().err
     with pytest.raises(ValueError):
@@ -238,7 +289,8 @@ def test_failed_repair_explains_the_issue_and_retains_the_last_valid_plan(env, m
     assert chat["messages"][-1] in turn.messages and followup["status"] == "draft"
 
 
-def test_stopping_during_inference_prevents_a_repair_request(env, monkeypatch):
+@pytest.mark.parametrize("stop_at", [1, 3])
+def test_stopping_during_inference_prevents_a_repair_request(env, monkeypatch, stop_at):
     cfg, _, chats, _, _ = env
     chat = chats.start(message="Check CI")
     cid = chat["conversation_id"]
@@ -246,12 +298,13 @@ def test_stopping_during_inference_prevents_a_repair_request(env, monkeypatch):
 
     def stop(*args, **kwargs):
         attempts.append(True)
-        chats.stop(cid, chat["revision"])
+        if len(attempts) == stop_at:
+            chats.stop(cid, chat["revision"])
         return {"reply": "Late", "tasks": [IMPLEMENT | {"depends_on": [1]}]}
 
     monkeypatch.setattr(draft_agent, "request_json", stop)
     assert draft_agent.process_turn(cfg)
-    assert len(attempts) == 1 and chats.get(cid)["messages"] == chat["messages"]
+    assert len(attempts) == stop_at and chats.get(cid)["messages"] == chat["messages"]
 
 
 def test_revoking_during_inference_prevents_a_repair_request(env, monkeypatch):
