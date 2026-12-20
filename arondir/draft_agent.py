@@ -25,7 +25,7 @@ from .task_plans import MAX_PLAN_TASKS, PlanError, planning_context, validate_pl
 from .task_specs import ALIASES, PR_TYPES, TaskPolicyError, checked_job_type, draft_text
 
 _MAX_ATTEMPTS = 4
-_TURN_TIMEOUT = 120
+_ATTEMPT_TIMEOUT = 120
 
 _INSTRUCTIONS = """You help the user draft a task for Arondir. Use the user's language.
 Return only a JSON object with two string fields: "reply" (a short answer and, if needed,
@@ -157,7 +157,7 @@ def _plan_messages(config: dict, chat: dict, caps: dict, links: set[str]) -> lis
 
 
 def ask_agent(config: dict, messages: list[dict]) -> tuple[str, str]:
-    answer = request_json(config, messages, timeout_limit=_TURN_TIMEOUT, max_bytes=256 * 1024)
+    answer = request_json(config, messages, timeout_limit=_ATTEMPT_TIMEOUT, max_bytes=256 * 1024)
     # A clarification can leave the user's current draft unchanged.
     try:
         draft = draft_text(answer.get("draft", ""))
@@ -211,16 +211,18 @@ def _answer(config: dict, chat: dict, root: Path) -> None:
         links = set()
         messages = _draft_messages(chat)
 
-    remaining = min(config.get("timeout", _TURN_TIMEOUT), _TURN_TIMEOUT)
+    max_wait = _MAX_ATTEMPTS * _ATTEMPT_TIMEOUT
+    remaining = min(config.get("timeout", max_wait), max_wait)
     deadline = time.monotonic() + remaining
     instructions = messages[0]["content"]
     errors = []
     while True:
         try:
-            reply, result = _attempt(config | {"timeout": remaining}, messages, chat, caps, links)
+            attempt = config | {"timeout": min(remaining, _ATTEMPT_TIMEOUT)}
+            reply, result = _attempt(attempt, messages, chat, caps, links)
             break
-        except PlanError as exc:
-            errors.append(str(exc))
+        except (PlanError, TimeoutError) as exc:
+            errors.append("The model timed out. Keep the reply concise." if isinstance(exc, TimeoutError) else str(exc))
             if len(errors) >= _MAX_ATTEMPTS:
                 raise
             if read_chat(root, chat["conversation_id"])["revision"] != chat["revision"]:
@@ -232,7 +234,7 @@ def _answer(config: dict, chat: dict, root: Path) -> None:
                 raise
             # Carry all validation feedback forward, never unvalidated provider output.
             feedback = "\n".join(f"Attempt {i}: {error}" for i, error in enumerate(errors, 1))
-            prompt = (f"{instructions}\nEarlier replies failed validation.\n{feedback}\n"
+            prompt = (f"{instructions}\nEarlier attempts failed.\n{feedback}\n"
                       f"Attempt {len(errors) + 1} of {_MAX_ATTEMPTS}. Correct all of these errors. "
                       "Keep the user's scope and targets. If you need clarification, explain the problem "
                       "and ask one question without proposing new work.")

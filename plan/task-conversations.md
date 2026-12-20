@@ -15,8 +15,9 @@ can produce more tasks. Explicitly typed drafts retain their single-task editor.
 - [x] Start with a message or file in Chat and MCP. Keep the thread open after approval.
 - [x] Recover missing PR links from the latest request and explain remaining failures
       in the transcript. Retry an existing failed message without duplicating it or submitting tasks.
-- [x] Give the planner and single-task editor three chances to fix invalid replies within
-      the original time limit. Carry validation feedback across attempts and honor cancellation.
+- [x] Give the planner and single-task editor three chances to recover after invalid replies
+      or timeouts. Cap each request at two minutes, respect the configured total timeout,
+      carry validation feedback across attempts and honor cancellation.
 
 Chromium checked six conversation states at five widths from 320 to 1280
 pixels. At 390 and 1280 pixels a file upload led to a question, approval of an

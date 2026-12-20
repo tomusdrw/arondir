@@ -243,6 +243,55 @@ def test_repairs_share_the_original_turn_deadline(env, monkeypatch):
     assert not worker.pending_files()
 
 
+def test_busy_model_can_recover_after_a_timeout_and_a_plan_error(env, monkeypatch, capsys):
+    cfg, worker, chats, _, _ = env
+    cfg["timeout"] = 300
+    chat = chats.start(message="Plan the CSV export")
+    clock = SimpleNamespace(now=500)
+    monkeypatch.setattr(draft_agent, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    budgets = []
+
+    def recover(config, messages, *, timeout_limit, **kwargs):
+        budgets.append(min(config["timeout"], timeout_limit))
+        clock.now += budgets[-1]
+        if len(budgets) == 1:
+            raise TimeoutError("private provider text")
+        assert "private provider text" not in str(messages)
+        if len(budgets) == 2:
+            return {"reply": "Invalid", "tasks": [IMPLEMENT | {"draft": ""}]}
+        assert "timed out" in messages[0]["content"] and "brief" in messages[0]["content"]
+        return {"reply": "Ready", "tasks": [IMPLEMENT]}
+
+    monkeypatch.setattr(draft_agent, "request_json", recover)
+    assert draft_agent.process_turn(cfg)
+    result = chats.get(chat["conversation_id"])
+    assert budgets == [120, 120, 60]
+    assert result["status"] == "draft" and result["tasks"][0]["title"] == "Add CSV"
+    assert "private provider text" not in str(result) + capsys.readouterr().err
+    assert len(result["messages"]) == 2 and not worker.pending_files()
+
+
+@pytest.mark.parametrize("reason", ["HTTP 429", "allowed_repos", "different pull request"])
+def test_repairs_stop_for_rate_limits_policy_and_ambiguous_targets(env, monkeypatch, reason):
+    cfg, worker, chats, _, _ = env
+    chat = chats.start(message=f"Watch {HANDOFF['pr_url']}")
+    calls = []
+
+    def blocked(config, messages, **kwargs):
+        calls.append(messages)
+        if reason == "HTTP 429":
+            raise draft_agent.ModelHTTPError(429)
+        if reason == "allowed_repos":
+            return {"reply": "Blocked", "tasks": [IMPLEMENT | {"target_repo": "private/other"}]}
+        return {"reply": "Wrong PR", "tasks": [HANDOFF | {"pr_url": "https://github.com/example/app/pull/8"}]}
+
+    monkeypatch.setattr(draft_agent, "request_json", blocked)
+    assert draft_agent.process_turn(cfg)
+    result = chats.get(chat["conversation_id"])
+    assert len(calls) == 1 and result["status"] == "failed"
+    assert reason in result["messages"][-1]["content"] and not worker.pending_files()
+
+
 def test_typed_draft_can_correct_multiple_model_errors_in_one_turn(env, monkeypatch):
     cfg, worker, chats, _, _ = env
     chat = chats.start("implementation", "example/app", message="Edit this", spec="Original")
