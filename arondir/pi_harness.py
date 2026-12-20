@@ -39,6 +39,15 @@ _UI_DIALOG_METHODS = frozenset({"select", "confirm", "input", "editor"})
 
 
 @dataclass
+class _LogCursor:
+    source: tuple[int, int]
+    mtime_ns: int
+    size: int
+    offset: int = -1
+    count: int = 0
+
+
+@dataclass
 class PiRunResult:
     """Outcome of a single sandboxed pi-autoresearch execution."""
 
@@ -176,12 +185,14 @@ class _PiActivity:
                 return
             name = _label(record.get("toolName"))
             if kind == "tool_execution_start":
+                # Calls beyond the tracking limit get a single summary on completion.
+                if call in self.tools or len(self.tools) >= 64:
+                    return
                 raw = record.get("args")
                 args = {k: raw[k] for k in ("command", "description", "filePath", "path")
                         if isinstance(raw, dict) and isinstance(raw.get(k), str) and len(raw[k]) <= 4096}
                 row = self.session.tool("autoresearch", name, args, status="running")
-                if len(self.tools) < 64:
-                    self.tools[call] = (name, args, row, 0)
+                self.tools[call] = (name, args, row, 0)
             elif kind == "tool_execution_update":
                 if call in self.tools:
                     name, args, row, after = self.tools[call]
@@ -218,7 +229,6 @@ class PiHarness:
         self._clock = clock
         self._poll_interval = max(0.01, float(poll_interval))
         self._grace_seconds = max(0.05, float(grace_seconds))
-        self._experiment_count = 0
 
     def _autoresearch_config(self) -> dict:
         ar = self.config.get("autoresearch") or {}
@@ -367,7 +377,7 @@ class PiHarness:
         config_path.write_text(json.dumps(existing_cfg, indent=2) + "\n", encoding="utf-8")
 
     @staticmethod
-    def _log_signature(checkout: Path) -> tuple[str, int, int] | None:
+    def _log_signature(checkout: Path) -> _LogCursor | None:
         auto_dir = checkout / ".auto"
         if auto_dir.is_symlink():
             raise HarnessError("Refusing symbolic link at .auto")
@@ -378,42 +388,54 @@ class PiHarness:
                 raise HarnessError(f"Refusing symbolic link at experiment log: {candidate.name}")
             if candidate.is_file():
                 st = candidate.stat(follow_symlinks=False)
-                return (str(candidate), st.st_mtime_ns, st.st_size)
+                return _LogCursor((st.st_dev, st.st_ino), st.st_mtime_ns, st.st_size)
         return None
 
     @staticmethod
-    def _parse_log(checkout: Path, *, default_direction: str | None = None) -> dict:
+    def _parse_log(
+        checkout: Path, *, default_direction: str | None = None, source_offsets: list[int] | None = None,
+    ) -> dict:
         try:
-            return parse_experiment_log(checkout, default_direction=default_direction)
+            return parse_experiment_log(checkout, default_direction=default_direction, source_offsets=source_offsets)
         except ValueError as exc:
             raise HarnessError(str(exc)) from exc
 
     def _poll_progress(
         self,
         checkout: Path,
-        last_sig: tuple[str, int, int] | None,
+        last_sig: _LogCursor | None,
         on_progress: Callable[[dict], None] | None,
         *,
         default_direction: str | None = None,
-    ) -> tuple[tuple[str, int, int] | None, dict | None]:
+    ) -> tuple[_LogCursor | None, dict | None]:
         sig = self._log_signature(checkout)
-        if sig is None or sig == last_sig:
-            return last_sig, None
-        parsed = self._parse_log(checkout, default_direction=default_direction)
+        if sig is None:
+            return None, None
+        if last_sig and sig.source == last_sig.source and sig.size >= last_sig.size:
+            if sig.size == last_sig.size and sig.mtime_ns == last_sig.mtime_ns:
+                return last_sig, None
+            sig.offset, sig.count = last_sig.offset, last_sig.count
+        offsets = [] if self.harness.session else None
+        parsed = self._parse_log(checkout, default_direction=default_direction, source_offsets=offsets)
         if on_progress is not None:
             on_progress(parsed)
-        if self.harness.session:
+        if offsets:
             experiments = parsed["experiments"]
             metric = parsed["metric"]
-            for entry in experiments[max(self._experiment_count, len(experiments) - 500):]:
-                title = f"Experiment #{entry['index']}"
+            for offset, entry in zip(offsets, experiments, strict=True):
+                if offset <= sig.offset:
+                    continue
+                sig.offset = offset
+                sig.count += 1
+                if entry["index"] <= len(experiments) - 500:
+                    continue
+                title = f"Experiment #{sig.count}"
                 if entry["metric"] is not None:
                     value = format_metric_number(entry["metric"])
                     title += f" · {metric['name'] or 'Metric'} {value}{metric['unit'] or ''}"
                 body = "\n".join(filter(None, (entry["description"], entry["diagnostic"])))
                 self.harness.session.record("autoresearch", "experiment", title, body,
                                             status=_label(entry["status"]), duration_ms=entry["duration_ms"])
-            self._experiment_count = len(experiments)
         return sig, parsed
 
     @staticmethod
@@ -656,9 +678,9 @@ class PiHarness:
         state: dict,
         *,
         default_direction: str | None = None,
-    ) -> tuple[int | None, bytes, tuple[str, int, int] | None]:
+    ) -> tuple[int | None, bytes, _LogCursor | None]:
         assert process.stdout is not None and process.stderr is not None
-        last_sig: tuple[str, int, int] | None = None
+        last_sig: _LogCursor | None = None
         stderr_buf = bytearray()
         stdout_buf = bytearray()
         status: int | None = None
@@ -790,7 +812,6 @@ class PiHarness:
             effective_grace = self._grace_seconds
 
         resolved_inputs = self._resolve_sandbox_inputs(resolved_checkout, runtime)
-        self._experiment_count = 0
         self._seed_workspace(resolved_checkout, max_iterations)
 
         if is_cancelled is not None and is_cancelled():

@@ -9,11 +9,11 @@ import sys
 import pytest
 from starlette.testclient import TestClient
 
-from arondir import session_log
+from arondir import autoresearch_store, session_log
 from arondir.autoresearch_store import write_state
 from arondir.cli import QueueEvents, components
 from arondir.harness import Harness, HarnessError, _OpenCodeAnswer
-from arondir.pi_harness import PiHarness
+from arondir.pi_harness import PiHarness, _PiActivity
 from arondir.session_log import read_session
 from arondir.telemetry import Trace
 from arondir.web import create_app
@@ -106,6 +106,29 @@ def test_pi_progress_is_visible_without_putting_transcripts_in_job_logs(tmp_path
     assert "Measuring parser" not in trace.path.read_text() and "pytest" not in trace.path.read_text()
 
 
+def test_pi_overflow_calls_only_publish_one_terminal_row(tmp_path):
+    trace = Trace(tmp_path, "run")
+    activity = _PiActivity(trace.session)
+
+    def send(kind, index, **fields):
+        activity.consume(dict(type=f"tool_execution_{kind}", toolCallId=str(index),
+                              toolName="bash", **fields), now=1)
+
+    for index in range(65):
+        send("start", index, args={"command": f"test {index}"})
+    send("start", 0, args={"command": "duplicate start"})
+    assert len(activity.tools) == 64
+    assert len(read_session(trace.path.parent, trace.run_id, limit=100)) == 64
+    send("end", 64, isError=True)
+    for index in range(64):
+        send("end", index, result=f"result {index}")
+    rows = read_session(trace.path.parent, trace.run_id, limit=100)
+    assert len(rows) == 65 and not activity.tools
+    assert rows[0]["status"] == "error"
+    assert all(row["status"] == "completed" for row in rows[1:])
+    assert rows[-1]["title"] == "bash · test 0" and rows[-1]["body"] == "result 0"
+
+
 def test_session_history_is_separate_private_bounded_and_expires(tmp_path, monkeypatch):
     trace = Trace(tmp_path, "run")
     trace.emit("sandbox_started", stage="planning")
@@ -118,12 +141,25 @@ def test_session_history_is_separate_private_bounded_and_expires(tmp_path, monke
         trace.session.record("planning", "message", "Assistant", f"reply {i}")
     newest = read_session(logs, trace.run_id, limit=2)
     assert [row["body"] for row in newest] == ["reply 4", "reply 3"]
-    older = read_session(logs, trace.run_id, before=newest[-1]["id"])
+    older = read_session(logs, trace.run_id, before=newest[-1]["id"], limit=2)
     assert [row["body"] for row in older] == ["reply 2"]
-    assert read_session(logs, "a" * 32) == []
+    assert read_session(logs, "a" * 32, limit=2) == []
     os.utime(trace.path, (0, 0))
     Trace(tmp_path, "run")
     assert not files[0].exists()
+
+
+def test_session_pagination_validates_bounds_before_opening_sqlite(tmp_path, monkeypatch):
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="planning")
+    logs = trace.path.parent
+    assert read_session(logs, trace.run_id, before=2**63 - 1, limit=session_log.MAX_ENTRIES)
+    assert not read_session(logs, trace.run_id, before=0, limit=1)
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("invalid pagination reached SQLite"))
+    for limit in (True, False, None, "1", 1.0, -1, 0, session_log.MAX_ENTRIES + 1):
+        assert read_session(logs, trace.run_id, limit=limit) == []
+    for before in (True, False, "3", 1.5, -1, 2**63):
+        assert read_session(logs, trace.run_id, before=before) == []
 
 
 def test_opencode_outputs_are_redacted_and_replace_neither_answer_nor_trace(tmp_path):
@@ -168,6 +204,69 @@ def test_autoresearch_records_each_measurement_once_as_it_arrives(tmp_path):
     saved = read_session(trace.path.parent, trace.run_id)
     assert [row["status"] for row in saved] == ["discard", "keep"]
     assert "125ms" in saved[0]["title"] and "more threads" in saved[0]["body"]
+
+
+def test_experiments_follow_byte_offsets_when_the_log_window_moves(tmp_path, monkeypatch):
+    trace = Trace(tmp_path, "run")
+    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
+    work = tmp_path / "work"
+    (work / ".auto").mkdir(parents=True)
+    log = work / ".auto" / "log.jsonl"
+    header = b'{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    row = '{"metric":100,"description":"café","status":"keep"}\r\n'.encode()
+    # Keep two complete records and a fragment. Identical measurements at
+    # different offsets are distinct experiments, even with no timestamp.
+    monkeypatch.setattr(autoresearch_store, "_MAX_LOG_BYTES", len(row) * 2 + 5)
+    log.write_bytes(header + row * 2)
+    sig, first = pi._poll_progress(work, None, None)
+    with log.open("ab") as stream:
+        stream.write(row)
+    sig, second = pi._poll_progress(work, sig, None)
+    assert len(first["experiments"]) == len(second["experiments"]) == 2
+    assert second == autoresearch_store.parse_experiment_log(work)
+    with log.open("ab") as stream:
+        stream.write(row[:20])
+    sig, _ = pi._poll_progress(work, sig, None)
+    with log.open("ab") as stream:
+        stream.write(row[20:])
+    sig, _ = pi._poll_progress(work, sig, None)
+    entries = read_session(trace.path.parent, trace.run_id)
+    assert [r["title"] for r in entries] == [f"Experiment #{n} · latency 100ms" for n in (4, 3, 2, 1)]
+    assert all(r["body"] == "café" for r in entries)
+
+    log.write_bytes(header + row.replace(b"100", b"120"))
+    sig, _ = pi._poll_progress(work, sig, None)
+    replacement = work / "replacement"
+    replacement.write_bytes(header + row.replace(b"100", b"130"))
+    replacement.replace(log)
+    pi._poll_progress(work, sig, None)
+    entries = read_session(trace.path.parent, trace.run_id)
+    assert [r["title"] for r in entries[:2]] == ["Experiment #1 · latency 130ms", "Experiment #1 · latency 120ms"]
+
+
+def test_fresh_in_place_update_keeps_a_quiet_run_live_until_it_finishes(tmp_path):
+    trace = Trace(tmp_path, "run")
+    trace.path.write_text('{"event":"pi_event","time":"2000-01-01T00:00:00Z"}\n')
+    row = trace.session.record("autoresearch", "message", "Assistant", "Starting", status="running")
+    trace.session.record("autoresearch", "tool", "bash", status="running")
+    with sqlite3.connect(trace.session.path) as db:
+        db.execute("UPDATE entries SET time = '2000-01-01T00:00:00Z'")
+    db.close()
+    path = f"/runs/{trace.run_id}"
+    with TestClient(create_app(logs_dir=trace.path.parent)) as client:
+        assert 'http-equiv="refresh"' not in client.get(path).text
+        assert "Incomplete" in client.get("/").text
+        # A streaming update can replace a row other than the one with the highest ID.
+        trace.session.record("autoresearch", "message", "Assistant", "Continuing", status="running", replace=row)
+        live = client.get(path).text
+        assert '<meta http-equiv="refresh" content="2">' in live
+        assert "In progress" in live and "Pause updates" in live
+        assert "Live log" in client.get("/").text
+        assert 'http-equiv="refresh"' not in client.get(path + "?paused=1").text
+        trace.emit("run.finished", success=True)
+        assert 'http-equiv="refresh"' not in client.get(path).text
+        assert "Live log" not in client.get("/").text
 
 
 def test_dashboard_live_pause_history_and_finished_session(tmp_path):
@@ -308,6 +407,31 @@ def test_pi_deltas_do_not_reveal_raw_thinking_partial_secrets_or_file_edits(tmp_
     saved = str(read_session(trace.path.parent, trace.run_id))
     assert "Starting checks" in saved
     assert "private" not in saved and "opaque" not in saved
+
+
+def test_pi_final_messages_and_tool_rows_keep_partial_credentials_redacted(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODEL_TOKEN", "opaque_value_12345")
+    trace = Trace(tmp_path, "run")
+    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
+    state = {}
+
+    def send(kind, **fields):
+        pi._handle_rpc_line(json.dumps(dict(type=kind, **fields)).encode(), None, state)
+        rows = read_session(trace.path.parent, trace.run_id)
+        assert "opaque_value" not in str(rows)
+        return rows[0]
+
+    reply = "Checking opaque_value"
+    send("message_update", assistantMessageEvent={"type": "text_delta", "delta": reply})
+    final = send("message_end", message={"role": "assistant", "content": reply})
+    assert final["body"] == "Checking [redacted]"
+    tool = dict(toolName="bash", toolCallId="a")
+    start = send("tool_execution_start", **tool, args={"command": "echo opaque_value"})
+    assert start["title"] == "bash · echo [redacted]"
+    send("tool_execution_update", **tool, partialResult="printed opaque_value")
+    end = send("tool_execution_end", **tool, result="printed opaque_value")
+    assert end["body"] == "printed [redacted]" and end["id"] == start["id"]
 
 
 def test_pi_text_end_flushes_a_fast_burst_without_waiting_for_the_turn(tmp_path):

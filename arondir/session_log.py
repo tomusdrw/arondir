@@ -43,15 +43,15 @@ class SessionLog:
         self.path = trace.path.with_name(f"session-{trace.run_id}.sqlite3")
         self.started = False
 
-    def _clean(self, value, limit, *, streaming=False):
+    def _clean(self, value, limit, *, redact_partial=False):
         text = _text(value)
         if len(text) > MAX_SOURCE:
             return "[large output omitted]"
         if "PRIVATE KEY" in text:
             return "[key material omitted]"
         text = sanitize_diagnostic_text(text, max_chars=len(text) * 2 + 100)
-        if streaming and (tail := re.search(r"(?<![\w./+=-])[\w./+=-]+\Z", text)):
-            # A delta may end halfway through a known credential.
+        if redact_partial and (tail := re.search(r"(?<![\w./+=-])[\w./+=-]+\Z", text)):
+            # Commands and final replacements can end at the same partial token as a delta.
             if any(secret.startswith(tail[0]) for secret in self.trace.secrets):
                 text = text[:tail.start()] + "[redacted]"
         text = self.trace.clean(_CREDENTIAL.sub("[redacted]", text))
@@ -69,7 +69,8 @@ class SessionLog:
             values = (
                 datetime.now(UTC).isoformat(timespec="milliseconds"),
                 self._clean(context.get("repo"), 200), context.get("research_id"),
-                stage, kind, self._clean(title, 500), self._clean(body, MAX_BODY, streaming=status == "running"),
+                stage, kind, self._clean(title, 500, redact_partial=True),
+                self._clean(body, MAX_BODY, redact_partial=True),
                 self._clean(status, 64), duration_ms,
             )
             with closing(sqlite3.connect(self.path, timeout=0.1)) as db, db:
@@ -79,6 +80,7 @@ class SessionLog:
                         stage TEXT, kind TEXT, title TEXT, body TEXT, status TEXT, duration_ms INTEGER
                     )
                 """)
+                db.execute("CREATE INDEX IF NOT EXISTS session_time ON entries(time)")
                 if finished:
                     db.execute("UPDATE entries SET status = 'interrupted' WHERE status = 'running'")
                 row = db.execute("INSERT OR REPLACE INTO entries VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -104,8 +106,7 @@ class SessionLog:
         return self.record(stage, "tool", title, visible_text(output), **fields)
 
 
-def read_session(logs, run_id, *, before=None, limit=40, research_id=None):
-    """Keyset pagination stays stable while the worker appends new events."""
+def _read_rows(logs, run_id, sql, params=()):
     if not isinstance(run_id, str) or not JOB_ID_RE.fullmatch(run_id):
         return []
     path = logs / f"session-{run_id}.sqlite3"
@@ -115,12 +116,27 @@ def read_session(logs, run_id, *, before=None, limit=40, research_id=None):
         uri = path.absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
             db.row_factory = sqlite3.Row
-            rows = db.execute(
-                """SELECT id, time, repo, research_id, stage, kind, title, body, status, duration_ms
-                   FROM entries WHERE id < ? AND (? IS NULL OR research_id = ?)
-                   ORDER BY id DESC LIMIT ?""",
-                (before if before is not None else 2**63 - 1, research_id, research_id, limit),
-            )
-            return [dict(row) for row in rows]
+            return [dict(row) for row in db.execute(sql, params)]
     except (OSError, sqlite3.Error, OverflowError):
         return []
+
+
+def latest_session_time(logs, run_id):
+    """Streaming Pi updates can refresh an older row without changing its ID."""
+    rows = _read_rows(logs, run_id, "SELECT time FROM entries ORDER BY time DESC LIMIT 1")
+    return rows[0]["time"] if rows else None
+
+
+def read_session(logs, run_id, *, before=None, limit=40, research_id=None):
+    """Keyset pagination stays stable while the worker appends new events."""
+    if type(limit) is not int or not 1 <= limit <= MAX_ENTRIES:
+        return []
+    if before is not None and (type(before) is not int or not 0 <= before <= 2**63 - 1):
+        return []
+    return _read_rows(
+        logs, run_id,
+        """SELECT id, time, repo, research_id, stage, kind, title, body, status, duration_ms
+           FROM entries WHERE id < ? AND (? IS NULL OR research_id = ?)
+           ORDER BY id DESC LIMIT ?""",
+        (before if before is not None else 2**63 - 1, research_id, research_id, limit),
+    )

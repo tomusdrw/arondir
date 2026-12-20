@@ -11,6 +11,7 @@ import stat
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -224,20 +225,22 @@ def _read_json_file(path: Path, *, missing_ok: bool = False) -> dict | None:
     return data
 
 
-def _read_bounded_fd(fd: int, max_bytes: int | None = None) -> str:
-    limit = _MAX_LOG_BYTES if max_bytes is None else max_bytes
+def _experiment_lines(fd: int) -> Iterator[tuple[int, str]]:
+    """Keep the original byte positions even when only the header and tail fit."""
     with os.fdopen(fd, "rb") as stream:
         size = os.fstat(stream.fileno()).st_size
-        if size <= limit:
-            return stream.read(limit).decode("utf-8", errors="replace")
-        # Preserve an initial config header line (if any) plus the bounded tail.
-        header_line = stream.readline(4096)
-        stream.seek(max(0, size - limit))
-        stream.readline()  # discard partial line at seek boundary
-        tail = stream.read(limit)
-        if header_line and header_line.endswith(b"\n"):
-            return (header_line + tail).decode("utf-8", errors="replace")
-        return tail.decode("utf-8", errors="replace")
+        if size > _MAX_LOG_BYTES:
+            header = stream.readline(4096)
+            if header.endswith(b"\n"):
+                yield 0, header.decode("utf-8", errors="replace")
+            # Start one byte earlier so a line exactly at the boundary survives.
+            stream.seek(size - _MAX_LOG_BYTES - 1)
+            stream.readline(_MAX_LOG_BYTES + 1)
+        offset = stream.tell()
+        tail = stream.read(size - offset)
+    for raw in tail.splitlines(keepends=True):
+        yield offset, raw.decode("utf-8", errors="replace")
+        offset += len(raw)
 
 
 def _open_experiment_log_fd(root: Path) -> int | None:
@@ -627,8 +630,10 @@ def _extract_metric_value(
     return num, norm_name, norm_unit, direction
 
 
-def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None) -> dict:
-    """Parse .auto/log.jsonl (falling back to autoresearch.jsonl) tolerantly."""
+def parse_experiment_log(
+    work_dir: Path, *, default_direction: str | None = None, source_offsets: list[int] | None = None,
+) -> dict:
+    """Optionally collect each experiment's byte offset outside the public snapshot."""
     root = Path(work_dir)
     _check_not_symlink(root)
     log_fd = _open_experiment_log_fd(root)
@@ -642,8 +647,7 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
     crashed_count = 0
 
     if log_fd is not None:
-        raw_text = _read_bounded_fd(log_fd)
-        for line in raw_text.splitlines():
+        for offset, line in _experiment_lines(log_fd):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -698,6 +702,8 @@ def parse_experiment_log(work_dir: Path, *, default_direction: str | None = None
                         diagnostic = cleaned_diag
                         break
 
+            if source_offsets is not None:
+                source_offsets.append(offset)
             experiments.append(
                 {
                     "index": len(experiments) + 1,
