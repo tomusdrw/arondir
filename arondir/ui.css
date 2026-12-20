@@ -937,6 +937,7 @@ button.ui-btn-text:hover {
   white-space: pre;
   overflow: auto;
 }
+.event-log time { color: var(--quiet); }
 .exp-diag { margin-top: 6px; }
 .exp-diag summary {
   cursor: pointer;
@@ -1339,6 +1340,12 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
   .meta-grid dd { margin-bottom: 8px; }
 }
 @media (max-width: 520px) {
+  .event-log {
+    margin: 10px -18px -14px;
+    padding-inline: 8px;
+    border-width: 1px 0 0;
+    border-radius: 0 0 13px 13px;
+  }
   .chat-thread .chat-compose { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .chat-proposal { padding: 14px 16px; }
   .chat-proposal button { width: 100%; }

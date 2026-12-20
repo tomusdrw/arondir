@@ -362,7 +362,7 @@ Open **Activity → Live log** to follow a running Pi or OpenCode session. **Ses
 
 New runs keep up to 4,000 entries with up to 4,000 characters per body in `data_dir/logs/session-<run_id>.sqlite3`. These files expire with their run traces and use the existing logs mount. The dashboard masks recognized credentials and omits oversized payloads. Messages and command output can still contain private repository data. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. The CLI, MCP job logs and Autoresearch JSON API exclude session transcripts.
 
-Expand **Latest events** to see a filtered JSON Lines log, newest first. During a live session, **Pause updates & view log** stops page refreshes while the worker keeps running. Runs without a session show the event log by default.
+Expand **Latest events** for a plain-text log, newest first. Each line shows the UTC time, event name and relevant `key=value` fields. The stage, repository and job appear when they change. During a live session, **Pause updates & view log** stops page refreshes while the worker keeps running. Runs without a session show the event log by default.
 
 Worker runs write private JSON Lines traces under `data_dir/logs/`. The worker discards successful idle automatic review polls to keep the activity feed useful. The run ID correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace.
 

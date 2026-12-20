@@ -25,8 +25,9 @@ _TERMINAL_EVENTS = ("run.finished", "run.failed", "job.failed")
 STRICT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
 CSP_HEADER = STRICT_CSP
 STYLE = ui.STYLE
-_EVENT_FIELDS = ("time", "stage", "outcome", "success", "blocker", "next", "issue", "pr", "repo", "job")
-_AGENT_FIELDS = ("kind", "tool", "tool_status", "stop_reason", "duration_ms", "is_error")
+_EVENT_FIELDS = ("outcome", "success", "blocker", "next", "issue", "pr")
+_AGENT_FIELDS = ("tool", "tool_status", "stop_reason", "duration_ms", "is_error")
+_CONTEXT_FIELDS = ("stage", "repo", "job")
 
 _NAV_HREF = {
     "activity": "/",
@@ -99,13 +100,32 @@ def _run_blocker(events: list[dict]):
     return next((e["blocker"] for e in reversed(events) if e.get("blocker")), None)
 
 
-def _event_line(event: dict) -> str:
+def _log_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    text = " ".join(str(value).split())
+    return json.dumps(text, ensure_ascii=False) if re.search(r'[ "\\=]', text) else text
+
+
+def _event_line(event: dict, previous: dict) -> str:
     # Private traces contain more fields than the dashboard may display.
+    name = event.get("event") or "event"
     keys = _EVENT_FIELDS
-    if event.get("event") in ("pi_event", "harness_event"):
+    if name in ("pi_event", "harness_event"):
+        if event.get("kind"):
+            name = f'{name.removesuffix("_event")}.{event["kind"]}'
         keys = _AGENT_FIELDS + keys
-    record = {key: event[key] for key in ("event", *keys) if event.get(key) not in (None, "")}
-    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    keys += tuple(key for key in _CONTEXT_FIELDS if event.get(key) != previous.get(key))
+    fields = "  ".join(
+        f"{key}={_log_value(event[key])}" for key in keys if event.get(key) not in (None, "")
+    )
+    raw_time = event.get("time")
+    stamp = format_time(
+        " ".join(raw_time.split()) if isinstance(raw_time, str) else "",
+        clock=True, milliseconds=True, empty="--:--:--.--- ",
+    )
+    line = f"{_log_value(name):<23}  {fields}".rstrip()
+    return f"{stamp}  {escape(line)}"
 
 
 def _event_log(events: list[dict], *, has_session: bool, refreshing: bool, expanded: bool) -> str:
@@ -117,12 +137,17 @@ def _event_log(events: list[dict], *, has_session: bool, refreshing: bool, expan
             f'<a class="diag-box event-log-link" href="?paused=1&amp;open=event-log#event-log">{label}'
             '<span>Pause updates &amp; view log</span></a>'
         )
-    lines = "\n".join(_event_line(event) for event in reversed(events))
+    lines = []
+    previous = {}
+    for event in reversed(events):
+        lines.append(_event_line(event, previous))
+        previous = event
+    content = "\n".join(lines)
     open_attr = " open" if expanded or not has_session else ""
     return (
         f'<details class="diag-box"{open_attr}><summary>{label}</summary>'
         '<pre class="diag event-log" id="event-log" tabindex="0" role="region" aria-label="Worker event log">'
-        f'{escape(lines)}</pre></details>'
+        f'{content}</pre></details>'
     )
 
 

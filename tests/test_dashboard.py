@@ -21,10 +21,10 @@ def test_run_views(tmp_path):
     assert "No run events" in render(tmp_path, "/")
 
 
-def test_run_without_session_shows_latest_events_as_filtered_json_lines(tmp_path):
+def test_run_without_session_shows_latest_events_as_plain_log_lines(tmp_path):
     run_id = "a" * 32
     records = [
-        {"event": "workflow", "stage": "verify"},
+        {"event": "workflow", "stage": "verify", "time": "2026-12-19T16:39:59.883+01:00"},
         {"event": "harness_event", "kind": "tool_use", "tool_status": "completed"},
         {
             "event": "pi_event", "kind": "tool_execution_end", "tool": "read",
@@ -42,7 +42,36 @@ def test_run_without_session_shows_latest_events_as_filtered_json_lines(tmp_path
     assert "private" not in page and "<script>" not in page
     log = re.search(r'<pre [^>]*id="event-log"[^>]*>(.*?)</pre>', page, re.S)
     assert log
-    assert [json.loads(html.unescape(line)) for line in log[1].splitlines()] == records[::-1]
+    lines = html.unescape(re.sub(r"<[^>]+>", "", log[1])).splitlines()
+    assert [" ".join(line.split()) for line in lines] == [
+        """--:--:--.--- job.finished blocker="Needs </pre><script>input</script>" repo=example/service""",
+        "15:40:00.000Z pi.tool_execution_end tool=read duration_ms=0 is_error=false",
+        "--:--:--.--- harness.tool_use tool_status=completed",
+        "15:39:59.883Z workflow stage=verify",
+    ]
+
+
+def test_event_log_only_repeats_context_fields_that_change(tmp_path):
+    run_id = "a" * 32
+    fields = dict(event="pi_event", repo="acme/app", stage="autoresearch")
+    events = [
+        dict(fields, job="a" * 64, stage="verify", kind="turn_end"),
+        dict(fields, job="a" * 64, kind="message_start"),
+        dict(fields, job="b" * 64, kind="turn_start"),
+        dict(fields, job="b" * 64, kind="message_end", stop_reason="stop"),
+    ]
+    (tmp_path / f"run-{run_id}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    page = render(tmp_path, f"/runs/{run_id}")
+    lines = page.split('aria-label="Worker event log">')[1].split("</pre>")[0].splitlines()
+    assert len(lines) == 4
+    assert "pi.message_end" in lines[0] and "stop_reason=stop" in lines[0]
+    assert "repo=acme/app" in lines[0] and "job=" + "b" * 64 in lines[0]
+    assert lines[1].endswith("pi.turn_start")
+    assert "job=" + "a" * 64 in lines[2]
+    assert lines[3].endswith("stage=verify")
+    assert page.count("repo=acme/app") == 1
+    assert page.count("stage=autoresearch") == 1
+    assert page.count("job=") == 2
 
 
 def test_http_errors_and_recovery(tmp_path, monkeypatch):

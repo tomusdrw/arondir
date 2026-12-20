@@ -13,7 +13,8 @@
    ID so new arrivals cannot displace the entry. Paused and completed
    sessions allow several entries to stay open together.
    Keep blockers visible above the session. Show worker events on demand
-   as filtered JSON Lines, or open the log by default without a session.
+   as timestamped text lines with selected fields. Open the log by default
+   without a session.
 4. **Verification** — Exercise real Pi and OpenCode with synthetic model
    responses. Check redaction, pagination, cancellation and retention in
    [session tests](../tests/test_session_logs.py). Verify pause, resume and
