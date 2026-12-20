@@ -393,8 +393,7 @@ main h2,
 .ui-card > .ui-list-row + .ui-list-row,
 .ui-card > details + details,
 .ui-settings .ui-row,
-.ui-repo,
-.ui-timeline article + article {
+.ui-repo {
   border-top: 1px solid var(--rule);
 }
 a.ui-list-row:hover,
@@ -502,49 +501,6 @@ a.ui-list-row:focus-visible {
   text-transform: uppercase;
   letter-spacing: .02em;
 }
-
-/* Timeline */
-.ui-timeline article {
-  padding: 15px 20px 15px 40px;
-  position: relative;
-}
-.ui-timeline article::before {
-  content: "";
-  position: absolute;
-  left: 19px;
-  top: 23px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--pine);
-}
-.ui-timeline article.ev-ok::before { background: var(--ok-fg); }
-.ui-timeline article.ev-danger::before { background: var(--danger-fg); }
-.ui-timeline article.ev-info::before { background: var(--info-fg); }
-.ui-timeline article time {
-  display: block;
-  color: var(--quiet);
-  font-size: 12px;
-}
-.ui-timeline article strong {
-  display: block;
-  margin-top: 2px;
-  font-size: 14px;
-  color: var(--ink);
-}
-dl.ui-kv {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  margin: 6px 0 0;
-}
-dl.ui-kv div {
-  display: flex;
-  gap: 5px;
-  font-size: 13px;
-}
-dl.ui-kv dt { color: var(--quiet); font-weight: 500; }
-dl.ui-kv dd { margin: 0; color: var(--ink); }
 
 .meta-grid {
   display: grid;
@@ -985,7 +941,8 @@ button.ui-btn-text:hover {
   margin-top: 12px;
   box-shadow: 0 2px 4px #16392f05, 0 1px 1px #16392f04;
 }
-.diag-box summary {
+.diag-box summary,
+.event-log-link {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1020,6 +977,27 @@ button.ui-btn-text:hover {
   overflow-x: auto;
   max-height: 360px;
 }
+.event-log-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.event-log-link {
+  flex-wrap: wrap;
+  gap: 6px;
+  text-decoration: none;
+}
+.event-log-link > span:last-child {
+  color: var(--pine);
+  font-size: 13px;
+}
+.event-log-link:hover > span:last-child { text-decoration: underline; }
+.event-log {
+  max-height: 240px;
+  white-space: pre;
+  overflow: auto;
+}
+.event-log time { color: var(--quiet); }
 .exp-diag { margin-top: 6px; }
 .exp-diag summary {
   cursor: pointer;
@@ -1435,6 +1413,12 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
   .meta-grid dd { margin-bottom: 8px; }
 }
 @media (max-width: 520px) {
+  .event-log {
+    margin: 10px -18px -14px;
+    padding-inline: 8px;
+    border-width: 1px 0 0;
+    border-radius: 0 0 13px 13px;
+  }
   .chat-thread .chat-compose { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .chat-proposal { padding: 14px 16px; }
   .chat-proposal button { width: 100%; }
@@ -1455,27 +1439,73 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
 
 /* Live session history */
 .session-log h2 { flex-wrap: wrap; }
-.session-entry {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 10px 14px;
-  padding: 16px 20px;
+.session-log .ui-card { overflow: clip; }
+.session-log .ui-card :focus-visible { outline-offset: -3px; }
+.session-line {
+  display: flex;
+  scroll-margin-top: 45vh;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 5px 14px;
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 13px;
 }
-.session-entry + .session-entry, .session-older { border-top: 1px solid var(--rule); }
-.session-entry .ui-title { white-space: pre-wrap; text-wrap: balance; }
-.session-entry time { font-variant-numeric: tabular-nums; }
+.session-log .ui-card > * + * { border-top: 1px solid var(--rule); }
+.session-log .session-line { border-radius: 0; }
+a.session-line:hover { background: var(--surface-subtle); }
+.session-line > .ui-icon:first-child { color: var(--pine); }
+.session-line .ui-chevron { width: 15px; color: var(--quiet); }
+.session-line .pill { font-size: 11px; padding: 2px 7px; }
+.session-log time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: var(--quiet);
+  font-size: 12px;
+}
+.session-text {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.session-excerpt { margin-left: 5px; color: var(--quiet); }
+.session-message {
+  align-items: flex-start;
+  padding-block: 9px;
+  background: var(--mint);
+}
+.session-message > .ui-icon { margin-top: 2px; }
+.session-message time { margin: 2px 25px 0 0; }
+.session-prose {
+  flex: 1;
+  font-size: 14px;
+  white-space: pre-wrap;
+}
+.session-prose strong { color: var(--pine); margin-right: 5px; font-size: 13px; }
+.session-prose .pill { float: right; margin-left: 10px; }
+.session-entry[open] .session-text { white-space: pre-wrap; }
+.session-entry[open] .session-excerpt { display: none; }
+.session-detail {
+  padding: 4px 14px 10px 41px;
+  color: var(--quiet);
+  font-size: 12px;
+}
+.session-context time { display: none; }
 .session-output {
-  grid-column: 2 / -1;
   background: var(--surface-subtle);
+  color: var(--ink);
   border-left: 3px solid var(--rule-strong);
   border-radius: 0 7px 7px 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin: 0;
+  margin: 6px 0 0;
   padding: 10px 13px;
   font-size: 13px;
   line-height: 1.55;
+  max-height: 320px;
+  overflow: auto;
 }
 .session-older {
   display: flex;
@@ -1488,11 +1518,10 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
 }
 .session-older:hover { text-decoration: underline; }
 @media (max-width: 680px) {
-  .session-entry { padding: 14px; gap: 9px; }
-  .session-entry .ui-mark { width: 30px; height: 30px; border-radius: 9px; }
-  .session-entry .ui-icon { width: 17px; height: 17px; }
-  .session-entry .ui-title { font-size: 14px; }
-  .session-entry .ui-meta { gap: 3px 6px; }
-  .session-entry .ui-meta > span + span::before { content: "·"; margin-right: 6px; }
-  .session-output { grid-column: 1 / -1; padding: 9px; font-size: 12px; }
+  .session-line { min-height: 38px; gap: 7px; padding-inline: 10px; }
+  .session-line time { display: none; }
+  .session-context { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; }
+  .session-context time { display: inline; }
+  .session-detail { padding-inline: 10px; }
+  .session-output { padding: 9px; font-size: 12px; }
 }

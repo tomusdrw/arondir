@@ -1,4 +1,6 @@
+import html
 import json
+import re
 
 from arondir.dashboard import render
 
@@ -17,6 +19,59 @@ def test_run_views(tmp_path):
     path.unlink()
     assert render(tmp_path, f"/runs/{run_id}") is None
     assert "No run events" in render(tmp_path, "/")
+
+
+def test_run_without_session_shows_latest_events_as_plain_log_lines(tmp_path):
+    run_id = "a" * 32
+    records = [
+        {"event": "workflow", "stage": "verify", "time": "2026-12-19T16:39:59.883+01:00"},
+        {"event": "harness_event", "kind": "tool_use", "tool_status": "completed"},
+        {
+            "event": "pi_event", "kind": "tool_execution_end", "tool": "read",
+            "duration_ms": 0, "is_error": False, "time": "2026-12-19T15:40:00Z",
+        },
+        {"event": "job.finished", "repo": "example/service", "blocker": "Needs\n</pre><script>input</script>"},
+    ]
+    trace = [dict(record, detail="private", secret="private") for record in records]
+    trace[0].update(kind="private", tool="private")
+    path = tmp_path / f"run-{run_id}.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in trace))
+    page = render(tmp_path, f"/runs/{run_id}")
+    assert '<details class="diag-box" open>' in page
+    assert 'Latest events <span class="ui-count">4</span>' in page
+    assert "private" not in page and "<script>" not in page
+    log = re.search(r'<pre [^>]*id="event-log"[^>]*>(.*?)</pre>', page, re.S)
+    assert log
+    lines = html.unescape(re.sub(r"<[^>]+>", "", log[1])).splitlines()
+    assert [" ".join(line.split()) for line in lines] == [
+        """--:--:--.--- job.finished blocker="Needs </pre><script>input</script>" repo=example/service""",
+        "15:40:00.000Z pi.tool_execution_end tool=read duration_ms=0 is_error=false",
+        "--:--:--.--- harness.tool_use tool_status=completed",
+        "15:39:59.883Z workflow stage=verify",
+    ]
+
+
+def test_event_log_only_repeats_context_fields_that_change(tmp_path):
+    run_id = "a" * 32
+    fields = dict(event="pi_event", repo="acme/app", stage="autoresearch")
+    events = [
+        dict(fields, job="a" * 64, stage="verify", kind="turn_end"),
+        dict(fields, job="a" * 64, kind="message_start"),
+        dict(fields, job="b" * 64, kind="turn_start"),
+        dict(fields, job="b" * 64, kind="message_end", stop_reason="stop"),
+    ]
+    (tmp_path / f"run-{run_id}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    page = render(tmp_path, f"/runs/{run_id}")
+    lines = page.split('aria-label="Worker event log">')[1].split("</pre>")[0].splitlines()
+    assert len(lines) == 4
+    assert "pi.message_end" in lines[0] and "stop_reason=stop" in lines[0]
+    assert "repo=acme/app" in lines[0] and "job=" + "b" * 64 in lines[0]
+    assert lines[1].endswith("pi.turn_start")
+    assert "job=" + "a" * 64 in lines[2]
+    assert lines[3].endswith("stage=verify")
+    assert page.count("repo=acme/app") == 1
+    assert page.count("stage=autoresearch") == 1
+    assert page.count("job=") == 2
 
 
 def test_http_errors_and_recovery(tmp_path, monkeypatch):
@@ -39,7 +94,8 @@ def test_blocked_job_is_visible_after_successful_run_exit(tmp_path):
     overview = render(tmp_path, "/")
     assert "example/service" in overview
     assert '<span class="pill attention">Attention</span>' in overview
-    assert "Needs input" in render(tmp_path, f"/runs/{run_id}")
+    detail = render(tmp_path, f"/runs/{run_id}")
+    assert "Needs input" in detail.split("<details", 1)[0]
 
 
 def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running(tmp_path):
@@ -164,8 +220,6 @@ def _seed_meta(meta_dir, *, allowed_repos=None, max_iterations_limit=50, max_min
 
 
 def _extract_csrf(set_cookies, html_body):
-    import re
-
     cookie_match = None
     for header in set_cookies:
         m = re.search(r"arondir_csrf=([^;]+)", header)

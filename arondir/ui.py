@@ -117,7 +117,9 @@ def humanize_label(raw: object) -> str:
     return " ".join(formatted)
 
 
-def format_time(raw: object, *, now: datetime | None = None, empty: str = "", clock: bool = False) -> str:
+def format_time(
+    raw: object, *, now: datetime | None = None, empty: str = "", clock: bool = False, milliseconds: bool = False,
+) -> str:
     if not isinstance(raw, str) or not raw.strip():
         return escape(empty) if empty else ""
     text = raw.strip()
@@ -134,7 +136,7 @@ def format_time(raw: object, *, now: datetime | None = None, empty: str = "", cl
     delta = (ref - dt).total_seconds()
     title = dt.strftime("%Y-%m-%d %H:%M:%S UTC")
     if clock:
-        label = dt.strftime("%H:%M:%S UTC")
+        label = dt.time().isoformat(timespec="milliseconds") + "Z" if milliseconds else dt.strftime("%H:%M:%S UTC")
     elif -60 <= delta < 60:
         label = "just now"
     elif 60 <= delta < 3600:
