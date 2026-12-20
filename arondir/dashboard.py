@@ -108,18 +108,17 @@ def _event_line(event: dict) -> str:
     return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
 
 
-def _event_log(events: list[dict], *, has_session: bool, refreshing: bool) -> str:
+def _event_log(events: list[dict], *, has_session: bool, refreshing: bool, expanded: bool) -> str:
     if not events:
         return "" if has_session else '<div class="ui-empty-plain">No run events yet.</div>'
     label = f'<span class="event-log-label">Latest events {ui.count_badge(len(events))}</span>'
     if has_session and refreshing:
-        # Target the log inside <details> so the browser reveals it on the paused page.
         return (
-            f'<a class="diag-box event-log-link" href="?paused=1#event-log">{label}'
+            f'<a class="diag-box event-log-link" href="?paused=1&amp;open=event-log#event-log">{label}'
             '<span>Pause updates &amp; view log</span></a>'
         )
     lines = "\n".join(_event_line(event) for event in reversed(events))
-    open_attr = "" if has_session else " open"
+    open_attr = " open" if expanded or not has_session else ""
     return (
         f'<details class="diag-box"{open_attr}><summary>{label}</summary>'
         '<pre class="diag event-log" id="event-log" tabindex="0" role="region" aria-label="Worker event log">'
@@ -162,6 +161,7 @@ def render(
     logout_csrf: str = "",
     paused: bool = False,
     before: int | None = None,
+    open_target: str = "",
 ):
     selected = _RUN_ROUTE.fullmatch(route)
     if route != "/" and not selected:
@@ -200,7 +200,7 @@ def render(
             _is_recent_iso(latest.get("time")) or _is_recent_iso(latest_session_time(logs, selected[1]))
         )
         status, color, _ = _run_status(run_events, active=active)
-        session = run_session(logs, selected[1], active=active, paused=paused, before=before)
+        session = run_session(logs, selected[1], active=active, paused=paused, before=before, open_target=open_target)
         if paused or before or terminal or (not active and status == "Attention"):
             refresh_seconds = 0
         elif session:
@@ -221,7 +221,9 @@ def render(
         heading = page_heading(heading_title, back=("/", "All runs"), meta_html="".join(meta_parts))
         blocker = _run_blocker(run_events)
         notice = f'<div class="banner notice">{escape(blocker)}</div>' if blocker else ""
-        log = _event_log(run_events, has_session=bool(session), refreshing=bool(refresh_seconds))
+        log = _event_log(
+            run_events, has_session=bool(session), refreshing=bool(refresh_seconds), expanded=open_target == "event-log",
+        )
         body = f"{heading}{notice}{session}{log}"
     else:
         title = "Worker activity"
@@ -364,6 +366,7 @@ class DashboardApp(AutoresearchDashboardMixin):
                 logout_csrf=logout_csrf,
                 paused=query.get("paused") == "1",
                 before=int(cursor) if re.fullmatch(r"[1-9][0-9]{0,17}", cursor) else None,
+                open_target=query.get("open", ""),
             )
             if page is None:
                 raise _HttpError(404, "Not found")

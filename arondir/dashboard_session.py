@@ -19,7 +19,17 @@ _STATUS = {
 }
 
 
-def _entry(row, *, preview, multiple_repos):
+def _excerpt(row):
+    text = row["body"] or ""
+    if row["kind"] == "tool":
+        text = text.rstrip().rsplit("\n", 1)[-1]
+    if row["kind"] == "stage" and not text:
+        text = humanize_label(row["stage"])
+    text = " ".join(text.split())
+    return text if len(text) <= 180 else text[:179].rstrip() + "…"
+
+
+def _entry(row, *, multiple_repos, preview, page_link, open_target):
     stage = row["stage"]
     agent = "Pi" if stage == "autoresearch" else "OpenCode"
     if stage in ("verification", "project_setup"):
@@ -27,30 +37,38 @@ def _entry(row, *, preview, multiple_repos):
     mark = _MARKS.get(row["kind"], "activity")
     status = _STATUS.get(row["status"])
     badge = status_pill(*status) if status else ""
-    variant = {"attention": " ui-mark-danger", "open": " ui-mark-info", "warn": " ui-mark-warn",
-               "muted": " ui-mark-muted"}.get(status[1] if status else "", "")
     meta = [agent, humanize_label(stage)]
     if multiple_repos and row["repo"]:
         meta.append(row["repo"])
     duration = row["duration_ms"]
     if isinstance(duration, (int, float)):
         meta.append(f"{duration / 1000:.1f}s" if duration >= 1000 else f"{duration:.0f}ms")
-    parts = "".join(f"<span>{escape(value)}</span>" for value in meta)
+    context = escape(" · ".join(meta))
+    excerpt = _excerpt(row)
+    snippet = f' <span class="session-excerpt">{escape(excerpt)}</span>' if excerpt else ""
+    clock = format_time(row["time"], clock=True)
+    chevron = icon("chevron-right" if preview else "down", cls="ui-icon ui-chevron")
+    line = (
+        f'{icon(mark)}<span class="session-text"><strong>{escape(row["title"])}</strong>{snippet}</span>'
+        f'{badge}{clock}{chevron}'
+    )
+    target = f'entry-{row["id"]}'
+    if page_link:
+        href = f"{page_link}&open={target}#{target}"
+        action = "View in session log" if preview else "Pause updates and expand"
+        return f'<a class="session-line" href="{escape(href)}" title="{action} · {context}">{line}</a>'
     body = row["body"]
-    if preview and len(body) > 180:
-        body = "…" + body[-180:]
     output = f'<pre class="session-output mono">{escape(body)}</pre>' if body else ""
+    open_attr = " open" if open_target == target else ""
     return (
-        f'<article class="session-entry">'
-        f'<span class="ui-mark{variant}">{icon(mark)}</span>'
-        f'<div class="ui-info"><strong class="ui-title">{escape(row["title"])}</strong>'
-        f'<div class="ui-meta">{parts}</div></div>'
-        f'<div class="ui-side">{badge}{format_time(row["time"], clock=True)}</div>'
-        f'{output}</article>'
+        f'<details class="session-entry"{open_attr}>'
+        f'<summary class="session-line" id="{escape(target)}">{line}</summary>'
+        f'<div class="session-detail"><div class="session-context">{context}{clock}</div>'
+        f'{output}</div></details>'
     )
 
 
-def session_panel(entries, run_id, *, live=False, paused=False, before=None, preview=False):
+def session_panel(entries, run_id, *, live=False, paused=False, before=None, preview=False, open_target=""):
     if not entries:
         return ""
     link = f"/runs/{run_id}"
@@ -64,20 +82,29 @@ def session_panel(entries, run_id, *, live=False, paused=False, before=None, pre
         action = f'<a class="ui-refresh" href="{link}?paused=1">{icon("pause")}Pause updates</a>'
 
     heading = "Recent activity" if preview else "Session log"
-    if not preview and live and not (before or paused):
+    refreshing = live and not (before or paused)
+    if not preview and refreshing:
         action = status_pill("Live · 2s", icon_name="activity") + action
     multiple = len({entry["repo"] for entry in entries}) > 1
-    rows = "".join(_entry(row, preview=preview, multiple_repos=multiple) for row in entries[:_PAGE_SIZE])
+    rows = []
+    for row in entries[:_PAGE_SIZE]:
+        page_link = ""
+        if preview or refreshing:
+            # Pin the page before new rows can push the selected entry out of view.
+            # Job previews may skip unrelated entries in the same run.
+            newest = row["id"] if preview else entries[0]["id"]
+            page_link = f"{link}?before={newest + 1}"
+        rows.append(_entry(row, multiple_repos=multiple, preview=preview, page_link=page_link, open_target=open_target))
     older = ""
     if len(entries) > _PAGE_SIZE:
         cursor = entries[_PAGE_SIZE - 1]["id"]
         older = f'<a class="session-older" href="{link}?before={cursor}">Older entries {icon("down")}</a>'
     return (
         f'<section class="session-log">{section_heading(heading, action_html=action)}'
-        f'<div class="ui-card">{rows}{older}</div></section>'
+        f'<div class="ui-card">{"".join(rows)}{older}</div></section>'
     )
 
 
-def run_session(logs, run_id, *, active, paused, before):
+def run_session(logs, run_id, *, active, paused, before, open_target=""):
     entries = read_session(logs, run_id, before=before, limit=_PAGE_SIZE + 1)
-    return session_panel(entries, run_id, live=active, paused=paused, before=before)
+    return session_panel(entries, run_id, live=active, paused=paused, before=before, open_target=open_target)
