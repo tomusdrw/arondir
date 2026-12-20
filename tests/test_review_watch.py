@@ -111,7 +111,7 @@ class Scenario:
         self.during_review()
         return '{"verdict":"APPROVE","body":"Looks good."}'
 
-    def poll(self, now=0, *, wake_only=False, supervised=False):
+    def poll(self, now=0, *, wake_only=False, supervised=False, run_id=None):
         from arondir.review_watch import poll_reviews
         worker = Workflow(self.config, self, lambda *a, **k: None, github=self.github,
                           git_factory=lambda *a: getattr(self, "target", None) or Checkout(), now=lambda: now)
@@ -123,7 +123,7 @@ class Scenario:
                 return process_job(job, worker.monitor, trace, Alerts(self.root, {}, trace))
             worker.monitor(job)
             return True
-        return poll_reviews(self.config, worker, process, now=now, wake_only=wake_only)
+        return poll_reviews(self.config, worker, process, now=now, wake_only=wake_only, run_id=run_id)
 
     def state(self):
         return json.loads((self.root / "public-state/reviews.json").read_text())
@@ -308,11 +308,32 @@ def test_rerequest_and_authorized_comments_trigger_immediately_even_on_identical
 def test_lost_review_response_recovers_after_request_disappears(case):
     case.github.lose_response = True
     with pytest.raises(ConnectionError):
-        case.poll()
+        case.poll(run_id="a" * 32)
+    ledger = case.state()["ledger"]
+    scan, = ledger["scans"]
+    assert scan["errors"] == 1 and scan["run_id"] == "a" * 32
+    assert [e["kind"] for e in ledger["events"]] == ["interrupted", "reviewing"]
+    assert ledger["events"][0]["run_id"] == scan["run_id"]
+    assert "response lost" not in json.dumps(case.state())
     case.poll(1)
     case.poll(2)
     assert len(case.github.submissions) == len(case.prompts) == 1
     assert case.state()["requests"][0]["review_url"].endswith("pullrequestreview-1")
+    assert case.state()["ledger"]["events"][0]["kind"] == "approved"
+
+
+def test_failure_after_a_confirmed_review_preserves_the_verdict(case, monkeypatch):
+    def fail(*args):
+        raise OSError("alert storage error")
+
+    monkeypatch.setattr("arondir.telemetry.Alerts.clear", fail)
+    with pytest.raises(OSError, match="alert storage error"):
+        case.poll(100, supervised=True, run_id="a" * 32)
+    ledger = case.state()["ledger"]
+    assert ledger["scans"][0]["errors"] == 1 and ledger["scans"][0]["run_id"] == "a" * 32
+    assert [e["kind"] for e in ledger["events"]] == ["approved", "reviewing"]
+    assert case.poll(101)
+    assert len(case.github.submissions) == 1
 
 
 def test_review_does_not_publish_when_stopped_or_withdrawn_during_model_run(case):
@@ -330,6 +351,7 @@ def test_first_request_is_rechecked_before_publication(case):
     case.during_review = lambda: case.github.request(remove=True)
     case.poll()
     assert not case.github.submissions
+    assert case.state()["ledger"]["events"][0]["kind"] == "stopped"
 
 
 @pytest.mark.parametrize("change", ["ignore", "withdraw", "push"])
@@ -723,6 +745,8 @@ def test_reverting_a_push_is_a_new_round_even_on_previously_reviewed_sha(case):
     case.github.data["head"]["sha"] = "b" * 40
     case.github.lose_response = True
     assert not case.poll(2, supervised=True)
+    assert case.state()["ledger"]["events"][0]["kind"] == "unconfirmed"
+    assert "unconfirmed" in case.state()["requests"][0]["detail"]
     case.poll(3, supervised=True)
     case.poll(4, supervised=True)
     assert [r["commit_id"] for r in case.github.submissions] == ["b" * 40, "c" * 40, "b" * 40]
@@ -932,3 +956,60 @@ def test_failed_review_does_not_log_a_verdict(case):
     case.ask = lambda *a: "not JSON"
     assert not case.poll(100, supervised=True)
     assert [e["kind"] for e in case.state()["ledger"]["events"]] == ["failed", "reviewing"]
+
+
+def test_blocked_submission_reports_the_stop_and_preserves_retry_timing(case):
+    submit = case.github.review
+
+    def denied(*args):
+        raise GitHubError("GitHub POST failed (HTTP 403) private details")
+
+    case.github.review = denied
+    assert not case.poll(100, supervised=True, run_id="b" * 32)
+    ledger = case.state()["ledger"]
+    assert [e["kind"] for e in ledger["events"]] == ["stopped", "reviewing"]
+    assert ledger["events"][0]["run_id"] == "b" * 32
+    assert ledger["scans"][0]["errors"] == 1 and ledger["scans"][0]["run_id"] == "b" * 32
+    assert "private details" not in json.dumps(case.state())
+    case.github.review = submit
+    assert case.poll(399, supervised=True)
+    row, = case.state()["requests"]
+    assert row["status"] == "blocked" and "permission" in row["detail"]
+    assert not case.github.submissions
+    assert case.poll(400, supervised=True)
+    assert case.state()["ledger"]["events"][0]["kind"] == "approved"
+    assert len(case.github.submissions) == 1
+
+
+def test_unexpected_discovery_error_is_published_before_it_propagates(case):
+    def bad_response(login):
+        raise ValueError("private response")
+
+    case.github.review_requests = bad_response
+    with pytest.raises(ValueError, match="private response"):
+        case.poll(100, run_id="c" * 32)
+    ledger = case.state()["ledger"]
+    scan, = ledger["scans"]
+    assert scan["source"] == "search_failed" and scan["run_id"] == "c" * 32
+    assert scan["errors"] == 1 and ledger["last_search_at"] is None
+    assert "private response" not in json.dumps(case.state())
+
+
+def test_long_scan_records_completion_separately_from_search_time(case, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 100
+    monkeypatch.setattr("arondir.review_watch.time", SimpleNamespace(time=lambda: now))
+    case.config["reviews"]["trusted_repos"] = []
+
+    def slow_pull(repo, number):
+        nonlocal now
+        now = 500
+        return case.github.data
+
+    case.github.pull = slow_pull
+    assert case.poll(now=None)
+    ledger = case.state()["ledger"]
+    scan, = ledger["scans"]
+    assert scan["at"] == ledger["last_search_at"] == 100
+    assert scan["finished_at"] == 500

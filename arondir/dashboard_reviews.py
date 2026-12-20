@@ -33,6 +33,7 @@ _EVENTS = {
     "not_requested": "No direct request", "unavailable": "PR unavailable · Check GitHub access",
     "identity_changed": "Waiting for previous GitHub identity", "read_failed": "GitHub read failed",
     "failed": "Review failed · Retry scheduled", "stopped": "Review stopped before publication",
+    "interrupted": "Review interrupted", "unconfirmed": "Submission unconfirmed · Checking GitHub",
 }
 _SOURCES = {
     "github": "GitHub search", "cache": "Cached results", "inbox": "Inbox refresh",
@@ -263,6 +264,11 @@ def _scan_result(scan):
     return " · ".join(counts)
 
 
+def _scan_time(scan):
+    finished = scan.get("finished_at")
+    return finished if _stamp(finished) else scan["at"]
+
+
 def _worker_notice(public_state, scan, poll, now):
     worker = _read_json(public_state / "worker-status.json", max_bytes=4096)
     if isinstance(worker, dict) and worker.get("worker_busy") is True:
@@ -284,7 +290,7 @@ def _worker_notice(public_state, scan, poll, now):
         link = _run_link(scan) or '<a class="ui-refresh" href="/">View activity</a>'
         return (status_pill("Scan failed", "attention", icon_name="blocked")
                 + f'<span>Check the worker log for details.</span>{link}')
-    if now.timestamp() - scan["at"] > max(60, 2 * poll):
+    if now.timestamp() - _scan_time(scan) > max(60, 2 * poll):
         return (status_pill("Scan overdue", "warn", icon_name="delayed")
                 + '<span>Check whether the worker is running.</span>')
     return ""
@@ -306,7 +312,7 @@ def _ledger(public_state, data, now, webhook_enabled, refresh):
     notice = _worker_notice(public_state, last, poll, ref)
     webhook = "Webhook enabled" if webhook_enabled else "Webhook off"
     search = ui.format_time(_stamp(data.get("last_search_at")), now=ref, empty="No successful search")
-    last_scan = ui.format_time(_stamp(last["at"]), now=ref)
+    last_scan = ui.format_time(_stamp(_scan_time(last)), now=ref)
     events = [row for item in data["events"][:100] if (row := _pr_event(item, ref))]
     sources = "".join(_history_row(s, _SOURCES[s["source"]], _scan_result(s), ref) for s in scans)
     repos = ", ".join(escape(r) for r in data["allowed_repos"] if isinstance(r, str) and REPO_NAME.fullmatch(r))

@@ -63,6 +63,7 @@ class ReviewJob:
     def __init__(self, watch, row):
         self.watch = watch
         self.row = row
+        self.outcome = None
         self.key = _job_key(row)
         self.body = watch.policy["instructions"] or "Review this pull request and follow up on fixes and questions."
         self.local = row.setdefault("local", {})
@@ -83,14 +84,50 @@ class ReviewJob:
 
     def update(self, **fields):
         self.meta.update(fields)
+        # A previous attempt's status can still be in meta when this attempt fails.
         if fields.get("review_url"):
             outcome = fields.get("review_outcome")
-            self.watch.record(outcome if outcome in {"approved", "commented", "changes_requested"} else "submitted",
-                              self.row["repo"], self.row["number"])
+            self.outcome = outcome if outcome in {"approved", "commented", "changes_requested"} else "submitted"
             self.row["handled"] = self.local["review_event"]
             self.row.pop("changed_diff", None)
             self.local.pop("ci_waiting", None)
+        elif fields.get("implementation_status") in {"blocked", "review_not_needed"}:
+            self.outcome = "stopped"
+        if self.outcome:
+            self.watch.record(self.outcome, self.row["repo"], self.row["number"])
         self.save_local()
+
+    def retry_detail(self):
+        if self.local.get("pending"):
+            return "Review submission unconfirmed. Retrying automatically."
+        if self.meta.get("blocker") == "review submission permission denied":
+            return "GitHub denied permission to submit this review."
+        return "Review failed. Retrying automatically."
+
+    def run(self, process):
+        watch, row = self.watch, self.row
+        repo, number = row["repo"], row["number"]
+        watch.record("reviewing", repo, number)
+        watch.save()
+        watch.publish(reviewing=row)
+        try:
+            success = process(self)
+        except Exception:
+            # A log or alert can fail after GitHub has already confirmed the verdict.
+            if not self.outcome:
+                watch.record("interrupted", repo, number)
+            raise
+        if not success:
+            if not self.outcome:
+                watch.record("unconfirmed" if self.local.get("pending") else "failed", repo, number)
+            watch.scan["errors"] += 1
+            row.update(status="blocked", detail=self.retry_detail(), retry_at=watch.clock() + _RETRY_SECONDS)
+        elif self.local.get("ci_waiting"):
+            watch.record("checks", repo, number)
+            delay = min(300, row.get("ci_delay", 15) * 2)
+            row.update(ci_delay=delay, ci_retry_at=watch.now + delay, detail="Waiting for required checks")
+        else:
+            row.pop("retry_at", None)
 
     def assert_current(self):
         # Called immediately before a GitHub write, including recovery of a saved intent.
@@ -161,10 +198,14 @@ class ReviewWatch:
         previous = next((e for e in events if e["repo"] == repo and e["number"] == number), None)
         if previous and previous["kind"] == kind:
             return
-        events.insert(0, {"at": self.clock(), "kind": kind, "repo": repo, "number": number})
+        event = {"at": self.clock(), "kind": kind, "repo": repo, "number": number}
+        if self.run_id and kind in {"failed", "read_failed", "stopped", "unconfirmed", "interrupted"}:
+            event["run_id"] = self.run_id
+        events.insert(0, event)
         del events[_PR_HISTORY:]
 
-    def begin_scan(self, source):
+    def begin_scan(self, source, run_id):
+        self.run_id = run_id
         self.scan = {"at": self.now, "source": source, "total": 0, "selected": 0, "errors": 0}
         scans = self.ledger["scans"]
         scans.insert(0, self.scan)
@@ -386,7 +427,7 @@ class ReviewWatch:
             # Reconcile a lost response immediately, but do not keep resending an unconfirmed POST.
             if (self.now < row.get("retry_at", 0) and pending["sha"] == pull["head"]["sha"]
                     and not self.worker._own_review(self.github.reviews(repo, number), pending)):
-                row.update(status="blocked", detail="Review submission unconfirmed. Retrying automatically.")
+                row.update(status="blocked", detail=job.retry_detail())
                 return
             return job
         head = pull["head"]["sha"]
@@ -438,7 +479,7 @@ class ReviewWatch:
             return
         if snapshot == previous:
             if row.get("retry_at", 0) > self.now:
-                row.update(status="blocked", detail="Review failed. Retrying automatically.")
+                row.update(status="blocked", detail=job.retry_detail())
                 return
             if row.get("ci_retry_at", 0) > self.now:
                 row["detail"] = "Waiting for required checks"
@@ -480,18 +521,33 @@ def _poll_reviews(config, worker, process, now, wake_only, force_scan, run_id):
         watch.save()
         watch.publish()
         return True
-    watch.begin_scan("inbox" if wake_only else "cache")
+    watch.begin_scan("inbox" if wake_only else "cache", run_id)
+    try:
+        _scan_reviews(watch, process, wake_only, force_scan)
+    except Exception:
+        watch.scan["errors"] += 1
+        raise
+    finally:
+        watch.scan["finished_at"] = watch.clock()
+        # Successful idle scans discard their traces. Only link retained failures.
+        if watch.scan["errors"]:
+            watch.scan["run_id"] = run_id
+        watch.save()
+        watch.publish()
+    return not watch.scan["errors"]
+
+
+def _scan_reviews(watch, process, wake_only, force_scan):
+    worker = watch.worker
     try:
         worker._login()
     except Exception:
-        watch.scan.update(source="login_failed", run_id=run_id)
-        watch.save()
-        watch.publish()
+        watch.scan["source"] = "login_failed"
         raise
     watch.decisions()
     candidates = {} if wake_only else {key: (row["repo"], row["number"]) for key, row in watch.rows.items()}
     hints = {}
-    for path in _messages(root, "review-events"):
+    for path in _messages(watch.root, "review-events"):
         hint = _read_json(path, max_bytes=1024)
         if isinstance(hint, dict) and watch.allowed(hint.get("repo")):
             repo, number = hint["repo"].lower(), hint.get("number")
@@ -501,65 +557,39 @@ def _poll_reviews(config, worker, process, now, wake_only, force_scan, run_id):
                 hints[key] = path
                 continue
         path.unlink(missing_ok=True)
-    success = True
     if not wake_only:
         try:
             candidates.update(watch.discover(force=force_scan))
-        except GitHubError as exc:
+        except Exception as exc:
             watch.scan["source"] = "search_failed"
+            if not isinstance(exc, GitHubError):
+                raise
+            watch.scan["errors"] += 1
             worker.emit("review_discovery_failed", reason=str(exc))
-            success = False
     # Frequent deliveries for one PR must not displace quiet PRs from the regular rotation.
     cursor_key = "wake_cursor" if wake_only else "cursor"
     cursor = watch.state.get(cursor_key, "")
-    keys = sorted(candidates, key=lambda key: (key <= cursor, key))[:config["monitor_limit"]]
+    keys = sorted(candidates, key=lambda key: (key <= cursor, key))[:watch.config["monitor_limit"]]
     watch.scan.update(total=len(candidates), selected=len(keys))
     unchanged = set() if force_scan else watch.unchanged(keys, hints)
-    try:
-        for key in keys:
-            if now is None:
-                watch.now = time.time()
-            watch.state[cursor_key] = key
-            # An earlier review in this batch may have taken us past a deadline.
-            if key in unchanged and watch.idle(key):
-                continue
-            # Consume before fetching. A newer delivery during the fetch must wake us again.
-            if key in hints:
-                hints[key].unlink(missing_ok=True)
-            try:
-                job = watch.inspect(*candidates[key], force=force_scan or key in hints)
-            except GitHubError as exc:
-                watch.scan["errors"] += 1
-                watch.record("read_failed", *candidates[key])
-                worker.emit("review_scan_failed", pull=key, reason=str(exc))
-                success = False
-                continue
-            if job:
-                watch.record("reviewing", *candidates[key])
-                watch.save()
-                watch.publish(reviewing=job.row)
-                if not process(job):
-                    watch.record("failed", *candidates[key])
-                    watch.scan["errors"] += 1
-                    job.row.update(status="blocked", detail="Review failed. Check the worker logs.",
-                                   retry_at=(time.time() if now is None else now) + _RETRY_SECONDS)
-                    success = False
-                elif job.local.get("ci_waiting"):
-                    watch.record("checks", *candidates[key])
-                    delay = min(300, job.row.get("ci_delay", 15) * 2)
-                    job.row.update(ci_delay=delay, ci_retry_at=watch.now + delay)
-                    job.row["detail"] = "Waiting for required checks"
-                else:
-                    if job.meta.get("implementation_status") in {"blocked", "review_not_needed"}:
-                        watch.record("stopped", *candidates[key])
-                    job.row.pop("retry_at", None)
-                if key != keys[-1]:
-                    # Clear the in-flight status before the next network lookup.
-                    watch.publish()
-    finally:
-        # Successful idle scans discard their traces. Only link retained failures.
-        if not success:
-            watch.scan["run_id"] = run_id
-        watch.save()
-        watch.publish()
-    return success
+    for key in keys:
+        watch.now = watch.clock()
+        watch.state[cursor_key] = key
+        # An earlier review in this batch may have taken us past a deadline.
+        if key in unchanged and watch.idle(key):
+            continue
+        # Consume before fetching. A newer delivery during the fetch must wake us again.
+        if key in hints:
+            hints[key].unlink(missing_ok=True)
+        try:
+            job = watch.inspect(*candidates[key], force=force_scan or key in hints)
+        except GitHubError as exc:
+            watch.scan["errors"] += 1
+            watch.record("read_failed", *candidates[key])
+            worker.emit("review_scan_failed", pull=key, reason=str(exc))
+            continue
+        if job:
+            job.run(process)
+            if key != keys[-1]:
+                # Clear the in-flight status before the next network lookup.
+                watch.publish()

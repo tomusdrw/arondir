@@ -296,6 +296,30 @@ def test_scanning_links_to_the_active_run(client, ledger, command):
     assert "Worker busy" not in html and "Scan overdue" not in html
 
 
+def test_overdue_timer_runs_from_scan_completion(client, ledger, monkeypatch):
+    state = json.loads(ledger.read_text())
+    scan = state["ledger"]["scans"][0]
+    scan["finished_at"] = 1_800_000_480
+    ledger.write_text(json.dumps(state))
+    now = scan["finished_at"] + 60
+    monkeypatch.setattr("arondir.dashboard_reviews.time", lambda: now)
+    html = client.get("/reviews").text
+    assert "Scan overdue" not in html and "1m ago" in html
+    now += 1
+    assert "Scan overdue" in client.get("/reviews").text
+
+
+def test_interrupted_review_links_to_its_log_without_promising_a_retry(client, ledger):
+    state = json.loads(ledger.read_text())
+    run_id = "e" * 32
+    state["ledger"]["scans"][0].update(errors=1, run_id=run_id)
+    state["ledger"]["events"][0].update(kind="interrupted", run_id=run_id)
+    ledger.write_text(json.dumps(state))
+    html = client.get("/reviews").text
+    assert "Scan failed" in html and "Review interrupted" in html
+    assert f'href="/runs/{run_id}"' in html and "Retry scheduled" not in html
+
+
 def test_ledger_keeps_failures_visible_and_does_not_invent_a_success(client, ledger):
     state = json.loads(ledger.read_text())
     state["ledger"].update(last_search_at=None, scans=[
