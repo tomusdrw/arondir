@@ -202,6 +202,8 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         assert login_resp.status_code == 200
         _assert_unified_style(login_resp.text, "/login")
         assert '<main class="ui-main-narrow">' in login_resp.text
+        assert '<input type="checkbox" name="remember" value="1">' in login_resp.text
+        assert "Remember me for 30 days" in login_resp.text
         assert "<nav" not in login_resp.text
         assert 'action="/logout"' not in login_resp.text
         assert 'class="ui-landscape"' not in login_resp.text

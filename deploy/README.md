@@ -49,6 +49,8 @@ Do celowego podglądu samych logów w kontenerze wyczyść `ARONDIR_WEB_DIR` wy�
 
 The engine must support volume subpath mounts. Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, `ARONDIR_GITHUB_APP_PRIVATE_KEY`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
+With `ARONDIR_ADMIN_PASSWORD` set, dashboard sessions last 12 hours by default. On a trusted device, select **Remember me for 30 days** at sign-in to keep this browser signed in for 30 days. **Log out** clears the session cookie from this browser.
+
 ### Task conversations
 
 The [Chat tab](../README.md#draft-a-task-in-chat) uses the existing `public-state` and `inbox` mounts. Protect the dashboard with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can read dashboard conversations and submit work within the worker's repository policy.
