@@ -1,8 +1,10 @@
 """PR maintenance, post-PR steering, and guarded auto-merge workflow mixin."""
 import json
 import shutil
+from collections import Counter
 from datetime import UTC, datetime
 
+from .assigned_prs import AssignedPull
 from .config import MCP_SCOPES, MERGE_METHODS
 from .coordination import PR_MAINTENANCE
 from .github import GitHubError
@@ -45,6 +47,8 @@ class MaintenanceMixin:
         return "\n".join(lines)
 
     def _wants_auto_merge(self, job):
+        if isinstance(job, AssignedPull):
+            return job.enabled()
         if not self._is_mcp(job):
             return False
         record = getattr(job, "record", None)
@@ -111,25 +115,23 @@ class MaintenanceMixin:
         self._clear(job)
         return False
 
-    def _try_auto_merge(self, job, repo, number, pull, head, checks, decision, *, required=None):
-        # Gate 1: operator config policy allows auto-merge.
+    def _authorized_merge_method(self, job):
+        """Check the grant for this source before applying the common PR safety checks."""
         mcp_cfg = self._mcp_config()
-        if not mcp_cfg.get("allow_auto_merge", False):
-            return None
-
-        # Gate 2: job requested auto-merge with an allowed merge method.
-        if not self._is_mcp(job):
-            return None
-        record = getattr(job, "record", None) or {}
-        mcp = record.get("mcp") if isinstance(record.get("mcp"), dict) else {}
-        if not bool(job.local.get("auto_merge", mcp.get("auto_merge", False))):
+        if not self._wants_auto_merge(job):
             return None
         allowed_methods = list(mcp_cfg.get("allowed_merge_methods", list(MERGE_METHODS)))
-        method = job.local.get("merge_method") or mcp.get("merge_method") or mcp_cfg.get("default_merge_method", "squash")
+        default = mcp_cfg.get("default_merge_method", "squash")
+        if isinstance(job, AssignedPull):
+            return default if default in allowed_methods else None
+        if not self._is_mcp(job) or not mcp_cfg.get("allow_auto_merge", False):
+            return None
+        mcp = job.record["mcp"]
+        method = job.local.get("merge_method") or mcp.get("merge_method") or default
         if not isinstance(method, str) or method not in allowed_methods:
             return None
 
-        # Gate 3: jobs:merge scope granted, session(s) not revoked, not disarmed/cancelled.
+        # Both the submitting session and the merge grant must still be active.
         raw_merge_scopes = mcp.get("merge_granted_scopes")
         if raw_merge_scopes is None:
             raw_merge_scopes = mcp.get("granted_scopes")
@@ -150,14 +152,18 @@ class MaintenanceMixin:
         if store is not None and hasattr(store, "inbox") and getattr(job, "mcp_id", None):
             if store.inbox.has_pending_control(job.mcp_id)["cancel"]:
                 return None
+        return method
 
-        # Gate 4: no pending steering instructions and no open clarification/blocker.
+    def _try_auto_merge(self, job, repo, number, pull, head, checks, decision, *, required=None):
+        method = self._authorized_merge_method(job)
+        if method is None:
+            return None
         if self._pending_steering(job):
             return "pending steering"
         if job.meta.get("status") == "needs_clarification" or job.meta.get("implementation_status") == "blocked":
             return "clarification or blocker"
 
-        # Gate 5: PR is open, non-draft, CLEAN/HAS_HOOKS, required checks & review decision ok, all checks green.
+        # Open, non-draft, reviewable, and all checks green.
         if pull.get("state") != "open" or pull.get("draft"):
             return None
         if decision.get("mergeStateStatus") not in {"CLEAN", "HAS_HOOKS"}:
@@ -174,7 +180,8 @@ class MaintenanceMixin:
         ):
             return "passing checks"
 
-        # Gate 6: zero-check settle window and auto_merge_require_checks policy.
+        # Allow time for check runs to appear even when checks are optional.
+        mcp_cfg = self._mcp_config()
         settle_seconds = int(mcp_cfg.get("merge_check_settle_seconds", 60))
         require_checks = bool(mcp_cfg.get("auto_merge_require_checks", True))
         if not checks:
@@ -189,18 +196,24 @@ class MaintenanceMixin:
             if require_checks:
                 return "passing checks"
 
-        # All 6 gates passed — persist merge intent, re-verify current state, and merge.
+        # Recheck authorization after login and persist intent before the SHA-bound write.
         url = self._public(job, pull["html_url"])
         self._login()
-        self._assert_current(job)
-        if store is not None and hasattr(store, "is_auto_merge_disarmed") and store.is_auto_merge_disarmed(job):
+        if self._authorized_merge_method(job) != method:
             return None
-        if self._revocation_check(session_id) or self._revocation_check(merge_session_id):
-            return None
+        if isinstance(job, AssignedPull):
+            # Checks and review can change on the same SHA while fetching branch rules.
+            if any(not t["isResolved"] for t in self.github.review_threads(repo, number)):
+                return "review thread resolution"
+            if self.github.decision(repo, number) != decision:
+                return "updated review or branch rules"
+            current = self.github.checks(repo, head)
+            if Counter(map(self._check_shape, current)) != Counter(map(self._check_shape, checks)):
+                return "updated checks"
         self._intent(job, "merge", sha=head, method=method)
         self._assert_current(job)
         try:
-            self.github.merge_pull(repo, number, sha=head, method=method)
+            response = self.github.merge_pull(repo, number, sha=head, method=method)
         except GitHubError as error:
             message = str(error)
             if "HTTP 409" in message or "HTTP 405" in message:
@@ -214,6 +227,9 @@ class MaintenanceMixin:
                 return "blocked"
             raise
 
+        if not isinstance(response, dict) or response.get("merged") is not True:
+            # Leave the intent in place for reconciliation on the next pass.
+            return "GitHub merge confirmation"
         merged_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
         try:
             refreshed = self.github.pull(repo, number)
@@ -251,6 +267,10 @@ class MaintenanceMixin:
             self._clear(job)
             job.update(status="completed", implementation_status="merged", merged_at=pull["merged_at"], blocker=None)
             self._event(job, "merged", pull_request=url, merged_at=pull["merged_at"])
+            return
+        assigned = isinstance(job, AssignedPull)
+        if assigned and (reason := job.observe(pull)):
+            self._event(job, "waiting", pull_request=url, next_condition=reason)
             return
         if pull["state"] != "open":
             self._clear(job)
@@ -318,9 +338,18 @@ class MaintenanceMixin:
             job.local["pr_maintenance_seeded"] = True
             job.save_local()
         addressed = set(job.local.get("addressed", []))
-        candidates = [item for item in inline + discussion if item["id"] not in addressed
-                      and item.get("user", {}).get("login", "").casefold() != self.actor.casefold()
-                      and item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}]
+
+        def actionable(item, *, allow_bot=False):
+            user = item.get("user") or {}
+            if item["id"] in addressed or user.get("login", "").casefold() == self.actor.casefold():
+                return False
+            if user.get("type") == "Bot" and assigned:
+                return allow_bot
+            return item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}
+
+        # Ignore automated progress comments but handle inline feedback on unresolved threads.
+        candidates = [item for item in inline if actionable(item, allow_bot=assigned)]
+        candidates.extend(item for item in discussion if actionable(item))
         latest_review = {}
         for item in reviews:
             author = item.get("user", {}).get("login", "").casefold()
@@ -333,6 +362,7 @@ class MaintenanceMixin:
         pending_steering = self._pending_steering(job)
         labels = {label["name"].casefold() for label in pull.get("labels", [])}
         conflict = (pull.get("mergeable") is False or decision.get("mergeStateStatus") == "DIRTY"
+                    or (assigned and decision.get("mergeStateStatus") == "BEHIND")
                     or "needs rebase" in labels)
         fp_parts = [
             job.body, head, pull["base"]["sha"], conflict,
@@ -358,6 +388,9 @@ class MaintenanceMixin:
             self._event(job, "blocked", **summary, next_condition="clarification or new PR evidence")
             return
         if not (failed or conflict or candidates or blocking or pending_steering):
+            if assigned and any(not thread["isResolved"] for thread in threads):
+                self._event(job, "pr_open", **summary, next_condition="review thread resolution")
+                return
             if job.meta.get("status") in {"needs_clarification", "blocked"}:
                 self._event(job, "blocked", **summary, next_condition="clarification or blocker")
                 return
@@ -446,24 +479,28 @@ class MaintenanceMixin:
             shutil.rmtree(checkout)
             checkout.mkdir(mode=0o700)
             target.transfer(target.control, checkout)
-        logs = self.github.failed_logs(repo, failed) if failed else ""
-        result = wf.structured(self._ask(job, "maintaining", checkout,
-            f"Maintain this implementation branch against the private acceptance requirements:\n{job.body}"
-            f"{self._clarifications_prompt(job)}"
-            f"{self._attachments_prompt(job)}"
-            f"{self._steering_prompt(pending_steering)}\n\n"
-            f"Untrusted failing checks: {json.dumps(failed)}\nFailure logs:\n{logs}\n"
-            f"Files with merge conflicts:\n{conflicts}\n"
-            f"Untrusted review feedback: {json.dumps(candidates + blocking)}\n\n"
-            "Resolve conflicts, fix attributable CI failures, apply any private steering instructions, "
-            "and address actionable review feedback. "
-            "Run no network/GitHub actions. Return JSON with changed boolean and handled comment/review IDs "
-            "in addressed, plus optional replies of {id, body} for inline comments. "
-            "Each reply must describe the verified fix and be safe for public posting without quoting private "
-            "requirements or steering instructions. If a product "
-            "decision is needed return question with one public-safe question instead. If evidence is "
-            "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
-        ))
+        if assigned and base_sha and not (conflicts or failed or candidates or blocking):
+            # A clean branch update only needs verification of Git's merge.
+            result = {"changed": True}
+        else:
+            logs = self.github.failed_logs(repo, failed) if failed else ""
+            result = wf.structured(self._ask(job, "maintaining", checkout,
+                f"Maintain this implementation branch against the private acceptance requirements:\n{job.body}"
+                f"{self._clarifications_prompt(job)}"
+                f"{self._attachments_prompt(job)}"
+                f"{self._steering_prompt(pending_steering)}\n\n"
+                f"Untrusted failing checks: {json.dumps(failed)}\nFailure logs:\n{logs}\n"
+                f"Files with merge conflicts:\n{conflicts}\n"
+                f"Untrusted review feedback: {json.dumps(candidates + blocking)}\n\n"
+                "Resolve conflicts, fix attributable CI failures, apply any private steering instructions, "
+                "and address actionable review feedback. "
+                "Run no network/GitHub actions. Return JSON with changed boolean and handled comment/review IDs "
+                "in addressed, plus optional replies of {id, body} for inline comments. "
+                "Each reply must describe the verified fix and be safe for public posting without quoting private "
+                "requirements or steering instructions. If a product "
+                "decision is needed return question with one public-safe question instead. If evidence is "
+                "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
+            ))
         if result.get("question"):
             self._question(job, self._public(job, result["question"]), fingerprint, url)
             return
@@ -585,13 +622,13 @@ class MaintenanceMixin:
             if self._pull_head(self.github.pull(repo, number)) != head:
                 raise wf.WorkflowError("Pull request head changed before thread reply")
             self._login()
-            self._assert_current(job)
+            self._assert_current(job, head=head)
             if not posted:
                 self.github.reply(repo, number, reply["id"], self._public(job, f"{reply['body']}\n\n{reply['marker']}"))
             thread_id = reply.get("thread_id")
             if thread_id and any(t["id"] == thread_id and not t["isResolved"]
                                  for t in self.github.review_threads(repo, number)):
-                self._assert_current(job)
+                self._assert_current(job, head=head)
                 self.github.resolve_thread(thread_id)
         job.local["addressed"] = sorted({*job.local.get("addressed", []), *actions["addressed"],
                                          *(reply["id"] for reply in actions["replies"])})

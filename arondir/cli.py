@@ -362,7 +362,12 @@ def supervise(args, config, trace, alerts, events):
         regular = sorted((j for j in jobs if not urgent_fn(j)), key=lambda j: j.key)
         ordered = urgent + [j for j in regular if j.key > last] + [j for j in regular if j.key <= last]
     else:
-        jobs = sorted(store.monitor_jobs(), key=lambda j: j.key)
+        jobs = list(store.monitor_jobs())
+        if config.get("auto_merge_assigned_prs") and not events.unavailable:
+            from .assigned_prs import assigned_jobs
+
+            jobs.extend(assigned_jobs(worker, store.managed_prs))
+        jobs.sort(key=lambda j: j.key)
         cursor = Path(config["data_dir"]) / "monitor-cursor"
         last = cursor.read_text() if cursor.exists() else ""
         ordered = [j for j in jobs if j.key > last] + [j for j in jobs if j.key <= last]

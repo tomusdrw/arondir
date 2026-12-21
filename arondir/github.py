@@ -134,10 +134,15 @@ class GitHub:
     def issue(self, repo, number):
         return self.api(f"repos/{repo}/issues/{number}")
 
-    def assigned(self, repo, login):
+    def _assigned_items(self, repo, login):
         query = urlencode({"state": "open", "assignee": login, "per_page": 100})
-        return [item for item in self.api(f"repos/{repo}/issues?{query}", pages=True)
-                if "pull_request" not in item]
+        return self.api(f"repos/{repo}/issues?{query}", pages=True)
+
+    def assigned(self, repo, login):
+        return [item for item in self._assigned_items(repo, login) if "pull_request" not in item]
+
+    def assigned_pull_numbers(self, repo, login):
+        return [item["number"] for item in self._assigned_items(repo, login) if "pull_request" in item]
 
     def comments(self, repo, number):
         return self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True)
