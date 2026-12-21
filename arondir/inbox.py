@@ -944,19 +944,21 @@ class InboxWorker:
         _fsync_dir(self.rejected_dir)
 
     def cancel_waiting_task(self, job_id: str, check_target: Callable[[str], None]) -> bool:
-        """A deferred plan member has a job ID but no runnable assignment yet."""
+        """A deferred submission has an ID before it has an assignment record."""
         for path in self.pending_files():
             cmd = _read_json(path)
-            if (not isinstance(cmd, dict) or cmd.get("command_type") != "submit" or cmd.get("job_id") != job_id
-                    or not isinstance(cmd.get("plan"), dict) or not cmd["plan"].get("depends_on")):
+            if not isinstance(cmd, dict) or cmd.get("command_type") != "submit" or cmd.get("job_id") != job_id:
                 continue
             entry = _pending_submit_projection(cmd)
-            check_target(entry["target_repo"])
+            check_target(entry["target_repo"].lower())
             summary = "Cancelled while waiting for earlier tasks"
             entry.update(status="cancelled", stage="cancelled", progress_summary=summary, updated_at=_now())
             self.write_job_projection(entry)
             os.replace(path, self.processed_dir / path.name)
             _fsync_dir(self.processed_dir)
+            staged = self.attachments_dir / job_id
+            if staged.is_dir() and not staged.is_symlink():
+                shutil.rmtree(staged, ignore_errors=True)
             return True
         return False
 

@@ -55,7 +55,9 @@ class QueueOrder:
     def key(self, ref: str, created_at):
         # Keep the existing source preference for new arrivals. An operator
         # can explicitly move a standalone experiment ahead of a Chat job.
-        return (self.positions.get(ref, len(self.positions)), ref.startswith("research:"), str(created_at or ""), ref)
+        research = ref.startswith("research:")
+        # list_inbox_jobs already resolves same-second ties by file creation order.
+        return (self.positions.get(ref, len(self.positions)), research, str(created_at or ""), "" if research else ref)
 
     def save(self, inbox: Path, order: list[str]) -> None:
         if sum(len(ref) + 4 for group in (order, self.paused, self.cancelling) for ref in group) + 256 > MAX_COMMAND_BYTES:

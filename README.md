@@ -66,7 +66,7 @@ Open **Queue** at `/queue` on the [dashboard](deploy/README.md#activity-dashboar
 
 **Pause** keeps a waiting job in place until **Resume**. Workers skip paused jobs, unmet dependencies and conflicts with a running assignment. Ordering and pauses survive restarts. A stale form shows the current queue so you can retry the change.
 
-Choose **Cancel** and **Confirm cancel** to request cancellation. For an unclaimed Git assignment the controller records `status: cancelled` on the specs branch. Running Chat, MCP and standalone Autoresearch jobs use their usual cancellation checkpoints. A request cannot undo a published change. Manage automatic GitHub review requests under **Reviews**.
+Choose **Cancel** and confirm the request. For an unclaimed Git assignment, **Mark cancelled in Git** asks the controller to record `status: cancelled` on the specs branch. Running Chat, MCP and standalone Autoresearch jobs use their usual cancellation checkpoints. A request cannot undo a published change. Manage automatic GitHub review requests under **Reviews**.
 
 #### Choose an identity per task
 

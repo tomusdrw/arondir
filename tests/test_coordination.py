@@ -1109,3 +1109,42 @@ def test_deferred_git_request_runs_when_conflicting_worker_finishes(tmp_path, mo
     monkeypatch.setattr(Workflow, "run", finish)
     assert cli._run_pass("run", config, tmp_path, inbox=cli.InboxWorker(tmp_path)) == 0
     assert started == [REL, "project/requirements/second.md"]
+
+
+def test_serve_picks_up_git_and_inbox_work_together_at_startup(tmp_path, monkeypatch):
+    import threading
+
+    from arondir import cli
+    from arondir.config import parse
+    from arondir.inbox import InboxClient
+    from arondir.workflow import Workflow
+
+    queue = Queue(tmp_path)
+    root = tmp_path / "state"
+    inbox = cli.InboxWorker(root)
+    inbox.ensure_dirs()
+    config = parse(
+        f'data_dir = "{root}"\nspecs_url = "{queue.remote}"\nworkers = 2\n'
+        'owner = "controller"\nallowed_repos = ["example/*"]\nmodel = "test"\n'
+        'endpoint = "http://localhost:8000/v1"\n[mcp]\nenabled = true',
+        tmp_path / "config.toml",
+    )
+    client = InboxClient(inbox.inbox_dir, inbox.public_state_dir, inbox.logs_dir)
+    client.enqueue_command("submit", job_id="job-inbox", session_id="dashboard", granted_scopes=["jobs:submit"],
+                           session_repos=None, payload={"target_repo": "example/project", "spec": "Second job"})
+    ready = threading.Barrier(2, timeout=3)
+    stop = threading.Event()
+    started = []
+
+    def finish(self, job):
+        try:
+            ready.wait()
+            started.append(job.mcp_id or job.path)
+            job.update(status="completed", implementation_status="completed")
+        finally:
+            stop.set()
+
+    monkeypatch.setattr(Workflow, "eligible", lambda self, job: True)
+    monkeypatch.setattr(Workflow, "run", finish)
+    assert cli.serve(config, root, stop_event=stop, inbox_interval=0.01) == 0
+    assert sorted(started) == ["job-inbox", REL]

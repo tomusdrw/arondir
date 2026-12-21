@@ -309,3 +309,19 @@ def test_ordered_maintenance_waits_for_dispatch_instead_of_skipping_ahead_in_mon
     edit(browser, ref, "down")
     assert store.next_job().mcp_id == "job-first"
     assert not list(store.monitor_jobs(mcp_only=True))
+
+
+def test_cancel_deferred_submit_while_same_issue_is_busy(controller, browser):
+    _, inbox, store = controller
+    issue = "https://github.com/example/app/issues/17"
+    submit(inbox, "first", source_issue_url=issue)
+    active = store.next_job()
+    store.in_flight.update([active.key, active.mcp_id])
+    waiting = submit(inbox, "second", source_issue_url=issue)
+    store.ingest_inbox()
+    assert inbox.get_job("job-second")["status"] == "queued"
+    edit(browser, waiting, "cancel")
+    store.ingest_inbox()
+    assert inbox.get_job("job-second")["status"] == "cancelled"
+    assert not store.inbox.pending_files()
+    active.assert_current()

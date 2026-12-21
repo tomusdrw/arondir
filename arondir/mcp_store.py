@@ -382,10 +382,12 @@ class McpStoreMixin:
                 if session_repos is None or _repo_allowed(existing.meta.get("target_repo"), session_repos):
                     return True, None
 
+        # A crash can leave a deferred submit in pending/ after the worker
+        # published its cancellation but before it moved the command.
+        projection = _read_json(self.inbox.jobs_dir / f"{job_id}.json") or {}
+        if projection.get("status") == "cancelled":
+            return True, None
         if "plan" in cmd:
-            projection = _read_json(self.inbox.jobs_dir / f"{job_id}.json") or {}
-            if projection.get("status") == "cancelled":
-                return True, None
             payload = self._resolve_plan(cmd, payload)
             if payload is None:
                 return None, "Waiting for earlier tasks"

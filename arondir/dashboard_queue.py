@@ -180,13 +180,14 @@ def _controls(queue, item, token, index):
             f'<button class="btn-sm queue-toggle{"" if paused else " ui-btn-secondary"}" name="action" '
             f'value="{action}">{icon(action)}{action.capitalize()}</button>'
         )
+    confirm = "Mark cancelled in Git" if item.ref.startswith("git:") else "Confirm cancel"
     return (
         '<form method="post" action="/queue">'
         f'<input type="hidden" name="_csrf" value="{escape(token)}">'
         f'<input type="hidden" name="ref" value="{escape(item.ref)}">'
         f'<input type="hidden" name="revision" value="{escape(item.run or queue.revision)}">'
         f'{controls}<details class="queue-cancel"><summary>Cancel</summary>'
-        '<button class="btn-sm ui-btn-danger" name="action" value="cancel">Confirm cancel</button></details></form>'
+        f'<button class="btn-sm ui-btn-danger" name="action" value="cancel">{confirm}</button></details></form>'
     )
 
 

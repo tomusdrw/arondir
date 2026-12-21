@@ -331,9 +331,12 @@ def _report_running(inbox, config, command, active, *, starting=None):
     with queue_lock(inbox.inbox_dir):
         if getattr(starting, "mcp_id", None):
             current = QueueOrder.read(inbox.inbox_dir)
-            if command in {"run", "monitor"} and current.revision != starting.store.queue.revision:
+            ref = f"mcp:{starting.mcp_id}"
+            if command == "run" and current.revision != starting.store.queue.revision:
                 return False  # Eligibility may have taken a network round trip. Select again.
-            if f"mcp:{starting.mcp_id}" in current.paused or inbox.has_pending_control(starting.mcp_id)["cancel"]:
+            if command == "monitor" and ref in current.positions and starting.store._mcp_actionable(starting):
+                return False
+            if ref in current.paused or inbox.has_pending_control(starting.mcp_id)["cancel"]:
                 return False
         # Older dashboards link to one live run. Keep that link on the oldest active job.
         first = running[0]
@@ -388,6 +391,7 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
     inbox_only = args.inbox_only
     deferred_git = False
     git_revision = QueueOrder.read(store.inbox_dir, git=True).revision if store.url else ""
+    next_git, git_interval = args.git_poll
 
     def available(job):
         nonlocal deferred_git
@@ -408,7 +412,7 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
             done, _ = wait(active, timeout=args.inbox_interval, return_when=FIRST_COMPLETED)
             if store.url:
                 revision = QueueOrder.read(store.inbox_dir, git=True).revision
-                if git_revision != revision:
+                if git_revision != revision or time.monotonic() >= next_git:
                     git_revision = revision
                     inbox_only = False
                     return done
@@ -423,6 +427,11 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
         while True:
             while len(active) < limit and not args.stopping():
                 if monitoring is None:
+                    # Long-running inbox jobs must leave spare slots available
+                    # to the Git queue when a scheduled scan comes due.
+                    if store.url and time.monotonic() >= next_git:
+                        inbox_only = False
+                        next_git = time.monotonic() + git_interval
                     ar_before = _autoresearch_inbox_signature(root)
                     job = store.next_job(eligible=lambda j: available(j) and worker.eligible(j),
                                          inbox_only=inbox_only)
@@ -733,7 +742,7 @@ def _runnable_mcp_snapshot(inbox: InboxWorker) -> frozenset[tuple[str, str, str,
 
 
 def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=False, inbox=None, pass_args=None,
-              inbox_interval=2.0, stopping=lambda: False):
+              inbox_interval=2.0, stopping=lambda: False, git_poll=(math.inf, math.inf)):
     with (root / "worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -765,6 +774,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                     inbox_only=inbox_only,
                     mcp_only=mcp_only,
                     inbox_interval=inbox_interval,
+                    git_poll=git_poll,
                     stopping=stopping,
                 )
                 run_args.status_inbox = status_inbox
@@ -829,6 +839,8 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
         if config.get("workers", 1) > 1:
             options.update(inbox_interval=inbox_interval,
                            stopping=lambda: stop.is_set() or (editor is not None and editor.pending))
+            if command == "run" and config.get("specs_url"):
+                options["git_poll"] = (next_full, poll_seconds)
         return _run_pass(command, config, root, inbox=inbox, **options)
 
     previous_handlers = {}
@@ -908,7 +920,8 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                     ar_backoff = DEFER_BASE_SECONDS
                     next_ar_attempt = 0.0
                 ar_due = bool(ar_sig) and now >= next_ar_attempt
-                if pending_mcp or ar_due:
+                combined = config.get("workers", 1) > 1 and config.get("specs_url") and now >= next_full
+                if (pending_mcp or ar_due) and not combined:
                     did_inbox = True
                     run_pass("run", inbox_only=True)
                     if not stop.is_set():
