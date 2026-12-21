@@ -247,11 +247,21 @@ def validate_log(job, log):
             raise Unmeasurable("The original baseline row changed during search.")
 
 
+def reviewed_scope(contract):
+    """An older benchmark may predate the review of editable and protected paths."""
+    targets, inputs = contract.get("targets"), contract.get("inputs")
+    if not isinstance(targets, list) or not targets:
+        raise Unmeasurable("The saved benchmark lacks reviewed application targets. Retry from a clean baseline.")
+    if not isinstance(inputs, list):
+        raise Unmeasurable("The saved benchmark lacks reviewed benchmark inputs. Retry from a clean baseline.")
+    return targets, inputs
+
+
 def validate_workspace(job, work, log):
     """Reject missing or modified scripts, including after a worker restart."""
     contract = job.local.get("benchmark")
-    if contract and not contract.get("targets"):
-        raise Unmeasurable("The saved benchmark lacks reviewed application targets. Retry from a clean baseline.")
+    if contract:
+        reviewed_scope(contract)
     if log["kept_count"] or log.get("metric_error") or (contract and log["metric"]["name"]):
         validate_log(job, log)
     if contract and benchmark.read_scripts(work) != contract["scripts"]:

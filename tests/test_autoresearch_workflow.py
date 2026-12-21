@@ -2284,6 +2284,39 @@ def test_rewritten_baseline_cannot_replace_observed_score(tmp_path):
     assert not github.create_calls
 
 
+@pytest.mark.parametrize("pi_started", [False, True])
+@pytest.mark.parametrize(("missing", "diagnostic"), [
+    ("targets", "reviewed application targets"),
+    ("inputs", "reviewed benchmark inputs"),
+])
+def test_incomplete_benchmark_is_rejected_before_pi_with_or_without_start_marker(
+    tmp_path, pi_started, missing, diagnostic,
+):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Reduce latency"})
+    target = _LocalTarget(tmp_path / "data/targets" / job.key, "example/project", "worker")
+    target._local_remote = remote
+    start = target.fetch_branch("main")
+    work = target.prepare(start, fresh=True)
+    target.init_disposable_git()
+    (work / ".auto").mkdir()
+    job.local.update(base="main", start=start)
+    if pi_started:
+        job.local["pi_started"] = True
+    _freeze_for_restart(job, work, start)
+    del job.local["benchmark"][missing]
+    job.save_local()
+
+    github, harness, pi = _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(_claim_speedup)
+    _make_workflow(config, remote, github, harness, pi, []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert (snap["status"], snap["stop_reason"]) == ("failed", "invalid_benchmark")
+    assert diagnostic in snap["diagnostic_tail"] and "clean baseline" in snap["diagnostic_tail"]
+    assert not github.create_calls and not pi.calls and not harness.ask_calls
+    assert not _git(remote, "branch", "--list", "arondir/*")
+
+
 @pytest.mark.parametrize("reason", ["missing", "tampered", "different_request"])
 def test_restart_cannot_recapture_a_benchmark_after_experiments(tmp_path, reason):
     remote = _setup_remote(tmp_path)
