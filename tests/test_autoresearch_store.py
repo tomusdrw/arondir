@@ -34,7 +34,7 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
         "max_minutes_limit": 480,
         "default_open_pr": True,
         "notify_on_complete": True,
-        "resume_on_restart": False,
+        "resume_on_restart": True,
     }
 
     custom = config.load(
@@ -50,7 +50,7 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
             'max_minutes_limit = 120\n'
             'default_open_pr = false\n'
             'notify_on_complete = false\n'
-            'resume_on_restart = true\n',
+            'resume_on_restart = false\n',
         )
     )
     assert custom["autoresearch"] == {
@@ -63,7 +63,7 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
         "max_minutes_limit": 120,
         "default_open_pr": False,
         "notify_on_complete": False,
-        "resume_on_restart": True,
+        "resume_on_restart": False,
     }
 
     bad_sections = [

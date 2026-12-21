@@ -580,6 +580,7 @@ class AutoresearchWorkflowMixin:
         save_snapshot,
         *,
         direction=None,
+        deadline_seconds=None,
     ):
         seg_started_iso = self._utc_now()
         job.local["pi_segment_started_at"] = seg_started_iso
@@ -592,6 +593,7 @@ class AutoresearchWorkflowMixin:
                 prompt,
                 max_iterations=max_iterations,
                 max_minutes=segment_minutes,
+                deadline_seconds=deadline_seconds,
                 runtime=runtime,
                 on_progress=lambda parsed: save_snapshot("researching", log=parsed),
                 is_cancelled=lambda: self._is_autoresearch_cancelled(job, inbox_dir, job_id),
@@ -741,14 +743,15 @@ class AutoresearchWorkflowMixin:
         best_commit = log.get("best_commit")
         ar_cfg = self.config.get("autoresearch") or {}
         if (
-            ar_cfg.get("resume_on_restart") is True
+            ar_cfg.get("resume_on_restart", True) is True
             and job.local.get("pi_stop_reason") is None
             and not self._is_autoresearch_cancelled(job, inbox_dir, job_id)
         ):
             repo = self._repo(job)
             max_iterations, max_minutes, _ = self._autoresearch_limits(job)
             elapsed_s = self._accumulated_pi_elapsed(job)
-            remaining_minutes = max_minutes - int(elapsed_s // 60)
+            remaining_seconds = max_minutes * 60 - elapsed_s
+            remaining_minutes = math.ceil(remaining_seconds / 60)
             remaining_iterations = max_iterations - len(log["experiments"])
             reset_to = best_commit or job.local.get("baseline_commit")
             if (
@@ -795,6 +798,7 @@ class AutoresearchWorkflowMixin:
                     runtime,
                     save_snapshot,
                     direction=direction,
+                    deadline_seconds=remaining_seconds,
                 )
             job.local["pi_elapsed_seconds"] = round(elapsed_s, 3)
             job.local.pop("pi_segment_started_at", None)

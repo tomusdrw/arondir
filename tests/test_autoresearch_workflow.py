@@ -165,6 +165,7 @@ class _FakePiHarness:
         runtime=None,
         on_progress=None,
         is_cancelled=None,
+        deadline_seconds=None,
         default_direction=None,
     ) -> PiRunResult:
         self.calls.append(
@@ -174,6 +175,7 @@ class _FakePiHarness:
                 "max_iterations": max_iterations,
                 "max_minutes": max_minutes,
                 "runtime": runtime,
+                "deadline_seconds": deadline_seconds,
                 "default_direction": default_direction,
             }
         )
@@ -660,6 +662,7 @@ def test_autoresearch_finalize_on_restart_and_pr_recovery(tmp_path):
     data_dir = tmp_path / "data"
     config = _make_config(data_dir, checks={"*": ["grep -q 'kept_winner' app.py"]})
 
+    config["autoresearch"]["resume_on_restart"] = False
     # 1. Restart mid-run with pi_started=True, a kept commit, and a dirty file -> finalizes without re-running Pi.
     _, job_resume, id_resume = _enqueue_and_claim(
         config,
@@ -1090,6 +1093,7 @@ def test_autoresearch_higher_direction_without_log_direction_picks_max_commit(tm
     job_res.local.update(pi_started=True, base="main", start=base_sha)
     job_res.save_local()
 
+    config["autoresearch"]["resume_on_restart"] = False
     github_res = _FakeGitHub(remote)
     pi_never = _FakePiHarness(lambda *a, **kw: pytest.fail("PiHarness must not run on restart recovery"))
     wf_res = _make_workflow(config, remote, github_res, _FakeHarness(), pi_never, [])
@@ -1207,7 +1211,6 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     config = _make_config(
         data_dir,
         checks={"*": ["grep -q 'resumed_winner' app.py"]},
-        autoresearch={"resume_on_restart": True},
     )
 
     # 1. Resume from last kept commit with dirty edits cleaned and .auto/ preserved.
@@ -1296,7 +1299,7 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     job_base.local.update(
         pi_started=True,
         baseline_commit=baseline_sha2,
-        pi_elapsed_seconds=120.0,
+        pi_elapsed_seconds=120.5,
         base="main",
         start=base_sha2,
     )
@@ -1326,6 +1329,7 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     wf_b = _make_workflow(config, remote, github_b, _FakeHarness(), pi_b, [])
     wf_b.run(job_base)
     assert len(pi_b.calls) == 1
+    assert pi_b.calls[0]["deadline_seconds"] == 1079.5
     assert github_b.create_calls == 1
     assert autoresearch_store.read_state(data_dir / "autoresearch-state", id_base)["status"] == "pr_open"
 
