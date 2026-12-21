@@ -1083,7 +1083,7 @@ def auto_case(app_case):
     app_case.config["reviews"].update(auto_review_repos=["Acme/Lib"], trusted_repos=[])
     gh = app_case.github
     gh.review_command_pulls = lambda slug: []
-    gh.open_review_pulls = lambda repo: [f"https://github.com/{repo}/pull/7"]
+    gh.open_review_pulls = lambda repos: ([f"https://github.com/{repo}/pull/7" for repo in repos], set())
     return app_case
 
 
@@ -1170,17 +1170,33 @@ def test_auto_review_handles_partial_discovery_and_overlapping_sources(auto_case
     gh = case.github
     case.config["reviews"]["auto_review_repos"].append("acme/other")
     gh.review_command_pulls = lambda slug: ["https://github.com/acme/lib/pull/7"]
-    def search(repo):
-        if repo == "acme/other":
-            raise GitHubError("Not installed")
-        return ["https://github.com/acme/lib/pull/7"]
+    def search(repos):
+        assert repos == ["acme/lib", "acme/other"]
+        return ["https://github.com/acme/lib/pull/7"], {"acme/other"}
     gh.open_review_pulls = search
     assert not case.poll()
     assert len(gh.submissions) == 1
     assert case.state()["ledger"]["scans"][0]["source"] == "search_failed"
-    gh.open_review_pulls = lambda repo: []
+    gh.open_review_pulls = lambda repos: ([], set())
     assert case.poll(1)
     assert len(gh.submissions) == 1
+
+
+def test_auto_review_never_uses_effective_policy_to_expand_local_authority(app_case, monkeypatch):
+    from arondir.review_config import validate_reviews
+
+    case = app_case
+    case.config["reviews"].update(trusted_repos=[], auto_review_repos=["ACME/Other", "acme/other"])
+    policy = validate_reviews(case.config)
+    policy["auto_review_repos"] = ["acme/lib", "outside/denied"]
+    monkeypatch.setattr("arondir.review_watch.effective_reviews", lambda *args: policy)
+    # Even if the caller bypasses local validation, never query an unallowed name.
+    case.config["reviews"]["auto_review_repos"].append("outside/denied")
+    searched = []
+    case.github.open_review_pulls = lambda repos: (searched.extend(repos) or [], set())
+    case.poll()
+    assert searched == ["acme/other"]
+    assert not case.prompts and not case.state()["requests"]
 
 
 @pytest.fixture

@@ -16,6 +16,8 @@ SOURCE = re.compile(
 SHA = re.compile(r"[a-f0-9]{40}")
 REST_PAGE_SIZE = 100
 MAX_REST_PAGES = 20
+_REVIEW_REPO_BATCH = 20
+_REVIEW_PAGE_LIMIT = 20
 
 
 def _failure(result):
@@ -106,7 +108,8 @@ class GitHub:
                   exit_status=result.returncode, **fields)
         return result
 
-    def api(self, path, payload=None, *, method=None, accept=None, endpoint=None, include=False, timeout=None):
+    def api(self, path, payload=None, *, method=None, accept=None, endpoint=None, include=False, timeout=None,
+            partial_graphql=False):
         argv = ["gh", "api", "--hostname", "github.com", path]
         if accept:
             argv += ["-H", f"Accept: {accept}"]
@@ -120,6 +123,15 @@ class GitHub:
         result = self._run(argv, operation, endpoint=endpoint, timeout=timeout,
                            input=json.dumps(payload) if payload is not None else "")
         if result.returncode:
+            if partial_graphql and path == "graphql":
+                # gh reports a nonzero exit even for per-field errors. Only
+                # discovery can consume partial data, after inspecting each alias.
+                try:
+                    partial = json.loads(result.stdout)
+                except ValueError:
+                    partial = None
+                if isinstance(partial, dict) and partial.get("errors") and isinstance(partial.get("data"), dict):
+                    return partial
             _, detail = _failure(result)
             if endpoint:
                 detail = f"{endpoint}, {detail}"
@@ -196,10 +208,71 @@ class GitHub:
     def review_requests(self, login):
         return self._review_search("--review-requested", login)
 
-    def open_review_pulls(self, repo):
-        """List candidates within the configured target. The watcher verifies each live PR."""
-        pulls = self._items(f"repos/{repo}/pulls", endpoint="pulls", state="open")
-        return [f"https://github.com/{repo}/pull/{pull['number']}" for pull in pulls]
+    def open_review_pulls(self, repos):
+        """Page each repository independently. URLs are only hints for a live PR read."""
+        urls, failed = {}, set()
+        for offset in range(0, len(repos), _REVIEW_REPO_BATCH):
+            batch = repos[offset:offset + _REVIEW_REPO_BATCH]
+            pending = dict.fromkeys(batch)
+            seen = {repo: set() for repo in batch}
+            for _ in range(_REVIEW_PAGE_LIMIT):
+                if not pending:
+                    break
+                try:
+                    response = self._review_pull_page(pending)
+                except (GitHubError, ValueError):
+                    break
+                if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+                    break
+                data = response["data"]
+                errors = response.get("errors") or []
+                if any(not isinstance(error, dict) or not error.get("path") for error in errors):
+                    break
+                rejected = {error["path"][0] for error in errors}
+                following = {}
+                for i, repo in enumerate(pending):
+                    alias = f"r{i}"
+                    result = data.get(alias)
+                    if (alias in rejected or not isinstance(result, dict)
+                            or str(result.get("nameWithOwner")).lower() != repo
+                            or not isinstance(result.get("pullRequests"), dict)):
+                        failed.add(repo)
+                        continue
+                    pulls = result["pullRequests"]
+                    nodes, page = pulls.get("nodes"), pulls.get("pageInfo")
+                    if (not isinstance(nodes, list) or not isinstance(page, dict)
+                            or type(page.get("hasNextPage")) is not bool
+                            or any(not isinstance(node, dict) or type(node.get("number")) is not int
+                                   or node["number"] < 1 for node in nodes)):
+                        failed.add(repo)
+                        continue
+                    for node in nodes:
+                        urls[f"https://github.com/{repo}/pull/{node['number']}"] = None
+                    if page["hasNextPage"]:
+                        cursor = page.get("endCursor")
+                        if not nodes or not isinstance(cursor, str) or not cursor or cursor in seen[repo]:
+                            failed.add(repo)
+                            continue
+                        seen[repo].add(cursor)
+                        following[repo] = cursor
+                pending = following
+            failed.update(pending)
+        return list(urls), failed
+
+    def _review_pull_page(self, pending):
+        fields, params, variables = [], [], {}
+        for i, (repo, after) in enumerate(pending.items()):
+            owner, name = repo.split("/")
+            params.append(f"$owner{i}:String!,$name{i}:String!,$after{i}:String")
+            variables.update({f"owner{i}": owner, f"name{i}": name, f"after{i}": after})
+            fields.append(f"""r{i}: repository(owner:$owner{i}, name:$name{i}) {{
+              nameWithOwner
+              pullRequests(states: [OPEN], first:100, after:$after{i}, orderBy:{{field:CREATED_AT,direction:ASC}}) {{
+                nodes {{ number }} pageInfo {{ hasNextPage endCursor }}
+              }}
+            }}""")
+        query = "query(" + ",".join(params) + ") { " + " ".join(fields) + " }"
+        return self.api("graphql", {"query": query, "variables": variables}, partial_graphql=True)
 
     def review_command_pulls(self, slug):
         # A text search also finds app slugs that GitHub doesn't resolve as user mentions.

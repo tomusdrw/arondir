@@ -205,7 +205,13 @@ class ReviewWatch:
         self.trusted = self.state["trusted_repos"]
         # New credentials can see different PRs, even for the same owner and allowlist.
         app = worker.github_app
-        self.auto_repos = policy["auto_review_repos"] if app else []
+        # Discovery and unsolicited publication are local grants, even when a
+        # separate repository controls the effective review instructions.
+        local = config.get("reviews", {})
+        self.auto_repos = list(dict.fromkeys(
+            repo.lower() for repo in local.get("auto_review_repos", []) if self.allowed(repo)
+        )) if app else []
+        self.publish_checks = local.get("publish_checks") is True
         scope = digest([config["allowed_repos"], [app.app_id, app.installation_id] if app else None])
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
@@ -350,7 +356,6 @@ class ReviewWatch:
             searches = [(self.github.review_requests, self.config["owner"])]
             if self.slug:
                 searches.append((self.github.review_command_pulls, self.slug))
-                searches.extend((self.github.open_review_pulls, repo) for repo in self.auto_repos)
             urls = []
             for search, target in searches:
                 try:
@@ -359,6 +364,12 @@ class ReviewWatch:
                     # Preserve results from independent sources when one is unavailable.
                     self.scan["errors"] += 1
                     self.worker.emit("review_discovery_failed", reason=str(exc))
+            if self.slug and self.auto_repos:
+                pulls, failed = self.github.open_review_pulls(self.auto_repos)
+                urls.extend(pulls)
+                if failed:
+                    self.scan["errors"] += len(failed)
+                    self.worker.emit("review_discovery_failed", reason="Cannot list open PRs", count=len(failed))
             found = {}
             excluded = 0
             for url in dict.fromkeys(urls):

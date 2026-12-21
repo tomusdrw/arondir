@@ -194,24 +194,53 @@ def test_discovery_uses_direct_review_requests_and_returns_canonical_urls(monkey
     assert gh_client.review_requests("worker") == ["https://github.com/acme/lib/pull/7"]
 
 
-def test_auto_review_lists_open_prs_across_pages_of_one_repository(monkeypatch):
+def test_auto_review_batches_repositories_and_paginates_only_incomplete_results(monkeypatch):
     client = GitHub()
-    paths = []
+    calls = []
 
-    def api(path, **kwargs):
-        paths.append(path)
-        link = 'Link: <https://api.github.com/repositories/123/pulls?page=2>; rel="next"'
-        headers = link + "\n" if len(paths) == 1 else ""
-        return "HTTP/2 200 OK\n" + headers + "\n" + json.dumps([{"number": len(paths)}])
+    def page(name, numbers, cursor=None):
+        return {"nameWithOwner": f"Acme/{name}", "pullRequests": {
+            "nodes": [{"number": number} for number in numbers],
+            "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor},
+        }}
 
+    def gh(args, op, **kwargs):
+        assert "graphql" in args
+        payload = json.loads(kwargs["input"])
+        calls.append(payload["variables"])
+        assert "states: [OPEN]" in payload["query"] and "CREATED_AT" in payload["query"]
+        if len(calls) == 1:
+            data = {"r0": page("app", [5]), "r1": page("lib", [1], "after-1"), "r2": None}
+            response = {"data": data, "errors": [{"path": ["r2"], "message": "no access"}]}
+            # gh exits nonzero even when other aliases succeeded.
+            return SimpleNamespace(returncode=1, stderr="gh: no access", stdout=json.dumps(response))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"r0": page("lib", [1, 2])}}))
+
+    monkeypatch.setattr(client, "_run", gh)
+    urls, failed = client.open_review_pulls(["acme/app", "acme/lib", "acme/other"])
+    assert failed == {"acme/other"}
+    assert urls == ["https://github.com/acme/app/pull/5", "https://github.com/acme/lib/pull/1",
+                    "https://github.com/acme/lib/pull/2"]
+    assert len(calls) == 2
+    assert calls[0]["name0"] == "app" and calls[0]["name2"] == "other"
+    assert calls[1] == {"owner0": "acme", "name0": "lib", "after0": "after-1"}
+
+
+def test_auto_review_bounds_batch_size_and_rejects_nonadvancing_cursors(monkeypatch):
+    client = GitHub()
+    calls = []
+    def api(path, payload, **kwargs):
+        variables = payload["variables"]
+        names = [name for key, name in variables.items() if key.startswith("name")]
+        calls.append(len(names))
+        return {"data": {f"r{i}": {"nameWithOwner": f"acme/{name}", "pullRequests": {
+            "nodes": [{"number": 7}], "pageInfo": {"hasNextPage": True, "endCursor": "stuck"},
+        }} for i, name in enumerate(names)}}
     monkeypatch.setattr(client, "api", api)
-    assert client.open_review_pulls("acme/lib") == [
-        "https://github.com/acme/lib/pull/1", "https://github.com/acme/lib/pull/2",
-    ]
-    assert paths == [
-        "repos/acme/lib/pulls?state=open&per_page=100",
-        "repos/acme/lib/pulls?state=open&per_page=100&page=2",
-    ]
+    repos = [f"acme/r{i}" for i in range(23)]
+    _, failed = client.open_review_pulls(repos)
+    assert failed == set(repos)
+    assert sorted(calls) == [3, 3, 20, 20]
 
 
 def test_review_check_recovery_searches_all_matching_runs_for_the_app(monkeypatch):
