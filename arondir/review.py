@@ -174,14 +174,18 @@ class ReviewMixin:
 
     def _record_review_submission(self, job, submitted):
         pending = job.local["pending"]
-        if submitted.get("state") == "DISMISSED":
+        outcome = (submitted.get("state") or "").casefold()
+        dismissed = outcome == "dismissed"
+        # A POST response can reach this path without passing through _own_review.
+        if (submitted.get("commit_id") != pending["sha"]
+                or ((submitted.get("user") or {}).get("login") or "").casefold() != self.actor.casefold()
+                or (dismissed and pending["marker"] not in (submitted.get("body") or ""))
+                or (not dismissed and outcome != pending["outcome"])):
+            raise _wf().WorkflowError("GitHub did not return the expected review result")
+        if dismissed:
             self._clear(job)
             self._event(job, "reviewing", reason="prior submission was dismissed", next_condition="new review")
             return
-        outcome = submitted.get("state", "").casefold()
-        if (outcome != pending["outcome"] or submitted.get("commit_id") != pending["sha"]
-                or (submitted.get("user") or {}).get("login", "").casefold() != self.actor.casefold()):
-            raise _wf().WorkflowError("GitHub did not return the expected review result")
         job.local["review_evidence"] = pending["evidence"]
         job.save_local()
         self._review_result(job, submitted, outcome, pending["sha"], pending["terminal"])

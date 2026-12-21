@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 from arondir.github import GitHubError
-from arondir.workflow import Workflow
+from arondir.workflow import Workflow, WorkflowError
 
 
 class GitHub:
@@ -320,6 +320,38 @@ def test_lost_review_response_recovers_after_request_disappears(case):
     assert len(case.github.submissions) == len(case.prompts) == 1
     assert case.state()["requests"][0]["review_url"].endswith("pullrequestreview-1")
     assert case.state()["ledger"]["events"][0]["kind"] == "approved"
+
+
+@pytest.mark.parametrize("mismatch", [
+    {"commit_id": "c" * 40}, {"user": {"login": "another-reviewer"}}, {"body": "unrelated review"},
+])
+def test_unrelated_dismissal_keeps_the_pending_review_for_recovery(case, monkeypatch, mismatch):
+    submit = case.github.review
+
+    def wrong_receipt(*args):
+        return submit(*args) | {"state": "DISMISSED"} | mismatch
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.github, "review", wrong_receipt)
+        with pytest.raises(WorkflowError, match="expected review result"):
+            case.poll()
+
+    saved = json.loads((case.root / "review-watch.json").read_text())["requests"]["acme/lib#7"]
+    assert saved["local"]["pending"]["marker"] in case.github.submissions[0]["body"]
+    assert case.poll(1)
+    assert case.state()["requests"][0]["review_round"] == 1
+    assert len(case.github.submissions) == len(case.prompts) == 1
+
+
+def test_confirmed_dismissal_clears_the_intent_without_recording_approval(case):
+    case.github.lose_response = True
+    with pytest.raises(ConnectionError):
+        case.poll()
+    case.github.submissions[0]["state"] = "DISMISSED"
+    assert case.poll(1)
+    saved = json.loads((case.root / "review-watch.json").read_text())["requests"]["acme/lib#7"]
+    assert "pending" not in saved["local"] and "review_url" not in saved["meta"]
+    assert len(case.github.submissions) == 1
 
 
 def test_failure_after_a_confirmed_review_preserves_the_verdict(case, monkeypatch):
