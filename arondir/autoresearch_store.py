@@ -708,14 +708,24 @@ def poll_experiment_log(
     try:
         st = os.fstat(fd)
         source = (st.st_dev, st.st_ino)
-        if previous is not None and (previous.source != source or previous.size > st.st_size):
+        if previous is not None and previous.source != source:
             previous = None
+        # Pi truncates the mirror before rewriting it with prev_learning. A poll
+        # during that gap must not erase the session row IDs or report zero runs.
+        if previous is not None and st.st_size == 0:
+            return previous, None
         if (previous is not None and previous.size == st.st_size
                 and previous.mtime_ns == st.st_mtime_ns and previous.ctime_ns == st.st_ctime_ns):
             return previous, None
         window = _read_log_window(fd, st.st_size)
+        # A rewrite can also finish between fstat and pread. A full-length
+        # read at the old size would then end in the middle of the new row.
+        end = os.fstat(fd)
+        if (window.offset + len(window.tail) != st.st_size or end.st_size != st.st_size
+                or end.st_mtime_ns != st.st_mtime_ns or end.st_ctime_ns != st.st_ctime_ns):
+            return previous, None
         cursor = ExperimentLogCursor(source, st.st_mtime_ns, st.st_ctime_ns, st.st_size, window.fingerprint())
-        if previous is not None:
+        if previous is not None and previous.size <= st.st_size:
             # A truncate-and-rewrite can grow past the last size between polls.
             # Verify only the bytes visible in the previous bounded window.
             if st.st_size == previous.size:
@@ -727,6 +737,7 @@ def poll_experiment_log(
             if prefix == previous.fingerprint:
                 cursor.offset, cursor.count = previous.offset, previous.count
                 if st.st_size == previous.size:
+                    cursor.session_rows = previous.session_rows
                     return cursor, None
     finally:
         os.close(fd)

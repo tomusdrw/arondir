@@ -335,6 +335,45 @@ def test_pi_learning_updates_one_existing_attempt_without_replaying_history(pi_l
     ]
 
 
+@pytest.mark.parametrize("interruption", ["truncate", "short_read", "regrow", "metadata"])
+def test_pi_learning_rewrite_keeps_baseline_once_during_concurrent_poll(pi_log, monkeypatch, interruption):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    baseline = {"run": 1, "timestamp": 101, "metric": 10, "status": "keep"}
+    log.write_text(header + json.dumps(baseline) + "\n")
+    progress = []
+    cursor, _ = pi._poll_progress(work, None, progress.append)
+    original, = read_session(trace.path.parent, trace.run_id)
+    baseline["asi"] = {"learning": "The original latency was 10ms."}
+    annotated = header + json.dumps(baseline) + "\n"
+
+    # Pi opens the mirror for writing before redrawing it with prev_learning.
+    if interruption == "truncate":
+        log.write_bytes(b"")
+    else:
+        stat = log.stat()
+        os.utime(log, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    with monkeypatch.context() as patch:
+        if interruption in {"short_read", "regrow"}:
+            # Pi can also finish rewriting after fstat but before the read.
+            read_window = autoresearch_store._read_log_window
+
+            def rewrite_before_read(fd, size):
+                log.write_text(annotated if interruption == "regrow" else "")
+                return read_window(fd, size)
+
+            patch.setattr(autoresearch_store, "_read_log_window", rewrite_before_read)
+        cursor, _ = pi._poll_progress(work, cursor, progress.append)
+
+    candidate = {"run": 2, "timestamp": 102, "metric": 6, "status": "keep"}
+    log.write_text(annotated + json.dumps(candidate) + "\n")
+    pi._poll_progress(work, cursor, progress.append)
+    history = read_session(trace.path.parent, trace.run_id)
+    assert [row["title"] for row in history] == ["Experiment #2 · latency 6ms", "Experiment #1 · latency 10ms"]
+    assert history[1] == original
+    assert [s["kept_count"] for s in progress] == [1, 2]
+
+
 def test_experiment_cursor_survives_temporary_disappearance(pi_log):
     pi, trace, work, log = pi_log
     cursor, _ = pi._poll_progress(work, None, None)
