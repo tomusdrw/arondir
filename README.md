@@ -102,7 +102,7 @@ private_key_file = "github-app.pem"
 
 Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitted. For **app-only** operation, set `default = "app"`, remove all overrides and keep `[github.app]`. This requires no user token. Keep `owner` as the user login for incoming assignments in either mode.
 
-**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and [explicit publication consent](#review-a-pr-opened-by-owner). The publishing account can never review its own PR publicly.
+**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and [explicit publication consent](#review-a-pr-opened-by-owner). With [repository auto-review](#review-every-pr-in-selected-repositories), the app can also comment on PRs it opened. It cannot approve them or request changes.
 
 | Key under `[github]` | Operations |
 | --- | --- |
@@ -249,6 +249,7 @@ pr_review = "app"
 enabled = true
 auto_review_repos = ["example-org/widget"]
 auto_review_owner = true
+auto_review_self = true
 auto_review_bots = false
 auto_review_drafts = false
 publish_checks = false
@@ -256,13 +257,14 @@ publish_checks = false
 
 Save and apply the configuration or restart the worker. **Each listed repository authorizes public reviews without a request.** Use exact repository names. The default list is empty. `trusted_repos` alone only grants consent for requested reviews.
 
-By default the app reviews existing and new open, ready PRs by people, including the configured `owner`. These local settings apply to automatic reviews in every listed repository.
+By default the app reviews existing and new open, ready PRs by people, including the configured `owner`. **On PRs the app opened, it only posts comments.** It skips other bots and waits for drafts to be ready. These local settings apply to automatic reviews in every listed repository.
 
 | Setting | Default | Effect when changed |
 | --- | --- | --- |
 | `auto_review_owner` | `true` | Set to `false` to skip PRs by the GitHub login in `owner`. |
-| `auto_review_bots` | `false` | Set to `true` to include PRs from other bots. The reviewing app always skips its own PRs. |
-| `auto_review_drafts` | `false` | Set to `true` for comment-only draft feedback. Marking the PR ready starts a full review even on the same commit. |
+| `auto_review_self` | `true` | Set to `false` to skip PRs opened by the reviewing app, even when other bots are included. |
+| `auto_review_bots` | `false` | Set to `true` to include PRs from other bots. |
+| `auto_review_drafts` | `false` | Set to `true` for comment-only draft feedback. Marking the PR ready starts a new review even on the same commit. |
 
 Arondir posts a GitHub review with a summary and inline comments for findings on verified diff lines. New commits follow [the configured delay](#what-triggers-another-review). Use `@arondir-bot stop` or **Tasks → Reviews → Stop watching** for one PR. Removing the repository from `auto_review_repos` stops unsolicited follow-up. Direct requests and commands keep their own consent rules.
 
@@ -286,7 +288,7 @@ To show an optional **Arondir Review** check on the reviewed commit, grant the a
 
 Use **Ignore** for a pending request. Expand an **In progress** row to open the latest review, check the earliest follow-up time in UTC or **Stop watching**. Ignoring or stopping a PR lasts until closure. Expand **Trusted repositories** to revoke a dashboard grant. Explicit single-PR grants and configuration grants remain independent. **Refresh** updates the worker's latest status and remaining wait time in place. Your choices stay with the same pull requests.
 
-Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments, ordinary mentions and self-reviews do not start a review. Drafts wait until ready unless the repository has [draft feedback enabled](#review-every-pr-in-selected-repositories). The opt-in mode runs independently of manual, queue and MCP assignments.
+Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments and ordinary mentions do not start a review. Feedback on the app's own PRs or drafts requires [repository auto-review](#review-every-pr-in-selected-repositories). The opt-in mode runs independently of manual, queue and MCP assignments.
 
 ### GitHub App review commands
 
@@ -301,7 +303,7 @@ With automatic reviews enabled and `github.pr_review = "app"`, post one command 
 
 The author must be a human repository owner, member or collaborator with current write access. Arondir checks GitHub permissions again before publishing. The latest eligible command wins. Deleting the active command, editing it away or losing write access suspends follow-up and preserves any single-PR grant. Post a new command to resume. After an explicit `stop`, an untrusted repository requires fresh approval. A dashboard **Ignore** or **Stop watching** remains in effect until closure.
 
-The same repository allowlist, consent, draft, author and required-check rules apply. Arondir never publishes a review of its own PR. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
+The same repository allowlist, consent, draft, author and required-check rules apply. A command on the app's own PR can only trigger comment-only feedback when `auto_review_self` is enabled in a listed repository. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
 
 ### What triggers another review
 
