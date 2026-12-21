@@ -76,6 +76,9 @@ SCHEMA = _table(
             "array", "Discover and publicly review open PRs without a request in these exact allowed repositories. "
             "Requires github.pr_review set to app.", [],
         ),
+        publish_checks=_field(
+            "boolean", "Publish Arondir Review checks in auto_review_repos. Requires Checks write access.", False,
+        ),
         instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
         config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
         config_branch=_field("string", "Trusted branch for the review policy.", "main"),

@@ -3,6 +3,7 @@ import json
 import re
 from datetime import UTC, datetime
 
+from . import review_checks
 from .github import SHA, GitHubError
 from .review_rules import hide_head_instructions, project_rules
 
@@ -154,7 +155,9 @@ class ReviewMixin:
             current = self._authorized_review_snapshot(job, repo, number, pending["sha"], pending.get("base"))
             if current is None:
                 return
-            if pending["outcome"] == "approved" and not self._reviewable_checks(repo, number, pending["sha"], current):
+            if pending["outcome"] == "approved" and not self._reviewable_checks(
+                repo, number, pending["sha"], current, review_job=job if _automatic(job) else None,
+            ):
                 self._clear(job)
                 self._event(job, "review_waiting", head=pending["sha"], next_condition="passing required checks")
                 return
@@ -200,7 +203,7 @@ class ReviewMixin:
             job.update(status="completed", implementation_status="review_not_needed", blocker=problem)
         self._event(job, job.meta["implementation_status"], reason=problem)
 
-    def _reviewable_checks(self, repo, number, sha, pull, checks=None, required=None):
+    def _reviewable_checks(self, repo, number, sha, pull, checks=None, required=None, *, review_job=None):
         if pull.get("draft"):
             return False
         if checks is None:
@@ -208,9 +211,9 @@ class ReviewMixin:
         if required is None:
             required = self.github.required_checks(repo, number)
         for name in required:
-            matching = [self._check_shape(item) for item in checks
-                        if (item.get("name") or item.get("context")) == name]
-            if not matching or any(shape[2] not in {"success", "neutral", "skipped"} for shape in matching):
+            matching = [item for item in checks if (item.get("name") or item.get("context")) == name]
+            if not matching or any(self._check_shape(item)[2] not in {"success", "neutral", "skipped"}
+                                   and not review_checks.is_running_check(review_job, item) for item in matching):
                 return False
         return True
 
@@ -248,10 +251,12 @@ class ReviewMixin:
             return
 
         sha = self._pull_head(pull)
+        automatic = _automatic(job)
+        if automatic:
+            review_checks.start(job, sha)
         checks = self.github.checks(repo, sha)
         thread = self.github.comments(repo, number)
         inline = self.github.review_comments(repo, number)
-        automatic = _automatic(job)
         if automatic:
             job.capture_discussion(thread, inline, reviews)
         required = self.github.required_checks(repo, number)
@@ -359,7 +364,9 @@ class ReviewMixin:
             )
             self._event(job, "reviewed", head=sha, outcome=outcomes[verdict], next_condition="complete")
             return
-        if verdict == "APPROVE" and not self._reviewable_checks(repo, number, sha, pull, checks, required):
+        if verdict == "APPROVE" and not self._reviewable_checks(
+            repo, number, sha, pull, checks, required, review_job=job if automatic else None,
+        ):
             job.local["ci_waiting"] = fingerprint
             job.save_local()
             job.update(implementation_status="review_followup")

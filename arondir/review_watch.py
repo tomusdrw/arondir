@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from . import review_checks
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .github import GitHubError, REPO, SOURCE
 from .inbox import _read_json, _repo_allowed
@@ -103,6 +104,7 @@ class ReviewJob:
             self.outcome = "stopped"
         if self.outcome:
             self.watch.record(self.outcome, self.row["repo"], self.row["number"])
+            review_checks.finish(self.row, self.outcome, fields.get("review_url"))
         self.save_local()
 
     def retry_detail(self):
@@ -124,7 +126,9 @@ class ReviewJob:
             # A log or alert can fail after GitHub has already confirmed the verdict.
             if not self.outcome:
                 watch.record("interrupted", repo, number)
+            self._settle_check(False)
             raise
+        self._settle_check(success)
         if not success:
             if not self.outcome:
                 watch.record("unconfirmed" if self.local.get("pending") else "failed", repo, number)
@@ -136,6 +140,11 @@ class ReviewJob:
             row.update(ci_delay=delay, ci_retry_at=watch.now + delay, detail="Waiting for required checks")
         else:
             row.pop("retry_at", None)
+
+    def _settle_check(self, success):
+        if not self.outcome and not self.local.get("pending") and not self.local.get("ci_waiting"):
+            review_checks.finish(self.row, "stopped" if success else "failed")
+        review_checks.reconcile(self.watch, self.row)
 
     def assert_current(self):
         # Called immediately before a GitHub write, including recovery of a saved intent.
@@ -282,6 +291,8 @@ class ReviewWatch:
                     item["review_after"] = self._review_after(row)
                 if row.get("detail"):
                     item["detail"] = row["detail"]
+                if row.get("check_warning"):
+                    item["detail"] = " ".join(filter(None, (item.get("detail"), row["check_warning"])))
                 meta = row.get("meta", {})
                 if url := meta.get("review_url"):
                     item["review_url"] = url
@@ -412,6 +423,12 @@ class ReviewWatch:
         # Switching to the PR author must not erase a different account's pending review.
         row = self.rows.get(key)
         pending = row and row.get("local", {}).get("pending")
+        if row and (row.get("check") or row.get("check_updates")):
+            review_checks.reconcile(self, row, cancel=(
+                pull.get("state") != "open" or pull.get("draft") or pull.get("id") != row["pull_id"]
+                or row.get("check", {}).get("head") != (pull.get("head") or {}).get("sha")
+                or not self.authorized(row)
+            ))
         if (pending and pull.get("state") == "open" and pull.get("id") == row["pull_id"]
                 and not self.worker._owns_intent(pending)):
             self.record("identity_changed", repo, number)
@@ -429,6 +446,8 @@ class ReviewWatch:
             return
         job = self._inspect_pull(key, repo, number, pull, force)
         row = self.rows.get(key)
+        if row and stopped(row):
+            review_checks.reconcile(self, row, cancel=True)
         if not job and row and pull.get("node_id") and not row.get("local", {}).get("pending"):
             # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
             until = self.now + _REFRESH_SECONDS
@@ -462,9 +481,10 @@ class ReviewWatch:
         if self.slug or (row and row.get("command")):
             thread = self.github.comments(repo, number) if self.slug else []
             command = self.read_command(repo, row or {}, thread)
-            if pending and command != row["local"]["review_event"].get("command"):
+            previous = row["local"]["review_event"] if pending else {}
+            if pending and (command != previous.get("command") or (previous.get("auto_review") and not auto_review)):
                 # An accepted review still needs its original receipt, even
-                # when a stop arrived while the response was missing.
+                # when a stop or policy change arrived while the response was missing.
                 accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
                 if accepted:
                     remember_command(row, command)
@@ -509,7 +529,7 @@ class ReviewWatch:
         head = pull["head"]["sha"]
         change = [pull.get("updated_at"), head, pull["base"]["ref"], requested]
         if force or row.get("change") != change or self.now >= row.get("refresh_at", 0):
-            event = _request_event(self.github, repo, number, self.owner)
+            event = {} if auto_review and not requested else _request_event(self.github, repo, number, self.owner)
             if not auto_review and not requested and not command and event.get("event") == "review_request_removed":
                 self.record("withdrawn", repo, number)
                 self.remove(key)

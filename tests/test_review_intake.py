@@ -214,6 +214,16 @@ def test_auto_review_lists_open_prs_across_pages_of_one_repository(monkeypatch):
     ]
 
 
+def test_review_check_recovery_searches_all_matching_runs_for_the_app(monkeypatch):
+    client = GitHub()
+    def api(path, **kwargs):
+        assert path == ("repos/acme/lib/commits/" + "a" * 40 + "/check-runs?"
+                        "filter=all&check_name=Arondir+Review&app_id=42&per_page=100")
+        return 'HTTP/2 200 OK\n\n{"check_runs":[{"id":91}]}'
+    monkeypatch.setattr(client, "api", api)
+    assert client.review_check_runs("acme/lib", "a" * 40, "Arondir Review", 42) == [{"id": 91}]
+
+
 def test_cli_runs_manual_review_scan_and_proposal_with_worker_lock(tmp_path, monkeypatch, capsys):
     import fcntl
     import arondir.review_config as config

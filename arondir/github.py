@@ -321,6 +321,11 @@ class GitHub:
         items.extend(self._items(f"{base}/status", endpoint="statuses", key="statuses"))
         return items
 
+    def review_check_runs(self, repo, sha, name, app_id):
+        # A newer run with the same name can hide a receipt from the latest-only rollup.
+        return self._items(f"repos/{repo}/commits/{sha}/check-runs", endpoint="check_runs",
+                           key="check_runs", filter="all", check_name=name, app_id=app_id)
+
     def decision(self, repo, number):
         owner, name = repo.split("/")
         query = """query($owner: String!, $name: String!, $number: Int!) {

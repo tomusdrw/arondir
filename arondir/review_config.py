@@ -23,14 +23,15 @@ def validate_reviews(config: dict) -> dict:
     settings = config.get("reviews", {})
     defaults = {
         "enabled": False, "poll_seconds": 30, "delay_seconds": 1800, "instructions": "",
-        "trusted_repos": [], "auto_review_repos": [],
+        "trusted_repos": [], "auto_review_repos": [], "publish_checks": False,
         "config_repo": "", "config_branch": "main", "config_path": "arondir.toml",
     }
     if not isinstance(settings, dict) or settings.keys() - defaults.keys():
         raise ValueError("reviews must be a table of recognized settings")
     settings = defaults | settings
-    if type(settings["enabled"]) is not bool:
-        raise ValueError("reviews.enabled must be a boolean")
+    for key in ("enabled", "publish_checks"):
+        if type(settings[key]) is not bool:
+            raise ValueError(f"reviews.{key} must be a boolean")
     for key, minimum in (("poll_seconds", 1), ("delay_seconds", 0)):
         if type(settings[key]) is not int or not minimum <= settings[key] <= 86400:
             raise ValueError(f"reviews.{key} must be an integer between {minimum} and 86400")

@@ -1183,6 +1183,231 @@ def test_auto_review_handles_partial_discovery_and_overlapping_sources(auto_case
     assert len(gh.submissions) == 1
 
 
+@pytest.fixture
+def checked_case(auto_case):
+    case = auto_case
+    case.config["reviews"]["publish_checks"] = True
+    gh = case.github
+    gh.runs = []
+    gh.updates = []
+    gh.payloads = []
+    submit = gh.review
+    checks = gh.checks
+
+    def review(repo, number, payload):
+        gh.payloads.append(payload)
+        return submit(repo, number, payload)
+
+    def api(path, payload, *, method="POST", **kwargs):
+        if method == "POST":
+            assert path == "repos/acme/lib/check-runs"
+            assert payload["name"] == "Arondir Review"
+            assert payload["head_sha"] == gh.data["head"]["sha"]
+            run = dict(payload, id=len(gh.runs) + 71, app={"id": 42})
+            gh.runs.append(run)
+        else:
+            assert method == "PATCH"
+            run = next(run for run in gh.runs if path == f'repos/acme/lib/check-runs/{run["id"]}')
+            gh.updates.append(run["id"])
+            run.update(payload)
+        return run.copy()
+
+    gh.review = review
+    gh.api = api
+    gh.review_check_runs = lambda repo, sha, name, app_id: list(gh.runs)
+    gh.checks = lambda repo, sha: checks(repo, sha) + [r.copy() for r in gh.runs if r["head_sha"] == sha]
+    return case
+
+
+@pytest.mark.parametrize(("verdict", "conclusion"), [
+    ("APPROVE", "success"), ("COMMENT", "neutral"), ("REQUEST_CHANGES", "failure"),
+])
+def test_auto_review_check_tracks_the_published_review_and_inline_findings(checked_case, verdict, conclusion):
+    case = checked_case
+    gh = case.github
+    findings = [{"path": "lib.py", "line": 1, "body": "Check the boundary."}] if verdict != "APPROVE" else []
+
+    def ask(*args):
+        assert gh.runs[0]["status"] == "in_progress"
+        return json.dumps({"verdict": verdict, "body": "Summary", "findings": findings})
+
+    case.ask = ask
+    case.poll()
+    case.poll(1)
+    check, = gh.runs
+    assert check["status"] == "completed" and check["conclusion"] == conclusion
+    assert gh.updates == [71]
+    assert check["details_url"] == gh.submissions[0]["html_url"]
+    assert gh.payloads[0]["comments"] == [dict(f, side="RIGHT") for f in findings]
+    assert len(gh.payloads) == 1
+    assert check["external_id"] not in json.dumps(case.state())
+
+
+def test_auto_review_check_recovers_after_accepted_writes_and_restart(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def lost(*args, **kwargs):
+        original(*args, **kwargs)
+        raise GitHubError("connection closed")
+
+    gh.api = lost
+    gh.lose_response = True
+    with pytest.raises(ConnectionError):
+        case.poll()
+    gh.api = original
+    case.poll(1)
+    case.poll(2)
+    assert len(gh.runs) == len(gh.payloads) == len(case.prompts) == 1
+    assert gh.runs[0]["conclusion"] == "success"
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_restart_during_check_creation_resumes_only_the_same_check(checked_case, accepted):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def interrupt(*args, **kwargs):
+        if accepted:
+            original(*args, **kwargs)
+        raise SystemExit
+
+    gh.api = interrupt
+    with pytest.raises(SystemExit):
+        case.poll()
+    gh.api = original
+    case.poll(1)
+    assert len(gh.runs) == len(case.prompts) == len(gh.submissions) == 1
+    assert gh.runs[0]["conclusion"] == "success"
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_auto_review_does_not_resume_a_revoked_pending_write(auto_case, trusted):
+    case = auto_case
+    gh = case.github
+    def unavailable(*args):
+        raise GitHubError("timeout")
+    gh.review = unavailable
+    with pytest.raises(GitHubError):
+        case.poll()
+    case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/lib"] if trusted else [])
+    gh.review = lambda *args: pytest.fail("The auto-review grant was removed")
+    case.poll(311)
+    case.poll(312)
+    assert not case.state()["requests"]
+
+
+def test_auto_review_check_completion_retries_without_reposting(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        if kwargs.get("method") == "PATCH":
+            raise GitHubError("HTTP 502")
+        return original(*args, **kwargs)
+
+    gh.api = unavailable
+    case.poll()
+    assert len(gh.submissions) == 1 and not gh.updates
+    gh.api = original
+    case.poll(310)
+    assert gh.updates == [71] and len(gh.submissions) == 1
+
+
+def test_unavailable_previous_check_does_not_consume_the_next_heads_result(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def unavailable(path, *args, **kwargs):
+        if path.endswith("/71"):
+            raise GitHubError("HTTP 502")
+        return original(path, *args, **kwargs)
+
+    gh.api = unavailable
+    case.poll()
+    gh.data["head"]["sha"] = "c" * 40
+    case.poll(1)
+    case.poll(95)
+    assert gh.updates == [72] and gh.runs[1]["conclusion"] == "success"
+    gh.api = original
+    case.poll(401)
+    assert gh.updates == [72, 71]
+    assert len(gh.submissions) == 2
+    assert [r["details_url"] for r in gh.runs] == [s["html_url"] for s in gh.submissions]
+
+
+@pytest.mark.parametrize("change", ["app", "external_id", "head_sha", "name"])
+def test_check_recovery_rejects_an_unrelated_receipt(checked_case, change):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def lost(*args, **kwargs):
+        original(*args, **kwargs)
+        gh.runs[0][change] = {"id": 33} if change == "app" else "other"
+        raise GitHubError("lost response")
+
+    gh.api = lost
+    case.poll()
+    gh.api = original
+    case.poll(311)
+    assert len(gh.submissions) == 1 and not gh.updates
+
+
+def test_stop_command_cancels_the_check_even_during_ci_wait(checked_case):
+    case = checked_case
+    case.github.fail_ci = True
+    case.poll()
+    _comment(case, "@green-elf stop")
+    case.poll(2)
+    assert case.github.runs[0]["conclusion"] == "cancelled"
+    assert not case.github.submissions
+
+
+def test_auto_review_check_denied_does_not_block_comments(checked_case):
+    case = checked_case
+    def denied(*args, **kwargs):
+        raise GitHubError("HTTP 403")
+    case.github.api = denied
+    case.poll()
+    assert len(case.github.submissions) == 1
+    assert "Checks" in case.state()["requests"][0]["detail"]
+
+
+def test_auto_review_check_only_exempts_itself_from_approval_gate(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.required_checks = lambda repo, number: ["build", "Arondir Review"]
+    gh.fail_ci = True
+    case.poll()
+    assert gh.runs[0]["status"] == "in_progress" and not gh.submissions
+    gh.fail_ci = False
+    other = {"id": 2, "app": {"id": 77}, "name": "Arondir Review", "head_sha": "b" * 40,
+             "status": "completed", "conclusion": "failure"}
+    gh.runs.append(other)
+    case.poll(31)
+    assert not gh.submissions
+    gh.runs.remove(other)
+    case.poll(92)
+    assert len(gh.submissions) == len(gh.runs) == 1 and gh.runs[0]["conclusion"] == "success"
+
+
+def test_auto_review_cancels_stale_check_then_reviews_new_head(checked_case):
+    case = checked_case
+    gh = case.github
+    case.during_review = lambda: gh.data["head"].update(sha="c" * 40)
+    case.poll()
+    assert gh.runs[0]["conclusion"] == "cancelled" and not gh.submissions
+    case.poll(1)
+    case.poll(92)
+    assert len(gh.runs) == 2 and gh.runs[1]["conclusion"] == "success"
+    assert gh.runs[1]["head_sha"] == "c" * 40
+
+
 def test_app_command_requires_consent_and_repeats_once_per_new_comment(app_case):
     case = app_case
     case.config["reviews"]["trusted_repos"] = []
