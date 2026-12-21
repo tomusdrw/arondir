@@ -46,5 +46,7 @@ def remember_command(row, command):
     if command and command != row.get("command"):
         row["command"] = command
         row.pop("change", None)
-        if stopped(row):
+        # A missing or revoked comment pauses follow-up. Only an explicit
+        # stop from an authorized author also withdraws the single-PR grant.
+        if stopped(row) and "author" in command:
             row.pop("approved", None)

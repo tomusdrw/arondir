@@ -255,7 +255,7 @@ With automatic reviews enabled and `github.pr_review = "app"`, post one command 
 | `@arondir-bot rereview` | Request a fresh review immediately, even on the same commit. |
 | `@arondir-bot stop` | Stop automatic reviews on this PR and clear its single-PR grant. A newer review command can resume them. |
 
-The author must be a human repository owner, member or collaborator with current write access. Arondir checks GitHub permissions again before publishing. The latest eligible command wins. Deleting the active command, editing it away or losing write access suspends follow-up. Post a new comment to resume. A dashboard **Ignore** or **Stop watching** remains in effect until closure.
+The author must be a human repository owner, member or collaborator with current write access. Arondir checks GitHub permissions again before publishing. The latest eligible command wins. Deleting the active command, editing it away or losing write access suspends follow-up and preserves any single-PR grant. Post a new command to resume. After an explicit `stop`, an untrusted repository requires fresh approval. A dashboard **Ignore** or **Stop watching** remains in effect until closure.
 
 The same repository allowlist, dashboard consent, draft, author and required-check rules apply. Arondir never publishes a review of its own PR. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
 

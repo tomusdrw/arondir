@@ -1234,3 +1234,95 @@ def test_app_command_respects_existing_author_exclusions(app_case, author):
     _comment(app_case, "@green-elf review")
     assert app_case.poll()
     assert not app_case.state()["requests"] and not app_case.prompts
+
+
+@pytest.mark.parametrize("change", ["delete", "edit", "permission", "stop"])
+def test_only_explicit_stop_revokes_a_single_pr_grant(app_case, change):
+    case = app_case
+    case.config["reviews"]["trusted_repos"] = []
+    comment = _comment(case, "@green-elf review")
+    case.poll()
+    case.command("approve")
+    case.poll(1)
+    assert len(case.github.submissions) == 1
+    if change == "delete":
+        case.github.thread.clear()
+    elif change == "edit":
+        comment["body"] = "Never mind"
+    elif change == "permission":
+        case.github.writers.clear()
+    else:
+        _comment(case, "@green-elf stop")
+    case.poll(2)
+    assert case.state()["requests"][0]["status"] == "ignored"
+    case.github.writers.add(55)
+    _comment(case, "@green-elf rereview", login="maintainer", author_id=55)["id"] = 20
+    case.poll(3)
+    if change == "stop":
+        assert case.state()["requests"][0]["status"] == "pending"
+        assert len(case.github.submissions) == 1
+    else:
+        assert len(case.github.submissions) == 2
+
+
+def test_interrupted_stop_after_failed_submission_allows_a_new_command(app_case, monkeypatch):
+    case = app_case
+    _comment(case, "@green-elf review")
+
+    def unavailable(*args):
+        raise GitHubError("connection lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.github, "review", unavailable)
+        assert not case.poll(supervised=True)
+    submit = Workflow._submit_review
+
+    def stop_before_retry(workflow, *args):
+        _comment(case, "@green-elf stop")
+        return submit(workflow, *args)
+
+    original = Workflow._event
+
+    def interrupt(workflow, job, stage, **fields):
+        if stage == "review_not_needed":
+            raise OSError("interrupted after saving the stop")
+        return original(workflow, job, stage, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Workflow, "_submit_review", stop_before_retry)
+        patch.setattr(Workflow, "_event", interrupt)
+        with pytest.raises(OSError, match="interrupted after saving"):
+            case.poll(301)
+    assert not case.github.submissions
+    saved = json.loads((case.root / "review-watch.json").read_text())["requests"]["acme/lib#7"]
+    assert saved["command"]["action"] == "stop" and "pending" not in saved["local"]
+    _comment(case, "@green-elf review security")
+    case.poll(302)
+    case.poll(303)
+    assert len(case.github.submissions) == 1 and len(case.prompts) == 2
+    assert "Prioritize security" in case.prompts[-1]
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_command_replacement_during_retry_checks_the_receipt_first(app_case, monkeypatch, accepted):
+    case = app_case
+    _comment(case, "@green-elf review")
+    submit = case.github.review
+
+    def lose_response(*args):
+        if accepted:
+            submit(*args)
+        raise GitHubError("connection lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.github, "review", lose_response)
+        assert not case.poll(supervised=True)
+    _comment(case, "@green-elf stop")
+    case.poll(1)
+    assert case.state()["requests"][0]["status"] == "ignored"
+    _comment(case, "@green-elf review security")
+    case.poll(2)
+    case.poll(3)
+    assert len(case.prompts) == 2 and "Prioritize security" in case.prompts[-1]
+    assert len(case.github.submissions) == (2 if accepted else 1)
+    assert case.state()["requests"][0]["review_round"] == len(case.github.submissions)
