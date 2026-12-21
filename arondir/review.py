@@ -130,6 +130,15 @@ class ReviewMixin:
         if current is None:
             return None
         if problem := self._review_permission(job, repo, number, current):
+            if _automatic(job) and (pending := job.local.get("pending")):
+                # A timed-out POST may have landed since the retry's first read.
+                # Reconcile the original round before saving a changed command.
+                submitted = self._own_review(self.github.reviews(repo, number), pending)
+                if submitted:
+                    self._record_review_submission(job, submitted)
+                    return None
+                # ReviewJob.update saves this removal and the new command together.
+                job.local.pop("pending")
             self._review_problem(job, problem)
             self._clear(job)
             return None
@@ -138,10 +147,6 @@ class ReviewMixin:
     def _submit_review(self, job, repo, number, reviews):
         pending = job.local["pending"]
         submitted = self._own_review(reviews, pending)
-        if submitted and submitted.get("state") == "DISMISSED":
-            self._clear(job)
-            self._event(job, "reviewing", reason="prior submission was dismissed", next_condition="new review")
-            return
         if not submitted:
             self._login()
             current = self._authorized_review_snapshot(job, repo, number, pending["sha"], pending.get("base"))
@@ -165,10 +170,22 @@ class ReviewMixin:
                     # The payload was rejected. Regenerate on retry or fresh evidence.
                     self._clear(job)
                 raise
-        outcome = submitted.get("state", "").casefold()
-        if (outcome != pending["outcome"] or submitted.get("commit_id") != pending["sha"]
-                or (submitted.get("user") or {}).get("login", "").casefold() != self.actor.casefold()):
+        self._record_review_submission(job, submitted)
+
+    def _record_review_submission(self, job, submitted):
+        pending = job.local["pending"]
+        outcome = (submitted.get("state") or "").casefold()
+        dismissed = outcome == "dismissed"
+        # A POST response can reach this path without passing through _own_review.
+        if (submitted.get("commit_id") != pending["sha"]
+                or ((submitted.get("user") or {}).get("login") or "").casefold() != self.actor.casefold()
+                or (dismissed and pending["marker"] not in (submitted.get("body") or ""))
+                or (not dismissed and outcome != pending["outcome"])):
             raise _wf().WorkflowError("GitHub did not return the expected review result")
+        if dismissed:
+            self._clear(job)
+            self._event(job, "reviewing", reason="prior submission was dismissed", next_condition="new review")
+            return
         job.local["review_evidence"] = pending["evidence"]
         job.save_local()
         self._review_result(job, submitted, outcome, pending["sha"], pending["terminal"])

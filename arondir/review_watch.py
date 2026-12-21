@@ -159,7 +159,7 @@ class ReviewJob:
             # Re-read even for a direct request: a stop may have arrived during model execution.
             live = watch.read_command(repo, row, watch.github.comments(repo, number))
             if live != expected:
-                # Retain this newer ID even if the command disappears before the next scan.
+                # The submission path still needs the old marker to check for a late receipt.
                 remember_command(row, live)
                 return "review command changed or was withdrawn"
             if live:
@@ -443,14 +443,21 @@ class ReviewWatch:
             row = None
         if row and row.get("ignored"):
             return
-        # A saved submission must first be reconciled with GitHub. Its permission
-        # check will re-read the command before any retry of the original write.
         pending = row and row.get("local", {}).get("pending")
         thread = None
         command = None
-        if not pending and (self.slug or (row and row.get("command"))):
+        if self.slug or (row and row.get("command")):
             thread = self.github.comments(repo, number) if self.slug else []
             command = self.read_command(repo, row or {}, thread)
+            if pending and command != row["local"]["review_event"].get("command"):
+                # An accepted review still needs its original receipt, even
+                # when a stop arrived while the response was missing.
+                accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
+                if accepted:
+                    remember_command(row, command)
+                    return ReviewJob(self, row)
+                row["local"].pop("pending")
+                pending = None
         if not row:
             if not requested and not command:
                 self.record("not_requested", repo, number)
