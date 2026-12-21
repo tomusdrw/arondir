@@ -17,7 +17,7 @@ from .dashboard_autoresearch import _HttpError
 from .inbox import InboxClient, _repo_from_pr_url
 from .task_plans import PlanError
 from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, TaskPolicyError
-from .ui import escape, format_time, humanize_label, icon, page_heading, section_heading, status_pill
+from .ui import escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill
 
 
 class Task(NamedTuple):
@@ -418,7 +418,7 @@ def _job_details(job_id, job, show_research):
 
 
 def _refresh(chat):
-    return f'<a class="ui-refresh" href="/chat/{escape(chat["conversation_id"])}">{icon("refresh")}Refresh</a>'
+    return refresh_link(f'/chat/{chat["conversation_id"]}')
 
 
 def _job(chats, chat, show_research):
@@ -468,7 +468,7 @@ def _task_row(task, index, *, show_research=False):
         details += f'<dl class="meta-grid">{settings}</dl>'
     stage = _stage_pill(task["job"]) if "job" in task else ""
     return (
-        '<details class="chat-task"><summary class="ui-row ui-list-row">'
+        f'<details class="chat-task" data-key="{escape(task.get("job_id", index))}"><summary class="ui-row ui-list-row">'
         f'<span class="ui-mark">{icon(display.glyph)}</span><span class="ui-info">'
         f'<span class="ui-title">{index}. {escape(task["title"])}</span>'
         '<span class="ui-meta">' + "".join(f'<span>{escape(label)}</span>' for label in info) + '</span>'

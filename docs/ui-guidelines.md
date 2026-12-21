@@ -16,7 +16,7 @@ Cały system UI opiera się na trzech elementach:
 2. **Zero hardcodowanych kolorów w Pythonie.** Jeśli wykres SVG lub szablon e-mail (`arondir/email_template.py`) potrzebuje koloru, importuje go z `arondir.ui.PALETTE`.
 3. **Każdy klucz w `PALETTE` ma 1:1 odpowiadającą zmienną CSS w `arondir/ui.css`** (`ok_fg` ↔ `--ok-fg`). Spójność pilnowana jest automatycznie w `tests/test_ui_consistency.py`.
 4. **Każdy widok HTML przechodzi przez `arondir.ui.render_page(...)`** (bezpośrednio lub przez cienki wrapper `_html_page` / `_page_shell` ustawiający nagłówki HTTP i CSP).
-5. **Zero JavaScriptu, zero zewnętrznych fontów i zero zewnętrznych arkuszy CSS.** Interakcje (rozwijanie szczegółów, wybór radio/checkbox z podświetleniem karty, przełączanie etykiety przycisku) realizujemy czystym HTML + CSS (`<details>`, `:has(:checked)`).
+5. **Interaktywność.** Stosuj natywne kontrolki HTML i CSS (`<details>`, `:has(:checked)`) oraz lokalny JavaScript dołączany przez `render_page`. Nie dodawaj zewnętrznych fontów ani arkuszy CSS.
 
 ## 2. Tokeny kolorystyczne (`PALETTE` / `:root`)
 
@@ -64,7 +64,7 @@ Cały system UI opiera się na trzech elementach:
 - **Nagłówek sekcji (`section_heading`)**: `section_heading("Jobs", count=len(jobs), action_html=refresh_link)`.
 - **Statystyki (`.ui-stats` / `.ui-stat`)**: siatka 3 kolumn (1 kolumna poniżej `680px`), opcjonalny akcent górny `.ui-stat-warn` / `.ui-stat-danger`.
 - **Listy i wiersze (`.ui-card` + `.ui-row.ui-list-row`)**: kafelek ikony `.ui-mark` (`38×38`, `border-radius: 11px`), `.ui-info` (`.ui-title` + `.ui-meta`), prawa kolumna `.ui-side` (`.pill` + czas/akcja) i opcjonalny chevron `.ui-row-chevron` (`.ui-row-nav`). Wiersze z dodatkowym linkiem bocznym używają wzorca stretched-link (`.ui-row-link` + `.ui-row-action`), aby klikalny był cały wiersz.
-- **Auto-refresh i formularze**: `<meta http-equiv="refresh">` wolno ustawiać wyłącznie na widokach czysto monitorujących w toku — nigdy na stronach zawierających formularze wejściowe (np. `/autoresearch/new`) ani na zakończonych stronach detali (żeby nie czyścić wpisywanego tekstu i nie zamykać otwartych `<details>`).
+- **Odświeżanie danych** odbywa się w tle przez `arondir/refresh.js`. Używaj `ui.refresh_link(...)` dla ręcznych aktualizacji i `refresh_seconds` dla monitorowania. Żądania z nagłówkiem `X-Arondir-Refresh: 1` zwracają tylko `<main>`. Po zakończeniu zadania pomiń interwał. Zachowuj wpisany tekst, zaznaczenia i otwarte szczegóły. Wierszom zmieniającym pozycję nadaj stabilne identyfikatory.
 - **Czas i etykiety**: zamiast surowych znaczników ISO i surowych enumów `snake_case` używaj `ui.format_time(...)` (`<time datetime="..." title="...">5m ago</time>`) i `ui.humanize_label(...)`.
 - **Pigułki statusów (`status_pill`)**: `.pill` (domyślna zielona), `.open` / `.reviewing`, `.delayed` / `.warn`, `.attention` / `.blocked`, `.muted` / `.ignored`. Każda dziedzina (np. statusy eksperymentów `keep`/`discard`/`crash`) musi jawnie mapować swoje stany.
 - **Karty wyboru radio/checkbox (`.ui-choice`)**: używane zarówno w decyzjach Reviews, jak i w wyborze scope/repozytoriów MCP/OAuth; wspierają `.high-privilege` i `.disabled`.
@@ -84,7 +84,7 @@ Dodając nową główną zakładkę, stwórz pasującą ilustrację `arondir/lan
 
 ## 6. Bezpieczeństwo, CSP i dostępność
 
-- **CSP**: zachowuj `STRICT_CSP` (`default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'`) oraz `FORM_CSP_HEADER` (`+ form-action 'self'`) wszędzie poza `/oauth/consent` (gdzie POST przekierowuje 303 do zewnętrznego `redirect_uri`).
+- **CSP** opiera się na `STRICT_CSP` i `FORM_CSP_HEADER`. Widoki interaktywne dopuszczają konkretne skrypty przez hash SHA-256 i połączenia przez `connect-src 'self'`. Logowanie i zgoda OAuth zachowują dotychczasowe zasady. Na `/oauth/consent` pomijaj `form-action 'self'` ze względu na przekierowanie do zewnętrznego `redirect_uri`.
 - **Escaping**: wszystkie wartości pochodzące z GitHuba, logów workera, parametrów URL lub formularzy muszą przejść przez `arondir.ui.escape(...)`.
 - **Dostępność**: nie usuwaj `:focus-visible`, `aria-current="page"`, `role="alert"` / `role="status"` ani `aria-hidden="true"` na dekoracyjnych SVG.
 - **Responsywność**: weryfikuj widoki przynajmniej dla `1280×900` (desktop) i `390×844` (mobile) — brak poziomego scrolla strony.

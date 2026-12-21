@@ -1,5 +1,7 @@
 """Regression tests for the unified Arondir UI system, tokens, routes, and alert emails."""
 
+import base64
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -69,7 +71,8 @@ def test_render_page_shell_nav_active_logout_and_escaping():
     assert '<a href="/reviews" class="active" aria-current="page">Reviews</a>' in page
     assert page.count('aria-current="page"') == 1
     assert 'action="/logout"' in page
-    assert '<meta http-equiv="refresh" content="15">' in page
+    assert 'data-refresh-seconds="15"' in page
+    assert 'http-equiv="refresh"' not in page
 
     login_page = ui.render_page(
         "Sign in",
@@ -157,6 +160,7 @@ def _seed_full_dashboard(tmp_path: Path) -> tuple[str, str, dict[str, Path]]:
 
 
 def _assert_unified_style(html_doc: str, route: str) -> None:
+    assert 'http-equiv="refresh"' not in html_doc, route
     styles = re.findall(r"<style>(.*?)</style>", html_doc, re.S)
     assert len(styles) == 1, f"{route} should have exactly one <style> block, found {len(styles)}"
     assert styles[0] == ui.STYLE, f"{route} <style> block diverges from arondir/ui.css"
@@ -164,6 +168,61 @@ def _assert_unified_style(html_doc: str, route: str) -> None:
     for legacy in _LEGACY_PARCHMENT_HEX:
         assert legacy not in lowered, f"{route} still contains legacy parchment color {legacy}"
     assert "style=" not in lowered, f"{route} should not contain ad-hoc inline style attributes"
+
+
+def _assert_refresh_content(client, route, *, seconds=0):
+    response = client.get(route, headers={"X-Arondir-Refresh": "1"})
+    assert response.status_code == 200, route
+    assert response.headers["cache-control"] == "no-store"
+    assert "default-src 'none'" in response.headers["content-security-policy"]
+    content = response.text
+    assert content.startswith("<main") and content.endswith("</main>"), route
+    assert "<header" not in content and "<style" not in content and "<script" not in content
+    assert 'http-equiv="refresh"' not in content
+    assert "script-src" not in response.headers["content-security-policy"]
+    if seconds:
+        assert f'data-refresh-seconds="{seconds}"' in content
+    else:
+        assert 'data-refresh-seconds=' not in content
+    return content
+
+
+def _assert_script_policy(response, *, interactive):
+    policy = response.headers["content-security-policy"]
+    if not interactive:
+        assert "<script" not in response.text
+        assert "script-src" not in policy and "connect-src" not in policy
+        return
+    assert response.text.count("<script") == 1
+    script = re.search(r'<script type="module">(.*?)</script>', response.text, re.S)[1]
+    assert script == (Path(ui.__file__).parent / "refresh.js").read_text(encoding="utf-8")
+    digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    assert policy.endswith(f"; script-src 'sha256-{digest}'; connect-src 'self'")
+    assert "default-src 'none'" in policy and "frame-ancestors 'none'" in policy
+
+
+def test_refresh_reports_live_changes_and_stops_when_work_ends(tmp_path):
+    _, job_id, dirs = _seed_full_dashboard(tmp_path)
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="autoresearch")
+    run = f"/runs/{trace.run_id}"
+    job = f"/autoresearch/{job_id}"
+    state = {"repo": "acme/app", "run_id": trace.run_id}
+    write_state(dirs["autoresearch-state"], job_id, state | {"status": "researching"})
+    app = create_app(logs_dir=dirs["logs"], state_dir=dirs["autoresearch-state"])
+    with TestClient(app) as client:
+        _assert_refresh_content(client, "/autoresearch", seconds=5)
+        _assert_refresh_content(client, job, seconds=5)
+        _assert_refresh_content(client, run, seconds=2)
+        trace.session.record("autoresearch", "message", "Assistant", "New <result>")
+        assert "New &lt;result&gt;" in _assert_refresh_content(client, run, seconds=2)
+        assert "New &lt;result&gt;" not in _assert_refresh_content(client, run + "?before=2")
+
+        trace.emit("run.finished", success=True)
+        write_state(dirs["autoresearch-state"], job_id, state | {"status": "completed"})
+        assert "Finished" in _assert_refresh_content(client, run)
+        assert "Completed" in _assert_refresh_content(client, job)
+        _assert_refresh_content(client, "/autoresearch", seconds=15)
 
 
 def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monkeypatch):
@@ -201,15 +260,31 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         login_resp = client.get("/login")
         assert login_resp.status_code == 200
         _assert_unified_style(login_resp.text, "/login")
+        _assert_script_policy(login_resp, interactive=False)
         assert '<main class="ui-main-narrow">' in login_resp.text
         assert '<input type="checkbox" name="remember" value="1">' in login_resp.text
         assert "Remember me for 30 days" in login_resp.text
         assert "<nav" not in login_resp.text
         assert 'action="/logout"' not in login_resp.text
         assert 'class="ui-landscape"' not in login_resp.text
+        denied = client.get(f"/runs/{live.run_id}", headers={"X-Arondir-Refresh": "1"})
+        assert denied.status_code == 401 and "Session log" not in denied.text
 
         # Authenticate as admin
         assert client.post("/login", data={"password": "secret", "next": "/"}).status_code == 303
+
+        for route, label, seconds in [
+            ("/", "Run history", 15),
+            (f"/runs/{live.run_id}", "Session log", 2),
+            (f"/runs/{live.run_id}?paused=1", "Resume live", 0),
+            (f"/runs/{run_id}", "Finished", 0),
+            ("/autoresearch", "Reduce startup latency", 15),
+            (f"/autoresearch/{job_id}", "Experiments", 0),
+            ("/reviews", "Review ledger", 0),
+            ("/mcp/sessions", "Active sessions", 0),
+            ("/config", "Configuration TOML", 0),
+        ]:
+            assert label in _assert_refresh_content(client, route, seconds=seconds)
 
         # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
         tab_specs = [
@@ -232,13 +307,14 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             ), f"{route} missing CSRF-protected logout form"
             assert ui.LANDSCAPES[landscape_key] in resp.text
             assert 'href="/config"' in resp.text
-            assert '<script' not in resp.text
+            _assert_script_policy(resp, interactive=route != "/chat")
+            if route != "/chat":
+                assert f'<a data-refresh class="ui-refresh" href="{route}"' in resp.text
+            if route in ("/reviews", "/config", "/mcp/sessions"):
+                assert 'data-refresh-seconds=' not in resp.text
+                assert "form-action 'self'" in resp.headers["content-security-policy"]
             if route == "/reviews":
                 assert "PR history" in resp.text and "Scan history" in resp.text
-                assert '<meta http-equiv="refresh"' not in resp.text
-            if route == "/config":
-                assert '<meta http-equiv="refresh"' not in resp.text
-                assert "script-src" not in resp.headers["content-security-policy"]
 
         token = re.search(r'name="_csrf" value="([^"]+)"', client.get("/chat").text)[1]
         created = client.post(
@@ -249,12 +325,15 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         chat_url = created.headers["location"]
         waiting = client.get(chat_url)
         _assert_unified_style(waiting.text, chat_url)
-        assert '<meta http-equiv="refresh"' in waiting.text and 'name="message"' not in waiting.text
+        _assert_script_policy(waiting, interactive=True)
+        assert "Stop waiting" in _assert_refresh_content(client, chat_url, seconds=3)
+        assert 'data-refresh-seconds="3"' in waiting.text and 'name="message"' not in waiting.text
         stopped = client.post(
             chat_url, data={"_csrf": token, "revision": "1", "action": "stop"},
             headers={"Origin": "https://testserver"},
         )
         assert stopped.status_code == 303 and 'name="message"' in client.get(chat_url).text
+        assert 'name="message"' in _assert_refresh_content(client, chat_url)
 
         # Detail, form & error pages: unified shell + logout + no decorative landscape
         for route, expected_status in [
@@ -270,12 +349,13 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             resp = client.get(route)
             assert resp.status_code == expected_status, route
             _assert_unified_style(resp.text, route)
+            _assert_script_policy(resp, interactive=route.endswith("?paused=1"))
             assert re.search(
                 r'<form method="post" action="/logout"><input type="hidden" name="logout_csrf" value="[0-9a-f]{64}">',
                 resp.text,
             ), f"{route} missing CSRF-protected logout form"
             assert 'class="ui-landscape"' not in resp.text
-            assert '<meta http-equiv="refresh"' not in resp.text
+            assert 'data-refresh-seconds=' not in resp.text
 
         # Experiment statuses render distinct semantic pills (not green for crash/discard)
         detail_html = client.get(f"/autoresearch/{job_id}").text

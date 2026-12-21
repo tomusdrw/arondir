@@ -14,6 +14,9 @@
    Show assistant replies inline as they arrive, preserving line breaks.
    Keep other entries and job previews to one line. Opening a live summary
    pins the current page by ID so new arrivals cannot displace the entry.
+   Refresh the existing view in the background. Follow new entries only
+   when the reader is at the bottom. Keep pause, resume and older entries
+   linkable while updating the run in place.
    Paused and completed sessions allow several entries to stay open together.
    Keep blockers visible above the session. Show worker events on demand
    as timestamped text lines with selected fields. Open the log by default
@@ -21,7 +24,9 @@
 4. **Verification** — Exercise real Pi and OpenCode with synthetic model
    responses. Check redaction, pagination, cancellation and retention in
    [session tests](../tests/test_session_logs.py). Verify pause, resume and
-   completion in Chromium at desktop and mobile widths.
+   completion in Chromium at desktop and mobile widths. The dashboard
+   browser test checks that a poll updates the original document and
+   stops when the worker finishes.
 
 ## Follow-up to #22
 

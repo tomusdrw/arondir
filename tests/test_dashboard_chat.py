@@ -67,7 +67,7 @@ def test_file_preview_save_stale_tab_and_dispatch(env):
     })
     assert conflict.status_code == 409 and "# Keep &lt;these&gt; edits" in conflict.text
     assert "My idea" in conflict.text and "release" in conflict.text
-    assert 'value="submit"' not in conflict.text and 'http-equiv="refresh"' not in conflict.text
+    assert 'value="submit"' not in conflict.text and 'data-refresh-seconds=' not in conflict.text
     assert "# Keep" not in client.get(path).text
     assert not worker.pending_files()
     data.update(revision="2", draft="# Final edit", base_branch="next")
@@ -157,7 +157,7 @@ def test_retry_in_place_preserves_the_request_without_duplicate_messages(env, mo
     assert client.post(path, headers=ORIGIN, data=fields).status_code == 303
     assert client.post(path, headers=ORIGIN, data=fields).status_code == 409
     waiting = client.get(path).text
-    assert 'http-equiv="refresh"' in waiting and waiting.count(message) == 1
+    assert 'data-refresh-seconds="3"' in waiting and waiting.count(message) == 1
     monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {
         "reply": "Ready", "tasks": [{"title": "Monitor CI", "draft": "Watch checks", "job_type": "pr_maintenance"}],
     })
@@ -273,7 +273,7 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
 
             def wait_for_reply():
                 deadline = time.monotonic() + 6
-                while 'http-equiv="refresh"' in (page := client.get(path).text):
+                while 'data-refresh-seconds="3"' in (page := client.get(path).text):
                     assert "textarea " not in page.partition("</style>")[2]
                     assert time.monotonic() < deadline
                     time.sleep(0.05)
@@ -308,7 +308,7 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
             page = client.get(path).text
             assert "Started tasks" in page and "Waiting for earlier tasks" in page
             assert 'name="message"' in page and 'value="submit"' not in page
-            assert 'http-equiv="refresh"' not in page
+            assert 'data-refresh-seconds=' not in page
         finally:
             stop.set()
             supervisor.join(timeout=3)
@@ -322,7 +322,7 @@ def test_file_alone_starts_a_conversation(env, monkeypatch):
     response = client.post("/chat", headers=ORIGIN, data={"_csrf": token},
                            files={"spec_file": ("task.md", b"# A <private> spec")})
     path = response.headers["location"]
-    assert 'http-equiv="refresh"' in client.get(path).text
+    assert 'data-refresh-seconds="3"' in client.get(path).text
     monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {"reply": "Which repository?"})
     assert draft_agent.process_turn(config)
     page = client.get(path).text

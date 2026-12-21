@@ -2,6 +2,7 @@ import html
 import json
 import re
 
+from arondir import ui
 from arondir.dashboard import render
 
 
@@ -109,14 +110,14 @@ def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running
         json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
         + "\n",
     )
-    assert '<meta http-equiv="refresh" content="15">' in render(tmp_path, f"/runs/{active_id}")
+    assert 'data-refresh-seconds="15"' in render(tmp_path, f"/runs/{active_id}")
 
     stale_id = "d" * 32
     (tmp_path / f"run-{stale_id}.jsonl").write_text(
         json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": stale_ts})
         + "\n",
     )
-    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{stale_id}")
+    assert 'data-refresh-seconds=' not in render(tmp_path, f"/runs/{stale_id}")
 
     finished_id = "e" * 32
     (tmp_path / f"run-{finished_id}.jsonl").write_text(
@@ -125,7 +126,48 @@ def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running
         + json.dumps({"event": "run.finished", "command": "run", "success": True, "time": recent_ts})
         + "\n",
     )
-    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{finished_id}")
+    assert 'data-refresh-seconds=' not in render(tmp_path, f"/runs/{finished_id}")
+
+
+def test_browser_updates_a_live_log_without_navigating_and_stops_at_completion(tmp_path, monkeypatch):
+    import os
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from arondir.dashboard import DashboardApp
+    from arondir.telemetry import Trace
+
+    browser = shutil.which("chromium") or shutil.which("google-chrome")
+    if not browser or os.geteuid() == 0:
+        pytest.skip("Requires a sandboxed Chromium or Chrome installation")
+
+    requests = []
+    original = DashboardApp.handle_get
+
+    def handle_get(self, route, headers, **options):
+        requests.append(headers.get("X-Arondir-Refresh"))
+        if len(requests) == 2:
+            trace.session.record("planning", "message", "Assistant", "Reply from the first poll")
+            trace.emit("run.finished", success=True)
+        return original(self, route, headers, **options)
+
+    monkeypatch.setattr(DashboardApp, "handle_get", handle_get)
+    with _start_dashboard_harness(tmp_path, monkeypatch, logs_only=True) as (_, base_url, _, _):
+        trace = Trace(tmp_path, "run")
+        trace.emit("sandbox_started", stage="planning")
+        result = subprocess.run(
+            [
+                browser, "--headless", "--no-first-run", "--disable-background-networking",
+                f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=9000", "--dump-dom",
+                f"{base_url}/runs/{trace.run_id}",
+            ],
+            capture_output=True, text=True, timeout=25, check=True,
+        )
+    assert requests == [None, "1"]
+    assert "Reply from the first poll" in result.stdout
+    assert "data-refresh-seconds=" not in result.stdout
 
 
 def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False, extra_argv=()):
@@ -362,7 +404,7 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
 
         status_list, hdrs_list, cookies_list, list_body = request("GET", "/autoresearch")
         assert status_list == 200
-        assert hdrs_list.get("Content-Security-Policy") == strict_csp
+        assert hdrs_list.get("Content-Security-Policy") == f"{strict_csp}; {ui.REFRESH_CSP}"
         assert hdrs_list.get("Cache-Control") == "no-store"
         assert hdrs_list.get("X-Content-Type-Options") == "nosniff"
         list_html = list_body.decode()
@@ -377,16 +419,16 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
         assert hdrs_new.get("Content-Security-Policy") == strict_csp
         new_html = new_body.decode()
         _extract_csrf(cookies_new, new_html)
-        assert '<meta http-equiv="refresh"' not in new_html
+        assert 'data-refresh-seconds=' not in new_html
         assert 'action="/autoresearch/new"' in new_html
 
         status_run, hdrs_run, _, run_body = request("GET", f"/autoresearch/{running_id}")
         assert status_run == 200
-        assert hdrs_run.get("Content-Security-Policy") == strict_csp
+        assert hdrs_run.get("Content-Security-Policy") == f"{strict_csp}; {ui.REFRESH_CSP}"
         assert hdrs_run.get("Cache-Control") == "no-store"
         assert hdrs_run.get("X-Content-Type-Options") == "nosniff"
         run_html = run_body.decode()
-        assert '<meta http-equiv="refresh" content="5">' in run_html
+        assert 'data-refresh-seconds="5"' in run_html
         assert "<svg" in run_html
         assert "<script>" not in run_html
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in run_html
@@ -398,7 +440,7 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
         assert status_done == 200
         assert hdrs_done.get("Content-Security-Policy") == strict_csp
         done_html = done_body.decode()
-        assert '<meta http-equiv="refresh"' not in done_html
+        assert 'data-refresh-seconds=' not in done_html
         assert "<svg" in done_html
         assert 'href="javascript:' not in done_html
 
@@ -1247,7 +1289,7 @@ def test_autoresearch_diagnostics_and_playbook_rendering_and_xss_escaping(tmp_pa
         assert hdrs_fail.get("Content-Security-Policy") == strict_csp
         html_fail = body_fail.decode("utf-8")
         assert '<details class="diag-box" open><summary>Diagnostic tail</summary><pre class="diag">' in html_fail
-        assert '<details class="diag-box"><summary>Research playbook (.auto/prompt.md)</summary><pre class="diag">' in html_fail
+        assert '<details class="diag-box" id="research-playbook"><summary>Research playbook (.auto/prompt.md)</summary>' in html_fail
         assert '<details class="exp-diag"><summary>Output</summary><pre>Trace &lt;script&gt;exp()&lt;/script&gt; [redacted]</pre></details>' in html_fail
         assert "<script>" not in html_fail
         assert "<img src=x" not in html_fail

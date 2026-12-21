@@ -29,7 +29,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from arondir import dashboard, dashboard_chat, dashboard_config, dashboard_reviews
+from arondir import dashboard, dashboard_chat, dashboard_config, dashboard_reviews, ui
 from arondir.config import MCP_SCOPES
 from arondir.config_socket import MAX_REQUEST_BYTES, request_editor
 from arondir.dashboard import DashboardApp
@@ -107,6 +107,10 @@ def _parse_repos(selected_list: list[Any], custom_text: str) -> list[str] | None
     return items or None
 
 
+def _is_refresh(request: Request) -> bool:
+    return request.headers.get("X-Arondir-Refresh") == "1"
+
+
 def _html_page(
     *,
     title: str,
@@ -119,6 +123,7 @@ def _html_page(
     form_page: bool = True,
     main_class: str = "",
     refresh_seconds: int = 0,
+    fragment: bool = False,
 ) -> HTMLResponse:
     doc = render_page(
         title,
@@ -129,15 +134,12 @@ def _html_page(
         logout_csrf=logout_csrf,
         main_class=main_class,
         refresh_seconds=refresh_seconds,
+        fragment=fragment,
     )
-    return HTMLResponse(
-        doc,
-        status_code=status_code,
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Security-Policy": FORM_CSP_HEADER if form_page else dashboard.CSP_HEADER,
-        },
-    )
+    response = HTMLResponse(doc, status_code=status_code, headers={"Cache-Control": "no-store"})
+    base = FORM_CSP_HEADER if form_page else dashboard.CSP_HEADER
+    response.headers["Content-Security-Policy"] = ui.page_csp(base, response.body)
+    return response
 
 
 def _render_connection_guide(endpoint: str, *, open_by_default: bool = False) -> str:
@@ -198,7 +200,7 @@ def _render_repo_controls(allowed_repos: list[str]) -> str:
     checkboxes: list[str] = []
     for repo in allowed_repos:
         checkboxes.append(
-            f'<label class="ui-choice"><input type="checkbox" name="repos" value="{escape(repo)}">'
+            f'<label class="ui-choice" data-key="{escape(repo)}"><input type="checkbox" name="repos" value="{escape(repo)}">'
             f'<span class="choice-name mono">{escape(repo)}</span></label>'
         )
     list_html = f'<div class="ui-choice-grid">{"".join(checkboxes)}</div>' if checkboxes else ""
@@ -323,7 +325,7 @@ def create_app(
     def _require_admin(request: Request) -> Response | None:
         if _is_admin_authenticated(request):
             return None
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") or _is_refresh(request):
             return _dashboard_error(request.url.path, 401, "Authentication required")
         target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
         next_param = quote(_safe_next_url(target), safe="")
@@ -459,6 +461,7 @@ def create_app(
         response = _html_page(
             title="Chat", body_html=body, status_code=status, nav_links=nav, active_href="/chat",
             show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request), refresh_seconds=refresh,
+            fragment=_is_refresh(request),
         )
         response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
         return response
@@ -473,6 +476,7 @@ def create_app(
         def render(body, **options):
             response = _html_page(
                 title="Configuration", body_html=body, nav_links=nav, active_href="/config",
+                fragment=_is_refresh(request),
                 show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request), **options,
             )
             response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
@@ -554,6 +558,7 @@ def create_app(
             )
             response = _html_page(
                 title="Reviews",
+                fragment=_is_refresh(request),
                 body_html=body,
                 nav_links=nav,
                 active_href="/reviews",
@@ -572,7 +577,7 @@ def create_app(
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Cache-Control"] = "no-store"
         if content_type.startswith("text/html"):
-            resp.headers["Content-Security-Policy"] = dashboard.STRICT_CSP
+            resp.headers["Content-Security-Policy"] = ui.page_csp(dashboard.STRICT_CSP, body)
         for name, value in extra_headers:
             resp.headers.append(name, value)
         return resp
@@ -598,6 +603,7 @@ def create_app(
             if request.method in {"GET", "HEAD"}:
                 status, content_type, body, extra = dashboard_app.handle_get(
                     route, headers_msg, logout_csrf=logout_csrf, query=request.query_params,
+                    fragment=_is_refresh(request),
                 )
             else:
                 raw_body = await _dashboard_post_body(request, headers_msg)
@@ -836,6 +842,7 @@ def create_app(
         created_token: dict[str, Any] | None = None,
         error: str | None = None,
         status_code: int = 200,
+        fragment: bool = False,
     ) -> HTMLResponse:
         assert auth_provider is not None and inbox is not None
         assert mcp is not None and mcp.settings.auth is not None
@@ -851,7 +858,7 @@ def create_app(
         if created_token:
             repos_display = ", ".join(created_token["repos"]) if created_token.get("repos") else "All allowed repos"
             banners.append(
-                '<div class="banner token" role="status">'
+                '<div class="banner token" role="status" data-preserve>'
                 '<strong>Static token created — copy it now; it will not be shown again.</strong>'
                 f'<div class="secret-box">{escape(created_token["token"])}</div>'
                 f'<div class="ui-meta"><span>Session <span class="mono">{escape(created_token["session_id"])}</span></span>'
@@ -885,7 +892,7 @@ def create_app(
             last_used_raw = sess.get("last_used_at")
             last_used_disp = format_time(last_used_raw) if last_used_raw else "never"
             row_html = (
-                '<div class="ui-row ui-list-row">'
+                f'<div class="ui-row ui-list-row" id="session-{escape(sid)}">'
                 f'<span class="{mark_cls}">{icon(row_icon)}</span>'
                 '<span class="ui-info">'
                 f'<span class="ui-title">{escape(label)}</span>'
@@ -913,7 +920,7 @@ def create_app(
         )
         repos_html = _render_repo_controls(allowed_repos)
         chevron = icon("down", cls="ui-icon ui-chevron")
-        refresh_link = f'<a href="/mcp/sessions" class="ui-refresh">{icon("refresh")}Refresh</a>'
+        refresh_link = ui.refresh_link("/mcp/sessions")
         token_open = " open" if error else ""
 
         heading_meta = (
@@ -955,6 +962,7 @@ def create_app(
         )
         return _html_page(
             title="MCP Sessions",
+            fragment=fragment,
             body_html=body,
             nav_links=nav,
             active_href="/mcp/sessions",
@@ -973,7 +981,7 @@ def create_app(
         if request.method == "GET":
             cookie_val, is_new_cookie = _get_or_create_csrf_cookie(request)
             csrf_token = _make_sessions_csrf(cookie_val)
-            resp = _render_sessions_page(csrf_token=csrf_token, logout_csrf=logout_csrf)
+            resp = _render_sessions_page(csrf_token=csrf_token, logout_csrf=logout_csrf, fragment=_is_refresh(request))
             if is_new_cookie:
                 _set_csrf_cookie(resp, request, cookie_val)
             return resp

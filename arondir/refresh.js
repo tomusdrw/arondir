@@ -1,0 +1,184 @@
+// Update the server-rendered view without recreating the document or its controls.
+const main = document.querySelector("main");
+let timer;
+let request;
+
+function key(node) {
+  if (node.nodeType !== Node.ELEMENT_NODE) return node.nodeName;
+  const summary = node.matches("details") ? node.firstElementChild : null;
+  const identity = node.getAttribute("id") || node.dataset.key || summary?.id ||
+    node.classList[0] || node.getAttribute("name") || "";
+  return node.nodeName + ":" + identity;
+}
+
+function patch(current, incoming) {
+  if (current.isEqualNode(incoming)) return;
+  if (current.nodeType !== Node.ELEMENT_NODE) {
+    current.nodeValue = incoming.nodeValue;
+    return;
+  }
+
+  // Open disclosures and dirty controls belong to the reader. Hidden fields
+  // (including CSRF tokens) still need the values from the new response.
+  for (const name of current.getAttributeNames()) {
+    if (name !== "open" && !incoming.hasAttribute(name)) current.removeAttribute(name);
+  }
+  for (const { name, value } of incoming.attributes) {
+    if (name !== "open" && current.getAttribute(name) !== value) current.setAttribute(name, value);
+  }
+
+  // Match repeated rows by stable server IDs, other siblings in display order.
+  const available = new Map();
+  for (const node of current.childNodes) {
+    const id = key(node);
+    if (!available.has(id)) available.set(id, []);
+    available.get(id).push(node);
+  }
+  const children = [...incoming.childNodes].map(child => [child, available.get(key(child))?.shift()]);
+  // When the oldest log row expires, leave the other 39 nodes in place.
+  for (const unused of available.values()) {
+    for (const node of unused) node.remove();
+  }
+  let cursor = current.firstChild;
+  for (const [child, match] of children) {
+    if (!match) {
+      current.insertBefore(child, cursor);
+    } else {
+      if (match !== cursor) current.insertBefore(match, cursor);
+      patch(match, child);
+      cursor = match.nextSibling;
+    }
+  }
+}
+
+function update(next, trigger, url) {
+  const focused = document.activeElement;
+  const follow = !trigger && main.querySelector("#session-log") &&
+    window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+  // A created MCP token is only shown once. A task refresh must leave the
+  // conversation draft and its revision together, even across edits in another tab.
+  const token = main.querySelector("[data-preserve]");
+  if (token) next.querySelector(".ui-heading").after(token.cloneNode(true));
+  if (trigger?.closest("#started") && main.querySelector(".chat-thread")) {
+    patch(main.querySelector("#started"), next.querySelector("#started"));
+  } else {
+    patch(main, next);
+  }
+  if (trigger?.matches(".session-older")) {
+    history.pushState(null, "", url);
+  } else if (trigger && url.search !== location.search) {
+    history.replaceState(null, "", url);
+  }
+  const target = trigger && url.hash && document.getElementById(url.hash.slice(1));
+  if (target) {
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest" });
+  } else if (focused.isConnected && focused !== document.activeElement) {
+    focused.focus({ preventScroll: true });
+  }
+  if (follow) window.scrollTo(0, document.documentElement.scrollHeight);
+}
+
+function schedule() {
+  clearTimeout(timer);
+  const seconds = Number(main.dataset.refreshSeconds);
+  if (seconds > 0 && !document.hidden && !request) {
+    timer = setTimeout(() => refresh(), seconds * 1000);
+  }
+}
+
+const notice = document.createElement("div");
+notice.className = "banner notice";
+notice.setAttribute("role", "alert");
+
+async function refresh(url = new URL(location.href), trigger = null, body = null) {
+  clearTimeout(timer);
+  request?.abort();
+  const controller = new AbortController();
+  request = controller;
+  const editor = trigger?.matches("#config-editor a[data-refresh]") ? main.querySelector("#config-text") : null;
+  const draft = editor?.value;
+  trigger?.setAttribute("aria-busy", "true");
+  try {
+    const response = await fetch(url, {
+      method: body ? "POST" : "GET", body,
+      headers: { "X-Arondir-Refresh": "1" },
+      mode: "same-origin", redirect: "error", cache: "no-store",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+    });
+    if (controller.signal.aborted) return;
+    if (response.status === 401) {
+      delete main.dataset.refreshSeconds;
+      const link = document.createElement("a");
+      link.href = "/login?next=" + encodeURIComponent(location.pathname + location.search);
+      link.textContent = "Sign in again";
+      notice.replaceChildren("Your session expired. ", link);
+      main.prepend(notice);
+      return;
+    }
+    if ([403, 404, 410].includes(response.status)) delete main.dataset.refreshSeconds;
+    if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) {
+      throw new Error("Refresh failed");
+    }
+    const html = await response.text();
+    if (controller.signal.aborted) return;
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const next = doc.querySelector("body > main:only-child");
+    if (!next || doc.querySelector("script, header")) throw new Error("Unexpected refresh response");
+    // Reload file discards the draft, except for edits made during the request.
+    // Keep the original revision with those edits so a later save checks for conflicts.
+    if (editor && editor.value !== draft) {
+      notice.textContent = "File reload cancelled because you edited the draft.";
+      main.prepend(notice);
+      return;
+    }
+    notice.remove();
+    update(next, trigger, url);
+    if (editor) editor.value = editor.defaultValue;
+  } catch {
+    if (!controller.signal.aborted && !notice.isConnected) {
+      notice.textContent = "Could not refresh. The last available data is still shown.";
+      main.prepend(notice);
+    }
+  } finally {
+    trigger?.removeAttribute("aria-busy");
+    if (request === controller) {
+      request = null;
+      schedule();
+    }
+  }
+}
+
+main.addEventListener("click", event => {
+  const link = event.target.closest("a[data-refresh]");
+  if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const url = new URL(link.href);
+  if (url.origin !== location.origin || url.pathname !== location.pathname) return;
+  event.preventDefault();
+  refresh(url, link);
+});
+
+// Reading conversation history needs the current draft to render proposal diffs.
+// Only these read-only config actions opt in. Never replay a write on a timer.
+main.addEventListener("submit", event => {
+  if (event.submitter?.matches("#config-editor button[data-refresh]")) {
+    event.preventDefault();
+    const data = new FormData(event.target, event.submitter);
+    const url = new URL(event.target.getAttribute("action"), location.href);
+    refresh(url, event.submitter, new URLSearchParams(data));
+  } else {
+    clearTimeout(timer);
+    request?.abort();
+  }
+});
+
+document.addEventListener("visibilitychange", schedule);
+window.addEventListener("popstate", () => {
+  if (main.querySelector("#session-log")) refresh();
+});
+window.addEventListener("pagehide", () => {
+  clearTimeout(timer);
+  request?.abort();
+});
+window.addEventListener("pageshow", schedule);
+schedule();
