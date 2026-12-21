@@ -64,6 +64,7 @@ def start(job, head):
         check = row["check"] = {
             "head": head, "app_id": app.app_id, "installation": app.installation_id,
             "draft": bool(job.local["review_event"].get("draft")),
+            "own_pr": job.own_pr,
             "external_id": f"arondir-review:{uuid4().hex}",
         }
         watch.save()

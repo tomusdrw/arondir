@@ -58,7 +58,7 @@ def _valid_pull(pull, repo, number, owner, actor, *, auto_review):
     return (pull.get("state") == "open" and not pull.get("merged") and pull.get("number") == number
             and ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").lower() == repo
             and type(pull.get("id")) is int and type(pull["base"]["repo"].get("id")) is int
-            and author not in {"", actor.lower()} and (auto_review or author != owner))
+            and bool(author) and (auto_review or author not in {owner, actor.lower()}))
 
 
 def _job_key(row):
@@ -88,6 +88,14 @@ class ReviewJob:
 
     def save_local(self):
         self.watch.save()
+
+    @property
+    def own_pr(self):
+        return bool(self.local["review_event"].get("own_pr"))
+
+    @property
+    def comment_only(self):
+        return self.own_pr or bool(self.local["review_event"].get("draft"))
 
     def capture_discussion(self, thread, inline, reviews):
         # A message can arrive between deciding to run and collecting the model input.
@@ -164,6 +172,10 @@ class ReviewJob:
             return "review policy changed since inspection"
         if not watch.matches_review(row, pull, self.local["review_event"]):
             return "pull request is no longer ready for this review"
+        if self.comment_only and (pending := self.local.get("pending")):
+            # A saved intent bypasses the model and verdict selection on restart.
+            if pending.get("outcome") != "commented" or pending.get("payload", {}).get("event") != "COMMENT":
+                return "only review comments are allowed on this pull request"
         watch.decisions()
         if not watch.authorized(row):
             return "automatic review stopped by operator"
@@ -213,6 +225,7 @@ class ReviewWatch:
             repo.lower() for repo in local.get("auto_review_repos", []) if self.allowed(repo)
         )) if app else []
         self.auto_owner = local.get("auto_review_owner", True) is True
+        self.auto_self = local.get("auto_review_self", True) is True
         self.auto_bots = local.get("auto_review_bots") is True
         self.auto_drafts = local.get("auto_review_drafts") is True
         self.publish_checks = local.get("publish_checks") is True
@@ -226,7 +239,7 @@ class ReviewWatch:
                 row.pop("idle", None)
                 row.pop("change", None)
                 row.pop("last_event", None)
-        filters = [self.auto_owner, self.auto_bots, self.auto_drafts, self.publish_checks]
+        filters = [self.auto_owner, self.auto_self, self.auto_bots, self.auto_drafts, self.publish_checks]
         if (self.state.get("auto_review_repos", []) != self.auto_repos
                 or self.auto_repos and self.state.get("auto_filters") != filters):
             self.state["auto_review_repos"] = self.auto_repos
@@ -300,11 +313,17 @@ class ReviewWatch:
                 and (row.get("approved") or repo in self.auto_repos or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
 
+    def own_pr(self, pull):
+        return pull["user"]["login"].casefold() == self.worker.actor.casefold()
+
     def excluded(self, repo, pull):
-        """Only a local repository grant can change the normal draft and owner rules."""
+        """Only a local repository grant can change the normal draft and author rules."""
         if repo in self.auto_repos:
             user = pull["user"]
-            if (not self.auto_owner and user["login"].lower() == self.owner) or (not self.auto_bots and _bot(user)):
+            if self.own_pr(pull):
+                if not self.auto_self:
+                    return "author"
+            elif (not self.auto_owner and user["login"].lower() == self.owner) or (not self.auto_bots and _bot(user)):
                 return "author"
             if self.auto_drafts:
                 return None
@@ -315,6 +334,7 @@ class ReviewWatch:
         return (_valid_pull(pull, repo, row["number"], self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
                 and pull["id"] == row["pull_id"] and pull["base"]["repo"]["id"] == row["repo_id"]
                 and not self.excluded(repo, pull) and pull["head"]["sha"] == snapshot["head"]
+                and self.own_pr(pull) == bool(snapshot.get("own_pr"))
                 and bool(pull.get("draft")) == bool(snapshot.get("draft")))
 
     def can_recreate_check(self, row, check):
@@ -640,6 +660,8 @@ class ReviewWatch:
                     "request": row.get("request", 0), "discussion": row["discussion"]}
         if pull.get("draft"):
             snapshot["draft"] = True
+        if self.own_pr(pull):
+            snapshot["own_pr"] = True
         if command:
             snapshot["command"] = command
         elif auto_review and not requested:
@@ -656,6 +678,8 @@ class ReviewWatch:
             reason = "Repository auto-review"
         elif not previous or (row["requested"] and previous["request"] != snapshot["request"]):
             reason = "Direct GitHub review request"
+        elif bool(previous.get("own_pr")) != bool(snapshot.get("own_pr")):
+            reason = "Reviewing account changed relative to the PR author"
         elif bool(previous.get("draft")) != bool(snapshot.get("draft")):
             reason = "Converted to draft" if snapshot.get("draft") else "Marked ready for review"
         elif new := [key for key, value in snapshot["discussion"].items()

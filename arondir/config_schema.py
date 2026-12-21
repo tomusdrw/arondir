@@ -77,6 +77,9 @@ SCHEMA = _table(
             "Requires github.pr_review set to app.", [],
         ),
         auto_review_owner=_field("boolean", "Include PRs by the configured owner in auto_review_repos.", True),
+        auto_review_self=_field(
+            "boolean", "Give comment-only feedback on the reviewing app's own PRs in auto_review_repos.", True,
+        ),
         auto_review_bots=_field("boolean", "Include PRs by other bots in auto_review_repos.", False),
         auto_review_drafts=_field(
             "boolean", "Comment on drafts in auto_review_repos and review again when ready.", False,

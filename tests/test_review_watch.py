@@ -1109,13 +1109,9 @@ def test_auto_review_discovers_open_pr_without_request_and_posts_as_app(auto_cas
     assert len(gh.submissions) == 2 and gh.submissions[-1]["commit_id"] == "c" * 40
 
 
-def test_auto_review_draft_self_stop_and_operator_ignore(auto_case):
+def test_auto_review_draft_stop_and_operator_ignore(auto_case):
     case = auto_case
     gh = case.github
-    gh.data["user"]["login"] = gh.login()
-    case.poll()
-    assert not case.state()["requests"]
-    gh.data["user"]["login"] = "dev"
     gh.data["draft"] = True
     case.poll(1)
     assert case.state()["requests"][0]["detail"].startswith("Waiting for the draft")
@@ -1151,16 +1147,136 @@ def test_auto_review_skips_bots_until_opted_in_and_preserves_ignore(checked_case
     assert len(gh.submissions) == 1 and case.state()["requests"][0]["status"] == "ignored"
 
 
-@pytest.mark.parametrize("change", [
-    {"user": {"login": "GREEN-ELF[bot]", "type": "Bot"}},
-    {"state": "closed"}, {"merged": True},
-])
-def test_auto_review_filters_cannot_enable_closed_or_self_reviews(checked_case, change):
+@pytest.mark.parametrize("change", [{"state": "closed"}, {"merged": True}])
+def test_auto_review_filters_cannot_enable_closed_reviews(checked_case, change):
     case = checked_case
     case.config["reviews"].update(auto_review_owner=True, auto_review_bots=True, auto_review_drafts=True)
     case.github.data.update(change)
     case.poll()
     assert not case.prompts and not case.github.runs
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "REQUEST_CHANGES", "COMMENT"])
+def test_auto_review_of_app_pr_only_comments_and_ignores_its_own_feedback(checked_case, verdict):
+    case = checked_case
+    gh = case.github
+    gh.data["user"] = {"login": "GREEN-ELF[bot]", "type": "Bot"}
+    gh.fail_ci = True
+    finding = {"path": "lib.py", "line": 1, "body": "Check the boundary."}
+
+    def ask(stage, checkout, prompt):
+        assert "verdict COMMENT" in prompt
+        case.prompts.append(prompt)
+        return json.dumps({"verdict": verdict, "body": "Feedback", "findings": [finding]})
+
+    case.ask = ask
+    case.poll()
+    assert [payload["event"] for payload in gh.payloads] == ["COMMENT"]
+    assert gh.payloads[0]["comments"] == [dict(finding, side="RIGHT")]
+    assert gh.runs[0]["conclusion"] == "neutral"
+    assert case.state()["requests"][0]["review_outcome"] == "commented"
+    prompt_count = len(case.prompts)
+    gh.inline.append({"id": 200, "user": {"login": gh.login()}, "body": finding["body"],
+                      "pull_request_review_id": 1})
+    _comment(case, "Follow-up", login=gh.login(), kind="Bot")
+    case.poll(1)
+    case.poll(302)
+    assert len(case.prompts) == prompt_count and len(gh.runs) == 1
+    _comment(case, "@green-elf rereview")
+    case.poll(303)
+    assert [payload["event"] for payload in gh.payloads] == ["COMMENT", "COMMENT"]
+    assert [run["conclusion"] for run in gh.runs] == ["neutral", "neutral"]
+
+
+def test_self_feedback_filter_is_independent_of_bot_owner_and_draft_settings(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    case.config["reviews"].update(auto_review_owner=False, auto_review_bots=True, auto_review_self=False)
+    _comment(case, "@green-elf review")
+    case.poll()
+    assert not case.prompts and not gh.runs and not case.state()["requests"]
+    case.config["reviews"]["auto_review_self"] = True
+    gh.data["draft"] = True
+    case.poll(1)
+    assert not gh.submissions
+    case.config["reviews"]["auto_review_drafts"] = True
+    case.poll(2)
+    gh.data["draft"] = False
+    case.poll(3)
+    assert [payload["event"] for payload in gh.payloads] == ["COMMENT", "COMMENT"]
+    _comment(case, "@green-elf stop")
+    gh.data["head"]["sha"] = "c" * 40
+    case.poll(200)
+    case.poll(300)
+    assert len(gh.submissions) == 2 and case.state()["requests"][0]["status"] == "ignored"
+
+
+def test_review_rechecks_app_authorship_before_posting_an_approval(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.pull = lambda repo, number: gh.data.copy()
+    case.during_review = lambda: gh.data.update(user={"login": gh.login()})
+    case.poll()
+    assert not gh.payloads and gh.runs[0]["conclusion"] == "cancelled"
+    case.poll(1)
+    assert [payload["event"] for payload in gh.payloads] == ["COMMENT"]
+    assert gh.runs[-1]["conclusion"] == "neutral"
+
+
+@pytest.mark.parametrize("change", ["approve", "request_changes", "invalid_outcome", "disable", "lost_receipt"])
+def test_app_pr_recovery_only_allows_authorized_comments(checked_case, change):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    submit = gh.review
+
+    def unavailable(*args):
+        raise GitHubError("timeout")
+
+    if change == "lost_receipt":
+        gh.lose_response = True
+    else:
+        gh.review = unavailable
+    with pytest.raises((ConnectionError, GitHubError)):
+        case.poll()
+    gh.review = submit
+    path = case.root / "review-watch.json"
+    state = json.loads(path.read_text())
+    pending = state["requests"]["acme/lib#7"]["local"]["pending"]
+    assert pending["payload"]["event"] == "COMMENT"
+    if change == "disable":
+        case.config["reviews"]["auto_review_self"] = False
+    elif change == "invalid_outcome":
+        pending["outcome"] = "approved"
+        path.write_text(json.dumps(state))
+    elif change != "lost_receipt":
+        pending["payload"]["event"] = change.upper()
+        path.write_text(json.dumps(state))
+    case.poll(301)
+    if change == "lost_receipt":
+        assert len(gh.payloads) == len(case.prompts) == 1
+        assert gh.runs[0]["conclusion"] == "neutral"
+    else:
+        assert not gh.payloads and gh.runs[0]["conclusion"] == "cancelled"
+
+
+def test_app_pr_does_not_inherit_a_successful_check_from_an_earlier_author(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    gh.api = unavailable
+    case.poll()
+    assert gh.submissions[0]["state"] == "APPROVED" and not gh.runs
+    gh.api = original
+    gh.data["user"]["login"] = gh.login()
+    case.poll(61)
+    assert [run["conclusion"] for run in gh.runs] == ["neutral"]
+    assert gh.runs[0]["details_url"] == gh.submissions[1]["html_url"]
 
 
 def test_auto_review_owner_filter_is_independent_and_rechecked_during_ci(checked_case):

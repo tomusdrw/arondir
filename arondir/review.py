@@ -34,17 +34,17 @@ class ReviewMixin:
         if self._is_private_mcp_review(job):
             # A private analysis may start, but cannot authorize a saved public write.
             return None if allow_private else "public review permission was not granted"
-        # A distinct app may review the owner's PR only with explicit publication consent.
         author = (pull.get("user") or {}).get("login", "").casefold()
-        if author == self.actor.casefold():
+        app_auto = _automatic(job) and self.github_app and getattr(job, "auto_review", False)
+        # A local repository grant allows the app to comment on its own PRs.
+        # ReviewJob.permission also checks the live author and any saved payload.
+        if author == self.actor.casefold() and not (app_auto and job.own_pr):
             return "self-review is blocked"
         source = getattr(job, "source", None)
         manual = source == "manual" or (source is None and getattr(job, "is_manual", False))
         if (manual or self._is_mcp(job)) and job.meta.get("publish_review") is True:
             return None
-        if author == self.owner.casefold() and not (
-            _automatic(job) and self.github_app and getattr(job, "auto_review", False)
-        ):
+        if author == self.owner.casefold() and not app_auto:
             return "self-review is blocked"
         if _automatic(job):
             return job.permission(pull)
@@ -252,7 +252,7 @@ class ReviewMixin:
 
         sha = self._pull_head(pull)
         automatic = _automatic(job)
-        draft_feedback = automatic and pull.get("draft")
+        comment_only = automatic and job.comment_only
         if automatic:
             review_checks.start(job, sha)
         checks = self.github.checks(repo, sha)
@@ -293,6 +293,12 @@ class ReviewMixin:
         if not patch:
             raise wf.WorkflowError("Pull request has no complete review diff")
         hide_head_instructions(target, checkout)
+        verdicts = "APPROVE, REQUEST_CHANGES, or COMMENT"
+        guidance = "Request changes only for verified blocking findings."
+        if comment_only:
+            verdicts = "COMMENT"
+            reason = "The reviewing app opened this PR." if job.own_pr else "This PR is a draft."
+            guidance = f"{reason} Give non-blocking feedback. Do not approve or request changes."
         prompt = (
             f"Review this private assignment:\n{job.body}"
             f"{self._clarifications_prompt(job)}{self._attachments_prompt(job)}\n\n"
@@ -314,13 +320,11 @@ class ReviewMixin:
             "introduced by this PR. Explain the triggering scenario, impact and a focused fix or regression "
             "test for each finding. Mention coverage gaps and uncertainty. Never claim unperformed checks. "
             "If a material change in scope requires clarification, return one public question in JSON. "
-            "Otherwise return JSON with verdict APPROVE, REQUEST_CHANGES, or COMMENT, "
+            f"Otherwise return JSON with verdict {verdicts}, "
             "a public body, terminal boolean for a comment to fulfill the scope, and findings with "
-            "path, line (right-hand diff line), and body. Request changes only for verified blocking findings. "
+            f"path, line (right-hand diff line), and body. {guidance} "
             "Avoid private spec prose, secrets, and local paths in every public field."
         )
-        if draft_feedback:
-            prompt += "\nThis PR is a draft. Give preliminary feedback with verdict COMMENT and inline findings."
         result = wf.structured(self._ask(job, "reviewing", checkout, prompt))
         if automatic and result.get("verdict") == "REQUEST_CHANGES" and not result.get("question"):
             if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
@@ -331,9 +335,13 @@ class ReviewMixin:
                 "Independently verify the draft against the checkout. For each blocker trace a concrete "
                 "input to the failure and look for existing guards, tests and counterexamples. Remove "
                 "speculation, pre-existing problems and duplicate findings. Return the final review in "
-                "the same JSON format with REQUEST_CHANGES only for confirmed blockers, or COMMENT if "
-                "none remain. Do not approve on the strength of this verification pass alone."
+                "the same JSON format. "
             )
+            if comment_only:
+                confirmation += "Use COMMENT and keep only verified findings."
+            else:
+                confirmation += ("Use REQUEST_CHANGES only for confirmed blockers, or COMMENT if none remain. "
+                                 "Do not approve on the strength of this verification pass alone.")
             result = wf.structured(self._ask(job, "reviewing", checkout, prompt + confirmation))
             if result.get("verdict") not in {"REQUEST_CHANGES", "COMMENT"}:
                 raise wf.WorkflowError("Blocking finding verification requires a review or comment")
@@ -347,8 +355,8 @@ class ReviewMixin:
         verdict = result.get("verdict")
         if verdict not in outcomes:
             raise wf.WorkflowError("Review verdict is invalid")
-        if draft_feedback:
-            # Only a fresh round on the ready PR may approve or request changes.
+        if comment_only:
+            # A draft or a PR by this app can only receive non-blocking feedback.
             verdict = "COMMENT"
         if self._is_private_mcp_review(job):
             summary, comments = self._review_content(job, target, base, sha, result)
