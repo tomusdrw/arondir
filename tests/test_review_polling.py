@@ -57,9 +57,10 @@ class Polls:
             self.pulls.append(number)
             result = self.prs[number]
         else:
-            assert "--paginate" in args, args
-            result = [self.comments if "/issues/" in args[4] and "/comments?" in args[4] else []]
-        return SimpleNamespace(returncode=0, stdout=json.dumps(result))
+            assert "--include" in args, args
+            result = self.comments if "/issues/" in args[4] and "/comments?" in args[4] else []
+        headers = "HTTP/2.0 200 OK\n\n" if "--include" in args else ""
+        return SimpleNamespace(returncode=0, stdout=headers + json.dumps(result))
 
     def poll(self, now, **kwargs):
         self.now = now
