@@ -452,6 +452,12 @@ def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
         assert page.index("entry-1#entry-1") < page.index("Collecting samples")
         assert "Pi" in page and f'href="/runs/{trace.run_id}"' in page
         assert f'href="/runs/{trace.run_id}?before={message + 1}&amp;open=entry-{message}#entry-{message}"' in page
+        # A focused preview link must keep its identity as the two-entry window moves.
+        with trace.scope(research_id=job_id):
+            newer = trace.session.record("autoresearch", "message", "Assistant", "Next step")
+        updated = client.get(f"/autoresearch/{job_id}", headers={"X-Arondir-Refresh": "1"}).text
+        assert re.findall(r'id="entry-(\d+)"', page) == ["1", str(message)]
+        assert re.findall(r'id="entry-(\d+)"', updated) == [str(message), str(newer)]
         pinned = client.get(f"/runs/{trace.run_id}?before={message + 1}&open=entry-{message}").text
         assert f'id="entry-{message}"' in pinned and pinned.count(text) == 1
         assert '<details class="session-entry" open>' not in pinned

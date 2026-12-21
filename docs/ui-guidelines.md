@@ -4,10 +4,9 @@ Ten dokument jest kanonicznym przewodnikiem po systemie UI projektu Arondir. Ka�
 
 ## 1. Jedno źródło prawdy
 
-Cały system UI opiera się na trzech elementach:
-
 - `arondir/ui.py` — jedyny shell HTML (`render_page`), słownik tokenów kolorystycznych (`PALETTE`), rejestr ikon SVG (`icon`), ładowanie ilustracji nagłówkowych (`LANDSCAPES`), formatowanie czasów i etykiet (`format_time`, `humanize_label`) oraz helpery komponentów (`page_heading`, `section_heading`, `status_pill`, `count_badge`, `escape`).
 - `arondir/ui.css` — jedyny arkusz CSS dla wszystkich podstron webowych, wstrzykiwany inline w `<style>` przez `render_page`.
+- `arondir/refresh.js` — obsługuje ręczne i automatyczne odświeżanie danych w miejscu.
 - `arondir/landscape-*.svg` — seria 6 spójnych krajobrazów SVG (`420×133`) przypisanych do głównych zakładek (`activity`, `chat`, `reviews`, `autoresearch`, `mcp`, `config`).
 
 ### Zasady twarde
@@ -64,7 +63,6 @@ Cały system UI opiera się na trzech elementach:
 - **Nagłówek sekcji (`section_heading`)**: `section_heading("Jobs", count=len(jobs), action_html=refresh_link)`.
 - **Statystyki (`.ui-stats` / `.ui-stat`)**: siatka 3 kolumn (1 kolumna poniżej `680px`), opcjonalny akcent górny `.ui-stat-warn` / `.ui-stat-danger`.
 - **Listy i wiersze (`.ui-card` + `.ui-row.ui-list-row`)**: kafelek ikony `.ui-mark` (`38×38`, `border-radius: 11px`), `.ui-info` (`.ui-title` + `.ui-meta`), prawa kolumna `.ui-side` (`.pill` + czas/akcja) i opcjonalny chevron `.ui-row-chevron` (`.ui-row-nav`). Wiersze z dodatkowym linkiem bocznym używają wzorca stretched-link (`.ui-row-link` + `.ui-row-action`), aby klikalny był cały wiersz.
-- **Odświeżanie danych** odbywa się w tle przez `arondir/refresh.js`. Używaj `ui.refresh_link(...)` dla ręcznych aktualizacji i `refresh_seconds` dla monitorowania. Żądania z nagłówkiem `X-Arondir-Refresh: 1` zwracają tylko `<main>`. Po zakończeniu zadania pomiń interwał. Zachowuj wpisany tekst, zaznaczenia i otwarte szczegóły. Wierszom zmieniającym pozycję nadaj stabilne identyfikatory.
 - **Czas i etykiety**: zamiast surowych znaczników ISO i surowych enumów `snake_case` używaj `ui.format_time(...)` (`<time datetime="..." title="...">5m ago</time>`) i `ui.humanize_label(...)`.
 - **Pigułki statusów (`status_pill`)**: `.pill` (domyślna zielona), `.open` / `.reviewing`, `.delayed` / `.warn`, `.attention` / `.blocked`, `.muted` / `.ignored`. Każda dziedzina (np. statusy eksperymentów `keep`/`discard`/`crash`) musi jawnie mapować swoje stany.
 - **Karty wyboru radio/checkbox (`.ui-choice`)**: używane zarówno w decyzjach Reviews, jak i w wyborze scope/repozytoriów MCP/OAuth; wspierają `.high-privilege` i `.disabled`.
@@ -72,6 +70,14 @@ Cały system UI opiera się na trzech elementach:
 - **Bannery**: `.banner.token` (sukces/kolejka/token), `.banner.notice` (ostrzeżenie), `.banner.error` (błąd z `role="alert"`).
 - **Diagnostyka i tabele**: `.diag-box` + `pre.diag`, `.exp-diag`, `.table-wrap > table`.
 - **Ikony (`icon(name)`)**: wspólny zestaw ikon stroke `24×24`, `stroke-width="1.8"`, `aria-hidden="true"`. Nowe ikony dopisuj do `_ICONS` w `arondir/ui.py`.
+
+### Odświeżanie danych w tle
+
+1. Użyj `ui.refresh_link(...)` do ręcznego odświeżania bieżącego widoku. Dla automatycznych odczytów ustaw `refresh_seconds`, a po zakończeniu zadania ustaw `0`. Zapis i inne operacje zmieniające stan pozostają zwykłymi formularzami.
+2. Przekaż `fragment=_is_refresh(request)` do renderera. Dla nagłówka `X-Arondir-Refresh: 1` zwróć tylko `<main>` z aktualnym interwałem. Zachowaj autoryzację, ochronę CSRF i `Cache-Control: no-store`.
+3. Aby ręcznie aktualizować tylko część widoku, umieść kontrolkę w elemencie z unikalnym `id` i atrybutem `data-refresh-scope`. W obu odpowiedziach musi istnieć ten sam element. Przykładowo `#config-agent` obejmuje historię i jej kursor, a wersja pliku pozostaje przy edytorze.
+4. Grupy i wiersze, które mogą zmieniać kolejność, potrzebują stabilnego identyfikatora. Użyj `id` unikalnego w dokumencie lub `data-key` unikalnego w obrębie tego samego rodzica. Atrybut `data-preserve` zachowuje treść dopasowanego elementu, np. niewysłane pytanie w Config.
+5. Uruchom `uv run pytest -q tests/test_dashboard.py -k browser` z dostępnym Chromium lub Chrome. Sprawdź, czy testy wykonały się na koncie bez uprawnień roota. Dodaj przypadek z otwartym wierszem lub wpisanym tekstem, jeśli zmieniasz zachowanie formularza.
 
 ## 5. Ilustracje krajobrazowe (`landscape-*.svg`)
 

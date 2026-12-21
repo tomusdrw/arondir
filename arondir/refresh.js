@@ -17,6 +17,7 @@ function patch(current, incoming) {
     current.nodeValue = incoming.nodeValue;
     return;
   }
+  if (current.hasAttribute("data-preserve")) return;
 
   // Open disclosures and dirty controls belong to the reader. Hidden fields
   // (including CSRF tokens) still need the values from the new response.
@@ -55,15 +56,15 @@ function update(next, trigger, url) {
   const focused = document.activeElement;
   const follow = !trigger && main.querySelector("#session-log") &&
     window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
-  // A created MCP token is only shown once. A task refresh must leave the
-  // conversation draft and its revision together, even across edits in another tab.
-  const token = main.querySelector("[data-preserve]");
+  // Only the original POST response contains a newly created MCP token.
+  const token = main.querySelector("#created-token");
   if (token) next.querySelector(".ui-heading").after(token.cloneNode(true));
-  if (trigger?.closest("#started") && main.querySelector(".chat-thread")) {
-    patch(main.querySelector("#started"), next.querySelector("#started"));
-  } else {
-    patch(main, next);
-  }
+  // A task or conversation update must leave the draft, its revision and
+  // validation feedback together, even across edits in another tab.
+  const scope = trigger?.closest("[data-refresh-scope]");
+  const incoming = scope ? next.ownerDocument.getElementById(scope.id) : next;
+  if (!incoming) throw new Error("Missing refresh scope");
+  patch(scope || main, incoming);
   if (trigger?.matches(".session-older")) {
     history.pushState(null, "", url);
   } else if (trigger && url.search !== location.search) {

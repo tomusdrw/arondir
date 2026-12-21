@@ -175,7 +175,6 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
   <input type="hidden" name="_csrf" value="{escape(csrf)}">
   <input type="hidden" name="revision" value="{escape(draft["revision"])}">
   <input type="hidden" name="eol" value="{eol}">
-  <input type="hidden" name="after" value="{history.get("latest", 0)}">
   {banner}
   <div class="config-layout">
     <div class="ui-card config-panel">
@@ -194,12 +193,13 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
         </div>
       </div>
     </div>
-    <div class="ui-card config-panel" id="config-agent">
+    <div class="ui-card config-panel" id="config-agent" data-refresh-scope>
+      <input type="hidden" name="after" value="{history.get("latest", 0)}">
       <div class="config-toolbar"><h2>{icon("chat")}Configuration agent</h2>{clear}</div>
       <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, text)}</div>
       <div class="field">
         <label for="config-message">Ask about this draft or describe a change</label>
-        <textarea id="config-message" name="message" rows="3" maxlength="4000"
+        <textarea id="config-message" name="message" rows="3" maxlength="4000" data-preserve
           placeholder="What should change?">
 {escape(message)}</textarea>
         <div class="config-send">

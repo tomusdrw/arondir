@@ -512,14 +512,16 @@ def _started(chat, show_research):
     sections = []
     for batch in reversed(chat["batches"]):
         tasks = batch["tasks"]
+        key = batch.get("plan_id", len(chat["batches"]) - len(sections))
         heading = "Started tasks" if not sections else "Earlier tasks"
         sections.append(
-            '<section>' + section_heading(heading, count=len(tasks), action_html="" if sections else _refresh(chat))
+            f'<section data-key="{escape(key)}">'
+            + section_heading(heading, count=len(tasks), action_html="" if sections else _refresh(chat))
             + '<div class="ui-card">' + "".join(
                 _task_row(t, i, show_research=show_research) for i, t in enumerate(tasks, 1)
             ) + '</div></section>'
         )
-    return '<div class="chat-history" id="started">' + "".join(sections) + '</div>' if sections else ""
+    return '<div class="chat-history" id="started" data-refresh-scope>' + "".join(sections) + '</div>' if sections else ""
 
 
 def render(inbox: InboxClient, cid: str | None, token: str, *, show_research: bool) -> tuple[str, int]:

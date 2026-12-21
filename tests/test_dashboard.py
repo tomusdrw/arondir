@@ -129,19 +129,140 @@ def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running
     assert 'data-refresh-seconds=' not in render(tmp_path, f"/runs/{finished_id}")
 
 
-def test_browser_updates_a_live_log_without_navigating_and_stops_at_completion(tmp_path, monkeypatch):
+def _browser_dom(tmp_path, url):
     import os
     import shutil
     import subprocess
 
     import pytest
 
-    from arondir.dashboard import DashboardApp
-    from arondir.telemetry import Trace
-
     browser = shutil.which("chromium") or shutil.which("google-chrome")
     if not browser or os.geteuid() == 0:
         pytest.skip("Requires a sandboxed Chromium or Chrome installation")
+
+    return subprocess.run(
+        [
+            browser, "--headless", "--no-first-run", "--disable-background-networking",
+            f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=9000", "--dump-dom", url,
+        ],
+        capture_output=True, text=True, timeout=25, check=True,
+    ).stdout
+
+
+def _exercise_refresh(tmp_path, initial, responses, actions, *, seconds=0):
+    """Run the bundled module against server-rendered fragments with deterministic fetch responses."""
+    page = ui.render_page("Test", initial, refresh_seconds=seconds)
+    fragments = [ui.render_page("Test", body, fragment=True) for body in responses]
+    driver = """
+        const fragments = FRAGMENTS;
+        window.fetch = async () => new Response(fragments.shift(), {headers: {"Content-Type": "text/html"}});
+        const find = selector => document.querySelector(selector);
+        async function click(selector) {
+          const control = find(selector);
+          // Keep the link on this temporary document, just like the dashboard's same-page links.
+          if (control.matches("a")) control.href = location.href;
+          control.click();
+          while (control.hasAttribute("aria-busy")) await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        try {
+          const result = await (async () => { ACTIONS })();
+          document.body.textContent = JSON.stringify(result);
+        } catch (error) {
+          document.body.textContent = error.stack;
+        }
+    """.replace("FRAGMENTS", json.dumps(fragments).replace("<", r"\u003c")).replace("ACTIONS", actions)
+    path = tmp_path / "dashboard.html"
+    path.write_text(page.replace("</html>", f'<script type="module">{driver}</script></html>'), encoding="utf-8")
+    dom = _browser_dom(tmp_path, path.as_uri())
+    result = html.unescape(re.search(r"<body>(.*?)</body>", dom, re.S)[1])
+    assert result.startswith("["), result[:500]
+    return json.loads(result)
+
+
+def test_browser_pausing_a_live_log_supersedes_an_unfinished_poll(tmp_path):
+    from arondir.dashboard_session import run_session
+    from arondir.telemetry import Trace
+
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="planning")
+
+    def panel(paused):
+        return run_session(trace.path.parent, trace.run_id, active=True, paused=paused, before=None)
+
+    live = panel(False)
+    paused = panel(True)
+    trace.session.record("planning", "message", "Assistant", "Late response")
+    result = _exercise_refresh(tmp_path, live, [paused, panel(False)], """
+        const respond = window.fetch;
+        let release;
+        const poll = await new Promise(started => {
+          window.fetch = (url, options) => {
+            window.fetch = respond;
+            started(options.signal);
+            return new Promise(resolve => { release = resolve; });
+          };
+        });
+        await click("#session-log h2 a");
+        release(await respond());
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return [poll.aborted, find("#session-log h2 a").textContent.trim(),
+                find("main").hasAttribute("data-refresh-seconds"), !!find(".session-message")];
+    """, seconds=2)
+    assert result == [True, "Resume live", False, False]
+
+
+def test_browser_checking_config_reply_keeps_validation_and_reloading_only_resets_file(tmp_path):
+    from arondir.dashboard_config import _render
+
+    info = dict(config_repo="acme/conf", config_branch="main", config_path="config.toml",
+                github=True, pending=False, initial=True)
+    draft = {"revision": "a" * 64, "text": "version = 1"}
+    turn = dict(id=1, message="Check version", error=None, result=None)
+    pending = dict(latest=1, turns=[turn], has_earlier=False)
+    answered = dict(latest=2, turns=[dict(turn, id=2, result=dict(reply="All good", text=""))], has_earlier=True)
+    initial = _render("csrf", draft, info, pending, validated=True, message="Unsent question")
+    reply = _render("csrf", draft, info, answered, message="Unsent question")
+    saved = _render("csrf", dict(text="version = 2", revision="b" * 64), info, answered)
+    result = _exercise_refresh(tmp_path, initial, [reply, saved], """
+        await click('#config-messages button[value="latest"]');
+        const validated = !!find(".config-validation details[open]");
+        const cursor = find('[name="after"]').value;
+        const answer = find("#config-messages article p:last-child").textContent;
+        await click("#config-editor a[data-refresh]");
+        return [answer, cursor, validated, !!find(".config-validation"), find("#config-message").value,
+                find("#config-text").value, find('[name="revision"]').value];
+    """)
+    assert result == ["All good", "2", True, False, "Unsent question", "version = 2", "b" * 64]
+
+
+def test_browser_task_refresh_keeps_the_open_batch_and_original_draft_revision(tmp_path):
+    from arondir.dashboard_chat import _conversation, _started
+
+    def batch(key):
+        task = dict(job_id=key, job_type="implementation", title=key, pr_url=None, pr_from=None,
+                    depends_on=[], options={}, target_repo="acme/app", draft="Measure latency")
+        return {"plan_id": key, "tasks": [task]}
+
+    def body(*batches):
+        chat = dict(conversation_id="c" * 32, revision=len(batches), messages=[], status="submitted",
+                    draft="", tasks=[], batches=batches)
+        return _conversation(chat, "csrf") + _started(chat, False)
+
+    first = batch("first")
+    result = _exercise_refresh(tmp_path, body(first), [body(first, batch("second"))], """
+        const original = find(".chat-task");
+        original.open = true;
+        find("#message").value = "My reply";
+        await click("#started a[data-refresh]");
+        return [find(".chat-task").dataset.key, original.isConnected && original.open,
+                find("#message").value, find('[name="revision"]').value];
+    """)
+    assert result == ["second", True, "My reply", "1"]
+
+
+def test_browser_updates_a_live_log_without_navigating_and_stops_at_completion(tmp_path, monkeypatch):
+    from arondir.dashboard import DashboardApp
+    from arondir.telemetry import Trace
 
     requests = []
     original = DashboardApp.handle_get
@@ -157,17 +278,10 @@ def test_browser_updates_a_live_log_without_navigating_and_stops_at_completion(t
     with _start_dashboard_harness(tmp_path, monkeypatch, logs_only=True) as (_, base_url, _, _):
         trace = Trace(tmp_path, "run")
         trace.emit("sandbox_started", stage="planning")
-        result = subprocess.run(
-            [
-                browser, "--headless", "--no-first-run", "--disable-background-networking",
-                f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=9000", "--dump-dom",
-                f"{base_url}/runs/{trace.run_id}",
-            ],
-            capture_output=True, text=True, timeout=25, check=True,
-        )
+        dom = _browser_dom(tmp_path, f"{base_url}/runs/{trace.run_id}")
     assert requests == [None, "1"]
-    assert "Reply from the first poll" in result.stdout
-    assert "data-refresh-seconds=" not in result.stdout
+    assert "Reply from the first poll" in dom
+    assert "data-refresh-seconds=" not in dom
 
 
 def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False, extra_argv=()):

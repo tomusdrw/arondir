@@ -62,11 +62,11 @@ def _entry(row, *, multiple_repos, preview, page_link, open_target):
     )
     if page_link:
         href = f"{page_link}&open={target}#{target}"
-        if preview:
-            return f'<a class="session-line" href="{escape(href)}" title="View in session log · {context}">{line}</a>'
+        refresh = "" if preview else " data-refresh"
+        hint = "View in session log" if preview else "Pause updates and expand"
         return (
-            f'<a data-refresh class="session-line" id="{escape(target)}" href="{escape(href)}" '
-            f'title="Pause updates and expand · {context}">{line}</a>'
+            f'<a{refresh} class="session-line" id="{escape(target)}" href="{escape(href)}" '
+            f'title="{hint} · {context}">{line}</a>'
         )
     output = f'<pre class="session-output mono">{escape(body)}</pre>' if body else ""
     open_attr = " open" if open_target == target else ""

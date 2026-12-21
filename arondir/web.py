@@ -858,7 +858,7 @@ def create_app(
         if created_token:
             repos_display = ", ".join(created_token["repos"]) if created_token.get("repos") else "All allowed repos"
             banners.append(
-                '<div class="banner token" role="status" data-preserve>'
+                '<div class="banner token" role="status" id="created-token">'
                 '<strong>Static token created — copy it now; it will not be shown again.</strong>'
                 f'<div class="secret-box">{escape(created_token["token"])}</div>'
                 f'<div class="ui-meta"><span>Session <span class="mono">{escape(created_token["session_id"])}</span></span>'
