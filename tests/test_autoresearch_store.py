@@ -34,7 +34,7 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
         "max_minutes_limit": 480,
         "default_open_pr": True,
         "notify_on_complete": True,
-        "resume_on_restart": False,
+        "resume_on_restart": True,
     }
 
     custom = config.load(
@@ -50,7 +50,7 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
             'max_minutes_limit = 120\n'
             'default_open_pr = false\n'
             'notify_on_complete = false\n'
-            'resume_on_restart = true\n',
+            'resume_on_restart = false\n',
         )
     )
     assert custom["autoresearch"] == {
@@ -63,7 +63,7 @@ def test_config_autoresearch_defaults_and_validation(tmp_path):
         "max_minutes_limit": 120,
         "default_open_pr": False,
         "notify_on_complete": False,
-        "resume_on_restart": True,
+        "resume_on_restart": False,
     }
 
     bad_sections = [
@@ -559,6 +559,18 @@ def test_sanitize_diagnostic_text_and_read_prompt_summary(tmp_path):
         autoresearch_store.read_prompt_summary(work_sym_dir)
 
 
+@pytest.mark.parametrize("keep_tail", [True, False])
+def test_diagnostics_redact_command_and_json_credentials_before_clipping(keep_tail):
+    for raw in (
+        "bench --to\x1b[31mken\x1b[0m " + "private" * 100,
+        '{"password": "' + "private" * 100 + '"}',
+        "token=first bench --api-key private",
+    ):
+        cleaned = autoresearch_store.sanitize_diagnostic_text(raw, max_chars=40, keep_tail=keep_tail)
+        assert "[redacted]" in cleaned
+        assert "private" not in cleaned and "first" not in cleaned
+
+
 def test_parse_experiment_log_extracts_sanitized_per_experiment_diagnostic(tmp_path):
     work = tmp_path / "diag_log"
     (work / ".auto").mkdir(parents=True)
@@ -676,3 +688,97 @@ def test_list_state_ids_returns_regular_matching_ids_without_opening(tmp_path):
     (state_dir / "not-a-job.json").write_text("{}", encoding="utf-8")
 
     assert autoresearch_store.list_state_ids(state_dir) == {valid_a, valid_b}
+
+
+def test_pi_baseline_failures_have_separate_counts_diagnostics_and_real_duration(tmp_path):
+    auto = tmp_path / ".auto"
+    auto.mkdir()
+    rows = [
+        {"type": "config", "metricName": "bytes"},
+        {"status": "crash", "metric": 0, "timing": {"runSeconds": 0.858, "loopSeconds": 600},
+         "asi": {"rollback_reason": "benchmark failed (exit 1)", "learning": "Offline /home/dev/cache token=private"}},
+        {"status": "checks_failed", "metric": 75, "asi": {"rollback_reason": "checks.sh failed"}},
+        {"status": "keep", "metric": 100, "commit": "aaaaaaa", "asi": {"learning": "private note"}},
+        {"status": "crash", "metric": 0, "error": "failed", "duration_ms": 50,
+         "timing": {"runSeconds": 11}, "asi": {"rollback_reason": "lower priority"}},
+        {"status": "keep", "metric": 0, "commit": "bbbbbbb"},
+    ]
+    log_file = auto / "log.jsonl"
+    log_file.write_text("".join(json.dumps(row) + "\n" for row in rows[:3]))
+    early = autoresearch_store.parse_experiment_log(tmp_path)
+    assert early["metric"]["baseline"] is None
+    assert early["setup_count"] == 2 and early["crashed_count"] == 0
+    assert early["discarded_count"] == 0
+    log_file.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    parsed = autoresearch_store.parse_experiment_log(tmp_path)
+    assert parsed["setup_count"] == 2 and parsed["crashed_count"] == 1
+    assert parsed["metric"]["baseline"] == 100
+    assert parsed["metric"]["best"] == 0
+    exps = parsed["experiments"]
+    assert [r["phase"] for r in exps] == ["setup", "setup", "baseline", "experiment", "experiment"]
+    assert [r["metric"] for r in exps] == [None, 75, 100, None, 0]
+    assert exps[0]["duration_ms"] == 858
+    assert exps[0]["diagnostic"] == "benchmark failed (exit 1)\nOffline [redacted-path] token=[redacted]"
+    assert exps[1]["diagnostic"] == "checks.sh failed"
+    assert exps[2]["diagnostic"] == ""
+    assert exps[3]["duration_ms"] == 50 and exps[3]["diagnostic"] == "failed"
+
+
+@pytest.mark.parametrize("value", [None, False, "42", float("inf")])
+def test_unmeasured_keep_cannot_supply_a_commit_for_resume_or_publication(tmp_path, value):
+    rows = [{"status": "crash", "metric": 0}, {"status": "keep", "metric": value, "commit": "abc1234"}]
+    (tmp_path / "autoresearch.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
+    parsed = autoresearch_store.parse_experiment_log(tmp_path)
+    assert all(row["phase"] != "baseline" for row in parsed["experiments"])
+    assert parsed["metric"]["best"] is None
+    assert parsed["best_commit"] is None
+
+
+@pytest.mark.parametrize(("results", "expected"), [
+    ([], (None, None, None)),
+    ([("discard", 47)], (47, None, None)),
+    ([("discard", 47), ("keep", 50), ("keep", 60)], (50, 60, 20)),
+    ([("keep", 0)], (0, 0, 0)),
+])
+def test_legacy_snapshot_recomputes_metric_after_setup_failures(tmp_path, results, expected):
+    rows = [{"index": 1, "status": "crash", "metric": 0}]
+    rows.extend({"index": i, "status": status, "metric": value}
+                for i, (status, value) in enumerate(results, start=2))
+    job_id = "a" * 32
+    metadata = {"name": "throughput", "unit": "ops/s", "direction": "higher"}
+    path = autoresearch_store.write_state(tmp_path, job_id, {
+        "experiments": rows, "iterations_completed": len(rows),
+        "metric": dict(metadata, baseline=0, best=0, delta_pct=0),
+    })
+    original = path.read_bytes()
+    snapshot = autoresearch_store.read_state(tmp_path, job_id)
+    assert snapshot["setup_count"] == 1
+    assert snapshot["experiments"][0]["metric"] is None
+    baseline, best, delta = expected
+    assert snapshot["metric"] == dict(metadata, baseline=baseline, best=best, delta_pct=delta)
+    assert autoresearch_store.list_states(tmp_path) == [snapshot]
+    assert path.read_bytes() == original
+
+
+def test_legacy_snapshot_keeps_original_metric_for_incomplete_history(tmp_path):
+    job_id = "b" * 32
+    metric = {"baseline": 100, "best": 80, "delta_pct": -20}
+    autoresearch_store.write_state(tmp_path, job_id, {
+        "experiments": [{"index": 1, "status": "crash", "metric": 0}],
+        "iterations_completed": 3, "metric": metric,
+    })
+    assert autoresearch_store.read_state(tmp_path, job_id)["metric"] == metric
+
+
+def test_pi_untrusted_metadata_is_bounded_and_optional(tmp_path):
+    (tmp_path / ".auto").mkdir()
+    rows = [
+        {"status": "crash", "timing": {"runSeconds": seconds}, "asi": []}
+        for seconds in (None, -1, False, float("inf"), 1e307, 10**500)
+    ] + [{"status": "crash", "timing": [], "asi": {"rollback_reason": "exit 1", "learning": "x"*600}}]
+    (tmp_path / ".auto/log.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
+    parsed = autoresearch_store.parse_experiment_log(tmp_path)
+    assert all(row["duration_ms"] is None for row in parsed["experiments"])
+    detail = parsed["experiments"][-1]["diagnostic"]
+    assert detail.startswith("exit 1") and len(detail) <= 500
+    json.dumps(parsed, allow_nan=False)

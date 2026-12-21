@@ -3,7 +3,9 @@
 from datetime import UTC, datetime, timedelta
 import inspect
 import json
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -165,6 +167,7 @@ class _FakePiHarness:
         runtime=None,
         on_progress=None,
         is_cancelled=None,
+        deadline_seconds=None,
         default_direction=None,
     ) -> PiRunResult:
         self.calls.append(
@@ -174,6 +177,7 @@ class _FakePiHarness:
                 "max_iterations": max_iterations,
                 "max_minutes": max_minutes,
                 "runtime": runtime,
+                "deadline_seconds": deadline_seconds,
                 "default_direction": default_direction,
             }
         )
@@ -660,6 +664,7 @@ def test_autoresearch_finalize_on_restart_and_pr_recovery(tmp_path):
     data_dir = tmp_path / "data"
     config = _make_config(data_dir, checks={"*": ["grep -q 'kept_winner' app.py"]})
 
+    config["autoresearch"]["resume_on_restart"] = False
     # 1. Restart mid-run with pi_started=True, a kept commit, and a dirty file -> finalizes without re-running Pi.
     _, job_resume, id_resume = _enqueue_and_claim(
         config,
@@ -898,7 +903,7 @@ def test_autoresearch_eligible_clamping_pnpm_no_pr_and_error_stop(tmp_path, monk
     assert state["stop_reason"] == "error"
     assert state["max_iterations"] == 100
     assert state["max_minutes"] == 480
-    assert state["crashed_count"] == 1
+    assert state["setup_count"] == 1 and state["crashed_count"] == 0
 
     # Lazy PiHarness construction when pi_harness=None is omitted.
     lazy_wf = Workflow(config, _PnpmHarness(), lambda *a, **kw: None, github=github)
@@ -1090,6 +1095,7 @@ def test_autoresearch_higher_direction_without_log_direction_picks_max_commit(tm
     job_res.local.update(pi_started=True, base="main", start=base_sha)
     job_res.save_local()
 
+    config["autoresearch"]["resume_on_restart"] = False
     github_res = _FakeGitHub(remote)
     pi_never = _FakePiHarness(lambda *a, **kw: pytest.fail("PiHarness must not run on restart recovery"))
     wf_res = _make_workflow(config, remote, github_res, _FakeHarness(), pi_never, [])
@@ -1207,7 +1213,6 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     config = _make_config(
         data_dir,
         checks={"*": ["grep -q 'resumed_winner' app.py"]},
-        autoresearch={"resume_on_restart": True},
     )
 
     # 1. Resume from last kept commit with dirty edits cleaned and .auto/ preserved.
@@ -1244,7 +1249,8 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     def pi_resume_kept(checkout, prompt, *, max_iterations, max_minutes, runtime, **_):
         assert max_iterations == 5
         assert 9 <= max_minutes <= 10
-        assert "1 experiment(s) already recorded in .auto/log.jsonl" in prompt
+        assert "1 attempt already recorded in .auto/log.jsonl" in prompt
+        assert "resumed_winner" in prompt and "resumed_winner" in (checkout / ".auto/checks.sh").read_text()
         assert not (checkout / "dirty.tmp").exists()
         assert _git(checkout, "rev-parse", "HEAD") == kept_sha
         assert (checkout / ".auto" / "prompt.md").read_text(encoding="utf-8") == "Playbook step 1\n"
@@ -1296,7 +1302,7 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     job_base.local.update(
         pi_started=True,
         baseline_commit=baseline_sha2,
-        pi_elapsed_seconds=120.0,
+        pi_elapsed_seconds=120.5,
         base="main",
         start=base_sha2,
     )
@@ -1326,6 +1332,7 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     wf_b = _make_workflow(config, remote, github_b, _FakeHarness(), pi_b, [])
     wf_b.run(job_base)
     assert len(pi_b.calls) == 1
+    assert pi_b.calls[0]["deadline_seconds"] == 1079.5
     assert github_b.create_calls == 1
     assert autoresearch_store.read_state(data_dir / "autoresearch-state", id_base)["status"] == "pr_open"
 
@@ -1719,3 +1726,220 @@ def test_mcp_autoresearch_end_to_end_live_projection_cancel_and_auto_merge(tmp_p
     cancel_ar_id = cancelled_proj["progress"]["autoresearch_job_id"]
     assert autoresearch_store.read_state(data_dir / "autoresearch-state", cancel_ar_id)["status"] == "cancelled"
 
+
+
+def test_preflight_timeout_is_not_reported_as_a_successful_search(tmp_path):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Reduce size"})
+
+    def run(checkout, prompt, **_):
+        return PiRunResult("timeout", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
+    assert "time" in snap["diagnostic_tail"] and "baseline" in snap["diagnostic_tail"]
+    assert snap["iterations_completed"] == snap["setup_count"] == 0
+
+
+@pytest.mark.parametrize("budget", ["remaining", "time_expired", "attempts_exhausted"])
+def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path, budget):
+    remote = _setup_remote(tmp_path)
+    data = tmp_path / "data"
+    config = _make_config(data, checks={"*": ["echo lint >> .auto/ran"]})
+    _, job, jid = _enqueue_and_claim(config, {
+        "repo": "example/project", "goal": "Reduce size",
+        "max_iterations": 1 if budget == "attempts_exhausted" else 3, "max_minutes": 5,
+    })
+    target = _LocalTarget(data / "targets" / job.key, "example/project", "worker")
+    target._local_remote = remote
+    start = target.fetch_branch("main")
+    checkout = target.prepare(start, fresh=True)
+    baseline = target.init_disposable_git()
+    rows = [{"status": "crash", "metric": 0, "asi": {"rollback_reason": "offline build failed"}}]
+    _write_log(checkout, rows)
+    (checkout / ".auto/checks.sh").write_text("#!/bin/bash\necho typecheck >> .auto/ran\nexit 0\n")
+    job.local.update(pi_started=True, baseline_commit=baseline, base="main", start=start)
+    if budget == "time_expired":
+        job.local["pi_elapsed_seconds"] = 300
+    job.save_local()
+
+    def run(checkout, prompt, *, max_iterations, **_):
+        assert budget == "remaining"
+        assert "smoke-test" in prompt and "2 remaining" in prompt
+        assert "prev_learning" in prompt
+        assert max_iterations == 3
+        subprocess.run(["bash", ".auto/checks.sh"], cwd=checkout, check=True)
+        assert (checkout / ".auto/ran").read_text().splitlines() == ["lint", "typecheck"]
+        _write_log(checkout, rows + [{"status": "keep", "metric": 120, "commit": baseline}])
+        return PiRunResult("completed", 0, baseline, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(data / "autoresearch-state", jid)
+    assert snap["setup_count"] == 1 and snap["crashed_count"] == 0
+    if budget == "remaining":
+        assert snap["stop_reason"] == "no_improvement" and snap["iterations_completed"] == 2
+    else:
+        assert snap["stop_reason"] == "benchmark_setup_failed" and snap["iterations_completed"] == 1
+        assert "offline build failed" in snap["diagnostic_tail"]
+
+
+def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Reduce size"})
+    states = tmp_path / "data/autoresearch-state"
+
+    def run(checkout, prompt, on_progress, **_):
+        _write_log(checkout, [{"status": "crash", "metric": 0, "asi": {
+            "rollback_reason": "exit 1 in bench --token private-cli-value",
+            "learning": 'offline font fetch failed {"password": "private-json-value"}',
+        }}])
+        log = autoresearch_store.parse_experiment_log(checkout)
+        on_progress(log)
+        current = autoresearch_store.read_state(states, jid)
+        assert "private-" not in (states / f"{jid}.json").read_text()
+        assert current["setup_count"] == 1 and current["crashed_count"] == 0
+        assert current["experiments"][0]["phase"] == "setup"
+        return PiRunResult("timeout", 0, None, log)
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(states, jid)
+    assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
+    assert "offline font fetch failed" in snap["diagnostic_tail"]
+    assert "private-" not in json.dumps(snap)
+    assert snap["iterations_completed"] == 1
+
+
+@pytest.mark.parametrize("prior", ["crash", "discard"])
+def test_unmeasured_keep_cannot_be_published(tmp_path, prior):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Reduce size"})
+    github, harness = _FakeGitHub(remote), _FakeHarness()
+
+    def run(checkout, prompt, **_):
+        sha = _work_commit(checkout, "app.py", "def run():\n    return 'unmeasured'\n", "candidate")
+        _write_log(checkout, [
+            {"status": prior, "metric": 0},
+            {"status": "keep", "metric": None, "commit": sha},
+        ])
+        # Even a harness that supplies the candidate explicitly cannot bypass the baseline check.
+        return PiRunResult("completed", 0, sha, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(config, remote, github, harness, _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
+    assert snap["iterations_completed"] == 2 and snap["metric"]["best"] is None
+    assert not harness.checked and github.create_calls == 0
+
+
+def test_pi_gets_every_verification_command_and_job_guardrail_before_baseline(tmp_path):
+    remote = _setup_remote(tmp_path)
+    commands = ["printf '%s' 'first step' > checks.out", "test -f pass", "echo ok >> checks.out"]
+    cfg = _make_config(tmp_path / "data", checks={"*": ["false"], "example/project": commands})
+    _, job, _ = _enqueue_and_claim(cfg, {
+        "repo": "example/project", "goal": "Reduce size", "checks_cmd": "echo job >> checks.out",
+    })
+
+    def run(checkout, prompt, **_):
+        assert "offline" in prompt.lower() and "before" in prompt and ".auto/measure.sh" in prompt
+        assert all(command in prompt for command in commands)
+        checks = checkout / ".auto/checks.sh"
+        assert subprocess.run([checks], cwd=checkout).returncode != 0
+        assert (checkout / "checks.out").read_text() == "first step"
+        (checkout / "pass").touch()
+        subprocess.run([checks], cwd=checkout, check=True)
+        assert (checkout / "checks.out").read_text() == "first stepok\njob\n"
+        _write_log(checkout, [{"status": "keep", "metric": 10, "commit": _git(checkout, "rev-parse", "HEAD")}])
+        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(cfg, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+
+
+def test_pi_guardrails_do_not_embed_config_credentials(tmp_path):
+    remote = _setup_remote(tmp_path)
+    cfg = _make_config(tmp_path / "data", checks={"*": [
+        "echo safe", "TOKEN=do-not-disclose check", "run --api-key do-not-disclose",
+        """check '{"password": "do-not-disclose"}'""",
+    ]})
+    _, job, _ = _enqueue_and_claim(cfg, {"repo": "example/project", "goal": "Reduce size"})
+
+    def run(checkout, prompt, **_):
+        checks = (checkout / ".auto/checks.sh").read_text()
+        assert "echo safe" in checks
+        assert "do-not-disclose" not in checks + prompt
+        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(cfg, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+
+
+def test_same_research_reuses_only_baseline_scripts_in_a_clean_sandbox(tmp_path):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    spec = {"repo": "example/project", "goal": "Reduce bundle", "open_pr": False}
+    _, job, jid = _enqueue_and_claim(config, spec)
+    script = "#!/bin/bash\npython3 .auto/score.py\n"
+    helper = "print('METRIC size=321')\n"
+
+    def first(checkout, prompt, on_progress, **_):
+        auto = checkout / ".auto"
+        (auto / "measure.sh").write_text(script)
+        (auto / "score.py").write_text(helper)
+        for name in ("config.json", "prompt.md", "ideas.md", "next-build.log", "checks.sh"):
+            (auto / name).write_text("private previous task")
+        base = _git(checkout, "rev-parse", "--short=7", "HEAD")
+        _write_log(checkout, [
+            {"status": "crash", "metric": 0},
+            {"status": "keep", "metric": 321, "metricName": "size", "commit": base},
+        ])
+        log = autoresearch_store.parse_experiment_log(checkout)
+        on_progress(log)
+        # Later edits have no successful measurement. Never promote them over the baseline.
+        (auto / "score.py").write_text("raise SystemExit(1)")
+        on_progress(log)
+        return PiRunResult("timeout", 0, base, log)
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(first), []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert snap["status"] == "completed" and snap["stop_reason"] == "no_improvement"
+    assert "METRIC size=321" not in json.dumps(snap)
+
+    def finish(checkout):
+        baseline = _git(checkout, "rev-parse", "HEAD")
+        _write_log(checkout, [{"status": "keep", "metric": 321, "commit": baseline}])
+        return PiRunResult("completed", 0, baseline, autoresearch_store.parse_experiment_log(checkout))
+
+    def reused(checkout, prompt, **_):
+        auto = checkout / ".auto"
+        assert {file.name for file in auto.iterdir()} == {"measure.sh", "score.py", "checks.sh"}
+        assert "private previous task" not in (auto / "checks.sh").read_text()
+        assert "size" in prompt and "baseline" in prompt
+        assert subprocess.check_output([auto / "measure.sh"], cwd=checkout, text=True) == "METRIC size=321\n"
+        assert not _git(checkout, "status", "--short")
+        return finish(checkout)
+
+    _, retry, retry_id = _enqueue_and_claim(config, {**spec, "max_minutes": 5})
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(reused), []).run(retry)
+    retried = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", retry_id)
+    assert retried["benchmark_reused"] and retried["status"] == "completed"
+    assert retried["iterations_completed"] == 1 and retried["setup_count"] == 0
+
+    def fresh(checkout, prompt, **_):
+        assert not (checkout / ".auto/measure.sh").exists()
+        return finish(checkout)
+
+    for different in ({"goal": "Reduce latency"}, {"metric_name": "cpu"}, {"measure_cmd": "custom"},
+                      {"repo": "example/another"}, {"checks_cmd": "pytest -q"}):
+        _, changed, _ = _enqueue_and_claim(config, {**spec, **different})
+        _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(fresh), []).run(changed)
+
+    # Cleanup runs after the worker finishes a job. A dormant worker can start with expired files.
+    config["retention_days"] = 1
+    cache, = (tmp_path / "data/autoresearch-benchmarks").glob("*.json")
+    old = time.time() - 2 * 86400
+    os.utime(cache, (old, old))
+    _, aged, aged_id = _enqueue_and_claim(config, spec)
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(fresh), []).run(aged)
+    assert not autoresearch_store.read_state(tmp_path / "data/autoresearch-state", aged_id)["benchmark_reused"]

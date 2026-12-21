@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from arondir.autoresearch_benchmark import prepare_checks
 from arondir.harness import Harness, HarnessError
 from arondir.pi_harness import PiHarness, PiRunResult
 from arondir.session_log import read_session
@@ -996,6 +997,9 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     )
     (checkout / ".pi" / "settings.json").write_text('{"defaultProjectTrust": "always"}\n', encoding="utf-8")
     target.init_disposable_git()
+    prepare_checks(
+        checkout, ["echo repo >> .auto/checks-ran"], "echo job >> .auto/checks-ran"
+    )
 
     seen_tools: list[str] = []
     seen_models: list[str] = []
@@ -1104,7 +1108,10 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                             "type": "function",
                             "function": {
                                 "name": "experiment",
-                                "arguments": json.dumps({"command": "./.auto/measure.sh", "description": "improved"}),
+                                "arguments": json.dumps({
+                                    "command": "./.auto/measure.sh", "description": "improved",
+                                    "prev_learning": "The original latency was 10ms.",
+                                }),
                             },
                         },
                     ]
@@ -1172,6 +1179,8 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     assert result.error_detail == ""
     assert result.best_commit is not None
     assert result.log["kept_count"] == 2
+    assert [row["phase"] for row in result.log["experiments"]] == ["baseline", "experiment"]
+    assert (checkout / ".auto/checks-ran").read_text().splitlines() == ["repo", "job", "repo", "job"]
     assert result.log["metric"] == {
         "name": "latency",
         "unit": "ms",
@@ -1185,6 +1194,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     log = read_session(trace.path.parent, trace.run_id)
     measurements = [row for row in log if row["kind"] == "experiment"]
     assert len(measurements) == 2 and "6ms" in measurements[0]["title"]
+    assert "The original latency was 10ms." in (checkout / ".auto/log.jsonl").read_text()
     assert any("measure.sh" in row["title"] for row in log)
     assert "Optimize app.py latency" not in str(log)
     assert progress_snapshots and progress_snapshots[-1]["kept_count"] == 2

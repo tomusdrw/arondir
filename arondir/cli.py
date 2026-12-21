@@ -19,6 +19,7 @@ from enum import Enum, auto
 from pathlib import Path
 from types import SimpleNamespace
 
+from .autoresearch_benchmark import prune_benchmarks
 from .autoresearch_store import (
     JOB_ID_RE,
     enqueue_job,
@@ -205,8 +206,11 @@ def _autoresearch_completion_summary(stage: str, outcome: str, snapshot: dict | 
     kept = int(snapshot.get("kept_count") or 0)
     discarded = int(snapshot.get("discarded_count") or 0)
     crashed = int(snapshot.get("crashed_count") or 0)
-    total = int(snapshot.get("iterations_completed") or (kept + discarded + crashed))
-    lines.append(f"Experiments: {total} run ({kept} kept, {discarded} discarded, {crashed} crashed)")
+    setup = int(snapshot.get("setup_count") or 0)
+    total = int(snapshot.get("iterations_completed") or (setup + kept + discarded + crashed))
+    if setup:
+        lines.append(f"Benchmark setup failures: {setup}")
+    lines.append(f"Experiments: {total - setup} run ({kept} kept, {discarded} discarded, {crashed} crashed)")
     if snapshot.get("verification_summary"):
         lines.append(str(snapshot["verification_summary"]))
     return "\n".join(lines)
@@ -604,7 +608,10 @@ def show_autoresearch_status(root: Path, job_id: str | None) -> int:
             discarded = snap.get("discarded_count", 0)
             crashed = snap.get("crashed_count", 0)
             iter_str = f"{iters}/{max_iters}" if max_iters is not None else str(iters)
-            print(f"iterations: {iter_str} (kept={kept}, discarded={discarded}, crashed={crashed})")
+            setup = snap.get("setup_count", 0)
+            print(f"iterations: {iter_str} (setup_failed={setup}, kept={kept}, discarded={discarded}, crashed={crashed})")
+            if snap.get("benchmark_reused"):
+                print("benchmark_reused: true")
             if metric_line := _format_metric_summary(snap.get("metric") or {}):
                 print(metric_line)
             if snap.get("verification_summary"):
@@ -655,6 +662,8 @@ def show_autoresearch_status(root: Path, job_id: str | None) -> int:
         max_iters = snap.get("max_iterations")
         iter_str = f"iter={iters}/{max_iters}" if max_iters is not None else f"iter={iters}"
         parts = [jid, f"{status} {cancel_tag}".strip(), repo, iter_str, f"kept={snap.get('kept_count', 0)}"]
+        if snap.get("setup_count"):
+            parts.append(f"setup_failed={snap['setup_count']}")
         if metric_str := _format_metric_summary(snap.get("metric") or {}):
             parts.append(metric_str)
         if snap.get("pr_url"):
@@ -829,6 +838,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             try:
                 prune_states(root / "autoresearch-state", config["retention_days"])
                 prune_cancel_markers(root / "inbox", root / "autoresearch-state", config["retention_days"])
+                prune_benchmarks(root, config["retention_days"])
             except (OSError, ValueError) as exc:
                 print(f"Autoresearch state cleanup failed: {trace.clean(str(exc))} (run {trace.run_id})", file=sys.stderr)
                 trace.emit("autoresearch_state_prune_failed", **error_fields(exc))

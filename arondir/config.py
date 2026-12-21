@@ -197,7 +197,7 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
         ("enabled", True),
         ("default_open_pr", True),
         ("notify_on_complete", True),
-        ("resume_on_restart", False),
+        ("resume_on_restart", True),
     ):
         if type(autoresearch.setdefault(key, default)) is not bool:
             raise ValueError(f"autoresearch.{key} must be a boolean")

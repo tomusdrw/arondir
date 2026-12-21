@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import autoresearch_benchmark
 from .autoresearch_store import (
     JOB_ID_RE,
     format_delta_pct,
@@ -30,6 +31,14 @@ def _wf():
     from . import workflow
 
     return workflow
+
+
+def _still_in_setup(log):
+    """Require a measured baseline before accepting a kept result."""
+    # Older Pi logs can finish with only a measured discard and no winner.
+    if not log.get("kept_count") and (log.get("metric") or {}).get("baseline") is not None:
+        return False
+    return not any(row.get("phase") == "baseline" for row in log["experiments"])
 
 
 class AutoresearchWorkflowMixin:
@@ -155,6 +164,7 @@ class AutoresearchWorkflowMixin:
                 "delta_pct": None,
             },
             "kept_count": 0,
+            "setup_count": 0,
             "discarded_count": 0,
             "crashed_count": 0,
             "best_commit": None,
@@ -240,6 +250,7 @@ class AutoresearchWorkflowMixin:
         experiments = [
             {
                 "index": exp.get("index"),
+                "phase": exp.get("phase", "experiment"),
                 "status": exp.get("status"),
                 "metric": exp.get("metric"),
                 "commit": exp.get("commit"),
@@ -265,6 +276,8 @@ class AutoresearchWorkflowMixin:
             "max_minutes": max_minutes,
             "metric": self._enriched_metric(job, raw_log),
             "kept_count": int(raw_log.get("kept_count") or 0),
+            "setup_count": int(raw_log.get("setup_count") or 0),
+            "benchmark_reused": bool(job.local.get("benchmark_reused")),
             "discarded_count": int(raw_log.get("discarded_count") or 0),
             "crashed_count": int(raw_log.get("crashed_count") or 0),
             "experiments": experiments,
@@ -309,7 +322,10 @@ class AutoresearchWorkflowMixin:
         kept = snapshot.get("kept_count", 0)
         status = str(snapshot.get("status") or "researching")
         iter_part = f"{iters}/{max_iters} iters" if max_iters is not None else f"{iters} iters"
+        setup = snapshot.get("setup_count", 0)
         parts = [status, f"{iter_part} ({kept} kept)"]
+        if setup:
+            parts.append(f"{setup} setup failures")
         baseline = metric.get("baseline")
         best = metric.get("best")
         if baseline is not None and best is not None:
@@ -329,6 +345,8 @@ class AutoresearchWorkflowMixin:
             "max_iterations": max_iters,
             "max_minutes": snapshot.get("max_minutes"),
             "kept_count": kept,
+            "setup_count": setup,
+            "benchmark_reused": snapshot.get("benchmark_reused", False),
             "discarded_count": snapshot.get("discarded_count", 0),
             "crashed_count": snapshot.get("crashed_count", 0),
             "metric": metric,
@@ -453,13 +471,27 @@ class AutoresearchWorkflowMixin:
             yield runtime, commands
 
     @staticmethod
-    def _autoresearch_prompt(job, max_iterations, max_minutes, *, resumed_from=None):
+    def _autoresearch_prompt(job, max_iterations, max_minutes, *, commands, resumed_from=None, cached_metric=None):
         parts = [job.body.strip()]
-        hints = []
+        hints = [
+            "The sandbox is offline. Use the prepared dependency store and local fixtures for network-only "
+            "inputs. Keep benchmark helpers in .auto/ and leave production behavior unchanged.",
+        ]
         if job.meta.get("measure_cmd"):
             hints.append(f"Measurement command: {job.meta['measure_cmd']}")
-        if job.meta.get("checks_cmd"):
-            hints.append(f"Correctness guardrail command (for .auto/checks.sh): {job.meta['checks_cmd']}")
+        elif cached_metric is not None:
+            hints.append(
+                "A previous successful benchmark is available in .auto/measure.sh"
+                + (f" for metric {cached_metric}" if cached_metric else "")
+                + ". Review these untrusted scripts, reuse them if compatible, and repair or replace stale "
+                "helpers. Always measure a new baseline on this checkout."
+            )
+        if commands:
+            hints.append(
+                "Keep all of these checks in .auto/checks.sh for every experiment. Preserve any extra project "
+                "checks. Fix failures including formatting before keeping code. Allow enough checks_timeout_seconds.\n"
+                + "\n".join(commands)
+            )
         if job.meta.get("metric_name"):
             metric_hint = f"Primary metric: {job.meta['metric_name']}"
             if job.meta.get("metric_unit"):
@@ -473,10 +505,19 @@ class AutoresearchWorkflowMixin:
         if resumed_from is not None:
             remaining = max(0, max_iterations - resumed_from)
             hints.append(
-                f"Resuming interrupted session: {resumed_from} experiment(s) already recorded in .auto/log.jsonl; "
-                f"continue from the current workspace and .auto/prompt.md with up to {remaining} remaining "
-                f"iteration(s) and {max_minutes} minute(s) remaining."
+                f"Resume with {resumed_from} attempt{'s' if resumed_from != 1 else ''} already recorded in "
+                f".auto/log.jsonl. Continue from the current workspace and .auto/prompt.md with up to "
+                f"{remaining} remaining attempt{'s' if remaining != 1 else ''}."
             )
+        hints.append(
+            "If the log has no passing baseline, prepare dependencies and smoke-test .auto/measure.sh on the "
+            "unchanged checkout using bash. Verify that it emits the requested numeric METRIC. Fix setup "
+            "errors before recording the baseline. Use the experiment tool to record the baseline and every candidate."
+        )
+        hints.append(
+            "After a failed attempt, summarize the concrete error and the fix you are trying in prev_learning "
+            "on the next experiment. Omit credentials and raw logs."
+        )
         hints.append("Work inside /workspace using the local Git repository and record experiments in .auto/log.jsonl.")
         return "\n\n".join([*parts, "\n".join(hints)])
 
@@ -520,7 +561,10 @@ class AutoresearchWorkflowMixin:
             delta = self._format_delta_pct(metric.get("delta_pct"))
             delta_part = f" ({delta})" if delta else ""
             lines.append(f"- **Baseline → Best:** {b_str} → {best_str}{delta_part}")
-        lines.append(f"- **Experiments:** {len(experiments)} run ({kept} kept, {discarded} discarded, {crashed} crashed)")
+        setup = int(log.get("setup_count") or 0)
+        if setup:
+            lines.append(f"- **Benchmark setup:** {setup} failed attempts before baseline")
+        lines.append(f"- **Experiments:** {len(experiments) - setup} run ({kept} kept, {discarded} discarded, {crashed} crashed)")
 
         if kept_list:
             lines.extend([
@@ -561,7 +605,7 @@ class AutoresearchWorkflowMixin:
         job,
         target,
         checkout,
-        prompt,
+        base_commands,
         inbox_dir,
         job_id,
         max_iterations,
@@ -570,6 +614,8 @@ class AutoresearchWorkflowMixin:
         save_snapshot,
         *,
         direction=None,
+        deadline_seconds=None,
+        resumed_from=None,
     ):
         seg_started_iso = self._utc_now()
         job.local["pi_segment_started_at"] = seg_started_iso
@@ -577,13 +623,41 @@ class AutoresearchWorkflowMixin:
         job.save_local()
         seg_started_mono = time.monotonic()
         try:
+            cache = autoresearch_benchmark.cache_path(self.config["data_dir"], job, self._repo(job), base_commands)
+            cached_metric = None
+            if resumed_from is None:
+                cached_metric = autoresearch_benchmark.restore(
+                    cache, checkout, retention_days=self.config.get("retention_days", 30),
+                )
+                job.local["benchmark_reused"] = cached_metric is not None
+                if job.local["benchmark_reused"]:
+                    job.save_local()
+                    save_snapshot("researching")
+            commands = autoresearch_benchmark.prepare_checks(checkout, base_commands, job.meta.get("checks_cmd"))
+            prompt = self._autoresearch_prompt(
+                job, max_iterations, segment_minutes, commands=commands, resumed_from=resumed_from,
+                cached_metric=cached_metric,
+            )
+
+            observed = resumed_from or 0
+
+            def progress(parsed):
+                nonlocal observed
+                # Pi can rewrite a previous row's learning while editing the next candidate.
+                count = len(parsed["experiments"])
+                if count > observed:
+                    observed = count
+                    autoresearch_benchmark.remember(cache, checkout, job.local.get("baseline_commit"), parsed)
+                save_snapshot("researching", log=parsed)
+
             result = self._pi().run(
                 checkout,
                 prompt,
                 max_iterations=max_iterations,
                 max_minutes=segment_minutes,
+                deadline_seconds=deadline_seconds,
                 runtime=runtime,
-                on_progress=lambda parsed: save_snapshot("researching", log=parsed),
+                on_progress=progress,
                 is_cancelled=lambda: self._is_autoresearch_cancelled(job, inbox_dir, job_id),
                 default_direction=direction,
             )
@@ -625,7 +699,7 @@ class AutoresearchWorkflowMixin:
                 job, save_snapshot, stop_reason="error", blocker=blocker, log=log, diagnostic_tail=diag_text,
             )
             return None
-        return log, result.best_commit, stop_reason
+        return log, log.get("best_commit"), stop_reason
 
     def _recover_autoresearch_publication(self, job, target, repo, branch, base, state_dir, job_id):
         wf = _wf()
@@ -731,14 +805,15 @@ class AutoresearchWorkflowMixin:
         best_commit = log.get("best_commit")
         ar_cfg = self.config.get("autoresearch") or {}
         if (
-            ar_cfg.get("resume_on_restart") is True
+            ar_cfg.get("resume_on_restart", True) is True
             and job.local.get("pi_stop_reason") is None
             and not self._is_autoresearch_cancelled(job, inbox_dir, job_id)
         ):
             repo = self._repo(job)
             max_iterations, max_minutes, _ = self._autoresearch_limits(job)
             elapsed_s = self._accumulated_pi_elapsed(job)
-            remaining_minutes = max_minutes - int(elapsed_s // 60)
+            remaining_seconds = max_minutes * 60 - elapsed_s
+            remaining_minutes = math.ceil(remaining_seconds / 60)
             remaining_iterations = max_iterations - len(log["experiments"])
             reset_to = best_commit or job.local.get("baseline_commit")
             if (
@@ -764,20 +839,17 @@ class AutoresearchWorkflowMixin:
                 job.local.pop("pi_segment_started_at", None)
                 job.local.pop("diagnostic_tail", None)
                 job.save_local()
-                runtime, _ = self._prepare_baseline_runtime(
+                runtime, base_commands = self._prepare_baseline_runtime(
                     job, target, repo, job.local.get("start"), save_snapshot, log=log,
                 )
                 job.update(status="in_progress", implementation_status="researching", blocker=None)
                 save_snapshot("researching", log=log)
                 self._event(job, "researching", job_id=job_id, resumed=True)
-                prompt = self._autoresearch_prompt(
-                    job, max_iterations, remaining_minutes, resumed_from=len(log["experiments"]),
-                )
                 return self._execute_pi_segment(
                     job,
                     target,
                     target.work,
-                    prompt,
+                    base_commands,
                     inbox_dir,
                     job_id,
                     max_iterations,
@@ -785,10 +857,14 @@ class AutoresearchWorkflowMixin:
                     runtime,
                     save_snapshot,
                     direction=direction,
+                    deadline_seconds=remaining_seconds,
+                    resumed_from=len(log["experiments"]),
                 )
             job.local["pi_elapsed_seconds"] = round(elapsed_s, 3)
             job.local.pop("pi_segment_started_at", None)
             job.save_local()
+            if _still_in_setup(log) and (remaining_seconds <= 0 or remaining_iterations <= 0):
+                return log, None, "timeout" if remaining_seconds <= 0 else "max_iterations"
         if not best_commit:
             if job.local.get("pi_stop_reason") in {"completed", "max_iterations", "timeout"}:
                 return log, None, job.local["pi_stop_reason"]
@@ -852,12 +928,11 @@ class AutoresearchWorkflowMixin:
         self._event(job, "researching", job_id=job_id)
 
         direction = job.meta.get("metric_direction")
-        prompt = self._autoresearch_prompt(job, max_iterations, max_minutes)
         return self._execute_pi_segment(
             job,
             target,
             checkout,
-            prompt,
+            base_commands,
             inbox_dir,
             job_id,
             max_iterations,
@@ -1055,6 +1130,19 @@ class AutoresearchWorkflowMixin:
         if outcome is None:
             return
         log, best_commit, stop_reason = outcome
+
+        if _still_in_setup(log):
+            last_error = log["experiments"][-1].get("diagnostic") if log["experiments"] else None
+            fallback = (
+                "The time budget expired before a valid baseline was measured."
+                if stop_reason == "timeout" else "No valid baseline was measured."
+            )
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="benchmark_setup_failed", log=log,
+                blocker="The benchmark failed before establishing a baseline.",
+                diagnostic_tail=last_error or job.local.get("diagnostic_tail") or fallback,
+            )
+            return
 
         if not best_commit:
             save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)

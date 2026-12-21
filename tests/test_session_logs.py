@@ -293,6 +293,48 @@ def test_experiment_cursor_resets_when_rewritten_log_regrows_between_polls(pi_lo
     ]
 
 
+@pytest.mark.parametrize("timestamps", [
+    (0, 1700000000002),
+    (1700000000.25, 1700000000.75),
+    ("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"),
+])
+def test_pi_learning_updates_one_existing_attempt_without_replaying_history(pi_log, timestamps):
+    pi, trace, work, log = pi_log
+    attempts = [
+        {"run": i, "timestamp": timestamp, "metric": 0, "status": "crash",
+         "description": "offline build", "asi": {"rollback_reason": "benchmark failed (exit 1)"}}
+        for i, timestamp in enumerate(timestamps, start=1)
+    ]
+
+    def write_attempts():
+        log.write_text("".join(json.dumps(row) + "\n" for row in attempts))
+
+    write_attempts()
+    cursor, _ = pi._poll_progress(work, None, None)
+    first = read_session(trace.path.parent, trace.run_id)
+    assert len(first) == 2
+    # Pi's prev_learning rewrites the last line in place before starting the next run.
+    attempts[-1]["asi"]["learning"] = "missing local fonts, token=hidden"
+    write_attempts()
+    cursor, _ = pi._poll_progress(work, cursor, None)
+    updated = read_session(trace.path.parent, trace.run_id)
+    assert [row["id"] for row in updated] == [row["id"] for row in first]
+    assert updated[1] == first[1]
+    assert "missing local fonts" in updated[0]["body"] and "hidden" not in str(updated)
+
+    attempts.append({"run": 3, "timestamp": 1700000000003, "metric": 85, "status": "keep"})
+    write_attempts()
+    cursor, _ = pi._poll_progress(work, cursor, None)
+    attempts[-1]["asi"] = {"learning": "baseline done"}
+    attempts.append({"run": 4, "timestamp": 1700000000004, "metric": 80, "status": "keep"})
+    write_attempts()
+    pi._poll_progress(work, cursor, None)
+    history = read_session(trace.path.parent, trace.run_id)
+    assert [row["title"] for row in history] == [
+        "Experiment #4 · Metric 80", "Experiment #3 · Metric 85", "Benchmark setup #2", "Benchmark setup #1",
+    ]
+
+
 def test_experiment_cursor_survives_temporary_disappearance(pi_log):
     pi, trace, work, log = pi_log
     cursor, _ = pi._poll_progress(work, None, None)

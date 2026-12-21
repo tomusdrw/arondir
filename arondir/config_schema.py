@@ -99,7 +99,7 @@ SCHEMA = _table(
         max_minutes_limit=_field("integer", "Maximum time budget, in minutes.", 480),
         default_open_pr=_field("boolean", "Open a pull request for accepted improvements.", True),
         notify_on_complete=_field("boolean", "Send an email when an experiment finishes.", True),
-        resume_on_restart=_field("boolean", "Resume interrupted experiments from the last kept commit.", False),
+        resume_on_restart=_field("boolean", "Resume interrupted experiments within the remaining budgets.", True),
     ),
     mcp=_table(
         enabled=_field("boolean", "Enable the worker's MCP job policy.", False),

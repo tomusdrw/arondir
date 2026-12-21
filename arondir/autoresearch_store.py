@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -46,6 +46,19 @@ _SECRET_ASSIGN_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|token|secret)\s*[:=]\s*)"
     r"(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*')"
 )
+# Tool output can contain shell assignments, quoted JSON fields and incomplete
+# credentials while streaming. Scrub before clipping to a display-sized tail.
+_SENSITIVE_NAME = r"(?:password|passwd|secret|token|api[_-]?key|authorization|cookie)"
+_COMMAND_CREDENTIAL_PREFIX = (
+    rf"""(?i)(?:(?<![\w-])[\w-]*{_SENSITIVE_NAME}["']?[ \t]*[:=]|--[\w-]{{0,64}}{_SENSITIVE_NAME}[ \t]"""
+    r"""|\b(?:bearer|basic)[ \t]|\b(?:gh[pousr]_|github_pat_|sk-))"""
+)
+COMMAND_CREDENTIAL_RE = re.compile(_COMMAND_CREDENTIAL_PREFIX + r"[^\n]*")
+# Preserve labels and context around assignments and Bearer values already masked
+# by the precise patterns, while still checking later credentials on the same line.
+_UNMASKED_COMMAND_CREDENTIAL_RE = re.compile(
+    _COMMAND_CREDENTIAL_PREFIX + r"(?![ \t]*\[redacted\](?=[\s,;]|$))[^\n]*"
+)
 _LOCAL_PATH_RE = re.compile(r"(?i)(?:/home/|/Users/|/tmp/arondir-|/run/user/)[^\s:\"'<>|;,()\[\]{}]*")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -56,6 +69,11 @@ def contains_credentials(text: str) -> bool:
         _PRIVATE_KEY_HEADER_RE, _CREDENTIAL_URL_RE, _BEARER_RE, _TOKEN_PREFIX_RE,
         _SK_TOKEN_RE, _AWS_KEY_RE, _SECRET_ASSIGN_RE,
     ))
+
+
+def command_contains_credentials(text: str) -> bool:
+    """Apply the session log's stricter shell and quoted-field rules to scripts sent to Pi."""
+    return contains_credentials(text) or COMMAND_CREDENTIAL_RE.search(text) is not None
 
 
 def sanitize_diagnostic_text(text: str | None, *, max_chars: int = 2000, keep_tail: bool = True) -> str:
@@ -69,6 +87,7 @@ def sanitize_diagnostic_text(text: str | None, *, max_chars: int = 2000, keep_ta
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
     cleaned = _ANSI_OSC_RE.sub("", cleaned)
     cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _CTRL_CHARS_RE.sub("", cleaned)
     cleaned = _PRIVATE_KEY_BLOCK_RE.sub("[redacted-key]", cleaned)
     cleaned = _PRIVATE_KEY_HEADER_RE.sub("[redacted]", cleaned)
     cleaned = _CREDENTIAL_URL_RE.sub(r"\1[redacted]@", cleaned)
@@ -77,8 +96,8 @@ def sanitize_diagnostic_text(text: str | None, *, max_chars: int = 2000, keep_ta
     cleaned = _SK_TOKEN_RE.sub("[redacted]", cleaned)
     cleaned = _AWS_KEY_RE.sub("[redacted]", cleaned)
     cleaned = _SECRET_ASSIGN_RE.sub(r"\1[redacted]", cleaned)
+    cleaned = _UNMASKED_COMMAND_CREDENTIAL_RE.sub("[redacted]", cleaned)
     cleaned = _LOCAL_PATH_RE.sub("[redacted-path]", cleaned)
-    cleaned = _CTRL_CHARS_RE.sub("", cleaned)
     cleaned = cleaned.strip()
     if max_chars <= 0:
         return ""
@@ -238,6 +257,8 @@ class ExperimentLogCursor:
     fingerprint: bytes
     offset: int = -1
     count: int = 0
+    # (byte offset, Pi timestamp) -> (session row ID, displayed content hash).
+    session_rows: dict[tuple[int, int | float | str], tuple[int, int]] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -571,7 +592,10 @@ def consume_inbox_job(inbox_dir: Path, job_id: str) -> dict | None:
 def _finite_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
     return num if math.isfinite(num) else None
 
 
@@ -711,6 +735,76 @@ def poll_experiment_log(
     return cursor, _parse_log_window(window, default_direction, source_offsets)
 
 
+def classify_experiments(experiments: list[dict]) -> dict[str, int]:
+    """Mark the leading setup failures and first usable keep, preserving Pi's attempt numbers."""
+    counts = dict(setup_count=0, kept_count=0, discarded_count=0, crashed_count=0)
+    baseline_seen = False
+    for pos, exp in enumerate(experiments):
+        status = exp.get("status")
+        if status == "crash":
+            # Pi records a placeholder zero even when the benchmark never produced a score.
+            exp["metric"] = None
+        if pos == counts["setup_count"] and status in ("crash", "checks_failed"):
+            exp["phase"] = "setup"
+            counts["setup_count"] += 1
+            continue
+        exp["phase"] = "experiment"
+        if status == "keep":
+            counts["kept_count"] += 1
+            if not baseline_seen and _finite_number(exp.get("metric")) is not None:
+                exp["phase"] = "baseline"
+                baseline_seen = True
+        elif status == "crash":
+            counts["crashed_count"] += 1
+        else:
+            counts["discarded_count"] += 1
+    return counts
+
+
+def _summarize_metric(experiments: list[dict], direction: str) -> tuple[dict, str | None]:
+    """Derive scores and a winning commit from classified log or snapshot rows."""
+    kept = []
+    first_discard = None
+    for row in experiments:
+        value = _finite_number(row.get("metric"))
+        if value is None:
+            continue
+        if row.get("status") == "keep":
+            kept.append((value, row.get("commit")))
+        elif row.get("status") == "discard" and first_discard is None:
+            first_discard = value
+
+    if not kept:
+        return {"baseline": first_discard, "best": None, "delta_pct": None}, None
+
+    baseline = kept[0][0]
+    chooser = min if direction == "lower" else max
+    best, best_commit = chooser(kept, key=lambda pair: pair[0])
+    if best_commit is None:
+        best_commit = next((sha for score, sha in reversed(kept) if score == best and sha), None)
+    if baseline == 0.0:
+        delta_pct = 0.0 if best == 0.0 else None
+    else:
+        pct = round(((best - baseline) / abs(baseline)) * 100.0, 2)
+        delta_pct = pct if math.isfinite(pct) else None
+    return {"baseline": baseline, "best": best, "delta_pct": delta_pct}, best_commit
+
+
+def _experiment_diagnostic(record: dict, status: str) -> str:
+    for key in ("error", "stderr", "output_tail", "output", "reason"):
+        raw = record.get(key)
+        if isinstance(raw, str) and (text := sanitize_diagnostic_text(raw, max_chars=500)):
+            return text
+    asi = record.get("asi")
+    if status not in ("crash", "checks_failed") or not isinstance(asi, dict):
+        return ""
+    # Pi may add the explanation to the previous run when the next experiment starts.
+    parts = [asi.get("rollback_reason"), asi.get("learning")]
+    return sanitize_diagnostic_text(
+        "\n".join(part for part in parts if isinstance(part, str)), max_chars=500, keep_tail=False
+    )
+
+
 def _parse_log_window(
     window: _LogWindow | None, default_direction: str | None, source_offsets: list[int] | None,
 ) -> dict:
@@ -718,9 +812,6 @@ def _parse_log_window(
     metric_unit: str | None = None
     direction: str | None = None
     experiments: list[dict] = []
-    kept_count = 0
-    discarded_count = 0
-    crashed_count = 0
 
     if window is not None:
         for offset, line in window.lines():
@@ -752,12 +843,6 @@ def _parse_log_window(
                 continue
 
             status = _normalize_status(record.get("status") if "status" in record else record.get("verdict"))
-            if status == "keep":
-                kept_count += 1
-            elif status == "crash":
-                crashed_count += 1
-            else:
-                discarded_count += 1
 
             raw_commit = record.get("commit") if "commit" in record else record.get("sha")
             commit = raw_commit.strip() if isinstance(raw_commit, str) and raw_commit.strip() else None
@@ -769,14 +854,11 @@ def _parse_log_window(
             if duration_ms is None:
                 duration_ms = _finite_number(record.get("duration"))
 
-            diagnostic = ""
-            for diag_key in ("error", "stderr", "output_tail", "output", "reason"):
-                raw_diag = record.get(diag_key)
-                if isinstance(raw_diag, str) and raw_diag.strip():
-                    cleaned_diag = sanitize_diagnostic_text(raw_diag, max_chars=500, keep_tail=True)
-                    if cleaned_diag:
-                        diagnostic = cleaned_diag
-                        break
+            timing = record.get("timing")
+            if duration_ms is None and isinstance(timing, dict):
+                seconds = _finite_number(timing.get("runSeconds"))
+                if seconds is not None and 0 <= seconds <= 86400:
+                    duration_ms = round(seconds * 1000)
 
             if source_offsets is not None:
                 source_offsets.append(offset)
@@ -789,57 +871,22 @@ def _parse_log_window(
                     "description": description,
                     "duration_ms": duration_ms,
                     "timestamp": _sanitize_timestamp(record.get("timestamp")),
-                    "diagnostic": diagnostic,
+                    "diagnostic": _experiment_diagnostic(record, status),
                 }
             )
 
+    counts = classify_experiments(experiments)
     effective_direction = direction or _normalize_direction(default_direction) or "lower"
-    kept_with_metric = [exp for exp in experiments if exp["status"] == "keep" and exp["metric"] is not None]
-
-    baseline: float | None = None
-    best: float | None = None
-    best_commit: str | None = None
-    delta_pct: float | None = None
-
-    if kept_with_metric:
-        baseline = kept_with_metric[0]["metric"]
-        chooser = min if effective_direction == "lower" else max
-        best_exp = chooser(kept_with_metric, key=lambda exp: exp["metric"])
-        best = best_exp["metric"]
-        best_commit = best_exp["commit"]
-        if best_commit is None:
-            for exp in reversed(kept_with_metric):
-                if exp["metric"] == best and exp["commit"]:
-                    best_commit = exp["commit"]
-                    break
-        if baseline == 0.0:
-            delta_pct = 0.0 if best == 0.0 else None
-        else:
-            pct = round(((best - baseline) / abs(baseline)) * 100.0, 2)
-            delta_pct = pct if math.isfinite(pct) else None
-    else:
-        for exp in experiments:
-            if exp["metric"] is not None:
-                baseline = exp["metric"]
-                break
-        for exp in reversed(experiments):
-            if exp["status"] == "keep" and exp["commit"]:
-                best_commit = exp["commit"]
-                break
-
+    summary, best_commit = _summarize_metric(experiments, effective_direction)
     return {
         "experiments": experiments,
         "metric": {
             "name": metric_name,
             "unit": metric_unit,
             "direction": effective_direction,
-            "baseline": baseline,
-            "best": best,
-            "delta_pct": delta_pct,
+            **summary,
         },
-        "kept_count": kept_count,
-        "discarded_count": discarded_count,
-        "crashed_count": crashed_count,
+        **counts,
         "best_commit": best_commit,
     }
 
@@ -855,12 +902,31 @@ def write_state(state_dir: Path, job_id: str, snapshot: dict) -> Path:
     return _atomic_write_json(Path(state_dir), f"{job_id}.json", payload)
 
 
+def _classify_legacy_snapshot(data: dict) -> None:
+    """Derive phases from complete pre-upgrade histories without rewriting state files."""
+    rows = data.get("experiments")
+    if ("setup_count" in data or not isinstance(rows, list) or not rows
+            or data.get("iterations_completed", len(rows)) != len(rows)
+            or not all(isinstance(row, dict) and row.get("index", i) == i for i, row in enumerate(rows, 1))):
+        return
+    counts = classify_experiments(rows)
+    if counts["setup_count"]:
+        data.update(counts)
+        metric = data.get("metric")
+        if isinstance(metric, dict):
+            summary, _ = _summarize_metric(rows, _normalize_direction(metric.get("direction")) or "lower")
+            metric.update(summary)
+
+
 def read_state(state_dir: Path, job_id: str) -> dict | None:
     """Read autoresearch-state/<job_id>.json, rejecting symlinks."""
     _require_job_id(job_id)
     directory = Path(state_dir)
     _check_not_symlink(directory)
-    return _read_json_file(directory / f"{job_id}.json", missing_ok=True)
+    data = _read_json_file(directory / f"{job_id}.json", missing_ok=True)
+    if data:
+        _classify_legacy_snapshot(data)
+    return data
 
 
 def list_state_ids(state_dir: Path) -> set[str]:
@@ -905,6 +971,7 @@ def list_states(state_dir: Path, limit: int = 50) -> list[dict]:
         except (FileNotFoundError, ValueError, json.JSONDecodeError):
             continue
         data.setdefault("job_id", match[1])
+        _classify_legacy_snapshot(data)
         stamp = str(data.get("updated_at") or data.get("finished_at") or data.get("started_at") or "")
         entries.append(((stamp, mtime_ns, match[1]), data))
     entries.sort(key=lambda pair: pair[0], reverse=True)

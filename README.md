@@ -309,17 +309,35 @@ arondir autoresearch cancel JOB_ID
 
 Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/inbox/` for the worker to claim; with `--now`, it runs immediately under `worker.lock`. You can also queue or run Markdown specs like [the example autoresearch spec](examples/autoresearch.md) with `work_type: autoresearch` and the same optional frontmatter fields (`base_branch`, `public_title`, `max_iterations`, `max_minutes`, `open_pr`, `measure_cmd`, `checks_cmd`, `metric_name`, `metric_unit`, `metric_direction`).
 
-When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting `pi`, and opens a PR only if an improvement is kept and passes verification. By default (`resume_on_restart = false`), interrupted runs finalize already-kept commits on the next `arondir run`, and post-launch harness or verification failures end in terminal `failed` rather than auto-retrying; setting `resume_on_restart = true` resumes mid-run from the last kept or baseline commit within remaining iteration and time budgets. Inbox-submitted terminal jobs can also be retried from the dashboard or JSON API.
+### Running an offline benchmark
 
-Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml):
+When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting Pi. Arondir gives Pi these checks up front and refreshes the generated block at the start of `.auto/checks.sh` on each launch. Put extra project checks after the block. Existing scripts larger than 128 KiB stay intact and Pi gets the commands in its prompt. Arondir skips checks flagged as containing credentials when preparing Pi and independently verifies the winning change before opening a PR.
+
+Arondir asks Pi to smoke-test the measurement offline on the unchanged checkout before recording a baseline. Use local fixtures for inputs that normally require network access. If you omit `measure_cmd`, the worker can save `.auto/measure.sh` and top-level helper scripts when it observes a successful numeric baseline on the starting commit. A later run with the same submission source (including MCP session), repository, branch, goal, metric settings and checks can start with those scripts. Pi must review them and measure a fresh baseline.
+
+The private cache under `data_dir/autoresearch-benchmarks/` stores up to 16 scripts totaling 128 KiB per entry. It excludes `checks.sh`, configuration, logs and previous scores. Entries older than `retention_days` are ignored immediately and removed during worker cleanup.
+
+### Reading results and retrying
+
+1. Open a job under **Autoresearch** and expand **Benchmark setup** to inspect failures. Pi can add a follow-up explanation when it starts the next attempt. If Pi finishes or exhausts its budget with only setup failures or an empty log, the job ends with `benchmark_setup_failed`.
+2. Read **Total attempts** against the iteration budget. For example, two failed builds, a baseline and one kept improvement consume four attempts. The dashboard shows two setup failures, one kept change and zero experiment crashes. The CLI and JSON API count both the baseline and improvement as keeps.
+3. Use **Retry job** on a finished inbox job to repeat the search. Look for **Reused measurement scripts** or run `arondir autoresearch status JOB_ID` and check for `benchmark_reused: true`. The flag means scripts were loaded for review. Pi may adapt them to the new revision. To specify a different measurement, submit a new job with `--measure-cmd`.
+
+The JSON API retains the original attempt numbers and exposes `setup_count`, `kept_count`, `benchmark_reused` and each attempt's `phase`. Older complete histories are classified on read. Only newly observed baselines can populate the cache.
+
+By default, the next `arondir run` resumes an interrupted search from its best kept commit or the starting commit within the remaining time and attempt budgets. Set `resume_on_restart = false` to finalize existing results immediately on restart. Harness and verification failures remain terminal. You can retry finished inbox jobs from the dashboard or JSON API.
+
+### Autoresearch settings
+
+Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml).
 
 - `enabled`: enable or disable UI/API/CLI/MCP autoresearch submissions (`true`).
 - `pi_bin`, `extension_path`: optional overrides for source installs (container defaults to `/opt/pi/bin/pi` and `/opt/pi/pi-autoresearch`).
-- `default_max_iterations` / `max_iterations_limit`: default and ceiling for experiment count (`25` / `100`).
+- `default_max_iterations` / `max_iterations_limit`: default and ceiling for logged attempts, including setup and baseline (`25` / `100`).
 - `default_max_minutes` / `max_minutes_limit`: default and ceiling for wall-clock budget in minutes (`60` / `480`).
 - `default_open_pr`: whether improvements open a PR by default (`true`).
 - `notify_on_complete`: send a completion email report when `[email]` is enabled (`true`).
-- `resume_on_restart`: resume interrupted runs from the last kept or baseline commit within remaining budgets instead of finalizing immediately on restart (`false`).
+- `resume_on_restart`: continue interrupted runs within remaining budgets (`true`).
 
 ## MCP server for external coding agents
 
