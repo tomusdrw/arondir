@@ -22,7 +22,7 @@ def test_run_views(tmp_path):
     assert "No run events" in render(tmp_path, "/")
 
 
-def test_run_without_session_shows_latest_events_as_plain_log_lines(tmp_path):
+def test_run_without_session_keeps_plain_log_lines_in_latest_events(tmp_path):
     run_id = "a" * 32
     records = [
         {"event": "workflow", "stage": "verify", "time": "2026-12-19T16:39:59.883+01:00"},
@@ -38,7 +38,7 @@ def test_run_without_session_shows_latest_events_as_plain_log_lines(tmp_path):
     path = tmp_path / f"run-{run_id}.jsonl"
     path.write_text("".join(json.dumps(record) + "\n" for record in trace))
     page = render(tmp_path, f"/runs/{run_id}")
-    assert '<details class="diag-box" open>' in page
+    assert '<details class="diag-box"><summary>' in page
     assert 'Latest events <span class="ui-count">4</span>' in page
     assert "private" not in page and "<script>" not in page
     log = re.search(r'<pre [^>]*id="event-log"[^>]*>(.*?)</pre>', page, re.S)

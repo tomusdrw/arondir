@@ -595,7 +595,10 @@ def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_
     trace.write_text(json.dumps(event) + '\n{"event":"run.finished"}\n')
     page = browser.get("/?view=finished").text
     assert "Fix &lt;upload&gt;" in page and "private instructions" not in page
+    detail = browser.get(f"/runs/{run_id}").text
+    assert "<h1>Fix &lt;upload&gt;</h1>" in detail and "private instructions" not in detail
     store.inbox.write_job_projection(dict(job, run_ids=["2" * 32]))
+    assert "Fix &lt;upload&gt;" not in browser.get(f"/runs/{run_id}").text
     assert "Fix &lt;upload&gt;" not in browser.get("/").text
     (inbox.public_state_dir / "queue-jobs.json").write_text("unavailable")
     page = browser.get("/")

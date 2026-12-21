@@ -25,7 +25,10 @@ from .autoresearch_store import (
 )
 from .dashboard_session import session_panel
 from .session_log import read_session
-from .ui import PALETTE, escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill
+from .ui import (
+    PALETTE, escape, format_duration_ms, format_time, humanize_label, icon, page_heading, refresh_link,
+    section_heading, status_pill,
+)
 
 _AUTORESEARCH_JOB_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})")
 _AUTORESEARCH_CANCEL_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})/cancel")
@@ -142,21 +145,6 @@ def _active_metric(job):
     )
 
 
-def _format_duration_ms(duration_ms) -> str:
-    if duration_ms is None or isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
-        return "-"
-    if not math.isfinite(duration_ms) or duration_ms < 0:
-        return "-"
-    if duration_ms < 1000:
-        return f"{int(round(duration_ms))}ms"
-    secs = duration_ms / 1000.0
-    if secs < 60:
-        return f"{secs:.1f}s"
-    mins = int(secs // 60)
-    rem = int(secs % 60)
-    return f"{mins}m {rem}s"
-
-
 def _parse_iso_ts(raw) -> datetime | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -267,7 +255,7 @@ def _benchmark_setup(job, rows, baseline):
             f'<span class="mono">#{escape(row["index"])}</span>'
             f'<div>{escape(row["description"] or reason)}'
             + (f'<pre class="diag">{escape(detail)}</pre>' if detail else "")
-            + f'</div><span>{escape(_format_duration_ms(row["duration_ms"]))}</span></div>'
+            + f'</div><span>{escape(format_duration_ms(row["duration_ms"]))}</span></div>'
         )
     opened = "" if baseline else " open"
     return (
@@ -1100,7 +1088,7 @@ class AutoresearchDashboardMixin:
             ):
                 pct = ((float(exp_val) - float(baseline)) / abs(float(baseline))) * 100.0
                 delta_cell = _format_delta_pct(pct) or "-"
-            dur_cell = _format_duration_ms(exp.get("duration_ms"))
+            dur_cell = format_duration_ms(exp.get("duration_ms"))
             commit_cell = str(exp.get("commit") or "-")
             desc_cell = str(exp.get("description") or "")
             exp_diag = str(exp.get("diagnostic") or "")

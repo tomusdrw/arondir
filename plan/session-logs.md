@@ -18,9 +18,12 @@
    when the reader is at the bottom. Keep pause, resume and older entries
    linkable while updating the run in place.
    Paused and completed sessions allow several entries to stay open together.
-   Keep blockers visible above the session. Show worker events on demand
-   as timestamped text lines with selected fields. Open the log by default
-   without a session.
+   Keep the outcome, recent steps and run details above the session.
+   Match sandbox timings to verification results, keeping retries separate.
+   Use the worker's elapsed time when the start leaves the bounded trace.
+   Keep private error text and command output out of the summary.
+   Show worker events on demand, including on runs without a session.
+   Preserve the direct link to the expanded log in email alerts.
 4. **Verification** — Exercise real Pi and OpenCode with synthetic model
    responses. Check redaction, pagination, cancellation and retention in
    [session tests](../tests/test_session_logs.py). Verify pause, resume and

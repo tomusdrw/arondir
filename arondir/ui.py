@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -90,6 +91,8 @@ _ICONS: dict[str, str] = {
     "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
     "pause": "M8 5v14M16 5v14",
     "terminal": "M3 4h18v16H3zM6 9l3 3-3 3m6 0h5",
+    "calendar": "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M7 3v4m10-4v4M3 10h18",
+    "hash": "M10 3 6 21M18 3l-4 18M4 9h17M3 15h17",
     "delayed": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m9-5v5l3 2",
     "reviewing": "M3 11a8 8 0 1 0 16 0 8 8 0 0 0-16 0m14 6 5 5M8 11l2 2 4-4",
     "watching": "M2 12Q12 -3 22 12 12 27 2 12Zm7 0a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
@@ -145,6 +148,21 @@ def humanize_label(raw: object) -> str:
         else:
             formatted.append(lower)
     return " ".join(formatted)
+
+
+def format_duration_ms(duration_ms) -> str:
+    if duration_ms is None or isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
+        return "-"
+    if not math.isfinite(duration_ms) or duration_ms < 0:
+        return "-"
+    if duration_ms < 1000:
+        return f"{int(round(duration_ms))}ms"
+    secs = duration_ms / 1000.0
+    if secs < 60:
+        return f"{secs:.1f}s"
+    mins = int(secs // 60)
+    rem = int(secs % 60)
+    return f"{mins}m {rem}s"
 
 
 def format_time(

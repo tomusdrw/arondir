@@ -1,0 +1,254 @@
+"""Readable run details from the same bounded trace as the worker event log."""
+
+import re
+from dataclasses import dataclass
+
+from . import ui
+from .dashboard_runs import _event_time
+from .github import REPO, SOURCE
+from .ui import escape, format_duration_ms, format_time, icon, section_heading
+
+_STAGES = {
+    "planning": ("Planning", "Planning the changes"),
+    "implementing": ("Implementation", "Working on the changes"),
+    "project_setup": ("Project setup", "Setting up the project"),
+    "verification": ("Verification", "Checking the changes"),
+    "reviewing": ("Code review", "Reviewing the pull request"),
+    "maintaining": ("PR maintenance", "Updating the pull request"),
+    "autoresearch": ("Experiments", "Running experiments"),
+}
+_OUTCOMES = {
+    "pr_open": "Pull request is open",
+    "merge_ready": "Ready to merge",
+    "merged": "Pull request merged",
+    "reviewed": "Review finished",
+    "review_followup": "Review submitted",
+    "review_waiting": "Review on hold",
+    "awaiting_input": "Waiting for input",
+    "cancelled": "Task cancelled",
+}
+_CHECK_FAILURE = re.compile(r"Verification check ([1-9][0-9]*) failed(?: with status (-?[0-9]+))?")
+_STEP_LIMIT = 6
+
+
+def _number(value):
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
+@dataclass
+class _Step:
+    stage: str
+    time: str | None
+    status: int | str | None
+    duration: int | None = None
+    check: int | None = None
+    retry: bool = False
+
+    @property
+    def failed(self):
+        return (type(self.status) is int and self.status != 0) or self.status in ("error", "output_limit", "timeout")
+
+    @property
+    def title(self):
+        if self.check:
+            return f"Verification check {self.check}"
+        return _STAGES[self.stage][0] if self.stage in _STAGES else ui.humanize_label(self.stage)
+
+    def result(self):
+        if self.status == 0:
+            return ("Passed" if self.stage == "verification" else "Done"), "ok", "check"
+        if self.status == "running":
+            return "Running", "info", "activity"
+        if self.status == "started":
+            return "Started", "muted", "activity"
+        if self.status == "cancelled":
+            return "Cancelled", "muted", "close"
+        if self.status == "timeout":
+            return "Timed out", "danger", "delayed"
+        if self.failed:
+            return "Failed", "danger", "close"
+        return "Recorded", "muted", "activity"
+
+
+def _steps(events, active):
+    """Match sandbox timings to check results without folding retries together."""
+    steps = []
+    failed_checks = set()
+    for event in events:
+        name, stage = event.get("event"), event.get("stage")
+        if name == "job.started":
+            failed_checks.clear()
+        if not isinstance(stage, str) or not stage:
+            continue
+        stamp = event.get("time") if isinstance(event.get("time"), str) else None
+        last = steps[-1] if steps and steps[-1].stage == stage else None
+        if name == "sandbox_finished":
+            status = event.get("status")
+            step = _Step(stage, stamp, status if type(status) in (str, int) else None, _number(event.get("duration_ms")))
+            if last and last.status == "started":
+                steps.pop()
+            # The runtime check and dependency install are one setup step.
+            if stage == "project_setup" and steps and steps[-1].stage == stage and steps[-1].status == 0:
+                first = steps.pop()
+                if step.duration is not None and first.duration is not None:
+                    step.duration += first.duration
+                else:
+                    step.duration = None
+            steps.append(step)
+        elif name == "workflow" and stage == "verification" and (number := _number(event.get("check_number"))):
+            if not last or last.check:
+                steps.append(_Step(stage, stamp, None))
+            check = steps[-1]
+            check.check = number
+            check.retry = number in failed_checks
+            code = event.get("exit_status")
+            if type(code) is int:
+                check.status = code
+            elif "exit_status" in event and check.status in (None, "started"):
+                check.status = "error"
+            if check.failed:
+                failed_checks.add(number)
+        elif name == "sandbox_started" or (name == "workflow" and stage in _STAGES and not last):
+            if not last or last.status != "started":
+                steps.append(_Step(stage, stamp, "started"))
+    if active and steps and steps[-1].status == "started":
+        steps[-1].status = "running"
+    return steps
+
+
+def _attention(run, report, last):
+    blocker = str(run.blocker or "")
+    if failure := _CHECK_FAILURE.fullmatch(blocker):
+        number, code = failure.groups()
+    elif blocker:
+        title = "Input needed" if report.get("outcome") == "awaiting_input" else "Task blocked"
+        return title if run.stage != "failed" else "Task failed", blocker
+    elif report.get("error_type") == "VerificationFailure" and last and last.check and last.failed:
+        number = last.check
+        code = last.status if type(last.status) is int else None
+    else:
+        title = "Run failed"
+        if last and last.failed:
+            title = f"{last.title} timed out" if last.status == "timeout" else f"{last.title} failed"
+        return title, "Check the private worker log for the full error."
+
+    retry = last and last.retry and str(last.check) == str(number)
+    headline = f"Verification failed on check {number}"
+    if retry:
+        headline = f"Verification check {number} failed again"
+    detail = f"The check returned exit code {code}. " if code is not None else ""
+    return headline, detail + "Run the same check locally to see what went wrong."
+
+
+def _result(run, report, steps):
+    """Keep the final job outcome separate from individual failed attempts."""
+    if run.status == "Attention":
+        return _attention(run, report, steps[-1] if steps else None)
+    if run.status == "Incomplete":
+        return "No final result recorded", "The worker stopped reporting before the run finished."
+    if run.active:
+        if run.stage in _STAGES:
+            return _STAGES[run.stage][1], ""
+        return ui.humanize_label(run.stage) or "Run in progress", ""
+    outcome = _OUTCOMES.get(run.stage) or _OUTCOMES.get(str(report.get("outcome")))
+    if not outcome and run.check:
+        outcome = run.stage if run.check in ("PR monitor", "Queue scan") and not run.repo else f"{run.check} finished"
+    next_step = report.get("next")
+    detail = f"Waiting for {next_step}." if isinstance(next_step, str) and next_step and next_step != "complete" else ""
+    return outcome or "Run finished", detail
+
+
+def _step_row(step):
+    label, tone, glyph = step.result()
+    duration = format_duration_ms(step.duration) if step.duration is not None else ""
+    code = ""
+    if type(step.status) is int and step.status:
+        code = f"<span>Exit code {step.status}</span>"
+    retry = '<span class="step-retry">Retry</span>' if step.retry else ""
+    return (
+        f'<li class="run-step step-{tone}" data-key="{escape(step.time)}-{escape(step.title)}">'
+        f'<span class="step-icon">{icon(glyph)}</span>'
+        f'<div><strong>{escape(step.title)}</strong>{retry}<div class="step-meta">'
+        f'<span>{label}</span>{code}{format_time(step.time, clock=True)}</div></div>'
+        f'<span class="step-duration">{duration}</span></li>'
+    )
+
+
+def _facts(run, events, report):
+    def fact(glyph, label, value):
+        return f'<div><dt>{icon(glyph)}{label}</dt><dd>{value}</dd></div>'
+
+    started = next((e.get("time") for e in events if e.get("event") == "run.started"), None)
+    elapsed = _number(events[-1].get("elapsed_ms"))
+    if elapsed is None and (start := _event_time(started)) and (end := _event_time(run.updated)) and end >= start:
+        elapsed = int((end - start).total_seconds() * 1000)
+    facts = ""
+    if elapsed is not None:
+        facts += fact("delayed", "Duration" if run.terminal else "Elapsed", format_duration_ms(elapsed))
+    if started:
+        facts += fact("resume", "Started", format_time(started, clock=True))
+    if run.updated:
+        facts += fact("calendar", "Ended" if run.terminal else "Last update", format_time(run.updated, clock=True))
+    if run.status == "Finished" and (passed := _number(report.get("verified_checks"))):
+        facts += fact("check", "Checks passed", passed)
+    alert = next((e["event"] for e in reversed(events) if e.get("event") in ("alert.delivered", "alert.failed")), "")
+    if alert:
+        facts += fact("send", "Email alert", "Sent" if alert == "alert.delivered" else "Delivery failed")
+    facts += fact("hash", "Run ID", f'<span class="mono" title="{run.id}">{run.id[:8]}</span>')
+    return f'<dl class="run-facts">{facts}</dl>'
+
+
+def _github_link(run, events):
+    if not REPO.fullmatch(run.repo) or run.repo.split("/")[1] in (".", ".."):
+        return ""
+    for event in reversed(events):
+        for key in ("pr", "issue"):
+            value = event.get(key)
+            target = SOURCE.fullmatch(value) if isinstance(value, str) else None
+            if target and target["repo"].casefold() == run.repo.casefold():
+                label = "PR" if target["kind"] == "pull" else "Issue"
+                return f'<a href="{escape(value)}">{label} #{target["number"]} {icon("external")}</a>'
+    return f'<a href="https://github.com/{escape(run.repo)}">Repository {icon("external")}</a>'
+
+
+def run_overview(run, events, *, title, experiment, has_session):
+    kind = run.check or ui.humanize_label(run.kind)
+    repo = f"{run.repo} {run.ref}".strip() if run.repo else ""
+    heading = title or (experiment and experiment[0]) or repo or kind or "Run timeline"
+    meta = ui.status_pill(run.status, run.color)
+    if kind and heading != kind:
+        meta += f"<span>{escape(kind)}</span>"
+    if repo and heading != repo:
+        meta += f"<span>{escape(repo)}</span>"
+    if experiment and experiment[1]:
+        meta += f"<span>{escape(experiment[1])}</span>"
+    if run.updated:
+        meta += f"<span>{format_time(run.updated)}</span>"
+    back = ("/monitoring", "Monitoring") if run.check else ("/", "All tasks")
+    body = ui.page_heading(heading, back=back, meta_html=meta)
+    if not events:
+        return body
+
+    steps = _steps(events, run.active)
+    report = next((e for e in reversed(events) if e.get("event") in ("job.finished", "job.failed")), {})
+    headline, detail = _result(run, report, steps)
+    glyph = {"Attention": "blocked", "In progress": "activity", "Incomplete": "delayed"}.get(run.status, "check")
+    links = _github_link(run, events)
+    if experiment:
+        links += f'<a href="/autoresearch/{run.research}">{icon("flask")} View experiments</a>'
+    if has_session:
+        links += f'<a href="#session-log">Session log {icon("down")}</a>'
+    actions = f'<div class="run-links">{links}</div>' if links else ""
+    text = f"<p>{escape(detail)}</p>" if detail else ""
+    body += (
+        f'<div class="ui-card run-result"><span class="{run.mark}">{icon(glyph)}</span>'
+        f'<div role="status">{section_heading(headline)}{text}</div>{actions}</div>'
+    )
+    timeline = ""
+    if steps:
+        rows = "".join(_step_row(step) for step in steps[-_STEP_LIMIT:])
+        timeline = f'<div>{section_heading("Recent steps")}<ol class="ui-card run-steps">{rows}</ol></div>'
+    return (
+        f'{body}<section class="run-overview">{timeline}'
+        f'<div>{section_heading("Run details")}<div class="ui-card">{_facts(run, events, report)}</div></div></section>'
+    )

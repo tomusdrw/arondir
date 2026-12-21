@@ -51,6 +51,17 @@ def running_slots(inbox, allowed):
     return status.get("command"), slots
 
 
+def run_title(inbox, allowed, run):
+    """Only use a public title when the projection confirms this exact run."""
+    if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, allowed):
+        return ""
+    row = _read_json(inbox.jobs_dir / f"{run.job_id}.json")
+    if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
+            and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
+        return str(row.get("title") or "")[:256]
+    return ""
+
+
 class Queue:
     def __init__(self, inbox: InboxClient, *, research: bool, git: bool = False):
         self.inbox = inbox
@@ -77,16 +88,6 @@ class Queue:
         except ValueError:
             return False
         return True
-
-    def run_title(self, run):
-        """Only use a public title when the projection confirms this exact run."""
-        if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, self.allowed):
-            return ""
-        row = _read_json(self.inbox.jobs_dir / f"{run.job_id}.json")
-        if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
-                and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
-            return str(row.get("title") or "")[:256]
-        return ""
 
     def _git_jobs(self, inbox):
         snapshot = _read_json(inbox.public_state_dir / "git-queue.json") or {}

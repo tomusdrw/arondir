@@ -482,7 +482,9 @@ Open **Live log** in **Tasks** or **Monitoring** to follow a running Pi or OpenC
 
 New runs keep up to 4,000 entries with up to 4,000 characters per body in `data_dir/logs/session-<run_id>.sqlite3`. These files expire with their run traces and use the existing logs mount. The dashboard masks recognized credentials and omits oversized payloads. Messages and command output can still contain private repository data. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. The CLI, MCP job logs and Autoresearch JSON API exclude session transcripts.
 
-Expand **Latest events** for a plain-text log, newest first. Each line shows the UTC time, event name and relevant `key=value` fields. The stage, repository and job appear when they change. During a live session, **Pause updates & view log** pauses updates while the worker keeps running. Runs without a session show the event log by default.
+Open a run to see its outcome and any next step. **Recent steps** shows up to six stages in order, including individual verification checks and retries. The timeline uses the latest worker events, so the first visible step can be partway through a long run. **Run details** shows available timing, notification status and the run ID. For a failed verification check, use its number to find the corresponding command in the project's check list. Run that command locally to see its output.
+
+Expand **Latest events** for a plain-text log, newest first. Each line shows the UTC time, event name and relevant `key=value` fields. The stage, repository and job appear when they change. During a live session, **Pause updates & view log** pauses updates while the worker keeps running. Diagnostic links from email open the log directly.
 
 Worker runs write private JSON Lines traces under `data_dir/logs/`. The worker discards successful idle automatic review polls to keep the activity feed useful. The run ID correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace.
 

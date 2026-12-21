@@ -16,7 +16,8 @@ from .dashboard_autoresearch import (
 )
 from .dashboard_runs import HISTORY_SIZE, Run, RunIndex, read_run
 from .dashboard_session import run_session
-from .ui import format_time, icon, page_heading, render_page, section_heading, status_pill
+from .dashboard_timeline import run_overview
+from .ui import format_time, icon, render_page, section_heading, status_pill
 
 _RUN_ROUTE = re.compile(r"/runs/([0-9a-f]{32})")
 
@@ -70,7 +71,7 @@ def _event_log(events: list[dict], *, has_session: bool, refreshing: bool, expan
         lines.append(_event_line(event, previous))
         previous = event
     content = "\n".join(lines)
-    open_attr = " open" if expanded or not has_session else ""
+    open_attr = " open" if expanded else ""
     return (
         f'<details class="diag-box"{open_attr}><summary>{label}</summary>'
         '<pre class="diag event-log" id="event-log" tabindex="0" role="region" aria-label="Worker event log">'
@@ -111,7 +112,8 @@ def _run_row(run, queue, token, action_url, state_dir):
     repo = f"{run.repo} {run.ref}".strip()
     experiment = run_summary(state_dir, run) if run.repo else None
     goal, progress = experiment or ("", "")
-    title = run.title or (queue.run_title(run) if queue else "") or goal or repo or kind
+    title = run.title or (dashboard_queue.run_title(queue.inbox, queue.allowed, run) if queue else "")
+    title = title or goal or repo or kind
     stage = progress or ui.humanize_label(run.stage)
     meta = [repo if title != repo else "", kind if title != kind else "", stage if stage != kind else ""]
     labels = "".join(f"<span>{escape(value)}</span>" for value in meta if value)
@@ -292,13 +294,12 @@ def render(
     query=None,
 ):
     selected = _RUN_ROUTE.fullmatch(route)
-    monitoring = route == "/monitoring"
     refresh_seconds = 15
     if selected:
         run_events = read_run(logs, selected[1])
         if run_events is None:
             return None
-        slot, command = None, ""
+        slot, command, allowed = None, "", []
         if inbox_client:
             try:
                 allowed = inbox_client.capabilities().get("allowed_repos", [])
@@ -309,7 +310,6 @@ def render(
             except (OSError, ValueError):
                 pass  # Worker projections are optional. The trace is still readable.
         run = Run(logs, selected[1], run_events, slot=slot, command=command)
-        monitoring = bool(run.check)
         active = run.active
         session = run_session(logs, selected[1], active=active, paused=paused, before=before, open_target=open_target)
         if paused or before or run.terminal or (not active and run.status == "Attention"):
@@ -317,23 +317,20 @@ def render(
         elif session:
             refresh_seconds = 2 if active else 0
         title = "Run timeline"
-        heading_title = f"{run.repo} {run.ref}".strip() if run.repo else run.check or title
-        meta_parts = [
-            f'<span class="mono" title="{selected[1]}">{selected[1][:8]}</span>',
-            status_pill(run.status, run.color),
-        ]
-        if autoresearch_nav and run_summary(state_dir, run):
-            meta_parts.append(f'<a href="/autoresearch/{run.research}">{icon("flask")} View experiments</a>')
-        else:
-            n = len(run_events)
-            meta_parts.append(f"<span>{n} worker event{'s' if n != 1 else ''}</span>")
-        back = ("/monitoring", "Monitoring") if monitoring else ("/", "All tasks")
-        heading = page_heading(heading_title, back=back, meta_html="".join(meta_parts))
-        notice = f'<div class="banner notice">{escape(run.blocker)}</div>' if run.blocker else ""
+        task_title = ""
+        if inbox_client:
+            try:
+                task_title = dashboard_queue.run_title(inbox_client, allowed, run)
+            except (OSError, ValueError):
+                pass  # The trace remains readable while a projection is unavailable.
+        heading = run_overview(
+            run, run_events, title=task_title, experiment=run_summary(state_dir, run) if autoresearch_nav else None,
+            has_session=bool(session),
+        )
         log = _event_log(
             run_events, has_session=bool(session), refreshing=bool(refresh_seconds), expanded=open_target == "event-log",
         )
-        body = f"{heading}{notice}{session}{log}"
+        body = f"{heading}{session}{log}"
     elif route in ("/", "/monitoring"):
         title, body = overview(logs, route, run_index or RunIndex(), query or {},
                                navigation=ui.TaskNavigation(research=autoresearch_nav))
