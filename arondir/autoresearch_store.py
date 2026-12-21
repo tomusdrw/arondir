@@ -12,6 +12,7 @@ import stat
 import tempfile
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -255,7 +256,7 @@ class ExperimentLogCursor:
     ctime_ns: int
     size: int
     fingerprint: bytes
-    offset: int = -1
+    offset: int = -1  # Start of the last complete attempt, independent of session logging.
     count: int = 0
     # (byte offset, Pi timestamp) -> (session row ID, displayed content hash).
     session_rows: dict[tuple[int, int | float | str], tuple[int, int]] = field(default_factory=dict, repr=False)
@@ -269,7 +270,9 @@ class ExperimentLogCursor:
                 and self.first_attempt != previous.first_attempt):
             return False
         if self.total_attempts is None or previous.total_attempts is None:
-            return self.size < previous.size or self.total_attempts == 0
+            # Pi edits the last run in place. Its start stays fixed as the
+            # note grows or shrinks, even when the visible window moves.
+            return self.offset < previous.offset
         # A partial learning note can already exceed the old file size, while
         # a fully written replacement note can be shorter than its predecessor.
         return self.total_attempts < previous.total_attempts
@@ -277,20 +280,24 @@ class ExperimentLogCursor:
 
 @dataclass(frozen=True)
 class _LogWindow:
-    header: bytes
+    head: bytes
     offset: int
     tail: bytes
 
+    @property
+    def header(self) -> bytes:
+        return self.head[:self.head.find(b"\n") + 1]
+
     def lines(self) -> Iterator[tuple[int, str]]:
-        if self.header:
-            yield 0, self.header.decode("utf-8", errors="replace")
+        if header := self.header:
+            yield 0, header.decode("utf-8", errors="replace")
         offset = self.offset
         for raw in self.tail.splitlines(keepends=True):
             yield offset, raw.decode("utf-8", errors="replace")
             offset += len(raw)
 
     def fingerprint(self) -> bytes:
-        digest = hashlib.sha256(self.header)
+        digest = hashlib.sha256(self.head)
         digest.update(self.tail)
         return digest.digest()
 
@@ -299,13 +306,13 @@ def _read_log_window(fd: int, size: int) -> _LogWindow:
     """Read the bounded header and tail at a fixed end position on the same file."""
     if size <= _MAX_LOG_BYTES:
         return _LogWindow(b"", 0, os.pread(fd, size, 0))
-    header, sep, _ = os.pread(fd, min(size, 4096), 0).partition(b"\n")
+    head = os.pread(fd, min(size, 4096), 0)
     # Start one byte earlier so a line exactly at the boundary survives.
     start = size - _MAX_LOG_BYTES - 1
     raw = os.pread(fd, _MAX_LOG_BYTES + 1, start)
     newline = raw.find(b"\n")
     offset = newline + 1 if newline >= 0 else len(raw)
-    return _LogWindow(header + sep if sep else b"", start + offset, raw[offset:])
+    return _LogWindow(head, start + offset, raw[offset:])
 
 
 def _open_experiment_log_fd(root: Path) -> int | None:
@@ -758,20 +765,28 @@ def poll_experiment_log(
     # Stage offsets until we know the snapshot is complete. A verified append
     # may shift the bounded window and legitimately show fewer experiments.
     rewriting = previous is not None and not appended
-    offsets = [] if rewriting and source_offsets is not None else source_offsets
+    offsets = [] if source_offsets is not None else deque(maxlen=1)
     parsed = _parse_log_window(window, default_direction, offsets)
+    if offsets:
+        cursor.offset = max(cursor.offset, offsets[-1])
+    attempts = parsed["experiments"]
     if window.offset > len(window.header):
-        cursor.first_attempt = previous.first_attempt if previous is not None else None
+        # A first poll can already be missing the start of the history. Use
+        # the bounded header read to recognize a restart, without replaying it.
+        if appended and previous.first_attempt is not None:
+            cursor.first_attempt = previous.first_attempt
+        else:
+            start = _LogWindow(b"", 0, window.head)
+            attempts = _parse_log_window(start, default_direction, None)["experiments"]
     else:
-        cursor.total_attempts = len(parsed["experiments"])
-        if cursor.total_attempts:
-            first = parsed["experiments"][0]
-            cursor.first_attempt = (first["timestamp"], first["commit"], first["metric"], first["status"])
-    if rewriting:
-        if cursor.incomplete_rewrite_of(previous):
-            return previous, None
-        if source_offsets is not None:
-            source_offsets.extend(offsets)
+        cursor.total_attempts = len(attempts)
+    if cursor.first_attempt is None and attempts:
+        first = attempts[0]
+        cursor.first_attempt = (first["timestamp"], first["commit"], first["metric"], first["status"])
+    if rewriting and cursor.incomplete_rewrite_of(previous):
+        return previous, None
+    if source_offsets is not None:
+        source_offsets.extend(offsets)
     return cursor, parsed
 
 
@@ -846,7 +861,7 @@ def _experiment_diagnostic(record: dict, status: str) -> str:
 
 
 def _parse_log_window(
-    window: _LogWindow | None, default_direction: str | None, source_offsets: list[int] | None,
+    window: _LogWindow | None, default_direction: str | None, source_offsets: list[int] | deque[int] | None,
 ) -> dict:
     metric_name: str | None = None
     metric_unit: str | None = None

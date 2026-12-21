@@ -418,6 +418,43 @@ def test_complete_shorter_learning_replaces_the_original_note(pi_log):
     assert updated["id"] == original["id"] and updated["body"] == "missing font"
 
 
+@pytest.mark.parametrize(("old_note", "new_note"), [
+    ("long explanation " * 6, "missing font"),
+    ("missing font", "long explanation " * 6),
+])
+def test_learning_edit_across_a_bounded_window_keeps_attempt_numbers(pi_log, monkeypatch, old_note, new_note):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    attempts = [json.dumps({"timestamp": n, "status": "crash"}) + "\n" for n in range(10, 20)]
+    prefix = header + "".join(attempts)
+
+    def note(text):
+        return json.dumps({"timestamp": 20, "status": "crash", "asi": {"learning": text}}) + "\n"
+
+    # Start with three complete attempts visible. Shortening the note brings
+    # older rows into view, and lengthening it moves other rows out of view.
+    limit = 2 * len(attempts[-1]) + len(note(old_note)) + 30
+    monkeypatch.setattr(autoresearch_store, "_MAX_LOG_BYTES", limit)
+    log.write_text(prefix + note(old_note))
+    cursor, snapshot = pi._poll_progress(work, None, None)
+    assert len(snapshot["experiments"]) == 3
+    original = read_session(trace.path.parent, trace.run_id)
+    log.write_text(prefix + note(new_note)[:-5])
+    cursor, partial = pi._poll_progress(work, cursor, None)
+    assert partial is None
+
+    log.write_text(prefix + note(new_note))
+    cursor, snapshot = pi._poll_progress(work, cursor, None)
+    assert snapshot is not None and snapshot["experiments"][-1]["diagnostic"] == new_note.strip()
+    updated = read_session(trace.path.parent, trace.run_id)
+    assert [(r["id"], r["title"]) for r in updated] == [(r["id"], r["title"]) for r in original]
+    assert updated[0]["body"] == new_note.strip()
+    with log.open("a") as out:
+        out.write('{"timestamp":21,"status":"keep","metric":10}\n')
+    pi._poll_progress(work, cursor, None)
+    assert read_session(trace.path.parent, trace.run_id)[0]["title"] == "Experiment #4 · latency 10ms"
+
+
 def test_experiment_cursor_survives_temporary_disappearance(pi_log):
     pi, trace, work, log = pi_log
     cursor, _ = pi._poll_progress(work, None, None)
@@ -450,6 +487,20 @@ def test_shorter_log_prefix_does_not_restart_the_moving_window(pi_log, monkeypat
     log.write_text(header + "".join(attempts))
     pi._poll_progress(work, cursor, None)
     assert read_session(trace.path.parent, trace.run_id) == original
+
+
+def test_new_shorter_history_after_first_poll_already_omitted_early_runs(pi_log, monkeypatch):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    row = '{"metric":100,"status":"keep"}\n'
+    monkeypatch.setattr(autoresearch_store, "_MAX_LOG_BYTES", len(row) * 2 + 1)
+    log.write_text(header + row * 5)
+    cursor, snapshot = pi._poll_progress(work, None, None)
+    assert len(snapshot["experiments"]) == 2
+    log.write_text(header + '{"metric":120,"status":"keep"}\n')
+    _, snapshot = pi._poll_progress(work, cursor, None)
+    assert snapshot is not None and snapshot["metric"]["baseline"] == 120
+    assert read_session(trace.path.parent, trace.run_id)[0]["title"] == "Experiment #1 · latency 120ms"
 
 
 def test_fresh_in_place_update_keeps_a_quiet_run_live_until_it_finishes(tmp_path):

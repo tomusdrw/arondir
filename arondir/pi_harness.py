@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -404,10 +405,18 @@ class PiHarness:
             experiments = parsed["experiments"]
             metric = parsed["metric"]
             previous = last_sig.session_rows if last_sig and last_sig.source == sig.source else {}
+            seen_through = last_sig.offset if sig.count else -1
+            edited = None
+            if previous and not sig.count:
+                # After an in-place annotation the window can expose older
+                # rows or lose some of them. Resume at the same Pi attempt.
+                index = bisect_left(offsets, last_sig.offset)
+                if (index < len(offsets) and offsets[index] == last_sig.offset
+                        and (last_sig.offset, experiments[index]["timestamp"]) in previous):
+                    seen_through = edited = last_sig.offset
+                    sig.count = last_sig.count
             for offset, entry in zip(offsets, experiments, strict=True):
-                appended = offset > sig.offset
-                if appended:
-                    sig.offset = offset
+                if offset > seen_through:
                     sig.count += 1
                 if entry["index"] <= len(experiments) - 500:
                     continue
@@ -416,7 +425,7 @@ class PiHarness:
                 stamp = entry["timestamp"]
                 key = (offset, stamp) if stamp is not None else None
                 prior = previous.get(key) if key else None
-                if not appended:
+                if offset <= seen_through and offset != edited:
                     if prior:
                         sig.session_rows[key] = prior
                     continue

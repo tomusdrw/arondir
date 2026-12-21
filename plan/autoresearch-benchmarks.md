@@ -3,7 +3,7 @@
 1. [Read Pi logs](../arondir/autoresearch_store.py) with the original attempt numbers. Separate leading setup failures, the first measured baseline and later candidates. Redact diagnostics and omit placeholder crash scores.
 2. [Prepare checks and recovery](../arondir/autoresearch_workflow.py) before starting Pi. Ask for an offline smoke test before the baseline, preserve independent publication checks and resume within remaining budgets by default.
 3. [Reuse measurement scripts](../arondir/autoresearch_benchmark.py) only for matching jobs with an observed passing baseline. Follow the [publication validation steps](autoresearch-validation.md) before trusting a candidate. Keep them private, remeasure on each checkout and apply worker retention.
-4. [Track Pi session entries](../arondir/pi_harness.py) by byte offset and timestamp. Pi can rewrite the previous entry's `asi.learning` in place before appending the next attempt. Keep the last complete snapshot during a partial rewrite, including a pause between two rows. Update the original session entry when the note is complete, even if it became shorter. An annotation alone must never refresh the cached scripts.
+4. [Track Pi session entries](../arondir/pi_harness.py) by byte offset and timestamp. Pi can rewrite the previous entry's `asi.learning` in place before appending the next attempt. Keep the last complete snapshot during a partial rewrite, including a pause between two rows. When only the tail fits in memory, use the start of the last complete attempt to recognize a finished edit. Preserve the session entry and attempt number as the note grows or shrinks. An annotation alone must never refresh the cached scripts.
 
 ## Regression checks
 
