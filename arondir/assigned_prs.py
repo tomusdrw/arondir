@@ -7,6 +7,10 @@ from .github import GitHubError, SOURCE
 from .inbox import _repo_allowed
 
 
+def _repository(pull, side):
+    return (((pull.get(side) or {}).get("repo") or {}).get("full_name") or "").lower()
+
+
 class AssignmentChanged(Exception):
     """Stop the current pass before a stale write reaches GitHub."""
 
@@ -60,8 +64,7 @@ class AssignedPull:
                 and not pull.get("merged_at") and pull.get("number") == self.number
                 and pull.get("html_url", "").lower() == self.url
                 and type(pull.get("id")) is int
-                and all(((pull.get(side) or {}).get("repo") or {}).get("full_name", "").lower() == self.repo
-                        for side in ("head", "base"))
+                and _repository(pull, "base") == self.repo
                 and any(person.get("login", "").lower() == self.state["owner"]
                         for person in pull.get("assignees", [])))
 
@@ -74,6 +77,13 @@ class AssignedPull:
         if not self._assigned(pull):
             self.update(status="withdrawn", implementation_status="withdrawn")
             return "PR closed, outside its repository or no longer assigned"
+        head_repo = _repository(pull, "head")
+        if not head_repo:
+            return "available PR head repository"
+        if head_repo != self.repo:
+            self.local.clear()
+            self.update(status="ignored_fork", implementation_status="ignored_fork")
+            return "same-repository PR"
         if pull.get("draft") is not False:
             return "PR ready for review"
         target = self._target(pull)
@@ -92,8 +102,10 @@ class AssignedPull:
         return None
 
     def assert_current(self, *, head=None):
+        if not self.enabled():
+            raise AssignmentChanged("PR maintenance is no longer authorized")
         pull = self.worker.github.pull(self.repo, self.number)
-        if not self._assigned(pull):
+        if not self._assigned(pull) or _repository(pull, "head") != self.repo:
             self.update(status="withdrawn", implementation_status="withdrawn")
             raise AssignmentChanged("PR is no longer assigned or open")
         if (pull.get("draft") is not False or self._target(pull) != self.local["target"]
@@ -102,11 +114,12 @@ class AssignedPull:
 
 
 def assigned_jobs(worker, managed_prs):
-    """Read each opted-in repo once. Also revisit tracked PRs missing from the open list."""
+    """Discover assigned PRs under worker.lock, held through the entire monitor pass."""
     from .workflow import WorkflowError
 
     config = worker.config
-    repos = config.get("auto_merge_assigned_prs", [])
+    repos = [repo for repo in config.get("auto_merge_assigned_prs", [])
+             if _repo_allowed(repo, config["allowed_repos"])]
     if not repos or not config.get("mcp", {}).get("allow_pr_maintenance", True):
         return
     root = Path(config["data_dir"])
@@ -125,11 +138,24 @@ def assigned_jobs(worker, managed_prs):
             except GitHubError as error:
                 worker.emit("assignment_deferred", assignment=repo, reason=str(error))
                 continue
-            # A successful merge can remove the PR from discovery before the response arrives.
-            for url in state["pulls"]:
+            expired = []
+            for url, row in state["pulls"].items():
                 match = SOURCE.fullmatch(url)
-                if match and match["repo"] == repo:
-                    numbers.add(int(match["number"]))
+                if not match or match["repo"] != repo:
+                    continue
+                number = int(match["number"])
+                if row["meta"]["status"] == "ignored_fork":
+                    # Keep known forks out of the rotation until closure or unassignment.
+                    if number not in numbers:
+                        expired.append(url)
+                    numbers.discard(number)
+                else:
+                    # An accepted merge can disappear from discovery before the response arrives.
+                    numbers.add(number)
+            if expired:
+                for url in expired:
+                    del state["pulls"][url]
+                _atomic_write_json(root, "assigned-prs.json", state)
             for number in numbers:
                 if type(number) is int and number > 0:
                     job = AssignedPull(worker, state, repo, number)

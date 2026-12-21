@@ -176,7 +176,9 @@ A [queued review](examples/queued-review.md) identifies a PR, the intended head 
 
 The next full `arondir monitor` pass picks it up (`arondir serve` runs one every 10 minutes by default). PRs share the rotating `monitor_limit` batch. An active explicit maintenance or implementation job keeps its existing permissions and takes precedence. Drafts wait and forks are skipped. Remove the assignee to stop further writes. The worker checks the assignment again before each write. If you retarget a PR, remove the assignment for one scan before assigning it again.
 
-Arondir retries transient CI failures, repairs failing checks, updates branches that must catch up with their base, resolves conflicts and addresses review feedback. It verifies fixes before pushing and waits for checks on the new commit. Open review threads, required reviews, failing or pending checks, and unanswered questions prevent merging. The worker merges the checked SHA directly through the GitHub API. It leaves no queued merge behind when unassigned.
+Arondir retries transient CI failures, repairs failing checks, updates branches that must catch up with their base, resolves conflicts and addresses review feedback. Only feedback from repository owners, members and collaborators can trigger edits. This applies to bots too. Arondir verifies fixes before pushing and waits for checks on the new commit.
+
+Open review threads, outstanding change requests, required reviews, failing or pending checks, and unanswered questions prevent merging. The worker merges the checked SHA directly through the GitHub API. It leaves no queued merge behind when unassigned.
 
 This setting works without an MCP session. The shared `[mcp]` settings `allow_pr_maintenance`, `default_merge_method` (default `squash`), `allowed_merge_methods`, `auto_merge_require_checks` (default `true`) and `merge_check_settle_seconds` apply. MCP clients still need their own merge permission. See **Activity** for progress. Recovery state stays in the worker's private `assigned-prs.json`.
 

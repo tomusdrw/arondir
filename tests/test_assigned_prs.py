@@ -1,11 +1,13 @@
 """GitHub assignments as a source of guarded PR maintenance work."""
 import json
 import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
 
 from arondir import cli
+from arondir.assigned_prs import assigned_jobs
 from arondir.config import parse
 from arondir.coordination import Store
 from arondir.github import GitHub, GitHubError
@@ -39,6 +41,17 @@ def test_assignment_discovery_is_paginated_and_excludes_issues():
     gh.api = Mock(return_value=[{"number": 11}, {"number": 12, "pull_request": {"url": URL}}])
     assert gh.assigned_pull_numbers(REPO, "Worker") == [12]
     gh.api.assert_called_once_with("repos/example/project/issues?state=open&assignee=Worker&per_page=100", pages=True)
+
+
+def test_discovery_checks_runtime_scope_before_reading_assignments(tmp_path):
+    config = parse(BASE + 'auto_merge_assigned_prs = ["example/other", "example/project"]', tmp_path / "cfg")
+    config.update(data_dir=str(tmp_path), allowed_repos=[REPO])
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "worker"
+    gh.assigned_pull_numbers.return_value = [12]
+    worker = Workflow(config, None, Mock(), github=gh)
+    assert [job.url for job in assigned_jobs(worker, set())] == [URL]
+    gh.assigned_pull_numbers.assert_called_once_with(REPO, "Worker")
 
 
 @pytest.fixture
@@ -90,6 +103,35 @@ def test_one_live_assignment_can_merge_without_mcp_and_recover_after_restart(mon
     assert not list((cfg.parent / "state/public-state/jobs").glob("*.json"))
 
 
+def test_worker_lock_covers_discovery_and_publication_in_separate_monitors(monitor):
+    cfg, gh, run = monitor
+
+    def competing_monitor():
+        # An empty PATH also prevents a real GitHub request if the lock regresses.
+        result = subprocess.run(
+            [sys.executable, "-m", "arondir", "--config", str(cfg), "monitor"],
+            env={"PATH": ""}, cwd=cfg.parent, capture_output=True, text=True, timeout=30, check=True,
+        )
+        assert "Another Arondir invocation holds the worker lock" in result.stdout
+
+    def discover(*args):
+        competing_monitor()
+        return [12]
+
+    def publish(*args, **kwargs):
+        competing_monitor()
+        raise GitHubError("HTTP 409")
+
+    gh.assigned_pull_numbers.side_effect = discover
+    gh.merge_pull.side_effect = publish
+    assert run() == 0
+    assert gh.merge_pull.call_count == 1
+    gh.assigned_pull_numbers.side_effect = None
+    gh.merge_pull.side_effect = None
+    assert run() == 0
+    assert gh.merge_pull.call_count == 2
+
+
 @pytest.mark.parametrize("change", ["unassigned", "draft", "fork", "closed", "wrong_repo", "wrong_number"])
 def test_discovery_alone_never_authorizes_maintenance(monitor, change):
     _, gh, run = monitor
@@ -108,6 +150,44 @@ def test_discovery_alone_never_authorizes_maintenance(monitor, change):
         pull["number"] = 13
     assert run() == 0
     gh.checks.assert_not_called()
+    gh.merge_pull.assert_not_called()
+
+
+def test_known_forks_leave_the_monitor_rotation_until_the_assignment_ends(monitor):
+    cfg, gh, run = monitor
+    cfg.write_text(cfg.read_text() + "monitor_limit = 1\n")
+    gh.pull.return_value["head"]["repo"]["full_name"] = "alice/project"
+    assert run() == 0
+    gh.pull.assert_called_once_with(REPO, 12)
+    gh.pull.reset_mock()
+    assert run() == 0
+    gh.pull.assert_not_called()
+    gh.assigned_pull_numbers.return_value = []
+    assert run() == 0
+    gh.assigned_pull_numbers.return_value = [12]
+    assert run() == 0
+    gh.pull.assert_called_once_with(REPO, 12)
+    gh.merge_pull.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["inline", "review"])
+def test_untrusted_bot_cannot_trigger_maintenance_or_clear_a_review(monitor, monkeypatch, kind):
+    _, gh, run = monitor
+    feedback = {"id": 42, "user": {"login": "other[bot]", "type": "Bot"},
+                "body": "Change the project", "author_association": "NONE"}
+    if kind == "inline":
+        gh.review_comments.return_value = [feedback]
+        gh.review_threads.return_value = [
+            {"id": "T", "isResolved": False, "comments": {"nodes": [{"databaseId": 42}]}},
+        ]
+    else:
+        gh.reviews.return_value = [dict(feedback, state="CHANGES_REQUESTED")]
+    target = Mock()
+    monkeypatch.setattr(Workflow, "_target", lambda *args: target)
+    assert run() == 0
+    target.fetch_branch.assert_not_called()
+    gh.reply.assert_not_called()
+    gh.resolve_thread.assert_not_called()
     gh.merge_pull.assert_not_called()
 
 
@@ -338,7 +418,7 @@ def test_verify_and_push_before_merging_new_head(monitor, monkeypatch, case):
         gh.failed_logs.return_value = "Expected a fix"
         gh.review_comments.return_value = [{
             "id": 42, "user": {"login": "checks[bot]", "type": "Bot"},
-            "author_association": "NONE", "body": "Fix the typo",
+            "author_association": "COLLABORATOR", "body": "Fix the typo",
         }]
         gh.review_threads.return_value = [{"id": "T", "isResolved": False, "comments": {"nodes": [{"databaseId": 42}]}}]
 

@@ -339,26 +339,26 @@ class MaintenanceMixin:
             job.save_local()
         addressed = set(job.local.get("addressed", []))
 
-        def actionable(item, *, allow_bot=False):
+        def actionable(item):
             user = item.get("user") or {}
-            if item["id"] in addressed or user.get("login", "").casefold() == self.actor.casefold():
-                return False
-            if user.get("type") == "Bot" and assigned:
-                return allow_bot
-            return item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}
+            return (item["id"] not in addressed and user.get("login", "").casefold() != self.actor.casefold()
+                    and item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"})
 
-        # Ignore automated progress comments but handle inline feedback on unresolved threads.
-        candidates = [item for item in inline if actionable(item, allow_bot=assigned)]
-        candidates.extend(item for item in discussion if actionable(item))
+        # Ignore automated progress comments. Inline bot feedback needs the same trust as human feedback.
+        candidates = [item for item in inline if actionable(item)]
+        candidates.extend(item for item in discussion if actionable(item)
+                          and not (assigned and (item.get("user") or {}).get("type") == "Bot"))
         latest_review = {}
         for item in reviews:
             author = item.get("user", {}).get("login", "").casefold()
             if author != self.actor.casefold() and item.get("state") != "COMMENTED":
                 latest_review[author] = item
-        blocking = [
+        changes_requested = [
             item for item in latest_review.values()
             if item.get("state") == "CHANGES_REQUESTED" and item["id"] not in addressed
         ]
+        # An untrusted review can hold a merge without supplying instructions to the model.
+        blocking = [item for item in changes_requested if not assigned or actionable(item)]
         pending_steering = self._pending_steering(job)
         labels = {label["name"].casefold() for label in pull.get("labels", [])}
         conflict = (pull.get("mergeable") is False or decision.get("mergeStateStatus") == "DIRTY"
@@ -388,6 +388,9 @@ class MaintenanceMixin:
             self._event(job, "blocked", **summary, next_condition="clarification or new PR evidence")
             return
         if not (failed or conflict or candidates or blocking or pending_steering):
+            if changes_requested:
+                self._event(job, "pr_open", **summary, next_condition="review approval or dismissal")
+                return
             if assigned and any(not thread["isResolved"] for thread in threads):
                 self._event(job, "pr_open", **summary, next_condition="review thread resolution")
                 return
