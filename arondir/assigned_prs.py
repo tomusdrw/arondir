@@ -1,5 +1,7 @@
 """Private, revocable PR maintenance assignments discovered by the full monitor."""
+from copy import deepcopy
 from pathlib import Path
+from threading import Lock
 
 from .autoresearch_store import _atomic_write_json, _read_json_file
 from .coordination import PR_MAINTENANCE
@@ -20,18 +22,19 @@ class AssignedPull:
 
     source = "github_assignment"
 
-    def __init__(self, worker, state, repo, number):
+    def __init__(self, worker, state, repo, number, *, state_lock):
         from .workflow import digest
 
         self.worker = worker
         self.state = state
+        self._state_lock = state_lock
         self.repo = repo
         self.number = number
         self.url = f"https://github.com/{repo}/pull/{number}"
         self.key = digest([self.source, worker.owner.lower(), self.url])
         self.body = (f"Maintain pull request {self.url}. Preserve the author's intended changes. "
                      "Include a reply for each inline fix so the worker can resolve the review thread.")
-        row = state["pulls"].get(self.url, {})
+        row = deepcopy(state["pulls"].get(self.url, {}))
         self.meta = {
             "status": "in_progress", "implementation_status": "pr_open", **row.get("meta", {}),
             "work_type": PR_MAINTENANCE, "target_repo": repo, "source_pr_url": self.url,
@@ -39,12 +42,14 @@ class AssignedPull:
         self.local = row.get("local", {})
 
     def save_local(self):
-        if self.meta["status"] in {"completed", "withdrawn"}:
-            if self.state["pulls"].pop(self.url, None) is None:
-                return
-        else:
-            self.state["pulls"][self.url] = {"meta": self.meta, "local": self.local}
-        _atomic_write_json(Path(self.worker.config["data_dir"]), "assigned-prs.json", self.state)
+        # A concurrent monitor must only persist other jobs' saved checkpoints.
+        with self._state_lock:
+            if self.meta["status"] in {"completed", "withdrawn"}:
+                if self.state["pulls"].pop(self.url, None) is None:
+                    return
+            else:
+                self.state["pulls"][self.url] = deepcopy({"meta": self.meta, "local": self.local})
+            _atomic_write_json(Path(self.worker.config["data_dir"]), "assigned-prs.json", self.state)
 
     def update(self, **fields):
         if all(self.meta.get(key) == value for key, value in fields.items()):
@@ -124,6 +129,7 @@ def assigned_jobs(worker, managed_prs):
         return
     root = Path(config["data_dir"])
     state = _read_json_file(root / "assigned-prs.json", missing_ok=True) or {}
+    state_lock = Lock()
     if state.get("owner") != worker.owner.lower():
         state = {"owner": worker.owner.lower(), "pulls": {}}
     with worker.github_task(PR_MAINTENANCE):
@@ -158,6 +164,6 @@ def assigned_jobs(worker, managed_prs):
                 _atomic_write_json(root, "assigned-prs.json", state)
             for number in numbers:
                 if type(number) is int and number > 0:
-                    job = AssignedPull(worker, state, repo, number)
+                    job = AssignedPull(worker, state, repo, number, state_lock=state_lock)
                     if job.url not in managed_prs:
                         yield job

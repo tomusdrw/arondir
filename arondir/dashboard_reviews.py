@@ -270,7 +270,7 @@ def _scan_time(scan):
 
 
 def _worker_notice(public_state, scan, poll, now):
-    worker = _read_json(public_state / "worker-status.json", max_bytes=4096)
+    worker = _read_json(public_state / "worker-status.json")
     if isinstance(worker, dict) and worker.get("worker_busy") is True:
         task = worker.get("work_type")
         if worker.get("command") in ("reviews", "review-events") and not task:

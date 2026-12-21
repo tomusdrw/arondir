@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,6 +24,7 @@ MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 131072
 MAX_TOTAL_ATTACHMENT_BYTES = 524288
 MAX_COMMAND_BYTES = 1024 * 1024
+MAX_QUEUE_INDEX_BYTES = 8 * 1024 * 1024
 MAX_LOG_READ_BYTES = 256 * 1024
 MAX_LOG_FILES_SCAN = 50
 DEFER_BASE_SECONDS = 5.0
@@ -295,6 +297,12 @@ def _job_summary(entry: dict) -> dict:
     return summary
 
 
+def _waiting_job(job: dict) -> bool:
+    return (job.get("status") in ("queued", "in_progress") and not job.get("blocker")
+            and job.get("stage") in ("waiting_for_dependency", "queued", "planning", "implementing",
+                                     "reviewing", "researching"))
+
+
 def _pending_submit_projection(cmd: dict) -> dict:
     payload = cmd.get("payload") if isinstance(cmd.get("payload"), dict) else {}
     target_repo = payload.get("target_repo") or _repo_from_pr_url(payload.get("pr_url"))
@@ -402,6 +410,8 @@ class InboxClient:
             caps["worker_busy"] = status["worker_busy"]
         else:
             caps["worker_busy"] = bool(caps.get("worker_busy", False))
+        caps.setdefault("workers", 1)
+        caps["active_workers"] = status.get("active_workers", 0) if isinstance(status, dict) else 0
         return caps
 
     def _pending_command_repo(self, cmd: dict) -> str | None:
@@ -571,12 +581,13 @@ class InboxClient:
         attachments_manifest: list[dict], *, plan: dict | None = None,
     ) -> dict:
         command_id = f"cmd-{uuid.uuid4().hex[:24]}"
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        created = datetime.now(UTC)
+        stamp = created.strftime("%Y%m%dT%H%M%S%fZ")
         envelope = {
             "schema_version": SCHEMA_VERSION,
             "command_id": command_id,
             "command_type": command_type,
-            "created_at": _now(),
+            "created_at": created.isoformat(timespec="microseconds").replace("+00:00", "Z"),
             "job_id": job_id,
             "session_id": session_id,
             "granted_scopes": list(granted_scopes),
@@ -594,6 +605,24 @@ class InboxClient:
             "status": "queued",
             "deduplicated": False,
         }
+
+    def queue_jobs(self, running_ids: set[str]) -> dict[str, dict]:
+        """Read only waiting rows and live monitors, plus commands awaiting ingestion."""
+        path = self.public_state_dir / "queue-jobs.json"
+        jobs = _read_json(path, max_bytes=MAX_QUEUE_INDEX_BYTES)
+        if jobs is None and not path.exists():
+            jobs = {}
+        if not isinstance(jobs, dict) or not all(
+            _is_valid_id(key) and isinstance(job, dict) and _waiting_job(job) for key, job in jobs.items()
+        ):
+            raise InboxError("Invalid queue index")
+        # A PR monitor can run after its assignment left the waiting queue.
+        for job_id in running_ids - jobs.keys():
+            if _is_valid_id(job_id):
+                row = _read_json(self.jobs_dir / f"{job_id}.json")
+                if isinstance(row, dict) and row.get("job_id") == job_id:
+                    jobs[job_id] = row
+        return self._merge_pending(jobs)
 
     def _collect_jobs(self) -> dict[str, dict]:
         jobs: dict[str, dict] = {}
@@ -614,6 +643,9 @@ class InboxClient:
             if data.get("command_type") in (None, "submit") and _is_valid_id(job_id) and job_id not in jobs:
                 jobs[job_id] = dict(data)
 
+        return self._merge_pending(jobs)
+
+    def _merge_pending(self, jobs: dict[str, dict]) -> dict[str, dict]:
         for path in _pending_files(self.pending_dir):
             cmd = _read_json(path)
             if not isinstance(cmd, dict):
@@ -828,6 +860,7 @@ class InboxWorker:
         self.submissions_dir = self.public_state_dir / "submissions"
         self.mcp_auth_dir = self.data_dir / "mcp-auth"
         self.logs_dir = self.data_dir / "logs"
+        self._projection_lock = Lock()
 
     def ensure_dirs(self) -> None:
         """Create shared inbox, public-state, mcp-auth, and logs directories with mode 0o700."""
@@ -860,6 +893,7 @@ class InboxWorker:
         caps = {
             "schema_version": SCHEMA_VERSION,
             "enabled": bool(mcp_cfg.get("enabled", False)),
+            "git_queue": bool(config.get("specs_url")),
             "allowed_repos": list(config.get("allowed_repos", [])),
             "supported_job_types": list(supported_job_types),
             "allow_auto_merge": bool(mcp_cfg.get("allow_auto_merge", False)),
@@ -878,12 +912,17 @@ class InboxWorker:
                 "default_open_pr": bool(ar_cfg.get("default_open_pr", True)),
             },
             "worker_busy": bool(worker_busy),
+            "workers": config.get("workers", 1),
             "updated_at": _now(),
         }
+        # Recover an interrupted publication or upgrade before advertising readiness.
+        with self._projection_lock:
+            self._publish_queue(self._job_summaries())
         _atomic_write_json(self.public_state_dir / "capabilities.json", caps)
         self.set_worker_busy(worker_busy)
 
-    def set_worker_busy(self, busy: bool, *, command=None, run_id=None, work_type=None, repo=None) -> None:
+    def set_worker_busy(self, busy: bool, *, command=None, run_id=None, work_type=None, repo=None,
+                        running=None) -> None:
         """Atomically update public-state/worker-status.json."""
         _mkdir_private(self.public_state_dir)
         details = {"command": command, "run_id": run_id, "work_type": work_type, "repo": repo}
@@ -892,6 +931,8 @@ class InboxWorker:
             {
                 "schema_version": SCHEMA_VERSION,
                 "worker_busy": bool(busy),
+                "active_workers": len(running) if running is not None else int(bool(work_type)),
+                "running": running or [],
                 "updated_at": _now(),
                 **{k: v for k, v in details.items() if busy and v},
             },
@@ -911,14 +952,17 @@ class InboxWorker:
             and now_ts < retry_after
         )
 
-    def due_pending_files(self, now_ts: float | None = None) -> list[Path]:
+    def due_pending_files(self, now_ts: float | None = None, *, busy_ids=()) -> list[Path]:
         """Return pending command files that are ready to process (excluding backed-off deferrals)."""
         current = time.time() if now_ts is None else float(now_ts)
         due: list[Path] = []
         for path in self.pending_files():
             data = _read_json(path)
-            if isinstance(data, dict) and self._is_deferred(data, current):
-                continue
+            if isinstance(data, dict):
+                if self._is_deferred(data, current) or (
+                    isinstance(data.get("job_id"), str) and data["job_id"] in busy_ids
+                ):
+                    continue
             due.append(path)
         return due
 
@@ -931,23 +975,25 @@ class InboxWorker:
         _fsync_dir(self.rejected_dir)
 
     def cancel_waiting_task(self, job_id: str, check_target: Callable[[str], None]) -> bool:
-        """A deferred plan member has a job ID but no runnable assignment yet."""
+        """A deferred submission has an ID before it has an assignment record."""
         for path in self.pending_files():
             cmd = _read_json(path)
-            if (not isinstance(cmd, dict) or cmd.get("command_type") != "submit" or cmd.get("job_id") != job_id
-                    or not isinstance(cmd.get("plan"), dict) or not cmd["plan"].get("depends_on")):
+            if not isinstance(cmd, dict) or cmd.get("command_type") != "submit" or cmd.get("job_id") != job_id:
                 continue
             entry = _pending_submit_projection(cmd)
-            check_target(entry["target_repo"])
+            check_target(entry["target_repo"].lower())
             summary = "Cancelled while waiting for earlier tasks"
             entry.update(status="cancelled", stage="cancelled", progress_summary=summary, updated_at=_now())
             self.write_job_projection(entry)
             os.replace(path, self.processed_dir / path.name)
             _fsync_dir(self.processed_dir)
+            staged = self.attachments_dir / job_id
+            if staged.is_dir() and not staged.is_symlink():
+                shutil.rmtree(staged, ignore_errors=True)
             return True
         return False
 
-    def drain_pending(self, handler: Callable[[dict], tuple[bool | None, str | None]]) -> int:
+    def drain_pending(self, handler: Callable[[dict], tuple[bool | None, str | None]], *, busy_ids=()) -> int:
         """Drain pending commands, quarantining malformed JSON or rejected commands."""
         _mkdir_private(self.processed_dir)
         _mkdir_private(self.rejected_dir)
@@ -1008,6 +1054,10 @@ class InboxWorker:
                 )
                 continue
 
+            # Keep controls visible to the running job's pre-write checks. An
+            # in-memory checkpoint must never overwrite a consumed cancellation.
+            if isinstance(cmd.get("job_id"), str) and cmd["job_id"] in busy_ids:
+                continue
             now_ts = time.time()
             if self._is_deferred(cmd, now_ts):
                 continue
@@ -1101,7 +1151,28 @@ class InboxWorker:
         return {"cancel": cancel, "disable_auto_merge": disable_auto_merge}
 
     def write_job_projection(self, projection: dict) -> None:
-        """Atomically write public-state/jobs/<job_id>.json and update public-state/index.json."""
+        """Publish the job and refresh both public indexes under a single writer lock."""
+        with self._projection_lock:
+            self._publish_job(projection)
+
+    def _job_summaries(self):
+        for path in _sorted_json_files(self.jobs_dir):
+            if _is_valid_id(path.stem):
+                data = _read_json(path)
+                if isinstance(data, dict) and data.get("job_id") == path.stem:
+                    yield _job_summary(data)
+
+    def _publish_queue(self, summaries) -> None:
+        fields = ("job_type", "status", "stage", "target_repo", "created_at", "pr_url")
+        jobs = {
+            job["job_id"]: {**{key: job.get(key) for key in fields}, "title": str(job.get("title") or "")[:256]}
+            for job in summaries if _waiting_job(job)
+        }
+        path = self.public_state_dir / "queue-jobs.json"
+        if _read_json(path, max_bytes=MAX_QUEUE_INDEX_BYTES) != jobs:
+            _atomic_write_json(path, jobs)
+
+    def _publish_job(self, projection: dict) -> None:
         if not isinstance(projection, dict):
             raise InboxError("projection must be an object")
         job_id = _validate_id(projection.get("job_id"), "job_id")
@@ -1111,13 +1182,8 @@ class InboxWorker:
         record.setdefault("schema_version", SCHEMA_VERSION)
         _atomic_write_json(self.jobs_dir / f"{job_id}.json", record)
 
-        summaries: list[dict] = []
-        for path in _sorted_json_files(self.jobs_dir):
-            if not _is_valid_id(path.stem):
-                continue
-            data = _read_json(path)
-            if isinstance(data, dict) and data.get("job_id") == path.stem:
-                summaries.append(_job_summary(data))
+        summaries = list(self._job_summaries())
+        self._publish_queue(summaries)
         summaries.sort(
             key=lambda item: (item.get("updated_at") or item.get("created_at") or "", item.get("job_id") or ""),
             reverse=True,

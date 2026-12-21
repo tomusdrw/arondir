@@ -322,6 +322,8 @@ def create_mcp_server(
             "autoresearch": dict(caps.get("autoresearch") or {}),
             "conversation_limits": conversation_limits(),
             "worker_busy": bool(caps.get("worker_busy", False)),
+            "workers": caps.get("workers", 1),
+            "active_workers": caps.get("active_workers", 0),
             "worker_ready": bool(caps.get("worker_ready", False)),
         }
 
