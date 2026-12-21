@@ -61,17 +61,22 @@ def test_new_task_prepares_the_selected_draft_before_queueing(env, kind):
     assert error.status_code == 400
     assert "Check &lt;input&gt; validation" in error.text and 'value="no/access"' in error.text
     assert error.text.count("<h1>") == 1
+    assert 'aria-current="page">Tasks</a>' in error.text and 'class="ui-back" href="/"' in error.text
     data[target] = "https://github.com/acme/app/pull/42" if target == "pr_url" else "acme/app"
     response = client.post("/chat", headers=ORIGIN, data=data)
     assert response.status_code == 303
     draft = response.headers["location"]
     html = client.get(draft).text
     assert "Check &lt;input&gt; validation" in html and 'value="submit"' in html
+    if kind == "pr_review":
+        assert '<option value="false" selected>Private findings only</option>' in html
     assert not worker.pending_files()
     assert client.post(draft, headers=ORIGIN, data={"_csrf": token, "revision": 1, "action": "submit"}).status_code == 303
     command, = worker.pending_files()
     job = json.loads(command.read_text())
     assert job["payload"]["job_type"] == kind
+    if kind == "pr_review":
+        assert job["payload"]["publish_review"] is False
     assert f'data-key="mcp:{job["job_id"]}"' in client.get("/").text
     assert "View in Tasks" in client.get(draft).text
 
@@ -92,6 +97,23 @@ def test_task_picker_respects_worker_policy_changes_and_read_only_mode(env):
     data = {"_csrf": token, "job_type": "implementation", "draft": "Fix issue", "target_repo": "acme/app"}
     assert client.post("/chat", headers=ORIGIN, data=data).status_code == 400
     assert not worker.pending_files()
+
+
+def test_new_task_preserves_text_if_policy_changes_while_writing(env):
+    config, worker, client, token = env
+    assert client.get("/tasks/new/pr_review").status_code == 200
+    config["mcp"]["max_scopes"] = ["jobs:read"]
+    worker.write_capabilities(config, sorted(WORK_TYPES))
+    url = "https://github.com/acme/app/pull/42"
+    data = {"_csrf": token, "job_type": "pr_review", "draft": "Check <input> validation", "pr_url": url}
+    response = client.post("/chat", headers=ORIGIN, data=data)
+    assert response.status_code == 400
+    assert "<h1>PR review</h1>" in response.text and "PR URL" in response.text
+    assert "jobs:submit" in response.text and "Unsaved changes" in response.text
+    assert "Check &lt;input&gt; validation" in response.text and url in response.text
+    assert 'action="/chat"' not in response.text and not worker.pending_files()
+    denied = client.post("/chat", headers=ORIGIN, data=data | {"_csrf": "invalid"})
+    assert denied.status_code == 403 and "Check &lt;input&gt;" not in denied.text
 
 
 def test_file_preview_save_stale_tab_and_dispatch(env):

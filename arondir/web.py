@@ -433,10 +433,12 @@ def create_app(
                 raw = await _dashboard_post_body(request, headers)
                 form = await dashboard_chat.parse_form(request, raw)
                 dashboard_app._verify_csrf(headers, form.get("_csrf"))
+                if cid is None and "draft" in form:
+                    kind = form.get("job_type")
                 try:
                     location = await run_in_threadpool(dashboard_chat.post, inbox, cid, form)
                 except ValueError as exc:
-                    body, status = dashboard_chat.error_page(exc, cid)
+                    body, status = dashboard_chat.error_page(exc, cid, kind=kind)
                     if status == 400:
                         body += await run_in_threadpool(dashboard_chat.correction_form, inbox, cid, form, token)
                     elif status == 409:
@@ -453,7 +455,7 @@ def create_app(
                 )
                 status = 200
         except Exception as exc:
-            body, status = dashboard_chat.error_page(exc, cid)
+            body, status = dashboard_chat.error_page(exc, cid, kind=kind)
         response = _html_page(
             title="New task" if kind else "Chat", body_html=body, status_code=status, nav_links=nav,
             active_href="/" if kind else "/chat",

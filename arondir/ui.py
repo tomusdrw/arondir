@@ -113,6 +113,7 @@ _HUMAN_TOKENS = {
     "oauth": "OAuth",
     "id": "ID",
     "api": "API",
+    "url": "URL",
 }
 
 

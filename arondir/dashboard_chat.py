@@ -45,6 +45,11 @@ def _task(kind: str) -> Task:
     return _TASKS.get(kind) or Task(humanize_label(kind), "file", "Specification", "Start task")
 
 
+def _check_draft_access(caps, kind):
+    check_access(caps, write=True)
+    checked_job_type(kind, caps)
+
+
 def task_choices(caps, *, direct_research):
     choices = []
     for kind, task in _TASKS.items():
@@ -52,8 +57,7 @@ def task_choices(caps, *, direct_research):
             href = "/autoresearch/new"
         else:
             try:
-                check_access(caps, write=True)
-                checked_job_type(kind, caps)
+                _check_draft_access(caps, kind)
             except ValueError:
                 continue
             href = f"/tasks/new/{kind}"
@@ -61,15 +65,22 @@ def task_choices(caps, *, direct_research):
     return choices
 
 
+def _draft_heading(task):
+    return page_heading(task.label, back=("/", "All tasks"), meta_html=f'{icon(task.glyph)}{task.description}')
+
+
 def new_draft(caps, kind, token, fields=None):
     if kind not in _TASKS:
         raise _HttpError(404, "Unknown task type.")
-    check_access(caps, write=True)
-    checked_job_type(kind, caps)
+    try:
+        _check_draft_access(caps, kind)
+    except ValueError:
+        if fields is None:
+            raise
+        # A policy change can prevent redisplaying a form the user already filled.
+        return unsaved_edits(fields)
     task = _TASKS[kind]
-    heading = ""
-    if fields is None:
-        heading = page_heading(task.label, back=("/", "All tasks"), meta_html=f'{icon(task.glyph)}{task.description}')
+    heading = _draft_heading(task) if fields is None else ""
     fields = fields or {}
     if kind in PR_TYPES:
         target = (
@@ -183,7 +194,7 @@ def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
     return f"/chat/{cid}"
 
 
-def error_page(exc: Exception, cid: str | None) -> tuple[str, int]:
+def error_page(exc: Exception, cid: str | None, *, kind=None) -> tuple[str, int]:
     if isinstance(exc, _HttpError):
         status, message = exc.status, exc.message
     elif isinstance(exc, OSError):
@@ -198,7 +209,8 @@ def error_page(exc: Exception, cid: str | None) -> tuple[str, int]:
     back = ("/chat", "Back to Chat")
     if cid and re.fullmatch(r"[0-9a-f]{32}", cid) and status != 404:
         back = (f"/chat/{cid}", "Back to conversation")
-    return page_heading("Chat", back=back) + f'<div role="alert" class="banner error">{escape(message)}</div>', status
+    heading = _draft_heading(_TASKS[kind]) if kind in _TASKS else page_heading("Chat", back=back)
+    return heading + f'<div role="alert" class="banner error">{escape(message)}</div>', status
 
 
 def _hidden(token, revision=None):
@@ -210,7 +222,7 @@ def _hidden(token, revision=None):
 
 def unsaved_edits(form: dict) -> str:
     """Keep edits available for copying without offering a stale submit button."""
-    fields = ("draft", "message", *sorted(_OPTION_FIELDS))
+    fields = ("target_repo", "pr_url", "draft", "message", *sorted(_OPTION_FIELDS))
     edits = [
         f'<details class="diag-box" open><summary>{escape(humanize_label(key))}</summary>'
         f'<pre class="diag">{escape(form[key])}</pre></details>'
@@ -220,7 +232,7 @@ def unsaved_edits(form: dict) -> str:
         return ""
     return (
         section_heading("Unsaved changes")
-        + "<p>Copy any changes you want to keep before returning to the conversation.</p>"
+        + "<p>Copy any changes you want to keep before leaving this page.</p>"
         + "".join(edits)
     )
 
