@@ -898,7 +898,7 @@ def test_autoresearch_eligible_clamping_pnpm_no_pr_and_error_stop(tmp_path, monk
     assert state["stop_reason"] == "error"
     assert state["max_iterations"] == 100
     assert state["max_minutes"] == 480
-    assert state["crashed_count"] == 1
+    assert state["setup_count"] == 1 and state["crashed_count"] == 0
 
     # Lazy PiHarness construction when pi_harness=None is omitted.
     lazy_wf = Workflow(config, _PnpmHarness(), lambda *a, **kw: None, github=github)
@@ -1719,3 +1719,26 @@ def test_mcp_autoresearch_end_to_end_live_projection_cancel_and_auto_merge(tmp_p
     cancel_ar_id = cancelled_proj["progress"]["autoresearch_job_id"]
     assert autoresearch_store.read_state(data_dir / "autoresearch-state", cancel_ar_id)["status"] == "cancelled"
 
+
+
+def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Reduce size"})
+    states = tmp_path / "data/autoresearch-state"
+
+    def run(checkout, prompt, on_progress, **_):
+        _write_log(checkout, [{"status": "crash", "metric": 0, "asi": {"rollback_reason": "exit 1",
+                              "learning": "offline font fetch failed"}}])
+        log = autoresearch_store.parse_experiment_log(checkout)
+        on_progress(log)
+        current = autoresearch_store.read_state(states, jid)
+        assert current["setup_count"] == 1 and current["crashed_count"] == 0
+        assert current["experiments"][0]["phase"] == "setup"
+        return PiRunResult("timeout", 0, None, log)
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(states, jid)
+    assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
+    assert "offline font fetch failed" in snap["diagnostic_tail"]
+    assert snap["iterations_completed"] == 1

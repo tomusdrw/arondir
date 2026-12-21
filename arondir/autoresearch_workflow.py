@@ -155,6 +155,7 @@ class AutoresearchWorkflowMixin:
                 "delta_pct": None,
             },
             "kept_count": 0,
+            "setup_count": 0,
             "discarded_count": 0,
             "crashed_count": 0,
             "best_commit": None,
@@ -240,6 +241,7 @@ class AutoresearchWorkflowMixin:
         experiments = [
             {
                 "index": exp.get("index"),
+                "phase": exp.get("phase", "experiment"),
                 "status": exp.get("status"),
                 "metric": exp.get("metric"),
                 "commit": exp.get("commit"),
@@ -265,6 +267,7 @@ class AutoresearchWorkflowMixin:
             "max_minutes": max_minutes,
             "metric": self._enriched_metric(job, raw_log),
             "kept_count": int(raw_log.get("kept_count") or 0),
+            "setup_count": int(raw_log.get("setup_count") or 0),
             "discarded_count": int(raw_log.get("discarded_count") or 0),
             "crashed_count": int(raw_log.get("crashed_count") or 0),
             "experiments": experiments,
@@ -309,7 +312,10 @@ class AutoresearchWorkflowMixin:
         kept = snapshot.get("kept_count", 0)
         status = str(snapshot.get("status") or "researching")
         iter_part = f"{iters}/{max_iters} iters" if max_iters is not None else f"{iters} iters"
+        setup = snapshot.get("setup_count", 0)
         parts = [status, f"{iter_part} ({kept} kept)"]
+        if setup:
+            parts.append(f"{setup} setup failures")
         baseline = metric.get("baseline")
         best = metric.get("best")
         if baseline is not None and best is not None:
@@ -329,6 +335,7 @@ class AutoresearchWorkflowMixin:
             "max_iterations": max_iters,
             "max_minutes": snapshot.get("max_minutes"),
             "kept_count": kept,
+            "setup_count": setup,
             "discarded_count": snapshot.get("discarded_count", 0),
             "crashed_count": snapshot.get("crashed_count", 0),
             "metric": metric,
@@ -520,7 +527,10 @@ class AutoresearchWorkflowMixin:
             delta = self._format_delta_pct(metric.get("delta_pct"))
             delta_part = f" ({delta})" if delta else ""
             lines.append(f"- **Baseline → Best:** {b_str} → {best_str}{delta_part}")
-        lines.append(f"- **Experiments:** {len(experiments)} run ({kept} kept, {discarded} discarded, {crashed} crashed)")
+        setup = int(log.get("setup_count") or 0)
+        if setup:
+            lines.append(f"- **Benchmark setup:** {setup} failed attempts before baseline")
+        lines.append(f"- **Experiments:** {len(experiments) - setup} run ({kept} kept, {discarded} discarded, {crashed} crashed)")
 
         if kept_list:
             lines.extend([
@@ -1055,6 +1065,15 @@ class AutoresearchWorkflowMixin:
         if outcome is None:
             return
         log, best_commit, stop_reason = outcome
+
+        if log.get("setup_count") and log["setup_count"] == len(log["experiments"]):
+            last_error = log["experiments"][-1].get("diagnostic")
+            self._fail_autoresearch(
+                job, save_snapshot, stop_reason="benchmark_setup_failed", log=log,
+                blocker="The benchmark failed before establishing a baseline.",
+                diagnostic_tail=last_error or job.local.get("diagnostic_tail") or "No valid baseline was measured.",
+            )
+            return
 
         if not best_commit:
             save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)

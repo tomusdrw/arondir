@@ -571,7 +571,10 @@ def consume_inbox_job(inbox_dir: Path, job_id: str) -> dict | None:
 def _finite_number(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    num = float(value)
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
     return num if math.isfinite(num) else None
 
 
@@ -711,6 +714,47 @@ def poll_experiment_log(
     return cursor, _parse_log_window(window, default_direction, source_offsets)
 
 
+def classify_experiments(experiments: list[dict]) -> dict[str, int]:
+    """Mark the leading setup failures and first usable keep, preserving Pi's attempt numbers."""
+    counts = dict(setup_count=0, kept_count=0, discarded_count=0, crashed_count=0)
+    baseline_seen = False
+    for pos, exp in enumerate(experiments):
+        status = exp.get("status")
+        if status == "crash":
+            # Pi records a placeholder zero even when the benchmark never produced a score.
+            exp["metric"] = None
+        if pos == counts["setup_count"] and status in ("crash", "checks_failed"):
+            exp["phase"] = "setup"
+            counts["setup_count"] += 1
+            continue
+        exp["phase"] = "experiment"
+        if status == "keep":
+            counts["kept_count"] += 1
+            if not baseline_seen and _finite_number(exp.get("metric")) is not None:
+                exp["phase"] = "baseline"
+                baseline_seen = True
+        elif status == "crash":
+            counts["crashed_count"] += 1
+        else:
+            counts["discarded_count"] += 1
+    return counts
+
+
+def _experiment_diagnostic(record: dict, status: str) -> str:
+    for key in ("error", "stderr", "output_tail", "output", "reason"):
+        raw = record.get(key)
+        if isinstance(raw, str) and (text := sanitize_diagnostic_text(raw, max_chars=500)):
+            return text
+    asi = record.get("asi")
+    if status not in ("crash", "checks_failed") or not isinstance(asi, dict):
+        return ""
+    # Pi may add the explanation to the previous run when the next experiment starts.
+    parts = [asi.get("rollback_reason"), asi.get("learning")]
+    return sanitize_diagnostic_text(
+        "\n".join(part for part in parts if isinstance(part, str)), max_chars=500, keep_tail=False
+    )
+
+
 def _parse_log_window(
     window: _LogWindow | None, default_direction: str | None, source_offsets: list[int] | None,
 ) -> dict:
@@ -718,9 +762,6 @@ def _parse_log_window(
     metric_unit: str | None = None
     direction: str | None = None
     experiments: list[dict] = []
-    kept_count = 0
-    discarded_count = 0
-    crashed_count = 0
 
     if window is not None:
         for offset, line in window.lines():
@@ -752,12 +793,6 @@ def _parse_log_window(
                 continue
 
             status = _normalize_status(record.get("status") if "status" in record else record.get("verdict"))
-            if status == "keep":
-                kept_count += 1
-            elif status == "crash":
-                crashed_count += 1
-            else:
-                discarded_count += 1
 
             raw_commit = record.get("commit") if "commit" in record else record.get("sha")
             commit = raw_commit.strip() if isinstance(raw_commit, str) and raw_commit.strip() else None
@@ -769,14 +804,11 @@ def _parse_log_window(
             if duration_ms is None:
                 duration_ms = _finite_number(record.get("duration"))
 
-            diagnostic = ""
-            for diag_key in ("error", "stderr", "output_tail", "output", "reason"):
-                raw_diag = record.get(diag_key)
-                if isinstance(raw_diag, str) and raw_diag.strip():
-                    cleaned_diag = sanitize_diagnostic_text(raw_diag, max_chars=500, keep_tail=True)
-                    if cleaned_diag:
-                        diagnostic = cleaned_diag
-                        break
+            timing = record.get("timing")
+            if duration_ms is None and isinstance(timing, dict):
+                seconds = _finite_number(timing.get("runSeconds"))
+                if seconds is not None and 0 <= seconds <= 86400:
+                    duration_ms = round(seconds * 1000)
 
             if source_offsets is not None:
                 source_offsets.append(offset)
@@ -789,10 +821,11 @@ def _parse_log_window(
                     "description": description,
                     "duration_ms": duration_ms,
                     "timestamp": _sanitize_timestamp(record.get("timestamp")),
-                    "diagnostic": diagnostic,
+                    "diagnostic": _experiment_diagnostic(record, status),
                 }
             )
 
+    counts = classify_experiments(experiments)
     effective_direction = direction or _normalize_direction(default_direction) or "lower"
     kept_with_metric = [exp for exp in experiments if exp["status"] == "keep" and exp["metric"] is not None]
 
@@ -819,7 +852,7 @@ def _parse_log_window(
             delta_pct = pct if math.isfinite(pct) else None
     else:
         for exp in experiments:
-            if exp["metric"] is not None:
+            if exp["status"] == "discard" and exp["metric"] is not None:
                 baseline = exp["metric"]
                 break
         for exp in reversed(experiments):
@@ -837,9 +870,7 @@ def _parse_log_window(
             "best": best,
             "delta_pct": delta_pct,
         },
-        "kept_count": kept_count,
-        "discarded_count": discarded_count,
-        "crashed_count": crashed_count,
+        **counts,
         "best_commit": best_commit,
     }
 

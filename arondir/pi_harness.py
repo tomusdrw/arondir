@@ -409,7 +409,8 @@ class PiHarness:
                 sig.count += 1
                 if entry["index"] <= len(experiments) - 500:
                     continue
-                title = f"Experiment #{sig.count}"
+                label = "Benchmark setup" if entry["phase"] == "setup" else "Experiment"
+                title = f"{label} #{sig.count}"
                 if entry["metric"] is not None:
                     value = format_metric_number(entry["metric"])
                     title += f" · {metric['name'] or 'Metric'} {value}{metric['unit'] or ''}"
