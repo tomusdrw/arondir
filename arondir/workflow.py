@@ -1054,6 +1054,10 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             self._maintain(job)
 
     def _dispatch(self, job, action):
+        if isinstance(job, AssignedPull):
+            # Discovery runs on the supervisor. Live checks must use the
+            # executing workflow's GitHub identity and trace.
+            job.worker = self
         job_type = self._job_type(job)
         handler = self._handlers.get(job_type)
         if handler is None:

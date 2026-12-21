@@ -13,6 +13,7 @@ LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
+MAX_WORKERS = 64
 
 
 def _mailbox(value):
@@ -149,10 +150,12 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
             raise ValueError("github.specs in app mode requires a github.com remote or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
-    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20),
+    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20), ("workers", 1),
                          ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    if config["workers"] > MAX_WORKERS:
+        raise ValueError(f"workers must be at most {MAX_WORKERS}")
     if type(config.setdefault("auto_prepare", True)) is not bool:
         raise ValueError("auto_prepare must be a boolean")
     checks = config.setdefault("checks", {})

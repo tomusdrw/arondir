@@ -109,6 +109,7 @@ def test_all_tools_registered_and_capabilities_intersected(tmp_path: Path):
     assert caps["scopes"] == ["jobs:read", "jobs:submit"]
     assert caps["allowed_repos"] == ["example/allowed"]
     assert caps["worker_busy"] is True
+    assert caps["workers"] == 1
     assert caps["auto_merge_available"] is False
     assert caps["supported_job_types"] == ["implementation", "pr_review", "pr_maintenance", "autoresearch"]
     assert caps["conversation_limits"] == {

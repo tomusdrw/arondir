@@ -29,7 +29,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
 
-from arondir import dashboard, dashboard_chat, dashboard_config, dashboard_reviews
+from arondir import dashboard, dashboard_chat, dashboard_config, dashboard_queue, dashboard_reviews
 from arondir.config import MCP_SCOPES
 from arondir.config_socket import MAX_REQUEST_BYTES, request_editor
 from arondir.dashboard import DashboardApp
@@ -261,6 +261,7 @@ def create_app(
     nav = [("Activity", "/")]
     if inbox_ui_enabled:
         inbox = InboxClient(Path(inbox_dir), Path(public_state_dir), logs_path)
+        nav.append(("Queue", "/queue"))
         nav.append(("Chat", "/chat"))
         nav.append(("Reviews", "/reviews"))
     if dashboard_app.autoresearch_enabled:
@@ -533,6 +534,45 @@ def create_app(
             return JSONResponse({"error": "Request timed out."}, 408, headers)
         except (ValueError, RecursionError):
             return JSONResponse({"error": "Invalid configuration request."}, 400, headers)
+
+    async def queue_endpoint(request: Request) -> Response:
+        assert inbox is not None
+        redirect = _require_admin(request)
+        if redirect is not None:
+            return redirect
+        headers = _to_header_message(request)
+        research = dashboard_app.autoresearch_enabled
+        status, error = 200, ""
+        try:
+            if request.method == "POST":
+                raw = await _dashboard_post_body(request, headers)
+                form = dashboard_app._parse_html_form_post(headers, io.BytesIO(raw))
+                try:
+                    action = await run_in_threadpool(dashboard_queue.edit, inbox, form, research=research)
+                except _HttpError as exc:
+                    if exc.status != 409:
+                        raise
+                    status, error = exc.status, exc.message
+                else:
+                    focus = quote(form["ref"][0])
+                    return RedirectResponse(f"/queue?updated={action}&focus={focus}", status_code=303,
+                                            headers={"Cache-Control": "no-store"})
+            token, cookie = dashboard_app._resolve_page_csrf(headers)
+            body = await run_in_threadpool(
+                dashboard_queue.render, inbox, token, research=research, config=config_socket is not None,
+                notice=request.query_params.get("updated"), error=error,
+                after=request.query_params.get("after", ""), focus=request.query_params.get("focus", ""),
+            )
+            response = _html_page(
+                title="Queue", body_html=body, status_code=status, nav_links=nav, active_href="/queue",
+                show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request),
+            )
+            response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
+            return response
+        except _HttpError as exc:
+            return _dashboard_error("/queue", exc.status, exc.message)
+        except (OSError, ValueError):
+            return _dashboard_error("/queue", 503, "Queue state unavailable")
 
     async def reviews_endpoint(request: Request) -> Response:
         assert public_state_dir is not None and inbox_dir is not None
@@ -1036,6 +1076,7 @@ def create_app(
     if inbox_ui_enabled:
         routes.append(Route("/chat", chat_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/chat/{conversation_id:str}", chat_endpoint, methods=["GET", "POST"]))
+        routes.append(Route("/queue", queue_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/reviews", reviews_endpoint, methods=["GET", "POST"]))
 
     if config_socket is not None:
