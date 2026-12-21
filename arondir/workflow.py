@@ -13,6 +13,7 @@ from .assigned_prs import AssignedPull, AssignmentChanged
 from .autoresearch_workflow import AutoresearchWorkflowMixin
 from .coordination import AUTORESEARCH, PR_MAINTENANCE
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
+from .formatting import prettier_paths, source_files
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .github_auth import app_for
 from .harness import HarnessError
@@ -37,8 +38,9 @@ def _verification_cause(message, evidence):
 class VerificationFailure(HarnessError):
     """Expose a safe operational message while retaining evidence for the repair prompt."""
 
-    def __init__(self, message, evidence):
+    def __init__(self, message, evidence, *, runtime=None):
         super().__init__(message)
+        self.runtime = runtime
         self.alert_cause = _verification_cause(message, evidence)
         self.evidence = evidence[-4000:]
 
@@ -737,7 +739,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 message = f"Verification check {number} failed"
                 if code is not None:
                     message += f" with status {code}"
-                raise VerificationFailure(message, detail) from error
+                raise VerificationFailure(message, detail, runtime=runtime) from error
             results.append({"command": command, "output": str(output)[-4000:]})
             self._event(job, "verification", check_number=number, exit_status=0)
 
@@ -832,14 +834,44 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         job.local["head"] = sha
         self._clear(job)
 
-    def _verify_changes(self, job, target, repo):
-        before = target.stage()
-        if not before and not (target.control / ".git" / "MERGE_HEAD").exists():
-            raise WorkflowError("No target changes to publish")
-        if before:
-            self._private_content(job, before.decode("utf-8", errors="replace"))
+    def _format_failed_check(self, target, error):
+        paths = prettier_paths(error.evidence)
+        if not paths or not error.runtime or not set(paths).issubset(target.changed_files()):
+            return False
         try:
+            original = source_files(target.work, paths)
+            formatted = self.harness.format_prettier(target.control, error.runtime, original)
+        except (HarnessError, PreparationBlocked, OSError, UnicodeError):
+            # A missing formatter or unsafe output must preserve the original failure.
+            return False
+        if (original == formatted or formatted.keys() != original.keys()
+                or any(original[name].strip() and not formatted[name].strip() for name in paths)):
+            return False
+        for name in paths:
+            if formatted[name] != original[name]:
+                (target.work / name).write_bytes(formatted[name])
+        return True
+
+    def _verify_staged(self, job, target, diff, verify, stage):
+        """Apply at most one scoped formatting repair, then verify the entire new candidate."""
+        try:
+            return diff, verify(diff)
+        except VerificationFailure as error:
+            if not self._format_failed_check(target, error):
+                raise
+            repaired = stage()
+            self._event(job, "formatting", formatter="prettier")
+        return repaired, verify(repaired)
+
+    def _verify_changes(self, job, target, repo):
+        def verify(diff):
+            if not diff and not (target.control / ".git" / "MERGE_HEAD").exists():
+                raise WorkflowError("No target changes to publish")
+            self._private_content(job, diff.decode("utf-8", errors="replace"))
             self._check(job, repo, target.work)
+
+        try:
+            before, _ = self._verify_staged(job, target, target.stage(), verify, target.stage)
         except ProjectMetadataError as error:
             # The clean base passed preparation. Route candidate metadata errors
             # through the same repair path as failing verification commands.

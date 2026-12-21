@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .config import DEFAULT_RULES_FILE
 from .discovery import PreparationBlocked, ProjectMetadataError
+from .formatting import source_files
 from .sandbox import (
     _LAUNCH,
     _PROJECT_RUNTIME,
@@ -296,14 +297,15 @@ class Harness:
     def _project_mounts(self, runtime):
         return project_runtime_mounts(runtime, self.toolchains)
 
-    def project_checks(self, checkout: Path, runtime: Path, commands, on_check):
+    @contextlib.contextmanager
+    def _installed_project(self, checkout, runtime, *, stage="project_setup"):
         mounts = self._project_mounts(runtime)
         with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
             workspace = Path(directory) / "workspace"
             try:
                 shutil.copytree(checkout, workspace, symlinks=True,
                                 ignore=self._verification_copy_filter(checkout), copy_function=shutil.copy)
-                node_version = self._run("project_setup", workspace, mounts,
+                node_version = self._run(stage, workspace, mounts,
                                          [f"{_PROJECT_RUNTIME}/bin/node", "--version"], limit=65536).strip()
                 if not re.fullmatch(r"v\d+\.\d+\.\d+", node_version):
                     raise PreparationBlocked("Rebuild the prepared runtime with a Node release.")
@@ -314,7 +316,7 @@ class Harness:
             mounts.extend(("--setenv", "npm_config_use_node_version", node_version[1:]))
             try:
                 self._run(
-                    "project_setup", workspace, mounts,
+                    stage, workspace, mounts,
                     [f"{_PROJECT_RUNTIME}/bin/pnpm", "install", "--offline", "--frozen-lockfile",
                      f"--store-dir={_PROJECT_RUNTIME}/store", "--package-import-method=copy",
                      "--side-effects-cache-readonly"],
@@ -331,7 +333,7 @@ class Harness:
                     raise ProjectMetadataError(
                         "Update pnpm-lock.yaml to match the project manifests and pnpm settings."
                     ) from None
-                elif output.startswith("Sandbox project_setup exceeded"):
+                elif output.startswith(f"Sandbox {stage} exceeded"):
                     detail = "Check the sandbox timeout and output limits."
                 else:
                     detail = "Check the candidate lockfile, prepared store, and install scripts."
@@ -339,6 +341,21 @@ class Harness:
             except OSError:
                 raise PreparationBlocked("Could not start offline pnpm install. Check the sandbox runtime.") from None
 
+            yield workspace, mounts
+
+    def format_prettier(self, checkout, runtime, sources):
+        # A check or install script can have arbitrary side effects. Run the
+        # formatter on a fresh copy and read back only the requested files.
+        with self._installed_project(checkout, runtime, stage="formatting") as (workspace, mounts):
+            if source_files(workspace, sources) != sources:
+                raise HarnessError("Installation modified a formatting target")
+            self._run("formatting", workspace, mounts,
+                      ["./node_modules/.bin/prettier", "--write", *(f"./{name}" for name in sources)],
+                      limit=65536)
+            return source_files(workspace, sources)
+
+    def project_checks(self, checkout: Path, runtime: Path, commands, on_check):
+        with self._installed_project(checkout, runtime) as (workspace, mounts):
             for number, command in enumerate(commands, 1):
                 on_check(number, command, lambda command=command: self._run(
                     "verification", workspace, mounts, ["/bin/bash", "-c", command], limit=_CHECK_TAIL_BYTES,

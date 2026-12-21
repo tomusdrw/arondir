@@ -1943,3 +1943,79 @@ def test_same_research_reuses_only_baseline_scripts_in_a_clean_sandbox(tmp_path)
     _, aged, aged_id = _enqueue_and_claim(config, spec)
     _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(fresh), []).run(aged)
     assert not autoresearch_store.read_state(tmp_path / "data/autoresearch-state", aged_id)["benchmark_reused"]
+
+
+@pytest.mark.parametrize("outcome", ["fixed", "failed_again", "unrelated", "privacy", "empty"])
+def test_winning_candidate_gets_one_scoped_prettier_repair(tmp_path, monkeypatch, outcome):
+    source = "src/component.tsx"
+    remote = _setup_remote(tmp_path, files={
+        "package.json": '{"packageManager":"pnpm@10.9.0","scripts":{"lint":"prettier --check src"}}',
+        ".node-version": "24", "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+        source: "export const score = 1\n", "src/unrelated.tsx": "export const original = 1\n",
+    })
+    config = _make_config(tmp_path / "data", checks={"*": ["pnpm build", "pnpm lint", "pnpm test"]})
+    runtime = tmp_path / "prepared-runtime"
+    monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: runtime)
+    _, job, job_id = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Improve the score"})
+    candidate = "export const score=2\n"
+    formatted = "export const score = 2\n"
+
+    def keep(checkout, prompt, **_):
+        sha = _work_commit(checkout, source, candidate, "Improved score")
+        _write_log(checkout, [{"status": "keep", "metric": 2, "commit": sha, "description": "Better score"}])
+        return PiRunResult(stop_reason="completed", exit_status=0, best_commit=sha,
+                           log=autoresearch_store.parse_experiment_log(checkout))
+
+    checks = []
+    calls = []
+
+    class Prepared(_FakeHarness):
+        def project_checks(self, checkout, selected, commands, on_check):
+            assert selected == runtime
+            for number, command in enumerate(commands, 1):
+                def execute():
+                    checks.append(command)
+                    if command == "pnpm lint" and (not calls or outcome == "failed_again"):
+                        path = "src/unrelated.tsx" if outcome == "unrelated" else source
+                        raise HarnessError(f"Sandbox verification exited with status 1\n[warn] {path}\n"
+                                           "[warn] Code style issues found in the above file. Run Prettier with --write to fix.")
+                    if calls:
+                        assert (checkout / source).read_text() == formatted
+                    return "passed"
+                on_check(number, command, execute)
+
+        def format_prettier(self, checkout, selected, sources):
+            calls.append(sources)
+            assert selected == runtime and sources == {source: candidate.encode()}
+            if outcome == "empty":
+                return {source: b"export const score = 1\n"}
+            if outcome == "privacy":
+                return {source: b"// /home/operator/private\n"}
+            return {source: formatted.encode()}
+
+    events = []
+    github, pi = _FakeGitHub(remote), _FakePiHarness(keep)
+    wf = _make_workflow(config, remote, github, Prepared(), pi, events)
+    if outcome == "privacy":
+        with pytest.raises(WorkflowError, match="private"):
+            wf.run(job)
+    else:
+        wf.run(job)
+    assert len(pi.calls) == 1
+    assert len(calls) == (0 if outcome == "unrelated" else 1)
+    assert checks[:2] == ["pnpm build", "pnpm lint"]
+    assert "Code style issues" not in str(events)
+    state = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", job_id)
+    if outcome == "empty":
+        assert not github.pulls and state["status"] == "completed" and state["stop_reason"] == "no_improvement"
+    elif outcome == "fixed":
+        assert checks[2:] == ["pnpm build", "pnpm lint", "pnpm test"]
+        assert state["status"] == "pr_open" and state["verification_summary"] == "3 configured checks passed."
+        assert _git(remote, "show", f"{state['head']}:{source}") == formatted.strip()
+        assert _git(remote, "diff", "--name-only", "main", state["head"]) == source
+        assert any(e.get("formatter") == "prettier" for _, e in events)
+    else:
+        assert not github.pulls and state["status"] == "failed"
+        assert checks[2:] == (["pnpm build", "pnpm lint"] if outcome == "failed_again" else [])
+        if outcome != "privacy":
+            assert "Code style issues" in state["diagnostic_tail"]

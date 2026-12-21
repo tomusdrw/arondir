@@ -141,3 +141,20 @@ def test_supervisor_does_not_link_or_explain_the_previous_job(tmp_path):
     assert 'href="https://github.com/team/app"' in summary
     assert "First job" not in summary and "Verification" not in summary and "Email alert" not in summary
     assert "pull/42" not in summary and "issues/99" not in summary and "#42" not in summary
+
+
+def test_successful_formatting_is_summarized_as_a_repair_and_retry(tmp_path):
+    check = {"event": "workflow", "stage": "verification", "check_number": 1}
+    events = [
+        dict(check, exit_status=1),
+        *[{"event": "sandbox_finished", "stage": "formatting", "duration_ms": 1000, "status": 0}] * 3,
+        {"event": "workflow", "stage": "formatting", "formatter": "prettier"},
+        dict(check, exit_status=0),
+        {"event": "job.finished", "repo": "team/app", "stage": "pr_open", "verified_checks": 1},
+        {"event": "run.finished", "success": True},
+    ]
+    summary = _page(tmp_path, events).split("<details")[0]
+    assert "fixed the formatting with Prettier and all checks passed" in summary
+    assert summary.count("<strong>Prettier</strong>") == 1 and "3.0s" in summary
+    assert summary.index("Failed") < summary.index("<strong>Prettier") < summary.index("Retry")
+    assert "Ask agent" not in summary and "Attention" not in summary

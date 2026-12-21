@@ -548,3 +548,52 @@ def test_environment_request_resumes_with_operator_supplied_offline_tools(tmp_pa
     (checkout / ".node-version").write_text("22")
     with pytest.raises(PreparationBlocked):
         worker._check(job, "example/project", checkout)
+
+
+def test_prettier_repair_accepts_complete_reports_and_literal_source_paths_only():
+    from arondir.formatting import prettier_paths
+
+    first = "Sandbox verification exited with status 1\n"
+    end = "[warn] Code style issues found in the above file. Run Prettier with --write to fix."
+    assert prettier_paths(first + "\033[33m[warn]\033[0m ./src/file.tsx\n" + end) == ["src/file.tsx"]
+    assert prettier_paths(first + "[warn] src/a.js\n[warn] src/b.css\n" + end.replace("the above file", "2 files")) == [
+        "src/a.js", "src/b.css",
+    ]
+    for name in ("../outside.ts", "/root/path.ts", "src/../file.js", ".git/config.js", "node_modules/a.js",
+                 "src/*.js", "a;echo x.js", "package.json", "pnpm-lock.yaml", ".auto/prompt.md"):
+        assert not prettier_paths(first + f"[warn] {name}\n" + end)
+    assert not prettier_paths(first + "[warn] src/a.ts\n" + end.replace("the above file", "2 files"))
+    assert not prettier_paths(first + "[warn] src/a.ts\n" + end.replace("--write", "--other"))
+    assert not prettier_paths(first.replace("status 1", "status 2") + "[warn] src/a.ts\n" + end)
+
+
+def test_implementation_rechecks_the_formatted_diff_and_rejects_later_writes(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+    from arondir.workflow import VerificationFailure, WorkflowError
+
+    harness = Mock()
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, lambda *args, **kwargs: None)
+    target = Mock(work=tmp_path, control=tmp_path)
+    target.changed_files.return_value = ["src.ts"]
+    target.stage.side_effect = lambda: (tmp_path / "src.ts").read_bytes()
+    harness.format_prettier.return_value = {"src.ts": b"const value = 2\n"}
+    report = ("Sandbox verification exited with status 1\n[warn] src.ts\n"
+              "[warn] Code style issues found in the above file. Run Prettier with --write to fix.")
+
+    def check(job, repo, checkout):
+        if (checkout / "src.ts").read_bytes() == b"const value=2\n":
+            raise VerificationFailure("Verification check 1 failed with status 1", report, runtime=tmp_path)
+        if modify:
+            (checkout / "src.ts").write_text("unexpected edit")
+
+    monkeypatch.setattr(worker, "_check", check)
+    modify = False
+    (tmp_path / "src.ts").write_text("const value=2\n")
+    assert worker._verify_changes(Job(), target, "example/project") == ["src.ts"]
+    assert (tmp_path / "src.ts").read_text() == "const value = 2\n"
+    modify = True
+    (tmp_path / "src.ts").write_text("const value=2\n")
+    with pytest.raises(WorkflowError, match="Verification modified"):
+        worker._verify_changes(Job(), target, "example/project")

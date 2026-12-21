@@ -55,6 +55,8 @@ class Failure:
 def _last_check(events):
     # A later setup or implementation can itself fail before the next check runs.
     for event in reversed(events):
+        if event.get("stage") == "formatting":
+            continue  # Failed repair attempts do not replace the check's evidence.
         if event.get("event") in ("sandbox_started", "sandbox_finished"):
             break
         if event.get("event") != "workflow" or event.get("stage") == "failed":

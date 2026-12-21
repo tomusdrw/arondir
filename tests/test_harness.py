@@ -148,6 +148,42 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(PreparationBlocked, "stay inside the verification checkout"):
                 harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
 
+    def test_prettier_returns_only_requested_files_from_an_isolated_install(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, runtime = root / "repo", root / "runtime"
+            repo.mkdir()
+            (runtime / "bin").mkdir(parents=True)
+            (runtime / "store").mkdir()
+            (runtime / "bin/node").write_text("#!/bin/sh\necho v24.1.0\n")
+            (runtime / "bin/node").chmod(0o755)
+            install = runtime / "bin/pnpm"
+            install.write_text(
+                "#!/bin/sh\nset -eu\ntest \"$1\" = install\nmkdir -p node_modules/.bin\n"
+                "cp fake-prettier node_modules/.bin/prettier\nchmod +x node_modules/.bin/prettier\n"
+            )
+            install.chmod(0o755)
+            formatter = repo / "fake-prettier"
+            formatter.write_text(
+                "#!/bin/sh\nset -eu\ntest \"$1\" = --write\ntest \"$2\" = './some file.ts'\n"
+                "test ! -e .git\nprintf 'bad' > other.ts\nprintf 'formatted' > \"$2\"\n"
+            )
+            (repo / ".git").mkdir()
+            (repo / "other.ts").write_text("unchanged")
+            (repo / "some file.ts").write_text("original")
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5,
+                                   data_dir=directory), lambda *a, **k: None)
+            inputs = {"some file.ts": b"original"}
+            self.assertEqual(harness.format_prettier(repo, runtime, inputs), {"some file.ts": b"formatted"})
+            self.assertEqual((repo / "some file.ts").read_text(), "original")
+            self.assertEqual((repo / "other.ts").read_text(), "unchanged")
+            formatter.write_text('#!/bin/sh\nrm "$2" && ln -s other.ts "$2"\n')
+            with self.assertRaises(HarnessError):
+                harness.format_prettier(repo, runtime, inputs)
+            with self.assertRaises(HarnessError):
+                harness.format_prettier(repo, runtime, {"some file.ts": b"changed"})
+
     def test_project_install_failure_is_distinct_from_a_check_failure(self):
         self._require_sandbox()
         with tempfile.TemporaryDirectory() as directory:

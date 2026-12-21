@@ -946,30 +946,35 @@ class AutoresearchWorkflowMixin:
         self, job, target, repo, branch, base, job_id, log, diff, stop_reason, save_snapshot,
     ):
         wf = _wf()
-        try:
-            self._private_content(job, diff.decode("utf-8", errors="replace"))
-        except wf.WorkflowError:
-            self._fail_autoresearch(
-                job,
-                save_snapshot,
-                stop_reason="error",
-                blocker="Diff contains private or local data",
-                log=log,
-                diagnostic_tail="Diff contains private or local data",
-            )
-            raise
 
-        job.update(status="in_progress", implementation_status="verifying", blocker=None)
-        save_snapshot("verifying", stop_reason=stop_reason, log=log)
-        self._event(job, "verifying", job_id=job_id)
+        def verify(candidate):
+            if not candidate:
+                return None
+            try:
+                self._private_content(job, candidate.decode("utf-8", errors="replace"))
+            except wf.WorkflowError:
+                self._fail_autoresearch(
+                    job,
+                    save_snapshot,
+                    stop_reason="error",
+                    blocker="Diff contains private or local data",
+                    log=log,
+                    diagnostic_tail="Diff contains private or local data",
+                )
+                raise
 
-        try:
+            job.update(status="in_progress", implementation_status="verifying", blocker=None)
+            save_snapshot("verifying", stop_reason=stop_reason, log=log)
+            self._event(job, "verifying", job_id=job_id)
             with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
                 verify_checkout = Path(directory) / "workspace"
                 verify_checkout.mkdir(mode=0o700)
                 target.transfer(target.control, verify_checkout)
-                with self._autoresearch_environment(job, repo, verify_checkout) as (verify_runtime, verify_commands):
-                    results = self._run_checks(job, verify_checkout, verify_runtime, verify_commands)
+                with self._autoresearch_environment(job, repo, verify_checkout) as (runtime, commands):
+                    return self._run_checks(job, verify_checkout, runtime, commands)
+
+        try:
+            diff, results = self._verify_staged(job, target, diff, verify, target.stage_autoresearch)
         except (HarnessError, PreparationBlocked) as error:
             blocker = (
                 str(error)
@@ -987,6 +992,10 @@ class AutoresearchWorkflowMixin:
             )
             return
 
+        if not diff:
+            # Formatting can undo a whitespace-only candidate.
+            self._no_improvement(job, save_snapshot, log)
+            return
         count = len(results)
         verification_summary = f"{count} configured check{'s' if count != 1 else ''} passed."
         try:
@@ -1031,6 +1040,11 @@ class AutoresearchWorkflowMixin:
             pr_url=job.meta.get("implementation_pr"),
             verification_summary=verification_summary,
         )
+
+    def _no_improvement(self, job, save_snapshot, log):
+        save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
+        job.update(status="completed", implementation_status="completed", blocker=None)
+        self._event(job, "completed", stop_reason="no_improvement")
 
     def _autoresearch(self, job):
         wf = _wf()
@@ -1145,9 +1159,7 @@ class AutoresearchWorkflowMixin:
             return
 
         if not best_commit:
-            save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
-            job.update(status="completed", implementation_status="completed", blocker=None)
-            self._event(job, "completed", stop_reason="no_improvement")
+            self._no_improvement(job, save_snapshot, log)
             return
 
         try:
@@ -1165,9 +1177,7 @@ class AutoresearchWorkflowMixin:
             raise
 
         if not diff:
-            save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
-            job.update(status="completed", implementation_status="completed", blocker=None)
-            self._event(job, "completed", stop_reason="no_improvement")
+            self._no_improvement(job, save_snapshot, log)
             return
 
         if not open_pr:

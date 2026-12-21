@@ -12,6 +12,7 @@ _STAGES = {
     "implementing": ("Implementation", "Working on the changes"),
     "project_setup": ("Project setup", "Setting up the project"),
     "verification": ("Verification", "Checking the changes"),
+    "formatting": ("Prettier", "Formatting the changed files"),
     "reviewing": ("Code review", "Reviewing the pull request"),
     "maintaining": ("PR maintenance", "Updating the pull request"),
     "autoresearch": ("Experiments", "Running experiments"),
@@ -83,8 +84,8 @@ def _steps(events, active):
             step = _Step(stage, stamp, status if type(status) in (str, int) else None, _number(event.get("duration_ms")))
             if last and last.status == "started":
                 steps.pop()
-            # The runtime check and dependency install are one setup step.
-            if stage == "project_setup" and steps and steps[-1].stage == stage and steps[-1].status == 0:
+            # Fold the runtime check and dependency install into their parent step.
+            if stage in ("project_setup", "formatting") and steps and steps[-1].stage == stage and steps[-1].status == 0:
                 first = steps.pop()
                 if step.duration is not None and first.duration is not None:
                     step.duration += first.duration
@@ -260,6 +261,11 @@ def run_overview(run, events, *, title, experiment, has_session, failure, advice
     steps = _steps(run.job_events, run.active)
     report = next((e for e in reversed(run.job_events) if e.get("event") in ("job.finished", "job.failed")), {})
     headline, detail = _result(run, report, steps, failure)
+    if run.status == "Finished" and any(
+        e.get("event") == "workflow" and e.get("stage") == "formatting" and e.get("formatter") == "prettier"
+        for e in run.job_events
+    ) and _number(report.get("verified_checks")):
+        detail = f"Arondir fixed the formatting with Prettier and all checks passed. {detail}".strip()
     glyph = {"Attention": "blocked", "In progress": "activity", "Incomplete": "delayed"}.get(run.status, "check")
     links = _github_link(run)
     if experiment:
