@@ -111,16 +111,44 @@ class HarnessTests(unittest.TestCase):
         harness.ask.assert_called_once()
         harness.reason.assert_not_called()
 
-    def test_autoresearch_model_text_stays_out_of_activity_and_session_logs(self):
+    def test_autoresearch_transcripts_stay_out_of_activity_and_session_logs(self):
         for stage in ("benchmark_setup", "benchmark_review", "research_review"):
-            session = Mock()
-            emit = Mock()
-            answer = _OpenCodeAnswer(emit, session=session, stage=stage)
-            answer.consume(json.dumps({"type": "text", "part": {"text": "private rejection"}}))
-            answer.consume(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
-            self.assertEqual(answer.finish(), "private rejection")
-            session.record.assert_not_called()
-            self.assertNotIn("private rejection", str(emit.mock_calls))
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                trace = Trace(Path(directory), "run")
+                trace.emit("sandbox_started", stage=stage)
+                answer = _OpenCodeAnswer(trace.emit, session=trace.session, stage=stage)
+                for event in [
+                    {"type": "tool_use", "part": {"tool": "bash", "state": {
+                        "input": {"command": "cat .auto/measure.sh # private goal"},
+                        "output": "private script", "status": "completed", "time": {"start": 2, "end": 7},
+                    }}},
+                    {"type": "tool_use", "part": {"tool": "read", "state": {"input": {"path": "private.py"}}}},
+                    {"type": "tool_use", "part": {"tool": "private_tool", "state": {"status": "private_status"}}},
+                    {"type": "private_event"},
+                    {"type": "text", "part": {"text": "private rejection"}},
+                    {"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": 42}}},
+                ]:
+                    answer.consume(json.dumps(event))
+                self.assertEqual(answer.finish(), "private rejection")
+                rows = read_session(trace.path.parent, trace.run_id)
+                self.assertEqual([row["title"] for row in rows], ["Started"])
+                events = [json.loads(line) for line in trace.path.read_text().splitlines()]
+                self.assertNotIn("private", str(events))
+                self.assertTrue(any(event.get("duration_ms") == 5 for event in events))
+                self.assertEqual(events[-1]["usage"], {"input": 42})
+
+    def test_autoresearch_errors_expose_only_classified_diagnostics(self):
+        error = {"type": "error", "error": {"name": "private_name", "data": {
+            "statusCode": 400, "message": "context length exceeded. private goal",
+        }}}
+        for stage in ("benchmark_setup", "benchmark_review", "research_review"):
+            with self.subTest(stage=stage):
+                emit, session = Mock(), Mock()
+                answer = _OpenCodeAnswer(emit, session=session, stage=stage)
+                with self.assertRaisesRegex(HarnessError, "HTTP 400, context limit exceeded") as caught:
+                    answer.consume(json.dumps(error))
+                self.assertNotIn("private", str(caught.exception) + str(emit.mock_calls))
+                session.record.assert_not_called()
 
     def test_read_only_retry_can_return_a_concrete_review(self):
         harness = Mock()

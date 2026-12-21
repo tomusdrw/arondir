@@ -34,6 +34,7 @@ from .sandbox import (
 _MAX_RULES_BYTES = 16 * 1024
 _CHECK_TAIL_BYTES = 64 * 1024
 _READ_ONLY = {"review", "reviewing", "benchmark_review", "research_review"}
+_PRIVATE_STAGES = {"benchmark_setup", "benchmark_review", "research_review"}
 _REPORTS = {
     "planning": "plan_path (the exact docs/plans/*.md path) and public_title",
     "implementing": "public_summary (a short public-safe summary of the actual changes)",
@@ -97,14 +98,13 @@ def _usage(part):
     return {key: count for key, count in fields.items() if type(count) is int and count >= 0}
 
 
-def _error_detail(event):
+def _error_detail(event, *, private=False):
     error = event.get("error")
     if not isinstance(error, dict):
         return "OpenCode returned an error"
     data = error.get("data")
     if not isinstance(data, dict):
         data = {}
-    name = _label(error.get("name"))
     code = data.get("statusCode")
     # Provider error bodies can echo the entire request. Classify the diagnostic
     # instead of reproducing fields containing arbitrary provider text.
@@ -116,12 +116,12 @@ def _error_detail(event):
         ("timed out", "request timed out"),
         ("failed to connect", "connection failed"),
     ) if needle in message), "")
-    details = [name]
+    details = [] if private else [_label(error.get("name"))]
     if type(code) is int and 100 <= code <= 599:
         details.append(f"HTTP {code}")
     if problem:
         details.append(problem)
-    return f"OpenCode returned an error ({', '.join(details)})"
+    return "OpenCode returned an error" + (f" ({', '.join(details)})" if details else "")
 
 
 class _OpenCodeAnswer:
@@ -129,7 +129,9 @@ class _OpenCodeAnswer:
 
     def __init__(self, emit, *, session=None, stage=""):
         self.emit = emit
-        self.session = session
+        # Commands, tool output and errors can echo the private goal or benchmark scripts.
+        self.private = stage in _PRIVATE_STAGES
+        self.session = None if self.private else session
         self.stage = stage
         self.texts = []
         self.reason = None
@@ -146,7 +148,7 @@ class _OpenCodeAnswer:
             if not isinstance(part, dict):
                 raise TypeError
             if kind == "error":
-                detail = _error_detail(event)
+                detail = _error_detail(event, private=self.private)
                 self.emit("harness_event", **fields, detail=detail)
                 if self.session:
                     self.session.record(self.stage, "stage", detail, status="error")
@@ -160,8 +162,7 @@ class _OpenCodeAnswer:
                 if not isinstance(text, str):
                     raise TypeError
                 self.texts.append(text)
-                # Benchmark responses can echo the private goal, scripts or rejection text.
-                if self.session and self.stage not in {"benchmark_setup", "benchmark_review", "research_review"}:
+                if self.session:
                     self.session.record(self.stage, "message", "Assistant", text)
             elif kind == "step_finish":
                 self.reason = part["reason"]
@@ -182,6 +183,10 @@ class _OpenCodeAnswer:
                             self.stage, fields["tool"], state.get("input"), state.get("output"),
                             status=fields["tool_status"], duration_ms=fields.get("duration_ms"),
                         )
+            elif self.private:
+                return  # Unknown event names are untrusted too.
+            if self.private:
+                fields = {k: v for k, v in fields.items() if k in {"kind", "duration_ms", "usage"}}
             self.emit("harness_event", **fields)
         except (ValueError, KeyError, TypeError, RecursionError) as exc:
             raise HarnessError("OpenCode emitted malformed JSON events") from exc
