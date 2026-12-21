@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from arondir.autoresearch_workflow import AutoresearchWorkflowMixin
+from arondir.autoresearch_benchmark import prepare_checks
 from arondir.harness import Harness, HarnessError
 from arondir.pi_harness import PiHarness, PiRunResult
 from arondir.session_log import read_session
@@ -997,7 +997,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     )
     (checkout / ".pi" / "settings.json").write_text('{"defaultProjectTrust": "always"}\n', encoding="utf-8")
     target.init_disposable_git()
-    AutoresearchWorkflowMixin._prepare_pi_checks(
+    prepare_checks(
         checkout, ["echo repo >> .auto/checks-ran"], "echo job >> .auto/checks-ran"
     )
 

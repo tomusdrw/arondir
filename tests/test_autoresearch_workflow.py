@@ -1744,7 +1744,7 @@ def test_preflight_timeout_is_not_reported_as_a_successful_search(tmp_path):
 def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path):
     remote = _setup_remote(tmp_path)
     data = tmp_path / "data"
-    config = _make_config(data, checks={"*": ["true"]})
+    config = _make_config(data, checks={"*": ["echo lint >> .auto/ran"]})
     _, job, jid = _enqueue_and_claim(config, {
         "repo": "example/project", "goal": "Reduce size", "max_iterations": 3,
     })
@@ -1755,12 +1755,15 @@ def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path):
     baseline = target.init_disposable_git()
     rows = [{"status": "crash", "metric": 0, "asi": {"rollback_reason": "offline build failed"}}]
     _write_log(checkout, rows)
+    (checkout / ".auto/checks.sh").write_text("#!/bin/bash\necho typecheck >> .auto/ran\nexit 0\n")
     job.local.update(pi_started=True, baseline_commit=baseline, base="main", start=start)
     job.save_local()
 
     def run(checkout, prompt, *, max_iterations, **_):
         assert "smoke-test" in prompt and "2 remaining" in prompt
         assert max_iterations == 3
+        subprocess.run(["bash", ".auto/checks.sh"], cwd=checkout, check=True)
+        assert (checkout / ".auto/ran").read_text().splitlines() == ["lint", "typecheck"]
         _write_log(checkout, rows + [{"status": "keep", "metric": 120, "commit": baseline}])
         return PiRunResult("completed", 0, baseline, autoresearch_store.parse_experiment_log(checkout))
 

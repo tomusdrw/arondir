@@ -1,6 +1,8 @@
 """Private, untrusted Pi benchmark files must stay within the experiment workspace."""
 
 import json
+import os
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -27,7 +29,6 @@ def test_cache_rejects_unproven_or_unsafe_scripts(tmp_path, kind):
     if kind == "link":
         helper.symlink_to(tmp_path / "private")
     if kind == "fifo":
-        import os
         os.mkfifo(helper)
     if kind == "large":
         helper.write_text("x" * 512_000)
@@ -60,3 +61,35 @@ def test_restore_never_writes_through_links_or_accepts_invalid_names(tmp_path):
     (work / ".auto").symlink_to(outside, target_is_directory=True)
     assert not benchmark.restore(cache, work)
     assert list(outside.iterdir()) == []
+
+
+def test_repeated_preparation_refreshes_only_managed_checks(tmp_path):
+    checks = tmp_path / ".auto/checks.sh"
+    benchmark.prepare_checks(tmp_path, ["echo old"], None)
+    with checks.open("a") as out:
+        out.write("echo custom\n")
+    for _ in range(2):
+        benchmark.prepare_checks(tmp_path, ["echo lint"], "echo tests")
+    assert subprocess.check_output([checks], cwd=tmp_path, text=True) == "lint\ntests\ncustom\n"
+    benchmark.prepare_checks(tmp_path, ["false"], None)
+    failed = subprocess.run([checks], cwd=tmp_path, capture_output=True)
+    assert failed.returncode == 1 and not failed.stdout
+    benchmark.prepare_checks(tmp_path, [], None)
+    assert subprocess.check_output([checks], cwd=tmp_path, text=True) == "custom\n"
+
+
+@pytest.mark.parametrize("kind", ["link", "fifo"])
+def test_preparing_checks_rejects_non_regular_files(tmp_path, kind):
+    from arondir.harness import HarnessError
+
+    checks = tmp_path / ".auto/checks.sh"
+    checks.parent.mkdir()
+    target = tmp_path / "outside"
+    target.write_text("unchanged")
+    if kind == "link":
+        checks.symlink_to(target)
+    else:
+        os.mkfifo(checks)
+    with pytest.raises(HarnessError, match="checks.sh"):
+        benchmark.prepare_checks(tmp_path, ["true"], None)
+    assert target.read_text() == "unchanged"

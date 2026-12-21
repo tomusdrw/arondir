@@ -1,20 +1,66 @@
-"""Private, best-effort reuse of Pi's offline measurement scripts."""
+"""Prepare Pi's checks and privately reuse offline measurement scripts."""
 
 import hashlib
 import json
 import math
 import os
 import re
+import shlex
 import tempfile
 import time
 from pathlib import Path
 
 from .autoresearch_store import _atomic_write_json, _open_regular_nofollow, command_contains_credentials
+from .sandbox import HarnessError
 
 _MAX_BYTES = 128 * 1024
 _MAX_FILES = 16
 _SCRIPT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}\.(?:sh|bash|js|mjs|cjs|ts|py|rb)")
 _CACHE_DIR = "autoresearch-benchmarks"
+_CHECKS_START = b"#!/bin/bash\n# Arondir publication checks\n"
+_CHECKS_END = b"# End Arondir publication checks\n"
+
+
+def prepare_checks(work: Path, base_commands: list[str], extra: str | None) -> list[str]:
+    """Run current checks before any custom Pi checks, including on restart."""
+    commands = [cmd for cmd in base_commands if not command_contains_credentials(cmd)]
+    if extra and extra not in commands and not command_contains_credentials(extra):
+        commands.append(extra)
+    auto = work / ".auto"
+    if auto.is_symlink():
+        raise HarnessError("The checkout has a symbolic link at .auto")
+    checks = auto / "checks.sh"
+    try:
+        fd = _open_regular_nofollow(checks, label=".auto/checks.sh")
+    except FileNotFoundError:
+        original = b""
+    except (ValueError, OSError) as exc:
+        raise HarnessError("Cannot safely open .auto/checks.sh") from exc
+    else:
+        with os.fdopen(fd, "rb") as stream:
+            original = stream.read(_MAX_BYTES + 1)
+        if len(original) > _MAX_BYTES:
+            # Keep oversized project scripts intact. Pi still gets the commands in its prompt.
+            return commands
+
+    custom = original
+    if original.startswith(_CHECKS_START) and b"\n" + _CHECKS_END in original:
+        custom = original.partition(b"\n" + _CHECKS_END)[2]
+    script = custom
+    if commands:
+        # Fail fast without changing the custom script's shell options or working directory.
+        generated = "".join(f"/bin/bash -c {shlex.quote(cmd)} || exit $?\n" for cmd in commands)
+        script = _CHECKS_START + generated.encode() + _CHECKS_END + custom
+    elif custom != original and not custom.startswith(b"#!"):
+        script = b"#!/bin/bash\n" + custom
+    if script != original:
+        auto.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=auto) as tmp:
+            staged = Path(tmp) / "checks.sh"
+            staged.write_bytes(script)
+            staged.chmod(0o700)
+            staged.replace(checks)
+    return commands
 
 
 def cache_path(data_dir, job, repo, commands) -> Path | None:

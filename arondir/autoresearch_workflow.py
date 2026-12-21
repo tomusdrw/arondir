@@ -2,7 +2,6 @@
 
 import hashlib
 import math
-import shlex
 import tempfile
 import time
 from contextlib import contextmanager
@@ -12,7 +11,6 @@ from pathlib import Path
 from . import autoresearch_benchmark
 from .autoresearch_store import (
     JOB_ID_RE,
-    command_contains_credentials,
     format_delta_pct,
     format_metric_number,
     is_cancelled,
@@ -511,30 +509,6 @@ class AutoresearchWorkflowMixin:
         hints.append("Work inside /workspace using the local Git repository and record experiments in .auto/log.jsonl.")
         return "\n\n".join([*parts, "\n".join(hints)])
 
-    @staticmethod
-    def _prepare_pi_checks(checkout, base_commands, extra):
-        # Leave credential-bearing operator commands to the independent verification sandbox.
-        commands = [cmd for cmd in base_commands if not command_contains_credentials(cmd)]
-        if extra and extra not in commands and not command_contains_credentials(extra):
-            commands.append(extra)
-        if not commands:
-            return commands
-        auto = checkout / ".auto"
-        if auto.is_symlink():
-            raise HarnessError("The checkout has a symbolic link at .auto")
-        auto.mkdir(mode=0o700, exist_ok=True)
-        checks = auto / "checks.sh"
-        if checks.is_symlink():
-            raise HarnessError("The checkout has a symbolic link at .auto/checks.sh")
-        # Preserve existing project or resumed checks. Pi also receives the current commands in the prompt.
-        if not checks.exists():
-            with checks.open("x", encoding="utf-8") as script:
-                script.write("#!/bin/bash\nset -e\n")
-                for command in commands:
-                    script.write(f"/bin/bash -c {shlex.quote(command)}\n")
-            checks.chmod(0o700)
-        return commands
-
     def _autoresearch_pr_title(self, job, log):
         explicit = job.meta.get("public_title")
         if explicit:
@@ -645,7 +619,7 @@ class AutoresearchWorkflowMixin:
                 if job.local["benchmark_reused"]:
                     job.save_local()
                     save_snapshot("researching")
-            commands = self._prepare_pi_checks(checkout, base_commands, job.meta.get("checks_cmd"))
+            commands = autoresearch_benchmark.prepare_checks(checkout, base_commands, job.meta.get("checks_cmd"))
             prompt = self._autoresearch_prompt(
                 job, max_iterations, segment_minutes, commands=commands, resumed_from=resumed_from,
                 cached_metric=cached_metric,
