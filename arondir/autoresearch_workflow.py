@@ -481,7 +481,8 @@ class AutoresearchWorkflowMixin:
     @staticmethod
     def _autoresearch_prompt(job, max_iterations, max_minutes, *, commands, resumed_from=None):
         parts = [job.body.strip()]
-        metric = job.local["benchmark"]["metric"]
+        contract = job.local["benchmark"]
+        metric = contract["metric"]
         hints = [
             "The sandbox is offline. Use the prepared dependency store and local fixtures for network-only inputs.",
             "The benchmark is frozen. If no session config exists, use experiment_set once with "
@@ -489,6 +490,8 @@ class AutoresearchWorkflowMixin:
             + ". Use command 'bash .auto/measure.sh' for every experiment. Never change "
             "the scripts, workload, fixtures, metric or checks, reset the baseline, or use a proxy. "
             "If the outcome cannot be measured, stop and explain why. Do not edit the application before baseline.",
+            "Limit application edits to these reviewed paths: " + json.dumps(contract["targets"]) +
+            ". Always leave these benchmark inputs unchanged: " + json.dumps(contract["inputs"]) + ".",
         ]
         if job.meta.get("measure_cmd"):
             hints.append(f"Measurement command: {job.meta['measure_cmd']}")

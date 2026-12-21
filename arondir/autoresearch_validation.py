@@ -4,7 +4,6 @@ import hashlib
 import json
 import math
 import re
-import shlex
 import tempfile
 from pathlib import Path
 from statistics import median
@@ -88,34 +87,26 @@ def _identity(job):
     return hashlib.sha256(json.dumps([_requested(job), job.meta.get("measure_cmd")]).encode()).hexdigest()
 
 
-def _fixed_inputs(checkout, inputs, scripts):
-    """Pin explicit benchmark drivers even when the evaluator omits them."""
-    fixed = set(inputs)
-    for line in scripts["measure.sh"].splitlines():
-        try:
-            words = shlex.split(line, comments=True)
-        except ValueError:
-            continue
-        if not words:
-            continue
-        if words[0] in ("bash", "sh", "node", "python", "python3", "ruby"):
-            words = [word for word in words[1:] if not word.startswith("-")]
-        if not words:
-            continue
-        path = Path(words[0])
-        if (not path.is_absolute() and ".." not in path.parts and not path.is_relative_to(".auto")
-                and len(str(path)) <= 512 and (checkout / path).is_file()):
-            fixed.add(str(path))
-
+def _reviewed_paths(checkout, paths, *, editable=False):
+    """Freeze the boundary on the clean tree without guessing how a shell resolves commands."""
+    if not isinstance(paths, list) or len(paths) > 128 or (editable and not paths):
+        raise Unmeasurable("The review must identify the application targets and fixed benchmark inputs.")
     root = checkout.resolve()
-    for name in list(fixed):
-        path = checkout / name
-        resolved = path.resolve()
-        if (not resolved.is_relative_to(root) or not path.exists()
-                or resolved.is_relative_to(root / ".git")):
-            raise Unmeasurable("A fixed benchmark input is missing from the base checkout.")
-        fixed.add(str(resolved.relative_to(root)))
-    return sorted(fixed)
+    reviewed = set()
+    for name in paths:
+        if not isinstance(name, str) or not name.isprintable() or len(name) > 512:
+            raise Unmeasurable("The review returned an invalid repository path.")
+        path = Path(name)
+        if (not path.parts or path.is_absolute() or ".." in path.parts
+                or path.parts[0] in {".git", ".auto"} or path.parts[0].startswith(".pi")):
+            raise Unmeasurable("Benchmark paths must stay within a specific part of the repository.")
+        source = root / path
+        resolved = source.resolve()
+        if (not resolved.is_relative_to(root) or resolved == root or resolved.is_relative_to(root / ".git")
+                or (editable and source != resolved) or (not editable and not source.exists())):
+            raise Unmeasurable("The review selected a missing input or an unsafe application target.")
+        reviewed.update((str(path), str(resolved.relative_to(root))))
+    return sorted(reviewed)
 
 
 def _definition(job, result, scripts, checkout, shorter_wait):
@@ -132,13 +123,14 @@ def _definition(job, result, scripts, checkout, shorter_wait):
             raise Unmeasurable(f"The benchmark does not match the requested metric {key}.")
     if shorter_wait and (unit.lower() not in _TIME_UNITS or direction != "lower"):
         raise Unmeasurable("The goal requires elapsed time with lower values better. Counts cannot show a speedup.")
-    inputs = result.get("inputs")
-    if (not isinstance(inputs, list) or len(inputs) > 128
-            or not all(isinstance(p, str) and p and not Path(p).is_absolute()
-                       and ".." not in Path(p).parts and len(p) <= 512 for p in inputs)):
-        raise Unmeasurable("The review did not identify the fixed benchmark inputs.")
+    inputs = _reviewed_paths(checkout, result.get("inputs"))
+    targets = _reviewed_paths(checkout, result.get("targets"), editable=True)
+    if not inputs and any((checkout / target).is_dir() for target in targets):
+        raise Unmeasurable("Without identified benchmark inputs, review exact application files before measuring.")
+    if any(Path(target).is_relative_to(fixed) for fixed in inputs for target in targets):
+        raise Unmeasurable("A fixed benchmark input cannot be an optimization target.")
     return {
-        "metric": metric, "scripts": scripts, "inputs": _fixed_inputs(checkout, inputs, scripts),
+        "metric": metric, "scripts": scripts, "inputs": inputs, "targets": targets,
         "problem": public_sentence(result, "problem"), "method": public_sentence(result, "method"),
         "start": job.local["start"], "request": _identity(job),
     }
@@ -186,10 +178,14 @@ def prepare(harness, job, target, runtime, cache, retention_days):
         "constant or synthetic scores, weakened work, unavailable offline dependencies and ambiguous units. "
         "For startup latency require a timed launch to a meaningful ready state. "
         "Respect all specified metric fields. " + _REJECTION + "Otherwise return only "
-        '{"approved":true,"name":"exact METRIC key","unit":"ms","direction":"lower","inputs":[],'
+        '{"approved":true,"name":"exact METRIC key","unit":"ms","direction":"lower","inputs":[],"targets":[],'
         '"problem":"user-visible problem","method":"workload, environment, measured event and limits"}. '
-        "Use lower or higher, empty unit for a dimensionless metric. List every fixed repo-relative benchmark "
-        "driver and fixture in inputs, excluding the application under test and .auto scripts. Write problem and "
+        "Use lower or higher, empty unit for a dimensionless metric. Trace indirect calls through shell wrappers, "
+        "package scripts and modules. List every fixed repo-relative benchmark driver and fixture in inputs, "
+        "excluding .auto scripts. In targets list only the application files or narrow source directories that "
+        "may be optimized. If inputs is empty, name individual application files only. "
+        "Use exact paths without globs. Never allow the repository root or a benchmark driver. "
+        "If you cannot separate measurement from implementation, reject the benchmark. Write problem and "
         "method as short public English sentences. Never quote private text, scripts, commands or secrets.\n"
         + request + "\nProposed .auto scripts:\n" + json.dumps(scripts)
     ))
@@ -254,6 +250,8 @@ def validate_log(job, log):
 def validate_workspace(job, work, log):
     """Reject missing or modified scripts, including after a worker restart."""
     contract = job.local.get("benchmark")
+    if contract and not contract.get("targets"):
+        raise Unmeasurable("The saved benchmark lacks reviewed application targets. Retry from a clean baseline.")
     if log["kept_count"] or log.get("metric_error") or (contract and log["metric"]["name"]):
         validate_log(job, log)
     if contract and benchmark.read_scripts(work) != contract["scripts"]:
@@ -299,7 +297,7 @@ def review_candidate(harness, target, candidate, contract):
         "project files, including auth middleware for public resources. " + _REJECTION + "Otherwise return only "
         '{"approved":true,"change":"short public English explanation of how the staged change works"}. '
         "Base this explanation solely on the diff. Omit scores, commands, private input and intent.\n"
-        + json.dumps({k: contract[k] for k in ("problem", "method", "metric", "scripts")})
+        + json.dumps({k: contract[k] for k in ("problem", "method", "metric", "scripts", "inputs", "targets")})
         + "\n" + review_diff.decode("utf-8", errors="replace")
     ))
     return public_sentence(result, "change")

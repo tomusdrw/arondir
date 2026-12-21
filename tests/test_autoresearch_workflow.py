@@ -50,7 +50,7 @@ def _freeze_for_restart(job, work, start, *, name="latency", unit="ms", directio
     job.local["benchmark"] = {
         "start": start, "request": autoresearch_validation._identity(job),
         "metric": {"name": name, "unit": unit, "direction": direction},
-        "scripts": {"measure.sh": script}, "inputs": [], "preflight": 1000,
+        "scripts": {"measure.sh": script}, "inputs": [], "targets": ["app.py"], "preflight": 1000,
         "problem": "Parsing takes too long.", "method": "Time the fixed parser workload.",
     }
 
@@ -171,7 +171,7 @@ class _FakeHarness:
             self.name = request["metric_name"] or "latency"
             return json.dumps({
                 "approved": True, "name": self.name, "unit": request["metric_unit"] or "ms",
-                "direction": request["metric_direction"] or "lower", "inputs": [],
+                "direction": request["metric_direction"] or "lower", "inputs": [], "targets": ["app.py"],
                 "problem": "Parsing takes too long.", "method": "Time the fixed parser workload.",
             })
         assert stage == "research_review"
@@ -2070,7 +2070,7 @@ def test_unmeasurable_pwa_goal_stops_before_pi(tmp_path, review, output, reason)
         def ask(self, stage, checkout, prompt, **_):
             assert stage == "benchmark_review" and "launch.sh" in prompt and job.body in prompt
             assert "first usable screen" in prompt
-            return json.dumps(dict(review, problem="A blank page.", method="Cold launch.", inputs=[]))
+            return json.dumps(dict(review, problem="A blank page.", method="Cold launch.", inputs=[], targets=["app.py"]))
 
         def measure(self, *args):
             return output
@@ -2242,15 +2242,22 @@ def test_production_build_is_required_alongside_discovery_configuration_and_job_
     assert not github.create_calls and not _git(remote, "branch", "--list", "arondir/*")
 
 
-def test_repository_benchmark_command_is_pinned_even_if_review_omits_driver(tmp_path):
-    remote = _setup_remote(tmp_path, {"app.py": "baseline\n", "bench.sh": "python3 app.py\n"})
+@pytest.mark.parametrize(("command", "driver"), [
+    ("bash ./bench.sh", "bench.sh"),
+    ("cd . && bash bench.sh", "bench.sh"),
+    ("PROFILE=cold bash bench.sh", "bench.sh"),
+    ("python3 -m bench", "bench.py"),
+    ("sh -c 'python3 -m bench'", "bench.py"),
+])
+def test_repository_benchmark_command_is_pinned_even_if_review_omits_driver(tmp_path, command, driver):
+    remote = _setup_remote(tmp_path, {"app.py": "baseline\n", driver: "python3 app.py\n"})
     config = _make_config(tmp_path / "data", checks={"*": ["true"]})
     _, job, jid = _enqueue_and_claim(config, {
-        "repo": "example/project", "goal": "Reduce latency", "measure_cmd": "bash ./bench.sh",
+        "repo": "example/project", "goal": "Reduce latency", "measure_cmd": command,
     })
 
     def replace_driver(checkout, prompt, **_):
-        (checkout / "bench.sh").write_text("echo METRIC latency=1\n")
+        (checkout / driver).write_text("echo METRIC latency=1\n")
         return _claim_speedup(checkout, prompt)
 
     github, harness = _FakeGitHub(remote), _FakeHarness()

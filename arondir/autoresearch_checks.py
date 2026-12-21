@@ -69,9 +69,13 @@ finally:
 
 
 def candidate_checks(base, candidate, changed, commands, contract):
-    for path in contract["inputs"]:
-        if any(Path(file).is_relative_to(path) for file in changed):
+    for file in map(Path, changed):
+        if any(file.is_relative_to(path) or Path(path).is_relative_to(file) for path in contract["inputs"]):
             raise HarnessError("The candidate changed a fixed benchmark driver or fixture.")
+        if not any(file == Path(path) or ((base / path).is_dir() and file.is_relative_to(path))
+                   for path in contract.get("targets", ())):
+            raise HarnessError("The candidate changed a file outside the reviewed application targets. "
+                               "Benchmark drivers and other unreviewed files must stay unchanged.")
     manager, scripts = project_scripts(base)
     new_manager, updated = project_scripts(candidate)
     if manager != new_manager or any(updated.get(name) != script for name, script in scripts.items()):

@@ -108,6 +108,34 @@ def test_measurement_requires_one_finite_primary(output):
     assert parse_output("METRIC other=3\nMETRIC startup_ms=1.2e2", "startup_ms") == 120
 
 
+def test_optimization_targets_never_include_fixed_inputs_or_unreviewed_directories(tmp_path):
+    from arondir.autoresearch_checks import candidate_checks
+    from arondir.autoresearch_validation import Unmeasurable, _definition
+    from arondir.harness import HarnessError
+
+    job = SimpleNamespace(body="Make the app faster", meta={}, local={"start": "a" * 40})
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/bench.py").write_text("import app")
+    (tmp_path / "src/app.py").touch()
+    result = dict(name="elapsed", unit="ms", direction="lower", inputs=["src/bench.py"],
+                  problem="Slow start.", method="Time to ready.")
+    scripts = {"measure.sh": "cd src && python3 -m bench"}
+
+    def freeze(**fields):
+        return _definition(job, result | fields, scripts, tmp_path, True)
+
+    for targets in ([], ["."], [".."], ["src/bench.py"], [".git/config"]):
+        with pytest.raises(Unmeasurable):
+            freeze(targets=targets)
+    with pytest.raises(Unmeasurable, match="exact application files"):
+        freeze(targets=["src"], inputs=[])
+    contract = freeze(targets=["src"])
+    assert candidate_checks(tmp_path, tmp_path, ["src/app.py"], [], contract) == 0
+    for changed in ("src/bench.py", "src", "outside.py"):
+        with pytest.raises(HarnessError):
+            candidate_checks(tmp_path, tmp_path, [changed], [], contract)
+
+
 @pytest.fixture
 def sandbox():
     import shutil
@@ -191,7 +219,7 @@ HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
                            data_dir=str(tmp_path), toolchains=["fixture"]), lambda *a, **k: None)
     commands = required_checks(root, [], [], None, [])
     assert commands == ["npm run build"]
-    assert candidate_checks(root, root, ["public/start up.png"], commands, {"inputs": []}) == 1
+    assert candidate_checks(root, root, ["public/start up.png"], commands, {"inputs": [], "targets": ["public"]}) == 1
     harness.check(root, commands[0])
     if error:
         with pytest.raises(HarnessError, match=error):
