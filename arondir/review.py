@@ -440,7 +440,9 @@ class ReviewMixin:
         if _automatic(job):
             # A re-request or a push back to a previously reviewed SHA is a distinct round.
             # A retry reuses the saved intent, including its original marker.
-            payload.extend([job.local["review_event"]["request"], job.meta.get("review_round", 0)])
+            # Changing between full review and feedback on our own PR also
+            # changes the allowed verdict, even without a new commit or counter.
+            payload.extend([job.local["review_event"]["request"], job.meta.get("review_round", 0), job.own_pr])
         if self._is_mcp(job):
             record = getattr(job, "record", None)
             mcp = record.get("mcp") if isinstance(record, dict) else None

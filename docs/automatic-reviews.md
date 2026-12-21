@@ -25,7 +25,7 @@ The app queries up to 20 repositories per GraphQL request, newest PRs first. One
 
 Keep up to 2,000 uninspected PRs per repository. Reserve space for each page before requesting it and resume when there is room. Overflow from older state triggers a warning and restarts the affected cursor. Merge candidates with direct requests, command search and webhook hints by repository and PR number. Consume a queued candidate after inspection or a handled 404 or 410. Retain the candidate across transient failures and worker restarts.
 
-Validate the live PR even for a signed hint. Bind review and check attempts to the commit, draft state and whether the app authored the PR. Verify these again before posting or retrying. For the app's own PRs and opted-in drafts, force `COMMENT` with inline findings and a neutral check when enabled. Also verify the event and outcome of a saved submission before retrying it. Bot messages never trigger another round. Switching between draft and ready starts a new round on the same SHA. The app's own PRs remain comment-only when ready.
+Validate the live PR even for a signed hint. Bind review and check attempts to the commit, draft state and whether the app authored the PR. Verify these again before posting or retrying. For the app's own PRs and opted-in drafts, force `COMMENT` with inline findings and a neutral check when enabled. Also verify the event and outcome of a saved submission before retrying it. Bot messages never trigger another round. Switching between draft and ready starts a new round on the same SHA. The app's own PRs remain comment-only when ready. Include `own_pr` in the review fingerprint so a change in authorship starts a distinct round even without a saved round counter.
 
 Keep the trigger in the review snapshot. Removing an opt-in must end unsolicited follow-up even if that repository still trusts direct requests. Reconcile any pending receipt before discarding a superseded review. A stop command or dashboard ignore takes precedence over the repository grant.
 
@@ -48,6 +48,8 @@ The private state caches allowed search results for two minutes across restarts.
 ## Recovering a GitHub write
 
 Save the exact review payload, marker, head and base in `local["pending"]` before submitting. If the response is lost, look for the worker's review with that marker and head before retrying. The marker must survive a restart and distinguish a later return to the same commit. A confirmed rejection can discard the payload. An uncertain result must retain it for reconciliation.
+
+After an opt-out, check for a pending receipt before retiring an open PR or cancelling its check. Require the original repository and PR IDs, reviewing account, commit and marker. An accepted comment can finish its existing check with a neutral conclusion. The recovery path cannot submit another review or create a new check. If lookup fails, preserve the intent for the next scan.
 
 [Shared configuration](../arondir/review_config.py) is read on each scan and checked again before submission. A failed read pauses automatic reviews. Policy proposals use a separate record in `config-proposals/` containing the original base, generated branch and publishing actor. Look up this record by the stable owner, destination and proposal content. Restore the original actor to resume an interrupted proposal. A closed PR allows a new proposal under another identity. Keep credentials, proposal records and review payloads out of the dashboard projection.
 

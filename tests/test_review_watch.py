@@ -1279,6 +1279,111 @@ def test_review_rechecks_app_authorship_before_posting_an_approval(checked_case)
     assert gh.runs[-1]["conclusion"] == "neutral"
 
 
+@pytest.mark.parametrize("own_first", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_same_head_authorship_transition_starts_a_distinct_review(auto_case, own_first, legacy):
+    case = auto_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login() if own_first else "dev"
+    case.poll()
+    if legacy:
+        # A previous receipt can predate the optional review round counter.
+        path = case.root / "review-watch.json"
+        state = json.loads(path.read_text())
+        state["requests"]["acme/lib#7"]["meta"].pop("review_round")
+        path.write_text(json.dumps(state))
+    gh.data["user"]["login"] = "dev" if own_first else gh.login()
+    case.poll(1)
+    case.poll(2)
+    expected = ["COMMENTED", "APPROVED"] if own_first else ["APPROVED", "COMMENTED"]
+    assert [item["state"] for item in gh.submissions] == expected
+    assert gh.submissions[0]["body"] != gh.submissions[1]["body"]
+    assert len(case.prompts) == 2
+
+
+@pytest.mark.parametrize("withdrawal", ["repo", "author"])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_app_pr_recovers_only_a_matching_receipt_after_opt_out(checked_case, withdrawal, accepted):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    original = gh.review
+
+    def lose_response(*args):
+        if accepted:
+            original(*args)
+        raise GitHubError("connection lost")
+
+    gh.review = lose_response
+    assert not case.poll(supervised=True)
+    assert gh.runs[0]["status"] == "in_progress" and _saved_review(case)["local"]["pending"]
+    if withdrawal == "repo":
+        case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/lib"])
+    else:
+        case.config["reviews"]["auto_review_self"] = False
+    gh.review = lambda *a: pytest.fail("No new submission after withdrawal")
+    assert case.poll(301) and case.poll(302)
+    assert len(case.prompts) == len(gh.runs) == 1
+    assert len(gh.submissions) == int(accepted)
+    assert gh.runs[0]["conclusion"] == ("neutral" if accepted else "cancelled")
+    if accepted:
+        assert gh.runs[0]["details_url"] == gh.submissions[0]["html_url"]
+        assert any(e["kind"] == "commented" for e in case.state()["ledger"]["events"])
+    if withdrawal == "repo":
+        assert not _saved_review(case)
+
+
+def test_app_pr_opt_out_retains_the_pending_marker_during_lookup_and_check_failures(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    case.config["reviews"]["auto_review_repos"] = []
+    reviews, api = gh.reviews, gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    gh.reviews = unavailable
+    assert not case.poll(1)
+    assert _saved_review(case)["local"]["pending"]["marker"] in gh.submissions[0]["body"]
+    assert not gh.updates
+    gh.reviews, gh.api = reviews, unavailable
+    assert case.poll(2)
+    row = _saved_review(case)
+    assert row["check_cleanup"] and not row["local"].get("pending")
+    assert row["check_updates"][0]["result"] == "commented"
+    gh.api = api
+    assert case.poll(62)
+    assert gh.runs[0]["conclusion"] == "neutral" and not _saved_review(case)
+    assert len(gh.submissions) == len(gh.runs) == len(case.prompts) == 1
+
+
+@pytest.mark.parametrize("mismatch", ["repo", "pull", "marker", "reviewer", "commit"])
+def test_app_pr_opt_out_cannot_adopt_an_unrelated_receipt(checked_case, mismatch):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    case.config["reviews"]["auto_review_repos"] = []
+    if mismatch in {"repo", "pull"}:
+        target = gh.data["base"]["repo"] if mismatch == "repo" else gh.data
+        target["id"] += 1
+        gh.reviews = lambda *a: pytest.fail("Cannot reconcile a different repository or PR")
+    elif mismatch == "marker":
+        gh.submissions[0]["body"] = "Unrelated review"
+    elif mismatch == "reviewer":
+        gh.submissions[0]["user"]["login"] = "different[bot]"
+    else:
+        gh.submissions[0]["commit_id"] = "d" * 40
+    assert case.poll(1)
+    assert gh.runs[0]["conclusion"] == "cancelled" and not _saved_review(case)
+    assert not any(e["kind"] == "commented" for e in case.state()["ledger"]["events"])
+    assert len(gh.submissions) == len(gh.runs) == len(case.prompts) == 1
+
+
 @pytest.mark.parametrize("change", ["approve", "request_changes", "invalid_outcome", "disable", "lost_receipt"])
 def test_app_pr_recovery_only_allows_authorized_comments(checked_case, change):
     case = checked_case

@@ -54,12 +54,16 @@ def _discussion(owner, author, thread, inline, reviews, slug):
     return result
 
 
-def _valid_pull(pull, repo, number, owner, actor, *, auto_review):
-    author = (pull.get("user") or {}).get("login", "").lower()
+def _open_pull(pull, repo, number):
     return (pull.get("state") == "open" and not pull.get("merged") and pull.get("number") == number
             and ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").lower() == repo
             and type(pull.get("id")) is int and type(pull["base"]["repo"].get("id")) is int
-            and bool(author) and (auto_review or author not in {owner, actor.lower()}))
+            and bool((pull.get("user") or {}).get("login")))
+
+
+def _valid_pull(pull, repo, number, owner, actor, *, auto_review):
+    return (_open_pull(pull, repo, number)
+            and (auto_review or pull["user"]["login"].lower() not in {owner, actor.lower()}))
 
 
 def _job_key(row):
@@ -541,6 +545,17 @@ class ReviewWatch:
             return set()
         return {key for key, entry in probes.items() if activity.get(entry["id"]) == entry["signal"]}
 
+    def _recover_before_cleanup(self, row, pull):
+        """Only reconcile an accepted write. A missing receipt cannot authorize a POST."""
+        repo, number = row["repo"], row["number"]
+        pending = row["local"]["pending"]
+        if (pending.get("kind") != "review" or not _open_pull(pull, repo, number)
+                or pull["id"] != row["pull_id"] or pull["base"]["repo"]["id"] != row["repo_id"]):
+            return
+        accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
+        if accepted:
+            self.worker._record_review_submission(ReviewJob(self, row), accepted)
+
     def inspect(self, repo, number, *, force):
         key = f"{repo}#{number}"
         if key in self.rows:
@@ -567,7 +582,12 @@ class ReviewWatch:
             self.record("identity_changed", repo, number)
             row.update(status="blocked", detail="Restore the previous GitHub identity to reconcile the pending review.")
             return
-        if not _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos):
+        valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
+        excluded = self.excluded(repo, pull) if valid else None
+        if pending and (not valid or excluded or row.get("ignored")
+                        or (row.get("check") and not (self.publish_checks and self.auto_granted(row)))):
+            self._recover_before_cleanup(row, pull)
+        if not valid:
             if pull.get("state") == "closed" or pull.get("merged"):
                 kind = "closed"
             elif (pull.get("user") or {}).get("login", "").lower() in {self.owner, self.worker.actor.lower()}:
@@ -580,7 +600,6 @@ class ReviewWatch:
         if row:
             row.pop("check_cleanup", None)
             row.pop("author_paused", None)
-        excluded = self.excluded(repo, pull)
         job = self._inspect_pull(key, repo, number, pull, force, excluded)
         row = self.rows.get(key)
         if row and row.get("check_cleanup"):
