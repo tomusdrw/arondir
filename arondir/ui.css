@@ -1078,6 +1078,49 @@ thead th:last-child { border-radius: 0 13px 0 0; }
   padding: 5px 0;
 }
 
+/* Job queue */
+.queue-pages { display: flex; justify-content: flex-end; gap: 12px; margin-top: 6px; }
+.queue-pages .ui-refresh { margin-left: 0; }
+.queue-row .ui-mark { font-weight: 650; font-variant-numeric: tabular-nums; }
+.queue-row .ui-info { overflow-wrap: anywhere; }
+.queue-row .ui-title:hover { text-decoration: none; }
+.queue-row .ui-meta a { display: inline-flex; align-items: center; gap: 4px; }
+.queue-row .ui-meta > span + .pill::before { content: none; }
+.queue-row .ui-icon:not(.ui-mark .ui-icon) { width: 15px; height: 15px; }
+.queue-actions form { display: flex; align-items: center; gap: 6px; margin: 0; }
+.queue-actions .queue-move { width: 34px; padding: 0; }
+.queue-move:disabled { opacity: .38; cursor: default; }
+.queue-actions .queue-toggle { min-width: 100px; margin-left: 4px; gap: 6px; }
+.queue-cancel { text-align: center; }
+.queue-cancel summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 64px;
+  min-height: 34px;
+  cursor: pointer;
+  color: var(--danger-fg);
+  font-size: 13px;
+  font-weight: 600;
+  list-style: none;
+}
+.queue-cancel summary::-webkit-details-marker { display: none; }
+.queue-cancel summary:hover { text-decoration: underline; }
+.queue-cancel[open] { display: flex; flex-direction: column; align-items: center; }
+@media (max-width: 680px) {
+  .ui-list-row.queue-row:not(.queue-live), .queue-live:has(details[open]) { grid-template-columns: auto minmax(0, 1fr); }
+  .queue-actions { grid-column: 2; justify-self: start; max-width: 100%; }
+  .queue-live:not(:has(details[open])) .queue-actions { grid-column: 3; }
+  .queue-actions:empty { display: none; }
+  .queue-actions form { flex-wrap: wrap; }
+  .queue-actions .btn-sm, .queue-cancel summary { min-height: 40px; }
+  .queue-actions .queue-move { width: 40px; }
+  .queue-actions .queue-toggle { margin-left: 0; min-width: 94px; padding: 7px 10px; }
+}
+@media (max-width: 365px) {
+  .queue-row:not(.queue-live) .queue-actions { grid-column: 1 / -1; }
+}
+
 /* Task conversations */
 .chat-thread, .chat-task, .chat-turn { overflow-wrap: anywhere; }
 .chat-thread .chat-compose {
@@ -1280,6 +1323,26 @@ main .chat-job code { font-size: 12px; }
 .config-proposal summary { display: flex; align-items: center; gap: 6px; color: var(--pine); font-weight: 600; }
 .config-proposal details { margin: 10px 0; }
 .config-validation { margin: 0 0 18px; }
+.config-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.config-merge { margin-bottom: 18px; }
+.config-merge h2 { margin: 0; }
+.config-merge p { margin: 4px 0 12px; color: var(--quiet); }
+.config-merge .config-proposal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  overflow-wrap: anywhere;
+}
+.config-merge .config-proposal > pre { width: 100%; margin: 0; }
+.config-merge .config-proposal details { margin: 0; }
+.config-merge .config-proposal details[open] { width: 100%; }
 .config-preview {
   max-height: 240px;
   margin: 10px 0 0;
@@ -1333,6 +1396,9 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
   .wrap:has(.nav a:nth-child(5)) .nav { justify-content: flex-start; column-gap: 22px; }
 }
 @media (max-width: 480px) {
+  .wrap:has(.nav a:nth-child(7)) .nav { gap: 0; }
+  .wrap:has(.nav a:nth-child(7)) .nav a { flex-basis: 25%; justify-content: center; }
+  .wrap:has(.nav a:nth-child(7)) .nav a:nth-child(n+5) { flex-basis: calc(100% / 3); }
   .config-toolbar, .config-footer, .config-panel .field, #config-messages { padding: 12px; }
   .config-toolbar { padding-block: 6px; min-height: 54px; }
   .config-toolbar h2 { font-size: 14px; gap: 5px; }

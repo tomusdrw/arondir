@@ -19,6 +19,7 @@ def configuration(tmp_path):
 
 @pytest.mark.parametrize(("status", "provider_reason"), [(422, "Invalid recipient"), (429, "Too many requests")])
 def test_resend_alert_retries_then_suppresses_accepted_fault(tmp_path, monkeypatch, capsys, status, provider_reason):
+    monkeypatch.setenv("ARONDIR_MCP_PUBLIC_URL", "https://arondir.example.org")
     config = configuration(tmp_path)
     with config.open("a") as file:
         file.write('[email]\nenabled = true\nbackend = "resend"\nfrom = "Worker <worker@example.org>"\n'
@@ -64,6 +65,9 @@ def test_resend_alert_retries_then_suppresses_accepted_fault(tmp_path, monkeypat
     assert first_request["to"] == message["to"]
     assert secret not in message["html"]
     assert "test incident: [redacted]" in message["html"]
+    run_id = next(line for line in message["text"].splitlines() if line.startswith("Run: ")).split()[1]
+    run_url = f"https://arondir.example.org/runs/{run_id}"
+    assert run_url in message["text"] and f'href="{run_url}"' in message["html"]
     logo, = message["attachments"]
     assert f'cid:{logo["content_id"]}' in message["html"]
     assert base64.b64decode(logo["content"], validate=True).startswith(b"\x89PNG")
@@ -149,6 +153,46 @@ def test_finished_job_reports_count_without_commands(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "verified_checks: 2" in output
     assert all(command not in log + output for command in commands)
+
+
+@pytest.mark.parametrize("stage", ["blocked", "failed", "exception"])
+def test_job_alert_links_source_issue_or_pull_request(tmp_path, monkeypatch, stage):
+    issue = "https://github.com/example/widget/issues/11"
+    pr = "https://github.com/example/widget/pull/12"
+    job = SimpleNamespace(key="job", meta={"target_repo": "example/widget", "source_issue_url": issue})
+    trace = cli.Trace(tmp_path, "run")
+    alerts = cli.Alerts(tmp_path, {"enabled": True, "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    sent = []
+    monkeypatch.setattr(alerts, "_send", sent.append)
+
+    def fail(job):
+        if stage == "exception":
+            job.meta["implementation_pr"] = pr
+            raise RuntimeError("Timed out")
+        job.meta["implementation_status"] = stage
+
+    assert not cli.process_job(job, fail, trace, alerts)
+    expected = pr if stage == "exception" else issue
+    assert expected in sent[0].get_body(("plain",)).get_content()
+    assert f'href="{expected}"' in sent[0].get_body(("html",)).get_content()
+
+
+def test_research_email_uses_state_id_without_changing_assignment_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv("ARONDIR_MCP_PUBLIC_URL", "https://arondir.example.org")
+    job = SimpleNamespace(key="a" * 64, meta={
+        "job_id": "chat-assignment", "work_type": "autoresearch", "implementation_status": "completed",
+    })
+    trace = cli.Trace(tmp_path, "run")
+    alerts = cli.Alerts(tmp_path, {"enabled": True, "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    sent = []
+    monkeypatch.setattr(alerts, "_send", sent.append)
+
+    assert cli.process_job(job, lambda job: None, trace, alerts)
+    plain = sent[0].get_body(("plain",)).get_content()
+    assert "Assignment: autoresearch:chat-assignment:complete" in plain
+    assert "https://arondir.example.org/autoresearch/" + job.key[:32] in plain
+    alerts.issue("command:monitor", "failed", "Timeout")
+    assert "/autoresearch/" not in sent[1].get_body(("html",)).get_content()
 
 
 def test_verification_alert_distinguishes_failures_with_same_exit_code(tmp_path, monkeypatch, capsys):
@@ -402,6 +446,7 @@ def test_process_job_autoresearch_completion_notification_and_terminal_failure(t
     from arondir.coordination import Store
     from arondir.telemetry import Alerts, Trace
 
+    monkeypatch.setenv("ARONDIR_MCP_PUBLIC_URL", "https://arondir.example.org/")
     cfg_path = configuration(tmp_path)
     cfg = cli.load(cfg_path)
     state_dir = tmp_path / "state"
@@ -452,6 +497,7 @@ def test_process_job_autoresearch_completion_notification_and_terminal_failure(t
     assert "Autoresearch complete" in html1
     assert "50ms → 35ms (-30.0%)" in html1
     assert f'href="{pr_url}"' in html1
+    assert f'href="https://arondir.example.org/autoresearch/{jid1}"' in html1
 
     # Deduplicates if called again for same job_id; skipped when notify=False (monitor).
     assert cli.process_job(job1, lambda j: None, trace1, alerts1, config=cfg) is True
@@ -499,6 +545,8 @@ def test_process_job_autoresearch_completion_notification_and_terminal_failure(t
     assert not job4.local.get("technical_failure")
     assert len(sent_alerts) == 2
     assert sent_alerts[1]["Subject"] == "Arondir failed in example/widget"
+    for msg, job_id in zip(sent_alerts, (jid3, jid4), strict=True):
+        assert f'https://arondir.example.org/autoresearch/{job_id}' in msg.get_body(("html",)).get_content()
 
     # 5. Cancelled job and monitor notifications (notify=False) do not send completion emails.
     job5, jid5 = make_claimed_job()

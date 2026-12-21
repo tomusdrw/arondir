@@ -14,6 +14,8 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from enum import Enum, auto
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,17 +43,28 @@ from .draft_agent import serve_drafts
 from .github import GitHub
 from .github_auth import APP_KEY_ENV, app_for
 from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker, _repo_allowed
+from .job_queue import QueueOrder, queue_lock
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
 from .telemetry import Alerts, Trace
 
 
-def components(config, emit):
-    from .coordination import Store
+def _workflow(config, emit):
     from .harness import Harness
     from .workflow import Workflow
 
-    return Store(config, emit), Workflow(config, Harness(config, emit, session=emit.trace.session), emit)
+    return Workflow(config, Harness(config, emit, session=emit.trace.session), emit)
+
+
+def components(config, emit):
+    from .coordination import Store
+
+    return Store(config, emit), _workflow(config, emit)
+
+
+def _trace(root, command, config):
+    return Trace(root, command, config["retention_days"],
+                 [config["email"].get("password_env"), config["email"].get("resend_api_key_env"), APP_KEY_ENV])
 
 
 def missing_intake(config, store, trace):
@@ -217,9 +230,9 @@ def _notify_autoresearch_complete_if_needed(job, repo, stage, outcome, url, obse
                 snapshot = read_state(state_dir, state_job_id)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 trace.emit("autoresearch.state_read_failed", error=str(exc))
-    pr_url = url or (snapshot.get("pr_url") if snapshot else "") or ""
+    item_url = url or (snapshot.get("pr_url") if snapshot else "") or job.meta.get("source_issue_url", "")
     summary = _autoresearch_completion_summary(stage, outcome, snapshot, observed)
-    alerts.notify_autoresearch_complete(notif_job_id, repo, summary, url=pr_url)
+    alerts.notify_autoresearch_complete(notif_job_id, repo, summary, url=item_url, state_job_id=state_job_id)
 
 
 def process_job(job, action, trace, alerts, config=None, *, notify=True):
@@ -227,6 +240,12 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
     scope_fields = {"job": job.key, "repo": repo}
     if job.meta.get("work_type") == "autoresearch":
         scope_fields["research_id"] = _autoresearch_job_id(job)[1]
+
+    def report_fault(kind, detail, *, cause=None):
+        url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url")
+        alerts.issue(job.key, kind, detail, repo=repo, url=url, cause=cause,
+                     research_id=scope_fields.get("research_id", ""))
+
     mcp_id = getattr(job, "mcp_id", None)
     if mcp_id:
         scope_fields["job_id"] = mcp_id
@@ -262,9 +281,9 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
             failed_stage = trace.last_stage.get("stage") or job.meta.get("implementation_status") or "assignment"
             summary = f"{type(exc).__name__} during {failed_stage}. See the private run log for details."
             if environment_request and job.meta.get("implementation_status") != "failed":
-                alerts.issue(job.key, "blocked", detail, repo=repo)
+                report_fault("blocked", detail)
             else:
-                alerts.issue(job.key, "failed", summary, repo=repo, cause=getattr(exc, "alert_cause", detail))
+                report_fault("failed", summary, cause=getattr(exc, "alert_cause", detail))
             print(f"{job.key}: {detail} (run {trace.run_id})", file=sys.stderr)
             return False
         stage = job.meta.get("implementation_status", "inspected")
@@ -279,9 +298,9 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
                   "verified_checks": len(local.get("verification", []))}
         trace.emit("job.finished", **report)
         if stage == "blocked":
-            alerts.issue(job.key, "blocked", reason or "Assignment requires attention", repo=repo, url=url)
+            report_fault("blocked", reason or "Assignment requires attention")
         elif stage == "failed":
-            alerts.issue(job.key, "failed", reason or "Assignment failed", repo=repo, url=url)
+            report_fault("failed", reason or "Assignment failed")
         else:
             alerts.clear(job.key)
             if notify and job.meta.get("work_type") == "autoresearch" and stage in {"completed", "pr_open"}:
@@ -295,17 +314,195 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
         return stage not in {"blocked", "failed"}
 
 
+def _job_status(job, config):
+    repo = job.meta.get("target_repo")
+    work_type = job.meta.get("work_type", "implementation")
+    return {
+        "work_type": work_type if work_type in WORK_TYPES else None,
+        "repo": repo if _repo_allowed(repo, config["allowed_repos"]) and REPO_NAME.fullmatch(repo) else None,
+    }
+
+
+class _Dispatch(Enum):
+    START = auto()
+    RESELECT = auto()
+    SKIP = auto()
+
+
+def _report_running(inbox, config, command, active, *, starting=None):
+    """Reserve a slot atomically with respect to Queue edits."""
+    running = []
+    for job, trace in active:
+        entry = dict(_job_status(job, config), run_id=trace.run_id)
+        if getattr(job, "mcp_id", None):
+            entry["ref"] = f"mcp:{job.mcp_id}"
+        elif getattr(job, "source", None) == "inbox":
+            entry["ref"] = f"research:{job.meta['job_id']}"
+        running.append(entry)
+    with queue_lock(inbox.inbox_dir):
+        if getattr(starting, "mcp_id", None):
+            current = QueueOrder.read(inbox.inbox_dir)
+            ref = f"mcp:{starting.mcp_id}"
+            if command == "run" and current.revision != starting.store.queue.revision:
+                return _Dispatch.RESELECT
+            if command == "monitor" and ref in current.positions and starting.store._mcp_actionable(starting):
+                return _Dispatch.SKIP
+            if ref in current.paused or inbox.has_pending_control(starting.mcp_id)["cancel"]:
+                return _Dispatch.SKIP
+        # Older dashboards link to one live run. Keep that link on the oldest active job.
+        first = running[0]
+        inbox.set_worker_busy(True, command=command, run_id=first["run_id"], work_type=first["work_type"],
+                              repo=first["repo"], running=running)
+    return _Dispatch.START
+
+
+def _execute_job(job, config, trace):
+    """Keep the workflow, session log and alert context private to one assignment."""
+    alerts = Alerts(Path(config["data_dir"]), config["email"], trace)
+    trace.emit("run.started")
+    success = False
+    try:
+        worker = _workflow(config, QueueEvents(trace, alerts))
+        action = worker.run if trace.command == "run" else worker.monitor
+        success = process_job(job, action, trace, alerts, config, notify=trace.command == "run")
+    except Exception as exc:
+        trace.emit("run.failed", **error_fields(exc))
+        alerts.issue(job.key, "failed", f"{type(exc).__name__}. See the private run log for details.",
+                     repo=job.meta.get("target_repo", ""))
+    finally:
+        trace.emit("run.finished", success=success)
+    return success
+
+
+def _job_targets(job):
+    # Separate review requests and maintenance assignments can refer to the same PR.
+    targets = {job.key}
+    for field in ("source_pr_url", "implementation_pr", "source_issue_url"):
+        if url := job.meta.get(field):
+            targets.add(url.lower().rstrip("/"))
+    if job.meta.get("work_type") == "autoresearch":
+        targets.add(_autoresearch_job_id(job)[1])
+    return targets
+
+
+def _advance_cursor(cursor, job):
+    tmp = cursor.with_suffix(".tmp")
+    tmp.write_text(job.key)
+    tmp.replace(cursor)
+
+
+def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, cursor=None):
+    """Only the supervisor selects jobs and consumes inbox commands under worker.lock."""
+    root = Path(config["data_dir"])
+    limit = config["workers"]
+    active = {}
+    seen = set()
+    finished = set()
+    position = 0
+    success = True
+    inbox_only = args.inbox_only
+    deferred_git = False
+    git_revision = QueueOrder.read(store.inbox_dir, git=True).revision if store.url else ""
+    next_git, git_interval = args.git_poll
+
+    def available(job):
+        nonlocal deferred_git
+        if job.key in seen:
+            return False
+        targets = _job_targets(job)
+        if all(targets.isdisjoint(_job_targets(other)) for other, _ in active.values()):
+            return True
+        if getattr(job, "path", None):
+            deferred_git = True
+        return False
+
+    def wait_for_work():
+        nonlocal git_revision, inbox_only
+        # A free slot should notice new local submissions without repeating GitHub
+        # eligibility checks for every blocked job on each inbox tick.
+        while monitoring is None and len(active) < limit and not args.stopping():
+            done, _ = wait(active, timeout=args.inbox_interval, return_when=FIRST_COMPLETED)
+            if store.url:
+                revision = QueueOrder.read(store.inbox_dir, git=True).revision
+                if git_revision != revision or time.monotonic() >= next_git:
+                    git_revision = revision
+                    inbox_only = False
+                    return done
+            if done or store.inbox.due_pending_files(busy_ids=store.in_flight) or (
+                _autoresearch_inbox_signature(root) != ar_before
+                or QueueOrder.read(store.inbox_dir).revision != store.queue.revision
+            ):
+                return done
+        return wait(active, return_when=FIRST_COMPLETED).done
+
+    with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="arondir") as pool:
+        while True:
+            while len(active) < limit and not args.stopping():
+                if monitoring is None:
+                    # Long-running inbox jobs must leave spare slots available
+                    # to the Git queue when a scheduled scan comes due.
+                    if store.url and time.monotonic() >= next_git:
+                        inbox_only = False
+                        next_git = time.monotonic() + git_interval
+                    ar_before = _autoresearch_inbox_signature(root)
+                    job = store.next_job(eligible=lambda j: available(j) and worker.eligible(j),
+                                         inbox_only=inbox_only)
+                else:
+                    job = next((j for j in monitoring if available(j)), None)
+                if job is None:
+                    # A full Git scan found no more work. While jobs run, only poll local arrivals.
+                    inbox_only = True
+                    break
+                child = _trace(root, args.command, config)
+                decision = _report_running(args.inbox, config, args.command, [*active.values(), (job, child)],
+                                           starting=job)
+                if decision is not _Dispatch.START:
+                    child.path.unlink(missing_ok=True)
+                    if decision is _Dispatch.SKIP:
+                        seen.add(job.key)
+                    continue
+                seen.add(job.key)
+                store.in_flight.add(job.key)
+                if mcp_id := getattr(job, "mcp_id", None):
+                    store.in_flight.add(mcp_id)
+                trace.emit("job.dispatched", assignment=job.key, job_run_id=child.run_id)
+                active[pool.submit(_execute_job, job, config, child)] = job, child
+            if not active:
+                break
+            done = wait_for_work()
+            if done and deferred_git:
+                # The last scan skipped a PR or issue owned by a busy slot.
+                # Reconsider it as soon as the reservation is released.
+                inbox_only = deferred_git = False
+            for future in done:
+                job, _ = active.pop(future)
+                store.in_flight.discard(job.key)
+                if mcp_id := getattr(job, "mcp_id", None):
+                    store.in_flight.discard(mcp_id)
+                if not future.result():
+                    success = False
+                finished.add(job.key)
+            if monitoring is not None:
+                # Only advance past a contiguous prefix, even if a later job finished first.
+                while position < len(monitoring) and monitoring[position].key in finished:
+                    _advance_cursor(cursor, monitoring[position])
+                    position += 1
+            if done and active:
+                _report_running(args.inbox, config, args.command, active.values())
+            elif done:
+                args.inbox.set_worker_busy(True, command=args.command, run_id=trace.run_id)
+    return success if seen else None
+
+
 def supervise(args, config, trace, alerts, events):
     def process(job, action, *, notify=True):
-        inbox = getattr(args, "inbox", None)
+        inbox = getattr(args, "status_inbox", None) or getattr(args, "inbox", None)
         if inbox is not None:
-            repo = job.meta.get("target_repo")
-            work_type = job.meta.get("work_type", "implementation")
-            inbox.set_worker_busy(
-                True, command=args.command, run_id=trace.run_id,
-                work_type=work_type if work_type in WORK_TYPES else None,
-                repo=repo if _repo_allowed(repo, config["allowed_repos"]) and REPO_NAME.fullmatch(repo) else None,
-            )
+            decision = _report_running(inbox, config, args.command, [(job, trace)], starting=job)
+            if decision is _Dispatch.RESELECT:
+                return None
+            if decision is _Dispatch.SKIP:
+                return True
         try:
             return process_job(job, action, trace, alerts, config=config, notify=notify)
         finally:
@@ -320,6 +517,7 @@ def supervise(args, config, trace, alerts, events):
         print(propose_reviews(config, client, args.file))
         return True
     store, worker = components(config, events)
+    parallel = getattr(args, "inbox", None) is not None and config.get("workers", 1) > 1
     if args.command in {"reviews", "review-events"}:
         from .review_watch import poll_reviews
 
@@ -339,12 +537,16 @@ def supervise(args, config, trace, alerts, events):
         return False
     if args.command == "run":
         inbox_only = bool(getattr(args, "inbox_only", False))
-        if inbox_only:
-            job = store.next_job(args.file, eligible=worker.eligible, inbox_only=True)
+        if parallel:
+            result = _parallel_jobs(args, config, trace, store, worker)
+            if result is not None:
+                return result
         else:
-            job = store.next_job(args.file, eligible=worker.eligible)
-        if job is not None:
-            return process(job, worker.run)
+            options = {"inbox_only": True} if inbox_only else {}
+            while (job := store.next_job(args.file, eligible=worker.eligible, **options)) is not None:
+                result = process(job, worker.run)
+                if result is not None:
+                    return result
         if not args.file and not inbox_only and config["specs_url"]:
             missing_intake(config, store, trace)
         trace.emit("queue.idle")
@@ -360,19 +562,24 @@ def supervise(args, config, trace, alerts, events):
         regular = sorted((j for j in jobs if not urgent_fn(j)), key=lambda j: j.key)
         ordered = urgent + [j for j in regular if j.key > last] + [j for j in regular if j.key <= last]
     else:
-        jobs = sorted(store.monitor_jobs(), key=lambda j: j.key)
+        jobs = list(store.monitor_jobs())
+        if config.get("auto_merge_assigned_prs") and not events.unavailable:
+            from .assigned_prs import assigned_jobs
+
+            jobs.extend(assigned_jobs(worker, store.managed_prs))
+        jobs.sort(key=lambda j: j.key)
         cursor = Path(config["data_dir"]) / "monitor-cursor"
         last = cursor.read_text() if cursor.exists() else ""
         ordered = [j for j in jobs if j.key > last] + [j for j in jobs if j.key <= last]
     selected = ordered[:config["monitor_limit"]]
     trace.emit("monitor.selected", eligible=len(jobs), selected=len(selected))
+    if parallel and selected:
+        return _parallel_jobs(args, config, trace, store, worker, monitoring=selected, cursor=cursor) is not False
     success = True
     for job in selected:
         if not process(job, worker.monitor, notify=False):
             success = False
-        tmp = cursor.with_suffix(".tmp")
-        tmp.write_text(job.key)
-        tmp.replace(cursor)
+        _advance_cursor(cursor, job)
     if not jobs:
         print("No assignments awaiting PR follow-up.")
     return success
@@ -482,11 +689,15 @@ def _autoresearch_inbox_signature(root: Path) -> frozenset[tuple[str, int, int]]
     inbox_dir = root / "inbox"
     if inbox_dir.is_symlink() or not inbox_dir.is_dir():
         return frozenset()
+    paused = QueueOrder.read(inbox_dir).paused
     entries: set[tuple[str, int, int]] = set()
     try:
         with os.scandir(inbox_dir) as it:
             for entry in it:
                 if not _INBOX_JOB_FILE_RE.fullmatch(entry.name):
+                    continue
+                job_id = entry.name[4:-5]
+                if f"research:{job_id}" in paused and not is_cancelled(inbox_dir, job_id):
                     continue
                 try:
                     st = entry.stat(follow_symlinks=False)
@@ -532,6 +743,7 @@ def _has_active_mcp_jobs(inbox: InboxWorker) -> bool:
 def _runnable_mcp_snapshot(inbox: InboxWorker) -> frozenset[tuple[str, str, str, str]]:
     if not inbox.jobs_dir.is_dir():
         return frozenset()
+    paused = QueueOrder.read(inbox.inbox_dir).paused
     items: set[tuple[str, str, str, str]] = set()
     for path in inbox.jobs_dir.iterdir():
         if path.is_symlink() or not path.is_file() or path.suffix != ".json" or path.name.startswith("."):
@@ -549,26 +761,37 @@ def _runnable_mcp_snapshot(inbox: InboxWorker) -> frozenset[tuple[str, str, str,
             and status != "needs_clarification"
             and status != "blocked"
             and stage in _RUNNABLE_MCP_STAGES
+            and f"mcp:{path.stem}" not in paused
             and not data.get("blocker")
         ):
             items.add((str(data.get("job_id") or path.stem), status, stage, str(data.get("updated_at") or "")))
     return frozenset(items)
 
 
-def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=False, inbox=None, pass_args=None):
+class _WorkerBusy(Exception):
+    """A competing invocation took the worker lock before the scheduled pass."""
+
+
+def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=False, inbox=None, pass_args=None,
+              inbox_interval=2.0, stopping=lambda: False, git_poll=(math.inf, math.inf)):
     with (root / "worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if inbox is not None:
+                raise _WorkerBusy from None
             print("Another Arondir invocation holds the worker lock.")
             return 1 if command == "propose-config" else 0
         write_meta(root, config)
+        status_inbox = inbox
+        if status_inbox is None and (root / "public-state" / "capabilities.json").is_file():
+            # One-shot commands can share the service's state while it is idle.
+            # Publish their slot without turning them into a parallel serve pass.
+            status_inbox = InboxWorker(root)
         try:
-            trace = Trace(root, command, config["retention_days"],
-                          [config["email"].get("password_env"), config["email"].get("resend_api_key_env"),
-                           APP_KEY_ENV])
-            if inbox is not None:
-                inbox.set_worker_busy(True, command=command, run_id=trace.run_id)
+            trace = _trace(root, command, config)
+            if status_inbox is not None:
+                status_inbox.set_worker_busy(True, command=command, run_id=trace.run_id)
             alerts = Alerts(root, config["email"], trace)
             trace.emit("run.started")
             scheduled_review = inbox is not None and command in {"reviews", "review-events"}
@@ -583,7 +806,11 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                     file=file,
                     inbox_only=inbox_only,
                     mcp_only=mcp_only,
+                    inbox_interval=inbox_interval,
+                    git_poll=git_poll,
+                    stopping=stopping,
                 )
+                run_args.status_inbox = status_inbox
                 success = supervise(run_args, config, trace, alerts, events)
                 if command == "monitor" and not mcp_only and not events.unavailable:
                     alerts.finish_scan(events.observed)
@@ -618,9 +845,9 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             trace.emit("run.finished", success=success)
             return 0 if success else 1
         finally:
-            if inbox is not None:
+            if status_inbox is not None:
                 try:
-                    inbox.set_worker_busy(False)
+                    status_inbox.set_worker_busy(False)
                 except OSError as exc:
                     print(f"Failed to clear worker busy state: {exc}", file=sys.stderr)
 
@@ -641,6 +868,15 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
     inbox.ensure_dirs()
 
     stop = stop_event or threading.Event()
+
+    def run_pass(command, **options):
+        if config.get("workers", 1) > 1:
+            options.update(inbox_interval=inbox_interval,
+                           stopping=lambda: stop.is_set() or (editor is not None and editor.pending))
+            if command == "run" and config.get("specs_url"):
+                options["git_poll"] = (next_full, poll_seconds)
+        return _run_pass(command, config, root, inbox=inbox, **options)
+
     previous_handlers = {}
     if threading.current_thread() is threading.main_thread():
         def _handle_signal(_signum, _frame):
@@ -650,6 +886,8 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
             signal.signal(sig, _handle_signal)
 
     initialize = True
+    queue_revision = ""
+    git_revision = ""
     ar_backoff = DEFER_BASE_SECONDS
     next_ar_attempt = 0.0
     last_unclaimed_ar_sig: frozenset[tuple[str, int, int]] = frozenset()
@@ -699,7 +937,13 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                     if stop.is_set():
                         break
                 did_inbox = False
-                pending_mcp = bool(inbox.due_pending_files())
+                # Only acknowledge edits after acquiring worker.lock and running
+                # the corresponding pass. A resume may have no pending file.
+                git_request = QueueOrder.read(inbox.inbox_dir, git=True).revision if config.get("specs_url") else ""
+                if git_request != git_revision:
+                    next_full = now
+                queue_request = QueueOrder.read(inbox.inbox_dir).revision
+                pending_mcp = bool(inbox.due_pending_files()) or queue_request != queue_revision
                 ar_sig = _autoresearch_inbox_signature(root)
                 if not ar_sig:
                     ar_backoff = DEFER_BASE_SECONDS
@@ -709,11 +953,13 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                     ar_backoff = DEFER_BASE_SECONDS
                     next_ar_attempt = 0.0
                 ar_due = bool(ar_sig) and now >= next_ar_attempt
-                if pending_mcp or ar_due:
+                combined = config.get("workers", 1) > 1 and config.get("specs_url") and now >= next_full
+                if (pending_mcp or ar_due) and not combined:
                     did_inbox = True
-                    _run_pass("run", config, root, inbox_only=True, inbox=inbox)
+                    run_pass("run", inbox_only=True)
+                    queue_revision = queue_request
                     if not stop.is_set():
-                        _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                        run_pass("monitor", mcp_only=True)
                     ar_sig_after = _autoresearch_inbox_signature(root)
                     ar_stalled = bool(ar_sig_after) and ar_sig_after == ar_sig
                     if ar_stalled:
@@ -733,9 +979,9 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                             before = _runnable_mcp_snapshot(inbox)
                             if not before:
                                 break
-                            _run_pass("run", config, root, inbox_only=True, inbox=inbox)
+                            run_pass("run", inbox_only=True)
                             if not stop.is_set():
-                                _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                                run_pass("monitor", mcp_only=True)
                             if _runnable_mcp_snapshot(inbox) == before:
                                 force_backoff = True
                                 break
@@ -743,16 +989,19 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
 
                 # Evaluate full-pass schedule independently so due/deferred pending files cannot starve it.
                 if not force_backoff and not stop.is_set() and time.monotonic() >= next_full:
-                    _run_pass("run", config, root, inbox=inbox)
+                    run_pass("run")
+                    queue_revision, git_revision = queue_request, git_request
                     if not stop.is_set():
-                        _run_pass("monitor", config, root, inbox=inbox)
+                        run_pass("monitor")
                     now_after = time.monotonic()
                     next_full = now_after + poll_seconds
                     next_mcp = now_after + mcp_interval
                 elif not did_inbox and not stop.is_set() and now >= next_mcp:
                     if _has_active_mcp_jobs(inbox):
-                        _run_pass("monitor", config, root, mcp_only=True, inbox=inbox)
+                        run_pass("monitor", mcp_only=True)
                     next_mcp = time.monotonic() + mcp_interval
+            except _WorkerBusy:
+                force_backoff = True
             except Exception as exc:
                 print(f"Serve loop iteration failed ({type(exc).__name__}): {exc}", file=sys.stderr)
                 force_backoff = True

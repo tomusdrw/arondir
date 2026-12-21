@@ -95,6 +95,11 @@ class McpStoreMixin:
             self._persist_mcp_index(index)
 
     def _mcp_jobs(self, *, active_only: bool = False):
+        # Record timestamps and their classifications must be from the same save.
+        with self._index_lock:
+            yield from self._indexed_jobs(active_only=active_only)
+
+    def _indexed_jobs(self, *, active_only: bool):
         c = _coord()
         if not self.records.is_dir():
             return
@@ -242,7 +247,7 @@ class McpStoreMixin:
         """Drain due inbox/pending/ commands, validate them, update MCP jobs, and write projections."""
         if not self.inbox.due_pending_files():
             return 0
-        return self.inbox.drain_pending(self._handle_inbox_command)
+        return self.inbox.drain_pending(self._handle_inbox_command, busy_ids=self.in_flight)
 
     def _handle_inbox_command(self, cmd: dict) -> tuple[bool | None, str | None]:
         if not self._mcp_config().get("enabled", False):
@@ -377,10 +382,12 @@ class McpStoreMixin:
                 if session_repos is None or _repo_allowed(existing.meta.get("target_repo"), session_repos):
                     return True, None
 
+        # A crash can leave a deferred submit in pending/ after the worker
+        # published its cancellation but before it moved the command.
+        projection = _read_json(self.inbox.jobs_dir / f"{job_id}.json") or {}
+        if projection.get("status") == "cancelled":
+            return True, None
         if "plan" in cmd:
-            projection = _read_json(self.inbox.jobs_dir / f"{job_id}.json") or {}
-            if projection.get("status") == "cancelled":
-                return True, None
             payload = self._resolve_plan(cmd, payload)
             if payload is None:
                 return None, "Waiting for earlier tasks"
@@ -504,6 +511,8 @@ class McpStoreMixin:
 
         identity = self._identity(meta)
         key = c._sha(identity or f"mcp:{job_id}")
+        if key in self.in_flight:
+            return None, "Waiting for an active assignment with this identity"
 
         # Identity conflict checks against existing local MCP and manual jobs
         existing_record = self._record(key)

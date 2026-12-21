@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS editor_chat (
     draft TEXT, result TEXT, error TEXT, revision TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_editor_chat_scope ON editor_chat(scope,id);
+CREATE TABLE IF NOT EXISTS editor_revisions (
+    scope TEXT NOT NULL, revision TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(scope,revision)
+);
 """
 
 
@@ -74,6 +77,18 @@ class EditorChat:
             with conn:
                 yield conn
 
+    def remember(self, saved):
+        # Git fetches are shallow. Keep a bounded set of trusted merge bases across restarts.
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO editor_revisions(scope,revision,text) VALUES(?,?,?)",
+                (self.scope, saved["revision"], saved["text"]),
+            )
+            conn.execute(
+                "DELETE FROM editor_revisions WHERE rowid IN (SELECT rowid FROM editor_revisions "
+                "WHERE scope=? ORDER BY rowid DESC LIMIT -1 OFFSET 64)", (self.scope,),
+            )
+
     def read(self, known="", before=0):
         scope = self.scope
         with self._connect() as conn:
@@ -99,12 +114,12 @@ class EditorChat:
             result = json.loads(row["result"]) if row["result"] else None
             turn = {**row, "result": result}
             if result and isinstance(result.get("text"), str):
-                turn["changes"] = _changed_lines(row["draft"], result["text"])
+                turn["changes"] = _changed_lines(result.get("latest", row["draft"]), result["text"])
             turns.append(turn)
         return {"version": version, "latest": last["id"] if last else 0,
                 "has_earlier": len(rows) > CHAT_PAGE_SIZE, "turns": turns}
 
-    def submit(self, editor, body):
+    def submit(self, editor, body, *, merge_target=None):
         scope = self.scope
         after = body.get("after", 0)
         if type(after) is not int or not 0 <= after < 2**63:
@@ -119,39 +134,46 @@ class EditorChat:
                 (scope,),
             ).fetchone():
                 raise EditorError(HTTPStatus.CONFLICT, "The agent is already responding.")
-            latest = conn.execute(
-                "SELECT coalesce(MAX(id), 0) FROM editor_chat WHERE scope=?", (scope,)
-            ).fetchone()
-            if after != latest[0]:
-                raise EditorError(
-                    HTTPStatus.CONFLICT, "The conversation changed. Review the latest messages."
-                )
-            if body.get("clear") is True:
-                conn.execute("DELETE FROM editor_chat WHERE scope=?", (scope,))
-                return {"turns": []}
-            rows = conn.execute(
-                "SELECT message, result FROM editor_chat WHERE scope=? AND result IS NOT NULL "
-                "ORDER BY id DESC LIMIT ?",
-                (scope, CHAT_HISTORY_PAIRS),
-            ).fetchall()
-            messages = []
-            for row in reversed(rows):
-                messages.extend(
-                    [
-                        {"role": "user", "content": row["message"]},
-                        {"role": "assistant", "content": json.loads(row["result"])["reply"]},
-                    ]
-                )
-            message = body.get("message")
-            messages.append({"role": "user", "content": message})
-            # Validate the draft and messages, including credentials, before storing anything.
-            complete = editor.prepare_chat({**body, "messages": messages})
+            if merge_target is not None:
+                # A merge depends only on these three versions, never on another tab's chat.
+                base = conn.execute(
+                    "SELECT text FROM editor_revisions WHERE scope=? AND revision=?", (scope, revision)
+                ).fetchone()
+                if base is None:
+                    raise EditorError(409, "The original version is unavailable. Copy your draft before reloading.")
+                message = "Merge my edits into the latest configuration."
+                complete = editor.prepare_merge(base["text"], body["text"], merge_target)
+            else:
+                latest = conn.execute(
+                    "SELECT coalesce(MAX(id), 0) FROM editor_chat WHERE scope=?", (scope,)
+                ).fetchone()
+                if after != latest[0]:
+                    raise EditorError(
+                        HTTPStatus.CONFLICT, "The conversation changed. Review the latest messages."
+                    )
+                if body.get("clear") is True:
+                    conn.execute("DELETE FROM editor_chat WHERE scope=?", (scope,))
+                    return {"turns": []}
+                message = body.get("message")
+                messages = self._messages(conn) + [{"role": "user", "content": message}]
+                complete = editor.prepare_chat({**body, "messages": messages})
             turn = conn.execute(
                 "INSERT INTO editor_chat(scope,message,draft,revision) VALUES(?,?,?,?)",
                 (scope, message, body.get("text"), revision),
             ).lastrowid
         Thread(target=self._finish, args=(turn, complete), daemon=True).start()
         return self.read() | {"submitted": turn}
+
+    def _messages(self, conn):
+        rows = conn.execute(
+            "SELECT message, result FROM editor_chat WHERE scope=? AND result IS NOT NULL "
+            "ORDER BY id DESC LIMIT ?", (self.scope, CHAT_HISTORY_PAIRS),
+        ).fetchall()
+        messages = []
+        for row in reversed(rows):
+            messages.append({"role": "user", "content": row["message"]})
+            messages.append({"role": "assistant", "content": json.loads(row["result"])["reply"]})
+        return messages
 
     def _finish(self, turn, complete):
         result = error = None

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import RLock
 from time import time
 
 import yaml
@@ -25,8 +26,10 @@ from .autoresearch_store import (
     _require_positive_int,
     _valid_branch,
     consume_inbox_job,
+    is_cancelled,
     list_inbox_jobs,
 )
+from .job_queue import GitQueue, QueueOrder, queue_lock
 from arondir.github_auth import app_for, github_env
 from arondir.inbox import InboxWorker
 from arondir.mcp_store import McpStoreMixin
@@ -388,6 +391,10 @@ class Job:
         self.save_local()
 
 
+class _QueueChanged(Exception):
+    """A dashboard edit invalidated a pending research claim during eligibility checks."""
+
+
 class Store(McpStoreMixin):
     def __init__(self, config: dict, emit: Callable):
         self.config = config
@@ -412,6 +419,14 @@ class Store(McpStoreMixin):
         self.allowed = {pattern.lower() for pattern in config["allowed_repos"]}
         self.emit = emit
         self.known_issue_urls = set()
+        self.managed_prs = set()
+        # A single supervisor selects work. Its jobs share the two on-disk indexes.
+        self.in_flight = set()
+        self.queue = QueueOrder()
+        self._index_lock = RLock()
+        # Keep Git retries for external writers. All local claims and updates
+        # advance the same specs branch, even for unrelated target repositories.
+        self._specs_lock = RLock()
 
     def _git(self):
         return specs_git(self.config)
@@ -426,13 +441,14 @@ class Store(McpStoreMixin):
         return record
 
     def _save(self, key, record, *, exclusive=False):
-        try:
-            _atomic_write_json(self.records, f"{key}.json", record, exclusive=exclusive)
-        except FileExistsError:
-            if exclusive:
-                return False
-            raise
-        self._note_record_saved(key, record)
+        with self._index_lock:
+            try:
+                _atomic_write_json(self.records, f"{key}.json", record, exclusive=exclusive)
+            except FileExistsError:
+                if exclusive:
+                    return False
+                raise
+            self._note_record_saved(key, record)
         return True
 
     def _validate_autoresearch_meta(self, meta, work_type):
@@ -603,6 +619,12 @@ class Store(McpStoreMixin):
                 linked = self._identity(meta)
                 key = _sha(linked or f"queue:{path}")
                 job = Job(self, key, meta, spec.body, path)
+                # Bind operator decisions to this exact private file, even
+                # when a new assignment reuses the same path or issue.
+                job.queue_ref = "git:" + _sha("\0".join((
+                    self.url, self.config.get("specs_branch", "main"), self.owner, path,
+                    spec.opening, spec.header, spec.closing, spec.body,
+                )))
                 if linked and identity_index is not None:
                     identity_index.setdefault(key, []).append(job)
                 if not spec.body.strip():
@@ -674,6 +696,21 @@ class Store(McpStoreMixin):
         return job.meta.get("status") == READY and (
             not job.meta.get("claimed_by") or self._owned(job)
         )
+
+    def _git_queue(self, jobs):
+        return GitQueue(self.inbox, [job for job in jobs if self._ready(job)])
+
+    def _apply_git_cancellations(self, git, jobs, queue):
+        # A conflicting push refreshes the Git snapshot. Recompute the file
+        # identities before applying any remaining decisions.
+        for job in queue.jobs:
+            if job.queue_ref not in queue.order.cancelling:
+                continue
+            changes = {"status": "cancelled", "implementation_status": "cancelled", "last_checked_at": _now()}
+            if not self._write(git, job.path, git.read(job.path), changes):
+                return None
+            job.meta.update(changes)
+        return self._git_queue(jobs)
 
     def _runnable(self, job):
         return (
@@ -761,7 +798,7 @@ class Store(McpStoreMixin):
         }
         return Job(self, key, meta, body, record=record, source="inbox")
 
-    def _claim_inbox_entry(self, job_id, eligible):
+    def _claim_inbox_entry(self, job_id, eligible, *, revision=None):
         """Validate eligibility, persist assignments/<key>.json durably, then remove inbox/job-<id>.json."""
         _check_not_symlink(self.inbox_dir)
         fresh = _read_json_file(self.inbox_dir / f"job-{job_id}.json", missing_ok=True)
@@ -774,24 +811,52 @@ class Store(McpStoreMixin):
         candidate = self._prepare_inbox_job(normalized)
         if not eligible(candidate):
             return None
-        job = self._prepare_inbox_job(normalized, claiming=True)
-        if not job.save_local(exclusive=True):
-            return None
-        consume_inbox_job(self.inbox_dir, job_id)
+        with queue_lock(self.inbox_dir):
+            current = QueueOrder.read(self.inbox_dir)
+            if revision is not None and revision != current.revision:
+                raise _QueueChanged
+            if f"research:{job_id}" in current.paused and not is_cancelled(self.inbox_dir, job_id):
+                return None
+            job = self._prepare_inbox_job(normalized, claiming=True)
+            if not job.save_local(exclusive=True):
+                return None
+            consume_inbox_job(self.inbox_dir, job_id)
         self.emit("assignment_claimed", path=None, assignment=job.key, stage=job.meta["implementation_status"])
         return job
 
-    def _next_inbox_job(self, eligible):
-        """Return an already-claimed runnable inbox job or claim the oldest eligible pending one."""
+    def _next_inbox_job(self, mcp_jobs, eligible):
+        """Select an eligible assignment in the same order displayed by Queue."""
+        candidates = []
+        for job in mcp_jobs:
+            if self._mcp_actionable(job) and not job.technical_failure:
+                ref = f"mcp:{job.mcp_id}"
+                candidates.append((self.queue.key(ref, job.record["mcp"].get("created_at")), job))
+        # Preserve the indexed MCP fast path. Only interrupted experiments
+        # need a scan of the private recovery records.
+        if not any(ref.startswith("research:") and (self.inbox_dir / f"job-{ref[9:]}.json").is_file()
+                   for ref in self.queue.positions):
+            for _, job in sorted(candidates, key=lambda pair: pair[0]):
+                if eligible(job):
+                    return job
+            candidates.clear()
         local = sorted(self._inbox_jobs(), key=self._sort)
         for job in local:
-            if self._runnable(job) and not job.technical_failure and eligible(job):
-                return job
+            if self._runnable(job) and not job.technical_failure:
+                candidates.append(((len(self.queue.positions), True, "", job.key), job))
         for payload in list_inbox_jobs(self.inbox_dir):
             job_id = payload.get("job_id")
             if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
                 self.emit("invalid_spec", path=str(self.inbox_dir), reason="invalid job_id")
                 continue
+            ref = f"research:{job_id}"
+            if ref not in self.queue.paused or is_cancelled(self.inbox_dir, job_id):
+                candidates.append((self.queue.key(ref, payload.get("created_at")), job_id))
+        for _, candidate in sorted(candidates, key=lambda pair: pair[0]):
+            if isinstance(candidate, Job):
+                if eligible(candidate):
+                    return candidate
+                continue
+            job_id = candidate
             inbox_path = self.inbox_dir / f"job-{job_id}.json"
             if not inbox_path.is_file():
                 self.emit("invalid_spec", path=str(self.inbox_dir), reason="inbox job_id mismatch")
@@ -807,7 +872,7 @@ class Store(McpStoreMixin):
                     self.emit("identity_conflict", path=str(inbox_path),
                               reason="inbox job already has an assignment record")
                     continue
-                claimed = self._claim_inbox_entry(job_id, eligible)
+                claimed = self._claim_inbox_entry(job_id, eligible, revision=self.queue.revision)
             except ValueError as error:
                 self.emit("invalid_spec", path=str(inbox_path), reason=_reason(error))
                 continue
@@ -840,12 +905,16 @@ class Store(McpStoreMixin):
     def next_job(self, manual: Path | None = None, eligible=lambda job: True, *, inbox_only: bool = False):
         if manual is not None:
             return self._manual(Path(manual), eligible)
-        self.ingest_inbox()
-        mcp_jobs = sorted(self._mcp_jobs(active_only=True), key=self._sort)
-        for job in mcp_jobs:
-            if self._mcp_actionable(job) and not job.technical_failure and eligible(job):
-                return job
-        inbox_job = self._next_inbox_job(eligible)
+        while True:
+            self.queue = QueueOrder.read(self.inbox_dir)
+            self.ingest_inbox()
+            mcp_jobs = [job for job in self._mcp_jobs(active_only=True)
+                        if f"mcp:{job.mcp_id}" not in self.queue.paused]
+            try:
+                inbox_job = self._next_inbox_job(mcp_jobs, eligible)
+                break
+            except _QueueChanged:
+                continue
         if inbox_job is not None:
             return inbox_job
         mcp_retries = sorted(
@@ -854,19 +923,29 @@ class Store(McpStoreMixin):
         )
         if inbox_only or not self.url:
             return next((job for job in mcp_retries if eligible(job)), None)
+        # Each operation has an isolated Git checkout. Other workers can
+        # finish a push while eligibility waits for GitHub. A stale claim
+        # refreshes the snapshot and retries just like an external update.
         with self._git() as git:
             for _ in range(5):
                 jobs = sorted(self._queued(git), key=self._sort)
+                queue = self._git_queue(jobs)
+                if queue.order.cancelling:
+                    with self._specs_lock:
+                        queue = self._apply_git_cancellations(git, jobs, queue)
+                if queue is None or queue.order.cancelling:
+                    continue
                 for job in jobs:
                     if self._runnable(job) and not job.technical_failure and eligible(job):
                         return job
-                for job in jobs:
-                    if self._ready(job) and self._manual_can_transfer(job) and eligible(job):
-                        if self._claim(git, job):
-                            if self._runnable(job):
-                                return job
-                            continue
-                        break
+                for job in queue.jobs:
+                    if job.queue_ref in queue.order.paused or not self._manual_can_transfer(job) or not eligible(job):
+                        continue
+                    with self._specs_lock:
+                        if not queue.reserve(job) or not self._claim(git, job):
+                            break
+                    if self._runnable(job):
+                        return job
                 else:
                     retries = sorted(
                         (job for job in jobs if self._runnable(job) and job.technical_failure and self._retry_due(job)),
@@ -904,7 +983,7 @@ class Store(McpStoreMixin):
                 job.record["manual"]["meta"] = job.meta
             job.save_local()
             return
-        with self._git() as git:
+        with self._specs_lock, self._git() as git:
             for _ in range(5):
                 spec, meta = self._same_assignment(git, job, fields)
                 changes = {key: value for key, value in fields.items() if spec.raw.get(key) != value}
@@ -1142,11 +1221,31 @@ class Store(McpStoreMixin):
         return not job.technical_failure or job.local.get("pending") or time() >= job.technical_failure["retry_at"]
 
     def monitor_jobs(self, *, mcp_only: bool = False):
+        # Explicit maintenance takes precedence even while blocked, backing off,
+        # or claimed by another worker. A review alone does not own the branch.
+        self.managed_prs.clear()
+
+        def reserve(job):
+            if job.meta["work_type"] == REVIEW or self._is_terminal(job):
+                return
+            url = job.meta.get("implementation_pr")
+            if job.meta["work_type"] == PR_MAINTENANCE:
+                url = url or job.meta.get("source_pr_url")
+            if url:
+                self.managed_prs.add(url.lower().rstrip("/"))
+
+        self.queue = QueueOrder.read(self.inbox_dir)
         self.ingest_inbox()
         urgent_mcp: list[Job] = []
         regular_mcp: list[Job] = []
         for job in sorted(self._mcp_jobs(active_only=True), key=self._sort):
-            if not self._monitorable(job) or not self._owned(job):
+            reserve(job)
+            ref = f"mcp:{job.mcp_id}"
+            if ref in self.queue.paused or not self._monitorable(job) or not self._owned(job):
+                continue
+            # Initial PR maintenance can run in either pass. A manually
+            # ordered entry must first take its turn in the assignment queue.
+            if ref in self.queue.positions and self._mcp_actionable(job):
                 continue
             if self._mcp_has_urgent_update(job):
                 urgent_mcp.append(job)
@@ -1159,6 +1258,8 @@ class Store(McpStoreMixin):
         queued_keys = set()
         manuals = list(self._manual_jobs())
         inboxes = list(self._inbox_jobs())
+        for job in manuals + inboxes:
+            reserve(job)
         if self.url:
             try:
                 with self._git() as git:
@@ -1185,7 +1286,13 @@ class Store(McpStoreMixin):
                             snapshot = git.fetched_head
                     queued_keys.update(identity_index)
                     queued_keys.update(job.key for job in queued)
-                    for job in sorted(queued, key=self._sort):
+                    for matches in identity_index.values():
+                        for job in matches:
+                            reserve(job)
+                    queued.sort(key=self._sort)
+                    self._git_queue(queued)
+                    for job in queued:
+                        reserve(job)
                         if self._monitorable(job) and self._owned(job) and self._retry_due(job):
                             yield job
             except RuntimeError as error:

@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .assigned_prs import AssignedPull, AssignmentChanged
 from .autoresearch_workflow import AutoresearchWorkflowMixin
 from .coordination import AUTORESEARCH, PR_MAINTENANCE
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
@@ -343,7 +344,9 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         if not self.github_app and login.casefold() != self.owner.casefold():
             raise WorkflowError("Authenticated GitHub account does not match the configured owner")
 
-    def _assert_current(self, job):
+    def _assert_current(self, job, *, head=None):
+        if isinstance(job, AssignedPull):
+            return job.assert_current(head=head)
         check = getattr(job, "assert_current", None)
         if check:
             check()
@@ -464,6 +467,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         return problem in {None, "self-review is blocked"}
 
     def _eligible_pr_maintenance(self, job):
+        if isinstance(job, AssignedPull):
+            return job.enabled()
         if self._is_mcp(job) and not self._mcp_authorized(job):
             return False
         if not self._mcp_config().get("allow_pr_maintenance", True):
@@ -1049,6 +1054,10 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             self._maintain(job)
 
     def _dispatch(self, job, action):
+        if isinstance(job, AssignedPull):
+            # Discovery runs on the supervisor. Live checks must use the
+            # executing workflow's GitHub identity and trace.
+            job.worker = self
         job_type = self._job_type(job)
         handler = self._handlers.get(job_type)
         if handler is None:
@@ -1059,7 +1068,10 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                     pending = job.local.get(key)
                     if pending and not self._owns_intent(pending):
                         raise WorkflowError("Restore the previous GitHub identity to reconcile pending writes")
-                return fn(job)
+                try:
+                    return fn(job)
+                except AssignmentChanged as error:
+                    self._event(job, "waiting", pull_request=job.url, next_condition=str(error))
 
     def run(self, job):
         return self._dispatch(job, "run")

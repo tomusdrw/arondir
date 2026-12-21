@@ -8,7 +8,7 @@ from starlette.testclient import TestClient
 
 from arondir import ui
 from arondir.autoresearch_store import write_state
-from arondir.email_template import render_alert
+from arondir.email_template import AlertLinks, render_alert
 from arondir.telemetry import Trace
 from arondir.web import create_app
 
@@ -27,7 +27,7 @@ def test_palette_matches_ui_css_tokens():
 
 
 def test_landscapes_share_canvas_fade_and_unique_ids():
-    expected = {"activity", "chat", "reviews", "autoresearch", "mcp", "config"}
+    expected = {"activity", "queue", "chat", "reviews", "autoresearch", "mcp", "config"}
     assert set(ui.LANDSCAPES) == expected
 
     seen_ids: dict[str, str] = {}
@@ -214,6 +214,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
         tab_specs = [
             ("/", "activity", "Activity"),
+            ("/queue", "queue", "Queue"),
             ("/chat", "chat", "Chat"),
             ("/reviews", "reviews", "Reviews"),
             ("/autoresearch", "autoresearch", "Autoresearch"),
@@ -296,7 +297,8 @@ def test_email_alert_uses_unified_palette_and_no_legacy_parchment():
             "Sample detail line",
             "acme/app#12",
             "acme/app",
-            "https://github.com/acme/app/pull/12",
+            AlertLinks(repo="acme/app", url="https://github.com/acme/app/pull/12",
+                       origin="https://example.org", run_id="a" * 32),
             "a" * 32,
             "run.jsonl",
         )
