@@ -85,7 +85,11 @@ The **Config** tab at `/config` uses the worker's existing private specs reposit
 3. Edit the TOML or ask the **Configuration agent** about your draft. Review the proposed changes and choose **Apply to editor**. The agent uses the active local model, the draft, the schema and recent chat history. **Validate** checks the draft without saving and shows a numbered preview. If validation fails, **Ask agent to repair** requests a fix. **Configuration reference** lists fields, types and defaults and links to the JSON Schema.
 4. **Save & apply** validates the file, commits changes to the specs branch and writes a private copy to the state volume. The worker applies the saved settings after its current pass. The status changes from **Applying** to **Active** when the worker starts using them. **Reload file** discards your edits and fetches changes made in Git. The worker also reads Git on startup.
 
-Concurrent changes to assignments are preserved. An edit to the same TOML stops the save. Copy your draft before reloading. If the connection drops during a save, retry **Save & apply** with the same draft. The worker reuses the existing commit if the file already matches.
+You can edit in several tabs at once. Each tab keeps the version of the TOML it opened. Changes to assignments on the same branch do not invalidate that version.
+
+If another tab or an external commit changes the file, **Save & apply** stops before overwriting it. The editor keeps your draft and asks the local agent to merge your edits into the latest file. Choose **Review merge** to see what would change in Git. When the proposal already matches Git, the preview shows what adopting it would change in your draft. Check any settings edited on both sides. **Use merged draft** puts the proposal in the editor. Only **Save & apply** publishes it, after checking the version again.
+
+If the agent is unavailable, open the latest file in a new tab and copy your edits across. **Reload file** discards your draft. If the connection drops during a save, retry **Save & apply** with the same draft. The worker reuses the existing commit if the file already matches.
 
 ### Globalne reguły zadań OpenCode
 
