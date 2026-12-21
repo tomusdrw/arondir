@@ -91,23 +91,26 @@ def session_panel(entries, run_id, *, live=False, paused=False, before=None, pre
     refreshing = live and not (before or paused)
     if not preview and refreshing:
         action = status_pill("Live · 2s", icon_name="activity") + action
-    multiple = len({entry["repo"] for entry in entries}) > 1
+    # Select the newest page first, then read it in creation order, even
+    # when a streaming reply has a later update time than the next entry.
+    page = entries[:_PAGE_SIZE]
+    multiple = len({entry["repo"] for entry in page}) > 1
     rows = []
-    for row in entries[:_PAGE_SIZE]:
+    for row in reversed(page):
         page_link = ""
         if preview or refreshing:
             # Pin the page before new rows can push the selected entry out of view.
             # Job previews may skip unrelated entries in the same run.
-            newest = row["id"] if preview else entries[0]["id"]
+            newest = row["id"] if preview else page[0]["id"]
             page_link = f"{link}?before={newest + 1}"
         rows.append(_entry(row, multiple_repos=multiple, preview=preview, page_link=page_link, open_target=open_target))
     older = ""
     if len(entries) > _PAGE_SIZE:
-        cursor = entries[_PAGE_SIZE - 1]["id"]
-        older = f'<a class="session-older" href="{link}?before={cursor}">Older entries {icon("down")}</a>'
+        cursor = page[-1]["id"]
+        older = f'<a class="session-older" href="{link}?before={cursor}">{icon("up")}Older entries</a>'
     return (
         f'<section class="session-log">{section_heading(heading, action_html=action)}'
-        f'<div class="ui-card">{"".join(rows)}{older}</div></section>'
+        f'<div class="ui-card">{older}{"".join(rows)}</div></section>'
     )
 
 

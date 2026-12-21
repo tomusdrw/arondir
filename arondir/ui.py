@@ -56,6 +56,7 @@ _ICONS: dict[str, str] = {
     "external": "M6 18 18 6M7 6h11v11",
     "arrow": "M4 12h16m-7-7 7 7-7 7",
     "back": "M20 12H4m7-7-7 7 7 7",
+    "up": "m6 15 6-6 6 6",
     "down": "m6 9 6 6 6-6",
     "chevron-right": "m9 6 6 6-6 6",
     "plus": "M12 5v14M5 12h14",

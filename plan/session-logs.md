@@ -9,6 +9,8 @@
 3. **Dashboard** — Activity opens the latest entries with a two-second
    refresh, pause and history controls. Autoresearch previews the current
    job and keeps the original session link through subsequent PR checks.
+   Read the latest 40 entries from oldest to newest, with the link to
+   earlier entries at the top. Use the same order in the job preview.
    Show assistant replies inline as they arrive, preserving line breaks.
    Keep other entries and job previews to one line. Opening a live summary
    pins the current page by ID so new arrivals cannot displace the entry.

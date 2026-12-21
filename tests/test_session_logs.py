@@ -382,10 +382,13 @@ def test_dashboard_live_pause_history_and_finished_session(tmp_path):
         assert "&lt;script&gt;unsafe&lt;/script&gt;" in live.text and "<script" not in live.text
         assert '<meta http-equiv="refresh" content="2">' in live.text
         assert "First observation" not in live.text
-        assert live.text.index("Observation #44.") < live.text.index("Observation #43.")
+        assert live.text.index("Older entries") < live.text.index("Observation #6.")
+        assert re.findall(r"Observation #(\d+)\.", live.text) == [str(i) for i in range(6, 45)]
+        assert live.text.index("Observation #44.") < live.text.index("pytest -q")
         assert f'href="{path}?paused=1"' in live.text
         assert 'href="?paused=1&amp;open=event-log#event-log"' in live.text
         paused = client.get(path + "?paused=1").text
+        assert paused.index("Observation #6.") < paused.index("Observation #44.") < paused.index("pytest -q")
         assert 'http-equiv="refresh"' not in paused and "Resume" in paused
         assert '<details class="diag-box"><summary>' in paused
         log = client.get(path + "?paused=1&open=event-log#event-log").text
@@ -396,11 +399,14 @@ def test_dashboard_live_pause_history_and_finished_session(tmp_path):
         trace.session.record("planning", "message", "Assistant", "Second update")
         older = client.get(cursor).text
         assert "First observation" in older and "Second update" not in older
+        assert "Older entries" not in older and older.index("First observation") < older.index("Observation #0.")
+        assert re.findall(r"Observation #(\d+)\.", older) == [str(i) for i in range(6)]
         assert 'http-equiv="refresh"' not in older
         assert '<details class="session-entry"><summary' in older
         trace.emit("sandbox_finished", stage="planning", status=0)
         trace.emit("run.finished", success=True)
         finished = client.get(path).text
+        assert finished.index("Observation #44.") < finished.index("pytest -q") < finished.index("Second update")
         assert "Second update" in finished and 'http-equiv="refresh"' not in finished
         assert "Pause" not in finished
         assert finished.count('<details class="session-entry">') == 2
@@ -442,6 +448,7 @@ def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
     with TestClient(create_app(logs_dir=trace.path.parent, state_dir=state)) as client:
         page = client.get(f"/autoresearch/{job_id}").text
         assert "Collecting samples" in page and "Unrelated task" not in page and "full dataset" not in page
+        assert page.index("entry-1#entry-1") < page.index("Collecting samples")
         assert "Pi" in page and f'href="/runs/{trace.run_id}"' in page
         assert f'href="/runs/{trace.run_id}?before={message + 1}&amp;open=entry-{message}#entry-{message}"' in page
         pinned = client.get(f"/runs/{trace.run_id}?before={message + 1}&open=entry-{message}").text
