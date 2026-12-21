@@ -49,30 +49,32 @@ def _owned(watch, check):
     return app and (app.app_id, app.installation_id) == (check["app_id"], check["installation"])
 
 
+def bind_trigger(job, check, *, requested):
+    """Bind a matching CI wait before reconciliation can cancel or retry it."""
+    event = job.local["review_event"]
+    if (job.watch.publish_checks and _owned(job.watch, check)
+            and (requested or event.get("auto_review"))):
+        check["auto_review"] = bool(event.get("auto_review"))
+
+
 def start(job, head):
     watch, row = job.watch, job.row
     check = row.get("check")
     if not watch.checks_enabled(row, check):
         return
     first = check is None
-    event = job.local["review_event"]
-    auto_review = bool(event.get("auto_review"))
-    if check:
-        if not _owned(watch, check) or check["head"] != head:
-            return
-        # A direct request can take over a CI wait on the same commit.
-        # Bind the reused run to this round's trigger, not repository membership.
-        check["auto_review"] = auto_review
-        if check.get("id") or watch.now < check.get("retry_at", 0):
-            return
+    if check and (check.get("id") or not _owned(watch, check) or check["head"] != head
+                  or watch.now < check.get("retry_at", 0)):
+        return
     job.assert_current()
     if first:
         app = watch.worker.github_app
+        event = job.local["review_event"]
         check = row["check"] = {
             "head": head, "app_id": app.app_id, "installation": app.installation_id,
             "draft": bool(event.get("draft")),
             "own_pr": job.own_pr,
-            "auto_review": auto_review, "command": event.get("command"),
+            "auto_review": bool(event.get("auto_review")), "command": event.get("command"),
             "external_id": f"arondir-review:{uuid4().hex}",
         }
         watch.save()

@@ -2058,21 +2058,74 @@ def test_requested_check_still_requires_independent_consent_after_opt_out(checke
     assert case.state()["requests"][0]["status"] == "pending"
 
 
-def test_direct_request_takes_over_an_auto_review_waiting_on_the_same_commit(checked_case):
+@pytest.mark.parametrize("opt_out_first", [False, True])
+@pytest.mark.parametrize("missing", [False, True])
+def test_direct_request_takes_over_an_auto_review_waiting_on_the_same_commit(checked_case, opt_out_first, missing):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"]["trusted_repos"] = ["acme/lib"]
+    gh.fail_ci = True
+    gh.required_checks = lambda repo, number: ["build", "Arondir Review"]
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    if missing:
+        gh.api = unavailable
+    assert case.poll()
+    previous = _saved_review(case)["check"]["external_id"]
+    gh.api = original
+    if not opt_out_first:
+        gh.request()
+        assert case.poll(1)
+    case.config["reviews"]["auto_review_repos"] = []
+    if opt_out_first:
+        gh.request()
+    assert case.poll(2)
+    assert _saved_review(case)["check"]["external_id"] == previous
+    assert not gh.updates and len(gh.runs) == (0 if missing else 1)
+    gh.fail_ci = False
+    assert case.poll(60)
+    run, = gh.runs
+    assert run["external_id"] == previous and gh.updates == [run["id"]]
+    assert run["conclusion"] == "success" and len(gh.submissions) == 1
+
+
+def test_new_direct_request_cannot_keep_an_auto_check_without_independent_consent(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+    assert case.poll()
+    case.config["reviews"]["auto_review_repos"] = []
+    gh.request()
+    assert case.poll(1)
+    run, = gh.runs
+    assert run["conclusion"] == "cancelled" and not gh.submissions
+    assert case.state()["requests"][0]["status"] == "pending"
+
+
+@pytest.mark.parametrize("change", ["new_head", "already_cancelled"])
+def test_direct_request_cannot_reuse_a_superseded_auto_check(checked_case, change):
     case = checked_case
     gh = case.github
     case.config["reviews"]["trusted_repos"] = ["acme/lib"]
     gh.fail_ci = True
     assert case.poll()
-    gh.request()
-    assert case.poll(1)
+    original, = gh.runs
     case.config["reviews"]["auto_review_repos"] = []
-    assert case.poll(2)
-    run, = gh.runs
-    assert run["status"] == "in_progress"
+    if change == "new_head":
+        gh.data["head"]["sha"] = "c" * 40
+    else:
+        assert case.poll(1)
+        assert original["conclusion"] == "cancelled"
+    gh.request()
+    gh.review_requests = lambda login: ["https://github.com/acme/lib/pull/7"]
     gh.fail_ci = False
-    assert case.poll(31)
-    assert run["conclusion"] == "success" and len(gh.submissions) == 1
+    assert case.poll(122)
+    first, second = gh.runs
+    assert first["conclusion"] == "cancelled" and second["conclusion"] == "success"
+    assert first["external_id"] != second["external_id"] and len(gh.submissions) == 1
 
 
 @pytest.mark.parametrize("change", ["stop", "withdraw", "revoke", "disable"])

@@ -651,6 +651,9 @@ class ReviewWatch:
             replaced = check and not pending and check.get("command") != row.get("command")
             cancel = (bool(excluded) or not self.authorized(row) or replaced
                       or (check is not None and not self.matches_review(row, pull, check)))
+            if check and job and not pending and not cancel:
+                # Opt-out and a direct request can arrive in the same inspection.
+                review_checks.bind_trigger(job, check, requested=_requested(pull, self.owner))
             review_checks.reconcile(self, row, head=head, cancel=cancel)
         recovery_at = pending.get("receipt_retry_at", 0) if paused and pending else 0
         # A recovered receipt may have deferred a new command or head until

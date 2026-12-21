@@ -13,7 +13,7 @@ The [operator guide](../README.md#choose-an-identity-per-task) covers one GitHub
 - Include app authorship in the automatic review fingerprint. Preserve matching pre-upgrade evidence for unchanged reviews and CI waits. An authorship change still starts a fresh round.
 - Retry receipt lookups for ignored or author-excluded reviews every five minutes across restarts while the grants are unchanged. Removing the repository or disabling check publication triggers an immediate lookup, even for an ignored PR. Settle the existing check without resubmitting the review.
 - The app acknowledges accepted commands with 👀 for a review and 👍 for an explicit stop. Limit retries to live, authorized commands. Grant Issues write for reactions and Checks write for optional progress checks. With `publish_checks`, approved commands and direct requests can publish a check without repository auto-review.
-- Bind a check to the current review trigger, including a direct request that takes over an existing CI wait. Recover an accepted submission and its URL before cancelling a superseded check. Inspect the new command or head on the following pass.
+- Bind a check to the current review trigger before cancellation or retry. A trusted direct request can take over a CI wait on the same commit even if the worker discovers the repository opt-out in that scan. Recover an accepted submission and its URL before cancelling a superseded check. Inspect the new command or head on the following pass.
 
 ## Testing recovery
 
