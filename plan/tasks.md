@@ -26,3 +26,24 @@
 4. Check the draft, decision and queue flows, access policies, browser history,
    small screens, refresh and direct links. Verify a review remains a task
    after its start event leaves the log tail.
+
+## Maintenance notes
+
+- [Web routes](../arondir/web.py) decide which features are mounted.
+  [Shared navigation](../arondir/ui.py) renders each group. Check primary
+  links on every authenticated page and local tabs only on their parent
+  pages. Update both [route tests](../tests/test_ui_consistency.py) and the
+  [container smoke test](../.github/workflows/test.yml) when changing links.
+  The container test mounts MCP sessions without a configuration socket.
+- [RunIndex](../arondir/dashboard_runs.py) reads the last 120 complete lines
+  within a 128 KiB tail. Keep `work_type` in the job scope and `executed_job`
+  on later review events. Cache classification, outcome and timestamps only.
+  Overview needs both 30-entry windows for alerts. Incomplete checks occupy
+  history rows and live checks do not.
+- [Worker slots](../arondir/dashboard_queue.py) match traces by run ID.
+  For retries, prefer a live or waiting assignment over abandoned attempts.
+  [Experiment results](../arondir/dashboard_autoresearch.py) must match both
+  job and run IDs. Check the repository whenever the trace records it.
+- Run `uv run pytest -q tests/test_dashboard*.py tests/test_ui_consistency.py tests/test_web.py tests/test_session_logs.py`
+  for focused feedback. The full suite and visual checks are described in
+  the [UI guidelines](../docs/ui-guidelines.md).

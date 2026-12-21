@@ -49,7 +49,7 @@ Set `workers` at the top level of the TOML file, before the first table. The sup
 workers = 2
 ```
 
-Use **Save & apply** in [Config](#editing-configuration-in-the-dashboard) or restart `arondir serve` after editing the host file. The default is `1`. Keep one service and one state directory. A second process using that directory yields to the controller holding `worker.lock`.
+Use **Save & apply** in [Settings → Configuration](#editing-configuration-in-the-dashboard) or restart `arondir serve` after editing the host file. The default is `1`. Keep one service and one state directory. A second process using that directory yields to the controller holding `worker.lock`.
 
 The limit applies within each assignment or PR monitoring pass. Independent Chat, MCP, autoresearch and Git assignments can run together, including jobs in the same repository. Work on the same known issue or PR runs in sequence. Task dependencies still apply. During an assignment pass a free worker can pick up new inbox submissions. Automatic GitHub review scans run separately, one review at a time. One-shot CLI commands keep their existing behavior.
 
@@ -57,7 +57,15 @@ Each parallel job has its own run log in **Tasks**. PR follow-up runs appear in 
 
 #### Manage the queue
 
-Open **Tasks → Overview** at `/` on the [dashboard](deploy/README.md#activity-dashboard-and-mcp-server). **New task** offers the task types enabled by the worker. Choose **Implementation**, **PR review** or **PR handoff** to enter a repository or pull request and prepare a draft. Review the settings in Chat and confirm before the worker starts. **Autoresearch** opens the experiment form when direct submission is enabled. Otherwise, workers that support research drafts can prepare one in Chat.
+Open **Tasks → Overview** at `/` on the [dashboard](deploy/README.md#tasks-dashboard-and-mcp-server). **New task** offers the task types enabled by the worker.
+
+| What you want to do | Where to start |
+|---|---|
+| Implement a change or hand off a PR | Choose **New task → Implementation** or **PR handoff**. Enter the repository or PR URL, choose **Create draft**, then check the draft and start the task in Chat. |
+| Review a PR once | Choose **New task → PR review**. Paste the PR URL and choose **Create draft**. Findings stay private by default. Check **Review visibility** before selecting **Start review**. |
+| Approve an incoming GitHub request | Open **Reviews** or **View requests**. **This PR only** allows public reviews of that PR. See [automatic PR reviews](#automatic-pr-reviews) before granting repository-wide trust. |
+| Run an experiment | Choose **New task → Autoresearch**. This opens the experiment form when direct submission is enabled. Workers that only support research through Chat open a draft. |
+| Discuss a goal or plan several tasks | Open [Chat](#draft-a-task-in-chat) and send a message or attach a specification. |
 
 Overview shows running tasks, both waiting lists and recent task history. The old `/queue` link still works. Open **All statuses** to filter by **Running**, **Waiting**, **Finished** or **Attention**. On a phone, use the filter button next to the tabs. **Configure workers** opens the TOML editor when enabled.
 
@@ -450,7 +458,9 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-The [dashboard](deploy/README.md#activity-dashboard-and-mcp-server) opens on **Tasks → Overview**. Pending review approvals and failed checks link to the corresponding tab. **Monitoring** at `/monitoring` shows PR follow-ups, idle queue polls, dispatch summaries and review scans. A review that executes a job appears in **Tasks**. Each tab keeps its own 30 most recent history entries, so frequent checks cannot crowd out assignments. Each assignment with a stable job ID shows its latest attempt. Earlier logs remain available at `/runs/<run_id>`. Experiment rows open the results and include a separate link to the run log.
+The [dashboard](deploy/README.md#tasks-dashboard-and-mcp-server) opens on **Tasks → Overview**. A review that executes a job appears here. For assignments with a stable job ID, Overview shows the latest attempt. Earlier logs remain available at `/runs/<run_id>` until log retention expires. **Results** opens the experiment recorded for that run. Use **View run** for the worker log.
+
+**Tasks → Monitoring** at `/monitoring` shows PR follow-ups, idle queue polls, dispatch summaries and review scans. Each tab keeps its own 30 most recent history entries. **View checks** opens the **Attention** filter when the latest completed check of a given kind failed in that window. A later successful check clears the alert. The earlier failure remains in history.
 
 Start the local dashboard with the worker directories in place.
 
@@ -458,7 +468,7 @@ Start the local dashboard with the worker directories in place.
 python -m arondir.web --web-dir /path/to/data_dir
 ```
 
-Otwórz [panel lokalny](http://127.0.0.1:8765/). Pełny panel wymaga katalogów `logs`, `public-state`, `autoresearch-state`, `meta`, `inbox` i `mcp-auth`. Umożliwia przekazywanie zadań i decyzji do workera. W kontenerze udostępnij wyłącznie [sześć podkatalogów](deploy/README.md#activity-dashboard-and-mcp-server).
+Otwórz [panel lokalny](http://127.0.0.1:8765/). Pełny panel wymaga katalogów `logs`, `public-state`, `autoresearch-state`, `meta`, `inbox` i `mcp-auth`. Umożliwia przekazywanie zadań i decyzji do workera. W kontenerze udostępnij wyłącznie [sześć podkatalogów](deploy/README.md#tasks-dashboard-and-mcp-server).
 
 Do podglądu samych logów wystarczy `python -m arondir.web --logs /path/to/data_dir/logs`. Dawna komenda `python -m arondir.dashboard` uruchamia tę samą aplikację.
 

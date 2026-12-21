@@ -41,7 +41,9 @@ On Ubuntu 24.04 with AppArmor, copy the [worker profile](apparmor-profile) to `/
 
 The worker runs as UID 10001, drops all Linux capabilities and has no engine socket or host home mount. It uses host networking for the loopback model endpoint and `systempaths=unconfined` for nested bubblewrap. The inner OpenCode, `pi-autoresearch` and verification sandboxes retain their filesystem and network isolation. Use a dedicated worker host if this outer policy is unsuitable on a shared daemon.
 
-## Activity dashboard and MCP server
+<a id="activity-dashboard-and-mcp-server"></a>
+
+## Tasks dashboard and MCP server
 
 Arondir ma jeden panel pod jednym adresem. Proces `arondir.web` obsługuje wszystkie zakładki, logowanie i API. Osobny proces workera wykonuje zadania i ma dostęp do tokenu GitHuba oraz prywatnych kopii repozytoriów. Panel przekazuje mu polecenia przez `inbox`.
 
@@ -54,6 +56,8 @@ Do celowego podglądu samych logów w kontenerze wyczyść `ARONDIR_WEB_DIR` wy�
 The engine must support volume subpath mounts. Enable **Publish HTTP port** on the worker service and select container port **8765**. On the next deployment the worker script starts both containers from one digest. The web container (`<service>-dashboard`) joins the publish network and mounts only six narrow subpaths of `<service>-state`: `logs`, `public-state`, `autoresearch-state`, and `meta` read-only, plus `inbox` and `mcp-auth` read-write. It retains `--read-only` rootfs, `--cap-drop ALL`, and `no-new-privileges`, and never receives `--env-file` or worker credentials (`GH_TOKEN`, `ARONDIR_GITHUB_APP_PRIVATE_KEY`, email API keys, or SMTP passwords). The worker keeps host networking for its local model endpoint. With publishing disabled, the same script deploys the worker alone.
 
 With `ARONDIR_ADMIN_PASSWORD` set, dashboard sessions last 12 hours by default. On a trusted device, select **Remember me for 30 days** at sign-in to keep this browser signed in for 30 days. **Log out** clears the session cookie from this browser.
+
+**Tasks → Overview** (`/`) shows assignments, the live queue and task history. **Monitoring** (`/monitoring`) shows background checks. Both tabs open run details at `/runs/<run_id>` and work read-only with only the logs mount. With the inbox enabled, keep `/queue` accessible for queue forms and old bookmarks, and allow `/tasks/new/<kind>` and `/chat` for starting drafts. Settings links directly to the available page when only one of Configuration and MCP Sessions is enabled.
 
 ### Task conversations
 
@@ -100,8 +104,6 @@ The web endpoint [verifies GitHub's signature](https://docs.github.com/en/webhoo
 Repeated deliveries for an already queued PR coalesce. Each web process admits up to 60 new wakeups per rolling minute. The endpoint returns HTTP 429 with `Retry-After: 60` when this limit is reached, when 256 hints are pending across repositories or when the queue lock is busy. Dashboard decisions bypass webhook limits. The worker fetches live data and verifies permission. Periodic scans remain active for missed or rejected deliveries.
 
 ### Autoresearch UI and JSON API
-
-**Tasks → Overview** (`/`) shows assignments, the live queue and task history. **Monitoring** (`/monitoring`) shows background checks. Both tabs open run details at `/runs/<run_id>` and work read-only with only the logs mount. With the inbox enabled, keep `/queue` accessible for queue forms and old bookmarks, and allow `/tasks/new/<kind>` and `/chat` for starting drafts. Settings links directly to the available page when only one of Configuration and MCP Sessions is enabled.
 
 The **Tasks → Autoresearch** tab provides server-rendered HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. Interactive pages allow the bundled refresh script by its SHA-256 hash. Preserve the dashboard’s CSP response headers and the `X-Arondir-Refresh` request header through any reverse proxy. For automation behind Nori's authentication proxy (or authenticated admin sessions), the web container also exposes a secret-free JSON API:
 

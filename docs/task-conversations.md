@@ -2,6 +2,8 @@
 
 Use [Chat](../README.md#draft-a-task-in-chat) or [the MCP conversation tools](../README.md#draft-through-mcp) to discuss a goal and approve related tasks. Both use the same worker policy and proposal lifecycle. The web service needs the inbox and public state mounts. Only the worker connects to the configured model.
 
+For one task with a known target, use [Tasks → New task](../README.md#manage-the-queue). **Create draft** opens an editable draft in Chat. You can start it directly after checking the settings or send a message for help refining it. After submission, **View in Tasks** returns to Overview. Autoresearch can also open its dedicated experiment form, which submits directly to the research inbox.
+
 ## How a proposal works
 
 The agent returns a conversational `reply` and a complete list of `tasks`. It can ask questions without proposing work. Each task carries a title, type, target, Markdown brief and validated settings. Ask for revisions in the conversation. Approval queues the displayed list once. Subsequent turns include summaries of earlier tasks and their current stages.
@@ -20,6 +22,7 @@ For malformed replies, proposals and single-task drafts, the model gets up to th
 | --- | --- |
 | The Chat tab is missing | Check the [dashboard mounts](../deploy/README.md#task-conversations). A logs-only dashboard cannot submit work. |
 | Worker settings unavailable or submissions disabled | Start `arondir serve` with `[mcp]` enabled and both `jobs:read` and `jobs:submit` permitted. Check the target against `allowed_repos`. |
+| Unsaved changes after choosing Create draft | Copy the target and draft before leaving the page. The worker policy changed while you were writing. Reopen **New task** after access is restored. |
 | Waiting for Arondir | The worker processes one model turn at a time. Use **Stop waiting** to send a new message. The in-flight model request may finish later. Its answer cannot replace your edits. |
 | Failed reply | Read Arondir's explanation and reply in the same conversation. **Retry reply** reuses the last message without duplicating it, including for failures from older workers. For HTTP 429, wait before retrying. For HTTP 404, check the loopback endpoint and model name. The worker appends `/chat/completions` to the configured base URL. |
 | Stale revision | Copy the edits shown on the conflict page, open the current version and reconcile the changes. MCP clients should read `get_conversation` again before editing. |
@@ -35,6 +38,7 @@ Treat `inbox/conversations/` and backups as private. Each session directory is n
 
 ## Maintenance notes
 
+- [New task](../arondir/dashboard_chat.py) checks the selected type and write access when listing choices and opening a draft. The form posts to `/chat`. Only redisplay user input after same-origin and CSRF validation. If the policy has changed, return a copyable draft without submission controls.
 - [Task parsing](../arondir/task_specs.py) checks the selected type, target, file metadata and settings. [Plan validation](../arondir/task_plans.py) checks every task against the worker and session policy before display and again before submission. The planner cannot publish reviews, add active steering instructions or grant merge authority.
 - [Conversation storage](../arondir/conversations.py) serializes mutations on the conversations directory. Every save advances the revision. The worker moves flat records from the earlier layout into their session directories at startup.
 - [Worker drafting](../arondir/draft_agent.py) holds a separate lock on `turns/` across inference. A request marker precedes the `waiting` record. The worker drops stale markers and accepts a result only when the revision still matches. Avoid holding the history lock during model I/O.
