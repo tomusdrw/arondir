@@ -561,16 +561,23 @@ class ReviewWatch:
             return set()
         return {key for key, entry in probes.items() if activity.get(entry["id"]) == entry["signal"]}
 
-    def _recover_before_cleanup(self, row, pull):
-        """Only reconcile an accepted write. A missing receipt cannot authorize a POST."""
+    def _recover_before_cleanup(self, row, pull, *, command=None):
+        """Return whether a matching receipt settled the original submission."""
         repo, number = row["repo"], row["number"]
         pending = row["local"]["pending"]
         if (pending.get("kind") != "review" or not _open_pull(pull, repo, number)
                 or pull["id"] != row["pull_id"] or pull["base"]["repo"]["id"] != row["repo_id"]):
-            return
+            return False
         accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
-        if accepted:
-            self.worker._record_review_submission(ReviewJob(self, row), accepted)
+        if not accepted:
+            return False
+        # Save a newly observed stop with the receipt, without replacing the
+        # original review_event. Its verdict must settle the original check.
+        remember_command(self, row, command)
+        self.worker._record_review_submission(ReviewJob(self, row), accepted)
+        row.update(status="watching", detail="")
+        row.pop("retry_at", None)
+        return True
 
     def inspect(self, repo, number, *, force):
         key = f"{repo}#{number}"
@@ -593,6 +600,7 @@ class ReviewWatch:
         # Switching to the PR author must not erase a different account's pending review.
         row = self.rows.get(key)
         pending = row and row.get("local", {}).get("pending")
+        had_pending = bool(pending)
         if (pending and pull.get("state") == "open" and pull.get("id") == row["pull_id"]
                 and not self.worker._owns_intent(pending)):
             self.record("identity_changed", repo, number)
@@ -601,9 +609,9 @@ class ReviewWatch:
         valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
         excluded = self.excluded(repo, pull) if valid else None
         paused = valid and (excluded == "author" or bool(row and row.get("ignored")))
-        check = row and row.get("check")
-        revoked = check and not self.checks_enabled(row, check)
         if pending and paused:
+            check = row.get("check")
+            revoked = check and not self.checks_enabled(row, check)
             scope = [self.auto_granted(row), self.publish_checks]
             # A delay applies only to the grants in force at the last lookup.
             # A revoked check still needs a final read if that lookup failed.
@@ -614,10 +622,10 @@ class ReviewWatch:
                 # The last lookup failed before cancellation. Preserve the
                 # active check until we can confirm the review's outcome.
                 return
-        elif pending and (not valid or excluded or revoked or (check and not self.authorized(row))):
-            # Retirement still needs a final lookup after a recent pause.
-            self._recover_before_cleanup(row, pull)
         if not valid:
+            if pending:
+                # Retirement still needs a final lookup after a recent pause.
+                self._recover_before_cleanup(row, pull)
             if pull.get("state") == "closed" or pull.get("merged"):
                 kind = "closed"
             elif (pull.get("user") or {}).get("login", "").lower() in {self.owner, self.worker.actor.lower()}:
@@ -645,7 +653,9 @@ class ReviewWatch:
                       or (check is not None and not self.matches_review(row, pull, check)))
             review_checks.reconcile(self, row, head=head, cancel=cancel)
         recovery_at = pending.get("receipt_retry_at", 0) if paused and pending else 0
-        if not job and row and pull.get("node_id") and (not pending or recovery_at > self.now):
+        # A recovered receipt may have deferred a new command or head until
+        # the next inspection. Do not cache that new activity as handled.
+        if not job and row and pull.get("node_id") and (not had_pending or recovery_at > self.now):
             # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
             until = self.now + _REFRESH_SECONDS
             if recovery_at:
@@ -686,16 +696,20 @@ class ReviewWatch:
         if self.slug or (row and row.get("command")):
             thread = self.github.comments(repo, number) if self.slug else []
             command = self.read_command(repo, row or {}, thread)
-            previous = row["local"]["review_event"] if pending else {}
-            if pending and (command != previous.get("command") or (previous.get("auto_review") and not auto_review)):
-                # An accepted review still needs its original receipt, even
-                # when a stop or policy change arrived while the response was missing.
-                accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
-                if accepted:
-                    remember_command(self, row, command)
-                    return ReviewJob(self, row)
-                row["local"].pop("pending")
-                pending = None
+        if pending:
+            previous = row["local"]["review_event"]
+            superseded = command != previous.get("command") or (previous.get("auto_review") and not auto_review)
+            check = row.get("check")
+            cancelling = check and (not self.checks_enabled(row, check) or not self.authorized(row)
+                                    or not self.matches_review(row, pull, check))
+            if superseded or excluded or cancelling:
+                # Finish the old round before processing a replacement command
+                # or cancelling its check. A read failure preserves both.
+                if self._recover_before_cleanup(row, pull, command=command):
+                    return
+                if superseded:
+                    row["local"].pop("pending")
+                    pending = None
         if not row:
             if not requested and not command and not auto_review:
                 self.record("not_requested", repo, number)

@@ -55,17 +55,24 @@ def start(job, head):
     if not watch.checks_enabled(row, check):
         return
     first = check is None
-    if check and (check.get("id") or not _owned(watch, check) or check["head"] != head
-                  or watch.now < check.get("retry_at", 0)):
-        return
+    event = job.local["review_event"]
+    auto_review = bool(event.get("auto_review"))
+    if check:
+        if not _owned(watch, check) or check["head"] != head:
+            return
+        # A direct request can take over a CI wait on the same commit.
+        # Bind the reused run to this round's trigger, not repository membership.
+        check["auto_review"] = auto_review
+        if check.get("id") or watch.now < check.get("retry_at", 0):
+            return
     job.assert_current()
     if first:
         app = watch.worker.github_app
         check = row["check"] = {
             "head": head, "app_id": app.app_id, "installation": app.installation_id,
-            "draft": bool(job.local["review_event"].get("draft")),
+            "draft": bool(event.get("draft")),
             "own_pr": job.own_pr,
-            "auto_review": job.auto_review, "command": job.local["review_event"].get("command"),
+            "auto_review": auto_review, "command": event.get("command"),
             "external_id": f"arondir-review:{uuid4().hex}",
         }
         watch.save()

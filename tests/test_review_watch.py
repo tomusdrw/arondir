@@ -2009,6 +2009,72 @@ def test_requested_app_review_starts_a_check_only_with_consent(checked_case, tri
     assert gh.runs[0]["details_url"] == gh.submissions[0]["html_url"]
 
 
+@pytest.mark.parametrize("trigger", ["command", "request"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_requested_check_keeps_its_own_grant_after_auto_review_opt_out(checked_case, trigger, missing):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"]["trusted_repos"] = ["acme/lib"]
+    if trigger == "command":
+        _comment(case, "@green-elf review")
+    else:
+        gh.request()
+    gh.fail_ci = True
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    if missing:
+        gh.api = unavailable
+    assert case.poll()
+    previous = _saved_review(case)["check"]["external_id"]
+    gh.api = original
+    case.config["reviews"]["auto_review_repos"] = []
+    assert case.poll(1)
+    assert not gh.updates and _saved_review(case)["check"]["external_id"] == previous
+    assert case.poll(60)
+    run, = gh.runs
+    assert run["status"] == "in_progress" and run["external_id"] == previous
+    gh.fail_ci = False
+    assert case.poll(121)
+    assert run["conclusion"] == "success" and gh.updates == [run["id"]]
+    assert len(gh.runs) == len(gh.submissions) == 1
+
+
+@pytest.mark.parametrize("trigger", ["command", "request"])
+def test_requested_check_still_requires_independent_consent_after_opt_out(checked_case, trigger):
+    case = checked_case
+    gh = case.github
+    if trigger == "command":
+        _comment(case, "@green-elf review")
+    else:
+        gh.request()
+    gh.fail_ci = True
+    assert case.poll()
+    case.config["reviews"]["auto_review_repos"] = []
+    assert case.poll(1)
+    assert gh.runs[0]["conclusion"] == "cancelled" and not gh.submissions
+    assert case.state()["requests"][0]["status"] == "pending"
+
+
+def test_direct_request_takes_over_an_auto_review_waiting_on_the_same_commit(checked_case):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"]["trusted_repos"] = ["acme/lib"]
+    gh.fail_ci = True
+    assert case.poll()
+    gh.request()
+    assert case.poll(1)
+    case.config["reviews"]["auto_review_repos"] = []
+    assert case.poll(2)
+    run, = gh.runs
+    assert run["status"] == "in_progress"
+    gh.fail_ci = False
+    assert case.poll(31)
+    assert run["conclusion"] == "success" and len(gh.submissions) == 1
+
+
 @pytest.mark.parametrize("change", ["stop", "withdraw", "revoke", "disable"])
 def test_withdrawal_cancels_the_requested_check_during_ci_wait(checked_case, change):
     case = checked_case
@@ -2145,6 +2211,90 @@ def test_auto_review_check_tracks_the_published_review_and_inline_findings(check
     assert gh.payloads[0]["comments"] == [dict(f, side="RIGHT") for f in findings]
     assert len(gh.payloads) == 1
     assert check["external_id"] not in json.dumps(case.state())
+
+
+@pytest.mark.parametrize("change", ["stop", "delete", "push", "draft", "author", "rereview"])
+def test_accepted_review_finishes_its_check_before_a_later_change(checked_case, change):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"].update(auto_review_drafts=True, delay_seconds=0)
+    gh.data["node_id"] = "PR1"
+    gh.review_activity = lambda ids, owner: {"PR1": _saved_review(case)["idle"]["signal"]}
+    _comment(case, "@green-elf review")
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    original, = gh.submissions
+    check, = gh.runs
+    assert check["status"] == "in_progress"
+    if change == "delete":
+        gh.thread.clear()
+    elif change == "push":
+        gh.data["head"]["sha"] = "c" * 40
+    elif change == "draft":
+        gh.data["draft"] = True
+    elif change == "author":
+        gh.data["user"]["login"] = gh.login()
+    else:
+        _comment(case, "@green-elf " + change)
+
+    assert case.poll(1)
+    assert check["conclusion"] == "success" and check["details_url"] == original["html_url"]
+    row = _saved_review(case)
+    assert not row["local"].get("pending")
+    assert row["handled"]["command"]["id"] == 10 and row["meta"]["review_round"] == 1
+    assert gh.updates == [check["id"]] and len(gh.runs) == len(gh.payloads) == len(case.prompts) == 1
+    assert case.poll(2) and case.poll(3)
+    expected = 1 if change in ("stop", "delete") else 2
+    assert len(gh.runs) == len(gh.payloads) == len(case.prompts) == expected
+
+
+def test_new_command_waits_for_a_lost_comment_receipt_when_checks_are_disabled(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    _comment(case, "@green-elf review")
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    case.config["reviews"]["publish_checks"] = False
+    _comment(case, "@green-elf rereview")
+    assert case.poll(1)
+    assert len(gh.payloads) == 1 and _saved_review(case)["meta"]["review_round"] == 1
+    assert gh.runs[0]["conclusion"] == "neutral" and gh.runs[0]["details_url"] == gh.submissions[0]["html_url"]
+    assert case.poll(2)
+    assert len(gh.payloads) == 2 and len(gh.runs) == 1
+
+
+def test_receipt_lookup_failure_does_not_cancel_or_resubmit_after_a_push(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    gh.data["head"]["sha"] = "c" * 40
+    original = gh.reviews
+
+    def unavailable(*args):
+        raise GitHubError("HTTP 502")
+
+    gh.reviews = unavailable
+    assert not case.poll(1)
+    assert not gh.updates and _saved_review(case)["local"]["pending"]
+    gh.reviews = original
+    assert case.poll(2)
+    assert gh.runs[0]["conclusion"] == "success" and gh.runs[0]["details_url"] == gh.submissions[0]["html_url"]
+    assert len(gh.runs) == len(case.prompts) == len(gh.submissions) == 1
+
+
+def test_stop_cancels_the_check_if_no_receipt_matches(checked_case):
+    case = checked_case
+    gh = case.github
+    _comment(case, "@green-elf review")
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    gh.submissions[0]["body"] = "Unrelated review on the same commit."
+    _comment(case, "@green-elf stop")
+    assert case.poll(1) and case.poll(2)
+    assert gh.runs[0]["conclusion"] == "cancelled" and "details_url" not in gh.runs[0]
+    assert len(gh.payloads) == 1 and not _saved_review(case)["local"].get("pending")
 
 
 def test_auto_review_check_recovers_after_accepted_writes_and_restart(checked_case):
