@@ -71,7 +71,8 @@ auto_review_owner = true  # Include PRs opened by the configured owner.
 auto_review_self = true  # Comment on the app's own PRs without approving or requesting changes.
 auto_review_bots = false  # Include PRs from other bots if enabled.
 auto_review_drafts = false  # Enable feedback on drafts and review again when ready.
-publish_checks = false  # Set true for Arondir Review checks with Checks write access.
+# The app acknowledges accepted commands with reactions (Issues write access).
+publish_checks = false  # Show checks for requested and automatic app reviews (Checks write access).
 # instructions = "Pay particular attention to migrations and backward compatibility."
 # Optional shared policy, read from a trusted GitHub branch on each poll.
 # config_repo = "example-org/arondir-policy"

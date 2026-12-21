@@ -382,6 +382,12 @@ class GitHub:
     def comment(self, repo, number, body):
         return self.api(f"repos/{repo}/issues/{number}/comments", {"body": body})
 
+    def react_to_comment(self, repo, comment_id, content):
+        # PR conversation comments use the issue comment API. GitHub returns
+        # the same reaction if the previous POST succeeded but its reply was lost.
+        return self.api(f"repos/{repo}/issues/comments/{comment_id}/reactions", {"content": content},
+                        endpoint="review_command_reaction", timeout=min(10, self.timeout))
+
     def pull(self, repo, number):
         return self.api(f"repos/{repo}/pulls/{number}")
 

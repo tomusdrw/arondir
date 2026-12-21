@@ -85,7 +85,8 @@ SCHEMA = _table(
             "boolean", "Comment on drafts in auto_review_repos and review again when ready.", False,
         ),
         publish_checks=_field(
-            "boolean", "Publish Arondir Review checks in auto_review_repos. Requires Checks write access.", False,
+            "boolean", "Show Arondir Review progress for approved GitHub requests, commands and auto-reviews. "
+            "Requires a GitHub App with Checks write access.", False,
         ),
         instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
         config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),

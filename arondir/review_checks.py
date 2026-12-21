@@ -51,9 +51,9 @@ def _owned(watch, check):
 
 def start(job, head):
     watch, row = job.watch, job.row
-    if not job.auto_review or not watch.publish_checks:
-        return
     check = row.get("check")
+    if not watch.checks_enabled(row, check):
+        return
     first = check is None
     if check and (check.get("id") or not _owned(watch, check) or check["head"] != head
                   or watch.now < check.get("retry_at", 0)):
@@ -65,6 +65,7 @@ def start(job, head):
             "head": head, "app_id": app.app_id, "installation": app.installation_id,
             "draft": bool(job.local["review_event"].get("draft")),
             "own_pr": job.own_pr,
+            "auto_review": job.auto_review, "command": job.local["review_event"].get("command"),
             "external_id": f"arondir-review:{uuid4().hex}",
         }
         watch.save()
@@ -94,7 +95,7 @@ def bound_updates(row):
 
 def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
     """Settle existing runs even after opt-out. Only a live grant permits a new run."""
-    enabled = watch.publish_checks and watch.auto_granted(row)
+    enabled = watch.checks_enabled(row, row.get("check"))
     if cancel or not enabled or (row.get("check") and not _owned(watch, row["check"])):
         finish(row, "stopped")
     elif (not fresh_only and (check := row.get("check")) and check["head"] == head
@@ -122,7 +123,7 @@ def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
             row["check_warning"] = "Restore the original GitHub App to finish the review check."
             update["retry_at"] = watch.clock() + _RETRY_SECONDS
             continue
-        create = (enabled and not cancel and head == update["head"] and watch.authorized(row)
+        create = (watch.checks_enabled(row, update) and not cancel and head == update["head"] and watch.authorized(row)
                   and update.get("url") and update["url"] == row.get("meta", {}).get("review_url"))
         if _sync(watch, row, update, create=create):
             updates.remove(update)

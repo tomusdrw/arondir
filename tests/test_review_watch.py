@@ -1058,6 +1058,8 @@ def app_case(case, monkeypatch):
     gh.review_command_pulls = lambda slug: ["https://github.com/acme/lib/pull/7"]
     gh.writers = {12}
     gh.can_command_review = lambda repo, user: user["id"] in gh.writers
+    gh.reactions = []
+    gh.react_to_comment = lambda repo, comment_id, content: gh.reactions.append((repo, comment_id, content))
     gh.login = lambda: "green-elf[bot]"
     monkeypatch.setattr(GitHubApp, "login", lambda self: gh.login())
 
@@ -1161,7 +1163,7 @@ def test_excluded_bot_can_receive_an_independently_authorized_request(checked_ca
     assert not case.prompts and not gh.runs
     case.command("approve")
     case.poll(1)
-    assert len(gh.submissions) == 1 and not gh.runs
+    assert len(gh.submissions) == 1 and gh.runs[0]["conclusion"] == "success"
     assert "Repository auto-review" not in case.prompts[0]
 
 
@@ -1186,11 +1188,12 @@ def test_excluded_bot_request_never_inherits_draft_access_or_automatic_consent(c
     gh.data.update(user={"login": "deps[bot]"}, draft=True)
     gh.request()
     case.poll()
-    assert not case.prompts
+    assert not case.prompts and not gh.runs
     gh.data["draft"] = False
     case.during_review = lambda: gh.request(remove=True)
     case.poll(1)
-    assert len(case.prompts) == 1 and not gh.submissions and not gh.runs
+    assert len(case.prompts) == 1 and not gh.submissions
+    assert gh.runs[0]["conclusion"] == "cancelled"
 
 
 def test_owner_opt_out_keeps_existing_owner_consent_boundary(checked_case):
@@ -1976,6 +1979,150 @@ def checked_case(auto_case):
     return case
 
 
+@pytest.mark.parametrize("trigger", ["command", "request"])
+@pytest.mark.parametrize("grant", ["approve", "trust"])
+def test_requested_app_review_starts_a_check_only_with_consent(checked_case, trigger, grant):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"]["auto_review_repos"] = []
+    if trigger == "command":
+        _comment(case, "@green-elf review")
+        gh.review_command_pulls = lambda slug: ["https://github.com/acme/lib/pull/7"]
+    else:
+        gh.request()
+        gh.review_requests = lambda login: ["https://github.com/acme/lib/pull/7"]
+    gh.required_checks = lambda repo, number: ["Arondir Review"]
+    assert case.poll()
+    assert not gh.reactions and not gh.runs and not case.prompts
+
+    def observe():
+        check, = gh.runs
+        assert check["status"] == "in_progress" and check["name"] == "Arondir Review"
+        assert check["head_sha"] == gh.data["head"]["sha"]
+        assert bool(gh.reactions) == (trigger == "command")
+
+    case.during_review = observe
+    case.command(grant)
+    assert case.poll(1, wake_only=True) and case.poll(2)
+    assert len(gh.runs) == len(gh.submissions) == len(case.prompts) == 1
+    assert gh.runs[0]["conclusion"] == "success"
+    assert gh.runs[0]["details_url"] == gh.submissions[0]["html_url"]
+
+
+@pytest.mark.parametrize("change", ["stop", "withdraw", "revoke", "disable"])
+def test_withdrawal_cancels_the_requested_check_during_ci_wait(checked_case, change):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/lib"])
+    if change == "withdraw":
+        gh.request()
+        gh.review_requests = lambda login: ["https://github.com/acme/lib/pull/7"]
+    else:
+        _comment(case, "@green-elf review")
+        gh.review_command_pulls = lambda slug: ["https://github.com/acme/lib/pull/7"]
+    gh.fail_ci = True
+    assert case.poll()
+    assert gh.runs[0]["status"] == "in_progress"
+    if change == "stop":
+        _comment(case, "@green-elf stop")
+    elif change == "withdraw":
+        gh.request(remove=True)
+    elif change == "revoke":
+        case.config["reviews"]["trusted_repos"] = []
+    else:
+        case.config["reviews"]["publish_checks"] = False
+    assert case.poll(1)
+    assert gh.runs[0]["conclusion"] == "cancelled" and not gh.submissions
+
+
+def test_check_retry_rechecks_direct_request_removal_after_remote_lookup(checked_case):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/lib"])
+    gh.request()
+    gh.review_requests = lambda login: ["https://github.com/acme/lib/pull/7"]
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    def withdraw(*args):
+        gh.request(remove=True)
+        return []
+
+    gh.api = unavailable
+    assert case.poll()
+    assert len(gh.submissions) == 1 and _saved_review(case)["check_updates"]
+    gh.api = original
+    gh.review_check_runs = withdraw
+    assert case.poll(61)
+    assert not gh.runs and not _saved_review(case).get("check_updates")
+
+
+def test_user_identity_never_publishes_app_checks(case):
+    case.config["reviews"]["publish_checks"] = True
+    case.github.api = lambda *a, **k: pytest.fail("Only an app can publish checks")
+    assert case.poll()
+    assert len(case.github.submissions) == 1
+
+
+def test_new_command_on_the_same_commit_supersedes_a_missing_check(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+    _comment(case, "@green-elf review")
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    gh.api = unavailable
+    assert case.poll()
+    old = _saved_review(case)["check"]["external_id"]
+    gh.api = original
+    gh.fail_ci = False
+    _comment(case, "@green-elf rereview")
+    assert case.poll(1)
+    assert len(gh.runs) == 1 and gh.runs[0]["external_id"] != old
+    assert gh.runs[0]["conclusion"] == "success"
+    assert gh.reactions == [("acme/lib", 10, "eyes"), ("acme/lib", 11, "eyes")]
+    assert len(gh.submissions) == 1
+
+
+def test_withdrawn_command_is_not_acknowledged_after_slow_check_creation(checked_case):
+    case = checked_case
+    gh = case.github
+    _comment(case, "@green-elf review")
+    original = gh.api
+
+    def withdraw(*args, **kwargs):
+        gh.thread.clear()
+        return original(*args, **kwargs)
+
+    gh.api = withdraw
+    assert case.poll()
+    assert not gh.reactions and not gh.submissions
+    assert gh.runs[0]["conclusion"] == "cancelled"
+
+
+def test_ignore_during_reaction_validation_prevents_public_acknowledgment(checked_case):
+    case = checked_case
+    gh = case.github
+    _comment(case, "@green-elf review")
+    commands = gh.comments
+
+    def ignore(*args):
+        if gh.runs:
+            case.command("ignore")
+            gh.comments = commands
+        return commands(*args)
+
+    gh.comments = ignore
+    assert case.poll()
+    assert not gh.reactions and not gh.submissions
+    assert gh.runs[0]["conclusion"] == "cancelled"
+
+
 @pytest.mark.parametrize(("verdict", "conclusion"), [
     ("APPROVE", "success"), ("COMMENT", "neutral"), ("REQUEST_CHANGES", "failure"),
 ])
@@ -2398,6 +2545,7 @@ def test_app_command_requires_consent_and_repeats_once_per_new_comment(app_case)
     _comment(case, "@Green-Elf review security")
     assert case.poll()
     assert not case.prompts and case.state()["requests"][0]["status"] == "pending"
+    assert not case.github.reactions
     case.command("approve")
     assert case.poll(1, wake_only=True)
     assert case.poll(2)
@@ -2408,6 +2556,7 @@ def test_app_command_requires_consent_and_repeats_once_per_new_comment(app_case)
     case.poll(3)
     case.poll(4)
     assert len(case.prompts) == len(case.github.submissions) == 2
+    assert case.github.reactions == [("acme/lib", 10, "eyes"), ("acme/lib", 11, "eyes")]
     assert case.github.submissions[0]["body"] != case.github.submissions[1]["body"]
     assert "@Green-Elf" not in json.dumps(case.state())
 
@@ -2428,6 +2577,124 @@ def test_app_search_is_only_a_hint(app_case, body, login, author_id, kind):
     _comment(app_case, body, login=login, author_id=author_id, kind=kind)
     assert app_case.poll()
     assert not app_case.state()["requests"] and not app_case.prompts
+    assert not app_case.github.reactions
+
+
+def test_eyes_precede_model_and_only_acknowledge_the_selected_command(app_case):
+    case = app_case
+    gh = case.github
+    _comment(case, "@green-elf review")
+    _comment(case, "@green-elf review security")
+    _comment(case, "@green-elf stop", author_id=99)
+    gh.data["draft"] = True
+    case.poll()
+    assert not gh.reactions
+    gh.data["draft"] = False
+
+    def observe():
+        assert gh.reactions == [("acme/lib", 11, "eyes")]
+
+    case.during_review = observe
+    gh.fail_ci = True
+    assert case.poll(1) and case.poll(31)
+    gh.fail_ci = False
+    assert case.poll(91)
+    _comment(case, "Please check this again.")
+    assert case.poll(92)
+    assert len(gh.submissions) == 2
+    observe()
+
+
+@pytest.mark.parametrize("change", ["stop", "delete", "edit", "permission", "dashboard"])
+def test_only_an_applied_human_stop_gets_a_thumbs_up(app_case, change):
+    case = app_case
+    gh = case.github
+    case.config["reviews"]["trusted_repos"] = []
+    comment = _comment(case, "@green-elf review")
+    case.poll()
+    case.command("approve")
+
+    def stop():
+        if change == "stop":
+            _comment(case, "@green-elf stop")
+        elif change == "delete":
+            gh.thread.clear()
+        elif change == "edit":
+            comment["body"] = "withdrawn"
+        elif change == "dashboard":
+            case.command("ignore")
+            _comment(case, "@green-elf stop")
+        else:
+            gh.writers.clear()
+
+    case.during_review = stop
+    assert case.poll(1) and case.poll(2)
+    expected = [("acme/lib", 10, "eyes")]
+    if change == "stop":
+        expected.append(("acme/lib", 11, "+1"))
+    assert gh.reactions == expected and not gh.submissions
+    assert bool(_saved_review(case).get("approved")) == (change in ("delete", "edit", "permission"))
+
+
+def test_reaction_failure_does_not_block_a_review_and_retries_without_another_review(app_case):
+    case = app_case
+    gh = case.github
+    _comment(case, "@green-elf review")
+    gh.data["node_id"] = "PR1"
+    gh.review_activity = lambda ids, owner: {"PR1": _saved_review(case)["idle"]["signal"]}
+    react = gh.react_to_comment
+
+    def lost(*args):
+        react(*args)
+        raise GitHubError("HTTP 502")
+
+    gh.react_to_comment = lost
+    assert case.poll()
+    assert len(gh.submissions) == 1
+    gh.react_to_comment = react
+    assert case.poll(1) and case.poll(59)
+    assert len(gh.reactions) == 1
+    assert case.poll(60) and case.poll(121)
+    assert gh.reactions == [("acme/lib", 10, "eyes")] * 2
+    assert len(case.prompts) == len(gh.submissions) == 1
+
+
+@pytest.mark.parametrize("change", ["permission", "ignore", "denied"])
+def test_reaction_retry_requires_a_live_authorized_command(app_case, change):
+    case = app_case
+    gh = case.github
+    _comment(case, "@green-elf review")
+
+    def fail(*args):
+        gh.reactions.append(args)
+        raise GitHubError("HTTP 403" if change == "denied" else "HTTP 502")
+
+    gh.react_to_comment = fail
+    assert case.poll()
+    if change == "permission":
+        gh.writers.clear()
+    if change == "ignore":
+        case.command("ignore")
+    assert case.poll(61)
+    assert len(gh.reactions) == len(gh.submissions) == 1
+
+
+def test_reaction_outage_has_a_retry_limit_per_command(app_case):
+    case = app_case
+    gh = case.github
+    _comment(case, "@green-elf review")
+
+    def unavailable(*args):
+        gh.reactions.append(args)
+        raise GitHubError("HTTP 502")
+
+    gh.react_to_comment = unavailable
+    for now in (0, 60, 180, 600, 3600):
+        assert case.poll(now)
+    assert gh.reactions == [("acme/lib", 10, "eyes")] * 3 and len(gh.submissions) == 1
+    _comment(case, "@green-elf rereview")
+    assert case.poll(3601)
+    assert gh.reactions[-1] == ("acme/lib", 11, "eyes") and len(gh.submissions) == 2
 
 
 def test_command_stop_supersedes_direct_request_until_a_new_command(app_case):
@@ -2450,6 +2717,9 @@ def test_command_stop_supersedes_direct_request_until_a_new_command(app_case):
     _comment(case, "@green-elf rereview")["id"] = 21
     case.poll(202)
     assert len(case.prompts) == 2
+    assert case.github.reactions == [
+        ("acme/lib", 10, "eyes"), ("acme/lib", 11, "+1"), ("acme/lib", 20, "eyes"),
+    ]
 
 
 @pytest.mark.parametrize("change", ["delete", "edit", "stop", "permission"])

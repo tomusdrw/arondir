@@ -266,11 +266,15 @@ By default the app reviews existing and new open, ready PRs by people, including
 | `auto_review_bots` | `false` | Set to `true` to include PRs from other bots. |
 | `auto_review_drafts` | `false` | Set to `true` for comment-only draft feedback. Marking the PR ready starts a new review even on the same commit. |
 
-When `auto_review_bots = false`, a direct request or authorized command for another bot’s PR follows the [review on request](#review-on-request) rules. It needs separate consent, waits for a ready PR and receives no automatic check. Commands cannot override a disabled owner or reviewing-app setting.
+When `auto_review_bots = false`, a direct request or authorized command for another bot’s PR follows the [review on request](#review-on-request) rules. It needs separate consent and waits for a ready PR. Commands cannot override a disabled owner or reviewing-app setting.
 
 Arondir posts a GitHub review with a summary and inline comments for findings on verified diff lines. New commits follow [the configured delay](#what-triggers-another-review). Use `@arondir-bot stop` or **Tasks → Reviews → Stop watching** for one PR. Removing the repository from `auto_review_repos` stops unsolicited follow-up. Direct requests and commands keep their own consent rules.
 
-To show an optional **Arondir Review** check on the reviewed commit, grant the app [**Checks → Read and write**](https://docs.github.com/en/rest/checks/runs#create-a-check-run), [approve the permission change on the installation](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration) and set `publish_checks = true`. The check links to the submitted review. Approval reports success, comments report neutral and requested changes report failure. Check write errors appear in **Tasks → Reviews** and leave review submission enabled.
+### Show review progress on GitHub
+
+To show an optional **Arondir Review** check on the reviewed commit, grant the app [**Checks → Read and write**](https://docs.github.com/en/rest/checks/runs#create-a-check-run), [approve the permission change on the installation](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration) and set `publish_checks = true` under `[reviews]`. This covers opted-in repositories, authorized commands and direct GitHub requests handled by the app. You can leave `auto_review_repos` empty to use checks only on request.
+
+The check starts as `in_progress` after consent and before the model runs. It stays open while the review waits for required CI. The completed check links to the submitted review. Approval reports success, comments report neutral and requested changes report failure. Stopping a review cancels the running check. Check write errors appear in **Tasks → Reviews** and leave review submission enabled.
 
 ### Review on request
 
@@ -302,6 +306,8 @@ With automatic reviews enabled and `github.pr_review = "app"`, post one command 
 | `@arondir-bot review security` | Prioritize security, including access control, data exposure and unsafe inputs. |
 | `@arondir-bot rereview` | Request a fresh review immediately, even on the same commit. |
 | `@arondir-bot stop` | Stop automatic reviews on this PR and clear its single-PR grant. A newer review command can resume them. |
+
+With [**Issues → Read and write**](https://docs.github.com/en/rest/reactions/reactions#create-reaction-for-an-issue-comment), the app reacts to the selected comment with 👀 when it starts a review and 👍 when it applies an explicit stop to an authorized watch. Approve the updated permissions on the installation. A command waiting for consent or a ready PR gets no reaction until work starts. Reactions work independently of `publish_checks`. A failed reaction does not interrupt the review.
 
 The author must be a human repository owner, member or collaborator with current write access. Arondir checks GitHub permissions again before publishing. The latest eligible command wins. Deleting the active command, editing it away or losing write access suspends follow-up and preserves any single-PR grant. Post a new command to resume. After an explicit `stop`, an untrusted repository requires fresh approval. A dashboard **Ignore** or **Stop watching** remains in effect until closure.
 

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from . import review_checks
 from .github import SHA, GitHubError
+from .review_commands import acknowledge
 from .review_rules import hide_head_instructions, project_rules
 
 
@@ -255,6 +256,7 @@ class ReviewMixin:
         comment_only = automatic and job.comment_only
         if automatic:
             review_checks.start(job, sha)
+            acknowledge(job.watch, job.row, job.local["review_event"].get("command"))
         checks = self.github.checks(repo, sha)
         if automatic:
             review_checks.observe(job, checks)

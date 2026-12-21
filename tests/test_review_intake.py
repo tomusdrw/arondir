@@ -428,3 +428,16 @@ def test_review_command_checks_current_write_permission_and_identity(monkeypatch
     client = GitHub()
     monkeypatch.setattr(client, "api", api)
     assert client.can_command_review("acme/lib", {"login": "dev", "id": 12}) is allowed
+
+
+@pytest.mark.parametrize("reaction", ["eyes", "+1"])
+def test_review_command_reacts_to_the_conversation_comment(monkeypatch, reaction):
+    def api(path, payload, **kwargs):
+        assert path == "repos/acme/lib/issues/comments/123/reactions"
+        assert payload == {"content": reaction}
+        assert kwargs["timeout"] <= 10
+        return {"id": 1, "content": reaction}
+
+    client = GitHub()
+    monkeypatch.setattr(client, "api", api)
+    client.react_to_comment("acme/lib", 123, reaction)

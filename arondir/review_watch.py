@@ -9,7 +9,7 @@ from . import review_checks
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .github import GitHubError, REPO, SOURCE
 from .inbox import _read_json, _repo_allowed
-from .review_commands import command_text, latest_command, remember_command, stopped
+from .review_commands import acknowledge, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
 from .review_hook import queue_review_refresh
 from .workflow import digest
@@ -190,15 +190,11 @@ class ReviewJob:
             live = watch.read_command(repo, row, watch.github.comments(repo, number))
             if live != expected:
                 # The submission path still needs the old marker to check for a late receipt.
-                remember_command(row, live)
+                remember_command(watch, row, live)
                 return "review command changed or was withdrawn"
             if live:
                 return None
-        if self.auto_review or _requested(pull, watch.owner):
-            return None
-        if not self.meta.get("review_url") or _request_event(
-            watch.github, repo, number, watch.owner
-        ).get("event") == "review_request_removed":
+        if not self.auto_review and not watch.request_active(row, pull):
             return "review request was withdrawn"
         return None
 
@@ -233,7 +229,7 @@ class ReviewWatch:
         self.auto_self = local.get("auto_review_self", True) is True
         self.auto_bots = local.get("auto_review_bots") is True
         self.auto_drafts = local.get("auto_review_drafts") is True
-        self.publish_checks = local.get("publish_checks") is True
+        self.publish_checks = bool(app) and local.get("publish_checks") is True
         scope = digest([config["allowed_repos"], [app.app_id, app.installation_id] if app else None])
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
@@ -246,7 +242,7 @@ class ReviewWatch:
                 row.pop("last_event", None)
         filters = [self.auto_owner, self.auto_self, self.auto_bots, self.auto_drafts, self.publish_checks]
         if (self.state.get("auto_review_repos", []) != self.auto_repos
-                or self.auto_repos and self.state.get("auto_filters") != filters):
+                or self.state.get("auto_filters") != filters):
             self.state["auto_review_repos"] = self.auto_repos
             self.state["auto_filters"] = filters
             self.state.pop("discovery", None)
@@ -315,6 +311,22 @@ class ReviewWatch:
     def auto_granted(self, row):
         return row["repo"] in self.auto_repos and not row.get("request_only")
 
+    def request_active(self, row, pull):
+        # GitHub can clear the reviewer on submission. A later explicit
+        # withdrawal still ends the grant for follow-up and check retries.
+        if _requested(pull, self.owner):
+            return True
+        if not row.get("meta", {}).get("review_url"):
+            return False
+        event = _request_event(self.github, row["repo"], row["number"], self.owner)
+        return event.get("event") != "review_request_removed"
+
+    def checks_enabled(self, row, check):
+        # Older checks could only be created under a repository opt-in.
+        return self.publish_checks and (
+            not check or not check.get("auto_review", True) or self.auto_granted(row)
+        )
+
     def authorized(self, row):
         repo = row["repo"]
         return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
@@ -355,7 +367,7 @@ class ReviewWatch:
     def can_recreate_check(self, row, check):
         """A missing receipt is not a grant. Recheck after the potentially paginated lookup."""
         repo, number = row["repo"], row["number"]
-        if not self.publish_checks or not self.auto_granted(row):
+        if not self.checks_enabled(row, check):
             return False
         pull = self.github.pull(repo, number)
         if not self.matches_review(row, pull, check):
@@ -363,7 +375,11 @@ class ReviewWatch:
         command = self.read_command(repo, row, self.github.comments(repo, number))
         self.decisions()
         if command != row.get("command"):
-            remember_command(row, command)
+            remember_command(self, row, command)
+            return False
+        if "command" in check and check["command"] != command:
+            return False
+        if not command and not check.get("auto_review", True) and not self.request_active(row, pull):
             return False
         return self.authorized(row) and effective_reviews(self.config, self.github) == self.policy
 
@@ -585,22 +601,20 @@ class ReviewWatch:
         valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
         excluded = self.excluded(repo, pull) if valid else None
         paused = valid and (excluded == "author" or bool(row and row.get("ignored")))
+        check = row and row.get("check")
+        revoked = check and not self.checks_enabled(row, check)
         if pending and paused:
-            auto = self.auto_granted(row)
-            checks = auto and self.publish_checks
-            scope = [auto, checks]
+            scope = [self.auto_granted(row), self.publish_checks]
             # A delay applies only to the grants in force at the last lookup.
             # A revoked check still needs a final read if that lookup failed.
-            if (pending.get("receipt_scope") != scope or self.now >= pending.get("receipt_retry_at", 0)
-                    or (row.get("check") and not checks)):
+            if revoked or pending.get("receipt_scope") != scope or self.now >= pending.get("receipt_retry_at", 0):
                 pending.update(receipt_scope=scope, receipt_retry_at=self.clock() + _RETRY_SECONDS)
                 self._recover_before_cleanup(row, pull)
-            elif row.get("check"):
+            elif check:
                 # The last lookup failed before cancellation. Preserve the
                 # active check until we can confirm the review's outcome.
                 return
-        elif pending and (not valid or excluded
-                          or (row.get("check") and not (self.publish_checks and self.auto_granted(row)))):
+        elif pending and (not valid or excluded or revoked or (check and not self.authorized(row))):
             # Retirement still needs a final lookup after a recent pause.
             self._recover_before_cleanup(row, pull)
         if not valid:
@@ -620,13 +634,16 @@ class ReviewWatch:
         row = self.rows.get(key)
         if row and row.get("check_cleanup"):
             return
+        pending = row and row.get("local", {}).get("pending")
         if row and (row.get("check") or row.get("check_updates")):
             head = pull["head"]["sha"]
             check = row.get("check")
-            cancel = (bool(excluded) or not self.authorized(row)
+            # A fresh command can supersede a CI wait on the same commit.
+            # Reconcile a lost review response against its original check first.
+            replaced = check and not pending and check.get("command") != row.get("command")
+            cancel = (bool(excluded) or not self.authorized(row) or replaced
                       or (check is not None and not self.matches_review(row, pull, check)))
             review_checks.reconcile(self, row, head=head, cancel=cancel)
-        pending = row and row.get("local", {}).get("pending")
         recovery_at = pending.get("receipt_retry_at", 0) if paused and pending else 0
         if not job and row and pull.get("node_id") and (not pending or recovery_at > self.now):
             # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
@@ -635,7 +652,7 @@ class ReviewWatch:
                 until = min(until, recovery_at)
             if self.authorized(row) and not excluded:
                 until = min(until, row.get("refresh_at", until), row.get("retry_at", until),
-                            row.get("ci_retry_at", until))
+                            row.get("ci_retry_at", until), row.get("reaction", {}).get("retry_at", until))
             row["idle"] = {
                 "id": pull["node_id"], "until": until, "authorized": bool(self.authorized(row)),
                 "signal": [f"https://github.com/{repo}/pull/{number}", pull.get("updated_at"),
@@ -675,7 +692,7 @@ class ReviewWatch:
                 # when a stop or policy change arrived while the response was missing.
                 accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
                 if accepted:
-                    remember_command(row, command)
+                    remember_command(self, row, command)
                     return ReviewJob(self, row)
                 row["local"].pop("pending")
                 pending = None
@@ -686,7 +703,7 @@ class ReviewWatch:
             row = self.rows[key] = {"id": uuid4().hex, "pull_id": pull["id"], "repo_id": repo_id,
                                     "repo": repo, "number": number}
         row.update(title=pull.get("title", "")[:300], author=pull["user"]["login"], request_only=request_only)
-        remember_command(row, command)
+        remember_command(self, row, command)
         if stopped(row):
             self.record("ignored", repo, number)
             return
@@ -709,6 +726,8 @@ class ReviewWatch:
             self.record("draft", repo, number)
             row["detail"] = "Waiting for the draft to be ready"
             return
+        if "retry_at" in row.get("reaction", {}):
+            acknowledge(self, row, command)
         job = ReviewJob(self, row)
         if pending := job.local.get("pending"):
             # Reconcile a lost response immediately, but do not keep resending an unconfirmed POST.
