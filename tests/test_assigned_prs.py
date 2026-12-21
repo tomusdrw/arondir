@@ -36,11 +36,14 @@ def test_opt_in_is_exact_and_scoped(tmp_path):
     assert config["auto_merge_assigned_prs"] == [REPO]
 
 
-def test_assignment_discovery_is_paginated_and_excludes_issues():
-    gh = GitHub()
-    gh.api = Mock(return_value=[{"number": 11}, {"number": 12, "pull_request": {"url": URL}}])
-    assert gh.assigned_pull_numbers(REPO, "Worker") == [12]
-    gh.api.assert_called_once_with("repos/example/project/issues?state=open&assignee=Worker&per_page=100", pages=True)
+def test_assignment_discovery_is_paginated_and_excludes_issues(monkeypatch):
+    results = [{"number": 11}, {"number": 12, "pull_request": {"url": URL}}]
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, "HTTP/2.0 200 OK\n\n" + json.dumps(results), ""))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert GitHub().assigned_pull_numbers(REPO, "Worker") == [12]
+    assert run.call_args.args[0][4] == (
+        "repos/example/project/issues?state=open&assignee=Worker&sort=created&direction=asc&per_page=100"
+    )
 
 
 def test_discovery_checks_runtime_scope_before_reading_assignments(tmp_path):

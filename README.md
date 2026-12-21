@@ -382,6 +382,8 @@ If an implementation hits a technical failure during planning, `get_job` shows `
 
 For a failed source issue read, check the `github` events in `get_job_logs(job_id, run_id=...)`. The `endpoint` field distinguishes `issue` from `issue_comments`. A failed command records its exit code, a safe reason and the HTTP status when available. Raw CLI error output stays out of the log.
 
+Arondir reads up to 20 pages of 100 items per GitHub REST collection within one timeout. If more pages remain, the worker reports a page limit error and discards the incomplete result.
+
 MCP auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
 
 ## Automatic project preparation

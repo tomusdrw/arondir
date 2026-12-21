@@ -3,7 +3,7 @@ import json
 import re
 import subprocess
 import time
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qs, quote, urlencode
 
 from .github_auth import GitHubError, github_env
 
@@ -14,6 +14,8 @@ SOURCE = re.compile(
     re.ASCII,
 )
 SHA = re.compile(r"[a-f0-9]{40}")
+REST_PAGE_SIZE = 100
+MAX_REST_PAGES = 20
 
 
 def _failure(result):
@@ -35,26 +37,44 @@ def _failure(result):
 
 
 def _page_items(output, key=None):
-    # gh 2.46 joins REST arrays. Other versions and object endpoints can
-    # produce adjacent JSON documents, with no delimiter between pages.
-    decoder = json.JSONDecoder()
-    output = output.strip()
-    offset = 0
-    items = []
-    while True:
-        try:
-            page, offset = decoder.raw_decode(output, offset)
-        except ValueError:
-            raise GitHubError("Invalid paginated GitHub response") from None
-        if key is not None:
-            page = page.get(key) if isinstance(page, dict) else None
-        if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
-            raise GitHubError("Unexpected paginated GitHub response shape")
-        items.extend(page)
-        while offset < len(output) and output[offset].isspace():
-            offset += 1
-        if offset == len(output):
-            return items
+    headers, _, body = output.replace("\r\n", "\n").partition("\n\n")
+    if not re.match(r"HTTP/[\d.]+ 200\b", headers):
+        raise GitHubError("Invalid GitHub pagination headers")
+    try:
+        page = json.loads(body)
+    except ValueError:
+        raise GitHubError("Invalid paginated GitHub response") from None
+    if key is not None:
+        page = page.get(key) if isinstance(page, dict) else None
+    if (not isinstance(page, list) or len(page) > REST_PAGE_SIZE
+            or not all(isinstance(item, dict) for item in page)):
+        raise GitHubError("Unexpected paginated GitHub response shape")
+    return page, _next_cursor(headers)
+
+
+def _next_cursor(headers):
+    # GitHub can rewrite /repos/owner/name to /repositories/id. Carry only
+    # pagination values back to the original endpoint, filters and page size.
+    for line in headers.splitlines():
+        if not line.lower().startswith("link:"):
+            continue
+        for link in re.split(r",\s*(?=<)", line[5:]):
+            if not re.search(r';\s*rel\s*=\s*"?next\b', link, re.I):
+                continue
+            match = re.match(r'\s*<https://api\.github\.com/[^?<>]+\?([^<>#]+)>;', link)
+            if not match:
+                raise GitHubError("Invalid GitHub pagination link")
+            query = parse_qs(match[1], keep_blank_values=True)
+            cursor = {}
+            for name in ("page", "after", "before"):
+                if name in query:
+                    if len(query[name]) != 1 or not query[name][0]:
+                        raise GitHubError("Invalid GitHub pagination cursor")
+                    cursor[name] = query[name][0]
+            if not cursor or ("page" in cursor and not re.fullmatch("[1-9][0-9]*", cursor["page"])):
+                raise GitHubError("Invalid GitHub pagination cursor")
+            return cursor
+    return None
 
 
 class GitHub:
@@ -63,13 +83,13 @@ class GitHub:
         self.emit = emit
         self.app = app
 
-    def _run(self, argv, operation, *, endpoint=None, **kwargs):
+    def _run(self, argv, operation, *, endpoint=None, timeout=None, **kwargs):
         started = time.monotonic()
         fields = {"endpoint": endpoint} if endpoint else {}
         try:
             env = github_env(self.app)
-            result = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout, cwd="/",
-                                    env=env, **kwargs)
+            result = subprocess.run(argv, capture_output=True, text=True, cwd="/", env=env,
+                                    timeout=self.timeout if timeout is None else timeout, **kwargs)
         except subprocess.TimeoutExpired:
             self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
                       reason="timeout", **fields)
@@ -86,7 +106,7 @@ class GitHub:
                   exit_status=result.returncode, **fields)
         return result
 
-    def api(self, path, payload=None, *, pages=False, method=None, accept=None, endpoint=None):
+    def api(self, path, payload=None, *, method=None, accept=None, endpoint=None, include=False, timeout=None):
         argv = ["gh", "api", "--hostname", "github.com", path]
         if accept:
             argv += ["-H", f"Accept: {accept}"]
@@ -94,20 +114,54 @@ class GitHub:
             argv += ["--method", method or "POST", "--input", "-"]
         elif method:
             argv += ["--method", method]
-        if pages:
-            argv.append("--paginate")
+        if include:
+            argv.append("--include")
         operation = method or ("POST" if payload is not None else "GET")
-        result = self._run(argv, operation, endpoint=endpoint, input=json.dumps(payload) if payload is not None else "")
+        result = self._run(argv, operation, endpoint=endpoint, timeout=timeout,
+                           input=json.dumps(payload) if payload is not None else "")
         if result.returncode:
             _, detail = _failure(result)
             if endpoint:
                 detail = f"{endpoint}, {detail}"
             raise GitHubError(f"GitHub {operation} failed ({detail})")
-        if accept:
+        if accept or include:
             return result.stdout
-        if pages:
-            return _page_items(result.stdout)
         return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def _items(self, path, *, endpoint, key=None, **filters):
+        # A partial list could hide a failed check or an already posted reply.
+        # Limit the requests themselves and share one deadline across pages.
+        deadline = time.monotonic() + self.timeout
+        cursor = {}
+        seen = set()
+        items = []
+        for page_number in range(1, MAX_REST_PAGES + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise GitHubError(f"GitHub {endpoint} pagination timed out")
+            query = urlencode({**filters, "per_page": REST_PAGE_SIZE, **cursor})
+            output = self.api(f"{path}?{query}", endpoint=endpoint, include=True, timeout=remaining)
+            page, following = _page_items(output, key)
+            for item in page:
+                ident = item.get("id")
+                if endpoint in {"issue_comments", "review_comments"}:
+                    # These two endpoints guarantee ascending, unique IDs.
+                    if type(ident) is not int or (items and ident <= items[-1]["id"]):
+                        raise GitHubError(f"GitHub {endpoint} returned invalid comment order")
+                elif ident is not None:
+                    if not isinstance(ident, (int, str)):
+                        raise GitHubError(f"GitHub {endpoint} returned an invalid item ID")
+                    if ident in seen:
+                        raise GitHubError(f"GitHub {endpoint} returned a duplicate item")
+                    seen.add(ident)
+                items.append(item)
+            if following is None:
+                return items
+            if (not page or following == cursor
+                    or ("page" in following and following["page"] != str(page_number + 1))):
+                raise GitHubError(f"GitHub {endpoint} pagination did not advance")
+            cursor = following
+        raise GitHubError(f"GitHub {endpoint} exceeded the page limit ({MAX_REST_PAGES})")
 
     def repository(self, repo):
         return self.api(f"repos/{repo}")
@@ -180,8 +234,8 @@ class GitHub:
         return self.api(f"repos/{repo}/issues/{number}", endpoint="issue")
 
     def _assigned_items(self, repo, login):
-        query = urlencode({"state": "open", "assignee": login, "per_page": 100})
-        return self.api(f"repos/{repo}/issues?{query}", pages=True)
+        return self._items(f"repos/{repo}/issues", endpoint="assignments", state="open", assignee=login,
+                           sort="created", direction="asc")
 
     def assigned(self, repo, login):
         return [item for item in self._assigned_items(repo, login) if "pull_request" not in item]
@@ -190,7 +244,7 @@ class GitHub:
         return [item["number"] for item in self._assigned_items(repo, login) if "pull_request" in item]
 
     def comments(self, repo, number):
-        return self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True, endpoint="issue_comments")
+        return self._items(f"repos/{repo}/issues/{number}/comments", endpoint="issue_comments")
 
     def comment(self, repo, number, body):
         return self.api(f"repos/{repo}/issues/{number}/comments", {"body": body})
@@ -199,8 +253,8 @@ class GitHub:
         return self.api(f"repos/{repo}/pulls/{number}")
 
     def open_pull(self, repo, branch, base):
-        query = urlencode({"state": "all", "head": f"{repo.split('/')[0]}:{branch}", "per_page": 100})
-        candidates = self.api(f"repos/{repo}/pulls?{query}", pages=True)
+        candidates = self._items(f"repos/{repo}/pulls", endpoint="pulls", state="all",
+                                 head=f"{repo.split('/')[0]}:{branch}", sort="created", direction="asc")
         matches = [pull for pull in candidates
                    if pull["head"]["repo"] and pull["head"]["repo"]["full_name"].lower() == repo.lower()
                    and pull["head"]["ref"] == branch]
@@ -223,10 +277,10 @@ class GitHub:
         )
 
     def reviews(self, repo, number):
-        return self.api(f"repos/{repo}/pulls/{number}/reviews?per_page=100", pages=True)
+        return self._items(f"repos/{repo}/pulls/{number}/reviews", endpoint="reviews")
 
     def review_comments(self, repo, number):
-        return self.api(f"repos/{repo}/pulls/{number}/comments?per_page=100", pages=True)
+        return self._items(f"repos/{repo}/pulls/{number}/comments", endpoint="review_comments")
 
     def review(self, repo, number, payload):
         return self.api(f"repos/{repo}/pulls/{number}/reviews", payload)
@@ -236,18 +290,9 @@ class GitHub:
 
     def checks(self, repo, sha):
         # Check runs and legacy commit statuses both contribute to the rollup.
-        items = []
-        for key, path in (
-            ("check_runs", f"repos/{repo}/commits/{sha}/check-runs?filter=latest&per_page=100"),
-            ("statuses", f"repos/{repo}/commits/{sha}/status?per_page=100"),
-        ):
-            # The paginated endpoints return objects rather than arrays.
-            result = self._run(
-                ["gh", "api", "--hostname", "github.com", path, "--paginate"], "checks", endpoint=key,
-            )
-            if result.returncode:
-                raise GitHubError("Unable to read pull request checks")
-            items.extend(_page_items(result.stdout, key))
+        base = f"repos/{repo}/commits/{sha}"
+        items = self._items(f"{base}/check-runs", endpoint="check_runs", key="check_runs", filter="latest")
+        items.extend(self._items(f"{base}/status", endpoint="statuses", key="statuses"))
         return items
 
     def decision(self, repo, number):
@@ -298,7 +343,7 @@ class GitHub:
         return sorted(runs)
 
     def timeline(self, repo, number):
-        return self.api(f"repos/{repo}/issues/{number}/timeline?per_page=100", pages=True)
+        return self._items(f"repos/{repo}/issues/{number}/timeline", endpoint="timeline")
 
     def run_attempt(self, repo, run):
         return self.api(f"repos/{repo}/actions/runs/{int(run)}")["run_attempt"]
@@ -369,7 +414,7 @@ class GitHub:
                 break
             cursor = contexts["pageInfo"]["endCursor"]
         base = quote(pull["baseRefName"], safe="")
-        rules = self.api(f"repos/{repo}/rules/branches/{base}?per_page=100", pages=True)
+        rules = self._items(f"repos/{repo}/rules/branches/{base}", endpoint="branch_rules")
         for rule in rules:
             if rule["type"] == "required_status_checks":
                 names.update(item["context"] for item in rule["parameters"]["required_status_checks"])
