@@ -1205,8 +1205,9 @@ def test_autoresearch_diagnostics_and_playbook_rendering_and_xss_escaping(tmp_pa
                 ),
                 "prompt_summary": "Playbook <img src=x onerror=alert(2)> at /Users/bob/proj",
                 "experiments": [
+                    {"index": 1, "status": "keep", "metric": 10, "description": "Baseline"},
                     {
-                        "index": 1,
+                        "index": 2,
                         "status": "crash",
                         "metric": None,
                         "commit": "abc1234",
@@ -1239,7 +1240,7 @@ def test_autoresearch_diagnostics_and_playbook_rendering_and_xss_escaping(tmp_pa
         api_snap = json.loads(body_api.decode("utf-8"))
         assert api_snap["diagnostic_tail"] == "FAIL <script>alert(1)</script> at [redacted-path] with [redacted]"
         assert api_snap["prompt_summary"] == "Playbook <img src=x onerror=alert(2)> at [redacted-path]"
-        assert api_snap["experiments"][0]["diagnostic"] == "Trace <script>exp()</script> [redacted]"
+        assert api_snap["experiments"][1]["diagnostic"] == "Trace <script>exp()</script> [redacted]"
 
         # Failed job HTML opens diagnostic tail <details> by default, escapes XSS, preserves strict CSP.
         st_fail, hdrs_fail, _, body_fail = request("GET", f"/autoresearch/{failed_id}")
@@ -1447,3 +1448,42 @@ def test_dashboard_list_jobs_avoids_per_inbox_read_state_and_handles_bad_meta(tm
             headers={"Content-Type": "application/json"},
         )
         assert st_post == 400
+
+
+def test_benchmark_setup_is_separate_on_legacy_dashboard_and_api(tmp_path, monkeypatch):
+    from arondir.autoresearch_store import write_state
+
+    with _start_dashboard_harness(tmp_path, monkeypatch) as (_, _, request, (_, state, meta, _)):
+        _seed_meta(meta)
+        jid = "c" * 32
+        path = write_state(state, jid, {
+            "repo": "acme/app", "status": "completed", "iterations_completed": 5,
+            "kept_count": 2, "crashed_count": 3, "max_iterations": 10,
+            "metric": {"name": "size", "unit": "kB", "baseline": 100, "best": 90, "delta_pct": -10},
+            "experiments": [
+                {"index": 1, "status": "crash", "metric": 0, "description": "Font download",
+                 "diagnostic": "<script>unsafe</script> token=abc123"},
+                {"index": 2, "status": "crash", "metric": 0, "description": "Bad manifest"},
+                {"index": 3, "status": "keep", "metric": 100, "description": "Original code"},
+                {"index": 4, "status": "keep", "metric": 90, "description": "Lazy import"},
+                {"index": 5, "status": "crash", "metric": 0, "description": "Failed candidate"},
+            ],
+        })
+        before = path.read_bytes()
+        api = json.loads(request("GET", f"/api/autoresearch/jobs/{jid}")[3])
+        assert api["setup_count"] == 2 and api["crashed_count"] == 1
+        assert api["experiments"][0]["phase"] == "setup"
+        assert api["experiments"][0]["metric"] is None
+        assert api["experiments"][2]["phase"] == "baseline"
+        listing = request("GET", "/autoresearch")[3].decode()
+        assert "2 setup failures" in listing and "1 change kept" in listing
+        page = request("GET", f"/autoresearch/{jid}")[3].decode()
+        assert "Benchmark setup" in page and "Baseline" in page and "1 crashed" in page
+        assert "Font download" in page and "Failed candidate" in page
+        assert "token=[redacted]" in page and "<script>" not in page and "abc123" not in page
+        assert page.count("<circle cx=") >= 2 and "(crash)" not in page and "min 0kB" not in page
+        assert path.read_bytes() == before
+
+        write_state(state, jid, {"status": "researching", "repo": "acme/app", "benchmark_reused": True,
+                                "setup_count": 0, "experiments": []})
+        assert "Reused measurement scripts" in request("GET", f"/autoresearch/{jid}")[3].decode()

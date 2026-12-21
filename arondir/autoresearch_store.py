@@ -886,12 +886,29 @@ def write_state(state_dir: Path, job_id: str, snapshot: dict) -> Path:
     return _atomic_write_json(Path(state_dir), f"{job_id}.json", payload)
 
 
+def _classify_legacy_snapshot(data: dict) -> None:
+    """Derive phases from complete pre-upgrade histories without rewriting state files."""
+    rows = data.get("experiments")
+    if ("setup_count" in data or not isinstance(rows, list) or not rows
+            or not all(isinstance(row, dict) for row in rows)
+            or rows[0].get("index", 1) != 1):
+        return
+    counts = classify_experiments(rows)
+    if counts["setup_count"]:
+        data.update(counts)
+        if counts["setup_count"] == len(rows) and isinstance(data.get("metric"), dict):
+            data["metric"].update(baseline=None, best=None, delta_pct=None)
+
+
 def read_state(state_dir: Path, job_id: str) -> dict | None:
     """Read autoresearch-state/<job_id>.json, rejecting symlinks."""
     _require_job_id(job_id)
     directory = Path(state_dir)
     _check_not_symlink(directory)
-    return _read_json_file(directory / f"{job_id}.json", missing_ok=True)
+    data = _read_json_file(directory / f"{job_id}.json", missing_ok=True)
+    if data:
+        _classify_legacy_snapshot(data)
+    return data
 
 
 def list_state_ids(state_dir: Path) -> set[str]:
@@ -936,6 +953,7 @@ def list_states(state_dir: Path, limit: int = 50) -> list[dict]:
         except (FileNotFoundError, ValueError, json.JSONDecodeError):
             continue
         data.setdefault("job_id", match[1])
+        _classify_legacy_snapshot(data)
         stamp = str(data.get("updated_at") or data.get("finished_at") or data.get("started_at") or "")
         entries.append(((stamp, mtime_ns, match[1]), data))
     entries.sort(key=lambda pair: pair[0], reverse=True)

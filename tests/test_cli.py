@@ -339,7 +339,8 @@ def test_autoresearch_cli_submit_status_cancel_and_now(tmp_path, monkeypatch, ca
                     "repo": job.meta["target_repo"],
                     "status": "completed",
                     "stop_reason": "completed_no_pr",
-                    "iterations_completed": 2,
+                    "iterations_completed": 3,
+                    "setup_count": 1,
                     "max_iterations": 10,
                     "kept_count": 1,
                     "discarded_count": 1,
@@ -367,7 +368,8 @@ def test_autoresearch_cli_submit_status_cancel_and_now(tmp_path, monkeypatch, ca
     assert not old_state.exists()
     # Clean status reflects state snapshot from --now run.
     assert cli.main(["--config", str(cfg), "autoresearch", "status", ran_jobs[0]]) == 0
-    assert "completed_no_pr" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "completed_no_pr" in output and "setup_failed=1" in output
 
     # Both `run` and `monitor` refresh meta/allowed-repos.json and prune stale autoresearch-state snapshots.
     for cmd in ("run", "monitor"):

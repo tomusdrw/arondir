@@ -181,9 +181,63 @@ def _exp_pill_class(status: str) -> str:
         return ""
     if lower == "discard":
         return "muted"
-    if lower == "crash":
+    if lower in ("crash", "checks_failed"):
         return "attention"
+    if lower == "baseline":
+        return "open"
     return _pill_class(lower)
+
+
+def _setup_failures(count):
+    return f"{count} setup failure" + ("" if count == 1 else "s")
+
+
+def _kept_changes(job):
+    # Pi includes the first successful measurement in its raw keep count.
+    has_baseline = (job.get("metric") or {}).get("best") is not None
+    return max(0, int(job.get("kept_count") or 0) - int(has_baseline))
+
+
+def _benchmark_setup(job, rows, baseline):
+    """Keep the original attempt numbers so the details line up with Pi's log."""
+    count = job.get("setup_count", 0)
+    if not count and not job.get("benchmark_reused"):
+        return ""
+    notes = []
+    if job.get("benchmark_reused"):
+        notes.append("Reused measurement scripts")
+    if count:
+        notes.append(_setup_failures(count))
+    if baseline:
+        notes.append(f'Baseline on attempt {baseline["index"]}')
+    elif job.get("status") == "researching":
+        notes.append("Waiting for a baseline")
+    elif count:
+        notes.append("No baseline recorded")
+    summary = (
+        f'<span class="ui-mark ui-mark-{"warn" if count and not baseline else "info"}">{icon("flask")}</span>'
+        f'<span class="ui-info"><span class="ui-title">Benchmark setup</span>'
+        f'<span class="ui-meta">{escape(" · ".join(notes))}</span></span>'
+    )
+    if not rows:
+        return f'<section class="ui-card"><div class="ui-row ui-list-row">{summary}</div></section>'
+    attempts = []
+    for row in rows:
+        reason = "Checks failed" if row["status"] == "checks_failed" else "Measurement failed"
+        detail = row["diagnostic"]
+        attempts.append(
+            '<div class="setup-attempt">'
+            f'<span class="mono">#{escape(row["index"])}</span>'
+            f'<div>{escape(row["description"] or reason)}'
+            + (f'<pre class="diag">{escape(detail)}</pre>' if detail else "")
+            + f'</div><span>{escape(_format_duration_ms(row["duration_ms"]))}</span></div>'
+        )
+    opened = "" if baseline else " open"
+    return (
+        f'<section><details class="ui-card benchmark-setup"{opened}>'
+        f'<summary class="ui-row ui-list-row">{summary}{icon("chevron-right", cls="ui-icon ui-row-chevron")}</summary>'
+        + "".join(attempts) + "</details></section>"
+    )
 
 
 def _pr_label(pr_url: str) -> str:
@@ -194,7 +248,7 @@ def _pr_label(pr_url: str) -> str:
 def _build_sparkline_svg(experiments: list, metric: dict) -> str:
     points = []
     for pos, exp in enumerate(experiments or []):
-        if not isinstance(exp, dict):
+        if not isinstance(exp, dict) or exp.get("phase") == "setup" or exp.get("status") == "crash":
             continue
         val = exp.get("metric")
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
@@ -208,8 +262,8 @@ def _build_sparkline_svg(experiments: list, metric: dict) -> str:
         return '<p class="ui-empty">No numeric metric samples yet.</p>'
 
     width = 640
-    height = 150
-    pad_l, pad_r, pad_t, pad_b = 18.0, 18.0, 20.0, 24.0
+    height = 116
+    pad_l, pad_r, pad_t, pad_b = 8.0, 8.0, 5.0, 5.0
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
@@ -232,7 +286,7 @@ def _build_sparkline_svg(experiments: list, metric: dict) -> str:
     unit = str((metric or {}).get("unit") or "")
 
     svg_parts = [
-        f'<svg viewBox="0 0 {width} {height}" width="100%" height="150" role="img" '
+        f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
         f'aria-label="Experiment metric sparkline">'
     ]
 
@@ -253,7 +307,7 @@ def _build_sparkline_svg(experiments: list, metric: dict) -> str:
             f'stroke-linejoin="round" stroke-linecap="round" points="{pts_attr}"/>'
         )
 
-    dot_colors = {"keep": PALETTE["ok_fg"], "discard": PALETTE["focus"], "crash": PALETTE["danger_fg"]}
+    dot_colors = {"keep": PALETTE["ok_fg"], "discard": PALETTE["focus"]}
     for x, y, idx, status, val in coords:
         fill = dot_colors.get(status, PALETTE["pine"])
         tip = escape(f"#{idx} ({status}): {_format_metric_number(val)}{unit}")
@@ -261,10 +315,11 @@ def _build_sparkline_svg(experiments: list, metric: dict) -> str:
 
     max_label = escape(f"max {_format_metric_number(max_v)}{unit}")
     min_label = escape(f"min {_format_metric_number(min_v)}{unit}")
-    svg_parts.append(f'<text x="{pad_l:.2f}" y="13.00" fill="{PALETTE["quiet"]}" font-size="11">{max_label}</text>')
-    svg_parts.append(f'<text x="{pad_l:.2f}" y="{height - 6:.2f}" fill="{PALETTE["quiet"]}" font-size="11">{min_label}</text>')
     svg_parts.append("</svg>")
-    return "".join(svg_parts)
+    return (
+        f'<div class="sparkline-plot"><span>{max_label}</span>'
+        + "".join(svg_parts) + f"<span>{min_label}</span></div>"
+    )
 
 
 def _parse_netloc_host_port(netloc: str) -> tuple[str, int | None] | None:
@@ -552,6 +607,8 @@ class AutoresearchDashboardMixin:
             "max_minutes": snap.get("max_minutes"),
             "metric": metric,
             "kept_count": int(snap.get("kept_count") or 0),
+            "setup_count": int(snap.get("setup_count") or 0),
+            "benchmark_reused": bool(snap.get("benchmark_reused")),
             "discarded_count": int(snap.get("discarded_count") or 0),
             "crashed_count": int(snap.get("crashed_count") or 0),
             "branch": snap.get("branch"),
@@ -583,6 +640,7 @@ class AutoresearchDashboardMixin:
                 exps.append(
                     {
                         "index": exp.get("index"),
+                        "phase": exp.get("phase", "experiment"),
                         "status": exp.get("status"),
                         "metric": _finite_or_none(exp.get("metric")),
                         "commit": exp.get("commit"),
@@ -715,13 +773,16 @@ class AutoresearchDashboardMixin:
             iter_text = f"{iters}/{max_iters} iter" if (status != "queued" and max_iters is not None) else (
                 f"max {max_iters} iter" if max_iters is not None else f"{iters} iter"
             )
-            kept = job.get("kept_count")
-            kept_text = f"{kept} kept" if kept is not None else ""
+            kept = _kept_changes(job)
+            kept_text = "1 change kept" if kept == 1 else f"{kept} changes kept"
+            if status == "queued":
+                kept_text = ""
+            setup_text = _setup_failures(job["setup_count"]) if job.get("setup_count") else ""
             metric_text = _format_metric_summary(job.get("metric") or {})
             elapsed_text = _format_elapsed(job.get("started_at"), job.get("finished_at"), job.get("created_at"))
             meta_spans = "".join(
                 f"<span>{escape(p)}</span>"
-                for p in (job.get("repo"), iter_text, metric_text, kept_text, elapsed_text)
+                for p in (job.get("repo"), iter_text, metric_text, kept_text, setup_text, elapsed_text)
                 if p
             )
             goal_line = escape(job.get("goal_summary") or job.get("public_title") or jid[:12])
@@ -876,16 +937,21 @@ class AutoresearchDashboardMixin:
             metric_big = _format_metric_summary(metric) or "-"
             metric_sub = f"Metric ({metric['name']})" if metric.get("name") else "Metric"
 
-        kept = int(job.get("kept_count") or 0)
+        attempts = job.get("experiments") or []
+        setup = [row for row in attempts if row.get("phase") == "setup"]
+        experiments = [row for row in attempts if row.get("phase") != "setup"]
+        baseline_row = next((row for row in experiments if row.get("phase") == "baseline"), None)
+        setup_panel = _benchmark_setup(job, setup, baseline_row)
+        kept = _kept_changes(job)
         discarded = int(job.get("discarded_count") or 0)
         crashed = int(job.get("crashed_count") or 0)
 
         cards = (
-            '<div class="ui-stats">'
-            f'<div class="ui-stat"><strong>{escape(iter_disp)}</strong><span>Iterations</span></div>'
+            '<div class="ui-stats research-stats">'
+            f'<div class="ui-stat"><strong>{escape(iter_disp)}</strong><span>Total attempts</span></div>'
             f'<div class="ui-stat"><strong>{escape(metric_big)}</strong><span>{escape(metric_sub)}</span></div>'
             f'<div class="ui-stat"><strong>{kept}</strong>'
-            f'<span>Kept ({discarded} discarded, {crashed} crashed)</span></div>'
+            f'<span>Kept changes · {discarded} discarded · {crashed} crashed</span></div>'
             "</div>"
         )
 
@@ -987,7 +1053,6 @@ class AutoresearchDashboardMixin:
             else ""
         )
 
-        experiments = job.get("experiments") or []
         sparkline = f'<div class="ui-card sparkline">{_build_sparkline_svg(experiments, metric)}</div>'
 
         baseline = metric.get("baseline")
@@ -996,7 +1061,7 @@ class AutoresearchDashboardMixin:
             if not isinstance(exp, dict):
                 continue
             idx = exp.get("index") if exp.get("index") is not None else pos + 1
-            exp_status = str(exp.get("status") or "")
+            exp_status = "baseline" if exp.get("phase") == "baseline" else str(exp.get("status") or "")
             exp_val = exp.get("metric")
             metric_cell = f"{_format_metric_number(exp_val)}{unit}" if exp_val is not None else "-"
             delta_cell = "-"
@@ -1033,7 +1098,7 @@ class AutoresearchDashboardMixin:
             )
         if exp_rows:
             table_html = (
-                '<div class="ui-card table-wrap"><table><thead><tr>'
+                '<div class="ui-card table-wrap research-results"><table><thead><tr>'
                 "<th>#</th><th>Status</th><th>Metric</th><th>Delta</th><th>Duration</th><th>Commit</th><th>Description</th>"
                 f"</tr></thead><tbody>{''.join(exp_rows)}</tbody></table></div>"
             )
@@ -1041,7 +1106,7 @@ class AutoresearchDashboardMixin:
             table_html = '<div class="ui-card"><p class="ui-empty">No experiments recorded yet.</p></div>'
 
         body = (
-            f"{heading}{cards}{session}"
+            f"{heading}{cards}{setup_panel}{session}"
             f'<section>{section_heading("Metric trend")}{sparkline}</section>'
             f'<section>{section_heading("Experiments", count=len(exp_rows))}{table_html}</section>'
             f"{diag_section}"
