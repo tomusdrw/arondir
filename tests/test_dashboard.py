@@ -256,6 +256,60 @@ def test_browser_checking_config_reply_keeps_validation_and_reloading_only_reset
     assert result == ["All good", "2", True, False, "Unsent question", "version = 2", "b" * 64]
 
 
+def test_browser_history_reads_use_the_form_url_and_discard_stale_proposals(tmp_path):
+    form = (
+        '<form id="config-editor" method="post"><textarea id="config-text" name="text">initial</textarea>'
+        '<div id="config-agent" data-refresh-scope><button data-refresh name="action" value="latest">'
+        'Check reply</button></div></form>'
+    )
+    stale = form.replace("Check reply", "Apply to editor")
+    result = _exercise_refresh(tmp_path, form, [stale, form, form], """
+        const base = document.createElement("base");
+        base.href = new URL("other/", location.href);
+        document.head.append(base);
+        const respond = window.fetch;
+        const urls = [];
+        window.fetch = url => {
+          urls.push(url.href);
+          return respond();
+        };
+        const editor = find("#config-text");
+        const pending = click("button");
+        editor.value = "changed while checking";
+        await pending;
+        const label = find("button").textContent;
+        find("form").setAttribute("action", "");
+        await click("button");
+        find("form").setAttribute("action", "config");
+        await click("button");
+        return [label, editor.value, urls[0] === location.href, urls[1] === location.href,
+                urls[2] === new URL("config", base.href).href];
+    """)
+    assert result == ["Check reply", "changed while checking", True, True, True]
+
+
+def test_browser_only_the_current_request_can_clear_the_busy_indicator(tmp_path):
+    initial = ui.refresh_link("") + ui.refresh_link("", "Another")
+    result = _exercise_refresh(tmp_path, initial, [initial] * 3, """
+        const respond = window.fetch;
+        const pending = [];
+        window.fetch = () => new Promise(resolve => pending.push(resolve));
+        const [first, second] = document.querySelectorAll("a[data-refresh]");
+        first.click();
+        first.click();
+        pending.shift()(await respond());
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const repeated = first.ariaBusy;
+        second.click();
+        const moved = [first.ariaBusy, second.ariaBusy];
+        pending.shift()(await respond());
+        pending.shift()(await respond());
+        while (second.ariaBusy) await new Promise(resolve => setTimeout(resolve, 10));
+        return [repeated, ...moved, second.ariaBusy];
+    """)
+    assert result == ["true", None, "true", None]
+
+
 def test_browser_task_refresh_keeps_the_open_batch_and_original_draft_revision(tmp_path):
     from arondir.dashboard_chat import _conversation, _started
 

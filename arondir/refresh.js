@@ -95,12 +95,19 @@ const notice = document.createElement("div");
 notice.className = "banner notice";
 notice.setAttribute("role", "alert");
 
-async function refresh(url = new URL(location.href), trigger = null, body = null) {
+function stopRefresh() {
   clearTimeout(timer);
-  request?.abort();
+  if (!request) return;
+  request.controller.abort();
+  request.trigger?.removeAttribute("aria-busy");
+  request = null;
+}
+
+async function refresh(url = new URL(location.href), trigger = null, body = null) {
+  stopRefresh();
   const controller = new AbortController();
-  request = controller;
-  const editor = trigger?.matches("#config-editor a[data-refresh]") ? main.querySelector("#config-text") : null;
+  request = { controller, trigger };
+  const editor = trigger?.closest("#config-editor")?.querySelector("#config-text");
   const draft = editor?.value;
   trigger?.setAttribute("aria-busy", "true");
   try {
@@ -129,24 +136,24 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
     const doc = new DOMParser().parseFromString(html, "text/html");
     const next = doc.querySelector("body > main:only-child");
     if (!next || doc.querySelector("script, header")) throw new Error("Unexpected refresh response");
-    // Reload file discards the draft, except for edits made during the request.
-    // Keep the original revision with those edits so a later save checks for conflicts.
+    // Both file revisions and proposal diffs must match the draft the user sees.
     if (editor && editor.value !== draft) {
-      notice.textContent = "File reload cancelled because you edited the draft.";
+      notice.textContent = body ? "Draft changed. Check the conversation again for updated proposals."
+        : "File reload cancelled because you edited the draft.";
       main.prepend(notice);
       return;
     }
     notice.remove();
     update(next, trigger, url);
-    if (editor) editor.value = editor.defaultValue;
+    if (editor && !body) editor.value = editor.defaultValue;
   } catch {
     if (!controller.signal.aborted && !notice.isConnected) {
       notice.textContent = "Could not refresh. The last available data is still shown.";
       main.prepend(notice);
     }
   } finally {
-    trigger?.removeAttribute("aria-busy");
-    if (request === controller) {
+    if (request?.controller === controller) {
+      trigger?.removeAttribute("aria-busy");
       request = null;
       schedule();
     }
@@ -168,11 +175,11 @@ main.addEventListener("submit", event => {
   if (event.submitter?.matches("#config-editor button[data-refresh]")) {
     event.preventDefault();
     const data = new FormData(event.target, event.submitter);
-    const url = new URL(event.target.getAttribute("action"), location.href);
+    const action = event.submitter.getAttribute("formaction") ?? event.target.getAttribute("action");
+    const url = new URL(action || location.href, document.baseURI);
     refresh(url, event.submitter, new URLSearchParams(data));
   } else {
-    clearTimeout(timer);
-    request?.abort();
+    stopRefresh();
   }
 });
 
@@ -180,9 +187,6 @@ document.addEventListener("visibilitychange", schedule);
 window.addEventListener("popstate", () => {
   if (main.querySelector("#session-log, #waiting")) refresh();
 });
-window.addEventListener("pagehide", () => {
-  clearTimeout(timer);
-  request?.abort();
-});
+window.addEventListener("pagehide", stopRefresh);
 window.addEventListener("pageshow", schedule);
 schedule();
