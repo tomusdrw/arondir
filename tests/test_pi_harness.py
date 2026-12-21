@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from arondir.autoresearch_workflow import AutoresearchWorkflowMixin
 from arondir.harness import Harness, HarnessError
 from arondir.pi_harness import PiHarness, PiRunResult
 from arondir.session_log import read_session
@@ -996,6 +997,9 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     )
     (checkout / ".pi" / "settings.json").write_text('{"defaultProjectTrust": "always"}\n', encoding="utf-8")
     target.init_disposable_git()
+    AutoresearchWorkflowMixin._prepare_pi_checks(
+        checkout, ["echo repo >> .auto/checks-ran"], "echo job >> .auto/checks-ran"
+    )
 
     seen_tools: list[str] = []
     seen_models: list[str] = []
@@ -1172,6 +1176,8 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     assert result.error_detail == ""
     assert result.best_commit is not None
     assert result.log["kept_count"] == 2
+    assert [row["phase"] for row in result.log["experiments"]] == ["baseline", "experiment"]
+    assert (checkout / ".auto/checks-ran").read_text().splitlines() == ["repo", "job", "repo", "job"]
     assert result.log["metric"] == {
         "name": "latency",
         "unit": "ms",
