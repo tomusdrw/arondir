@@ -1,4 +1,4 @@
-"""Read-only session views for Activity and Autoresearch."""
+"""Read-only session views for worker runs and Autoresearch."""
 
 from .session_log import read_session
 from .ui import escape, format_time, humanize_label, icon, refresh_link, section_heading, status_pill

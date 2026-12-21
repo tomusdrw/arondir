@@ -16,8 +16,10 @@ from .coordination import AUTORESEARCH, PR_MAINTENANCE, REVIEW
 from .dashboard_autoresearch import _HttpError
 from .inbox import InboxClient, _repo_from_pr_url
 from .task_plans import PlanError
-from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, TaskPolicyError
-from .ui import escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill
+from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, TaskPolicyError, checked_job_type
+from .ui import (
+    TaskChoice, escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill,
+)
 
 
 class Task(NamedTuple):
@@ -25,19 +27,87 @@ class Task(NamedTuple):
     glyph: str
     draft_label: str
     submit_label: str
+    description: str = ""
 
 
 _TASKS = {
-    "implementation": Task("Implementation", "file", "Specification", "Start implementation"),
-    AUTORESEARCH: Task("Autoresearch", "flask", "Research goal", "Start research"),
-    REVIEW: Task("PR review", "reviewing", "Review scope", "Start review"),
-    PR_MAINTENANCE: Task("PR handoff", "pull", "Handoff context", "Hand off PR"),
+    "implementation": Task("Implementation", "file", "Specification", "Start implementation",
+                           "Describe a change in a repository"),
+    REVIEW: Task("PR review", "reviewing", "Review scope", "Start review", "Check an open pull request"),
+    PR_MAINTENANCE: Task("PR handoff", "pull", "Handoff context", "Hand off PR",
+                         "Delegate follow-up work on a pull request"),
+    AUTORESEARCH: Task("Autoresearch", "flask", "Research goal", "Start research", "Optimize a measurable goal"),
 }
 _OPTION_FIELDS = set().union(*OPTIONS.values())
 
 
 def _task(kind: str) -> Task:
     return _TASKS.get(kind) or Task(humanize_label(kind), "file", "Specification", "Start task")
+
+
+def _check_draft_access(caps, kind):
+    check_access(caps, write=True)
+    checked_job_type(kind, caps)
+
+
+def task_choices(caps, *, direct_research):
+    choices = []
+    for kind, task in _TASKS.items():
+        if kind == AUTORESEARCH and direct_research:
+            href = "/autoresearch/new"
+        else:
+            try:
+                _check_draft_access(caps, kind)
+            except ValueError:
+                continue
+            href = f"/tasks/new/{kind}"
+        choices.append(TaskChoice(task.label, task.glyph, task.description, href))
+    return choices
+
+
+def _draft_heading(task):
+    return page_heading(task.label, back=("/", "All tasks"), meta_html=f'{icon(task.glyph)}{task.description}')
+
+
+def new_draft(caps, kind, token, fields=None):
+    if kind not in _TASKS:
+        raise _HttpError(404, "Unknown task type.")
+    try:
+        _check_draft_access(caps, kind)
+    except ValueError:
+        if fields is None:
+            raise
+        # A policy change can prevent redisplaying a form the user already filled.
+        return unsaved_edits(fields)
+    task = _TASKS[kind]
+    heading = _draft_heading(task) if fields is None else ""
+    fields = fields or {}
+    if kind in PR_TYPES:
+        target = (
+            '<label for="pr-url">GitHub pull request URL</label>'
+            '<input type="url" id="pr-url" name="pr_url" placeholder="https://github.com/owner/repo/pull/42" '
+            f'value="{escape(fields.get("pr_url", ""))}" required>'
+        )
+    else:
+        options = "".join(
+            f'<option value="{escape(repo)}"></option>' for repo in caps.get("allowed_repos", []) if "*" not in repo
+        )
+        target = (
+            '<label for="repo">Repository</label>'
+            '<input type="text" id="repo" name="target_repo" list="repos" placeholder="owner/repo" '
+            f'value="{escape(fields.get("target_repo", ""))}" required><datalist id="repos">{options}</datalist>'
+        )
+    optional = kind in PR_TYPES
+    return (
+        heading + '<form class="ui-card ui-card-pad chat-new" method="post" action="/chat" enctype="multipart/form-data">'
+        + _hidden(token) + f'<input type="hidden" name="job_type" value="{escape(kind)}">'
+        f'<div class="field">{target}</div>'
+        f'<div class="field"><label for="draft">{task.draft_label}{" (optional)" if optional else ""}</label>'
+        f'<textarea id="draft" name="draft" rows="6"{"" if optional else " required"}>'
+        f'{escape(fields.get("draft", ""))}</textarea></div>'
+        '<div class="chat-actions"><span class="help">Review the draft and settings in Chat before starting.</span>'
+        f'<button type="submit">Create draft {icon("arrow")}</button></div></form>'
+    )
 
 
 async def parse_form(request: Request, raw: bytes) -> dict[str, str]:
@@ -97,7 +167,8 @@ def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
     if cid is None:
         kind = form.get("job_type")
         target = form.get("pr_url" if kind in PR_TYPES else "target_repo", "").strip()
-        chat = chats.start(kind, target, spec=form.get("spec_file", ""), message=message)
+        spec = form.get("spec_file", "") or (form.get("draft", "") if kind else "")
+        chat = chats.start(kind, target, spec=spec, message=message)
         return f'/chat/{chat["conversation_id"]}'
     action = form.get("action")
     if not re.fullmatch(r"[0-9]{1,10}", form.get("revision", "")):
@@ -123,7 +194,7 @@ def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
     return f"/chat/{cid}"
 
 
-def error_page(exc: Exception, cid: str | None) -> tuple[str, int]:
+def error_page(exc: Exception, cid: str | None, *, kind=None) -> tuple[str, int]:
     if isinstance(exc, _HttpError):
         status, message = exc.status, exc.message
     elif isinstance(exc, OSError):
@@ -138,7 +209,8 @@ def error_page(exc: Exception, cid: str | None) -> tuple[str, int]:
     back = ("/chat", "Back to Chat")
     if cid and re.fullmatch(r"[0-9a-f]{32}", cid) and status != 404:
         back = (f"/chat/{cid}", "Back to conversation")
-    return page_heading("Chat", back=back) + f'<div role="alert" class="banner error">{escape(message)}</div>', status
+    heading = _draft_heading(_TASKS[kind]) if kind in _TASKS else page_heading("Chat", back=back)
+    return heading + f'<div role="alert" class="banner error">{escape(message)}</div>', status
 
 
 def _hidden(token, revision=None):
@@ -150,7 +222,7 @@ def _hidden(token, revision=None):
 
 def unsaved_edits(form: dict) -> str:
     """Keep edits available for copying without offering a stale submit button."""
-    fields = ("draft", "message", *sorted(_OPTION_FIELDS))
+    fields = ("target_repo", "pr_url", "draft", "message", *sorted(_OPTION_FIELDS))
     edits = [
         f'<details class="diag-box" open><summary>{escape(humanize_label(key))}</summary>'
         f'<pre class="diag">{escape(form[key])}</pre></details>'
@@ -160,7 +232,7 @@ def unsaved_edits(form: dict) -> str:
         return ""
     return (
         section_heading("Unsaved changes")
-        + "<p>Copy any changes you want to keep before returning to the conversation.</p>"
+        + "<p>Copy any changes you want to keep before leaving this page.</p>"
         + "".join(edits)
     )
 
@@ -169,6 +241,8 @@ def correction_form(inbox, cid, fields, token):
     """Redisplay unsaved input only for validated, same-origin form submissions."""
     caps = inbox.capabilities()
     if cid is None:
+        if "draft" in fields and fields.get("job_type") in _TASKS:
+            return new_draft(caps, fields["job_type"], token, fields)
         hint = '<p>Choose the specification file again before continuing.</p>' if fields.get("spec_file") else ""
         return hint + _new_task(caps, token, fields)
     chat = Conversations(inbox, "dashboard").get(cid)
@@ -427,6 +501,7 @@ def _job(chats, chat, show_research):
     parts = [
         section_heading("Task status", action_html=_refresh(chat)),
         '<div class="ui-card ui-card-pad">', _stage_pill(job), _job_details(job_id, job, show_research),
+        f'<a class="ui-refresh" href="/?focus=mcp%3A{escape(job_id)}">View in Tasks {icon("arrow")}</a>',
     ]
     parts.append("</div>")
     parts.append(f'<details class="diag-box"><summary>Submitted draft</summary><pre class="diag">{escape(chat["draft"])}</pre></details>')

@@ -1075,8 +1075,14 @@ def test_dashboard_logs_only_mode_remains_read_only(tmp_path, monkeypatch):
         st_root, _, _, body_root = request("GET", "/")
         assert st_root == 200
         assert "/autoresearch" not in body_root.decode()
+        assert 'href="/monitoring"' in body_root.decode()
+        status, _, cookies, checks = request("GET", "/monitoring")
+        assert status == 200 and b"No checks recorded yet" in checks
+        assert b'action="/queue"' not in checks and not cookies
 
         for method, path, headers, body in (
+            ("GET", "/queue", {}, None),
+            ("POST", "/queue", {}, None),
             ("GET", "/autoresearch", {}, None),
             ("GET", f"/autoresearch/{'a' * 32}", {}, None),
             ("POST", "/autoresearch/new", {"Content-Type": "application/x-www-form-urlencoded"}, b"repo=acme/app"),
@@ -1771,3 +1777,262 @@ def test_benchmark_setup_is_separate_on_legacy_dashboard_and_api(tmp_path, monke
         write_state(state, jid, {"status": "researching", "repo": "acme/app", "benchmark_reused": True,
                                 "setup_count": 0, "experiments": []})
         assert "Reused measurement scripts" in request("GET", f"/autoresearch/{jid}")[3].decode()
+
+
+def test_task_and_monitoring_histories_have_independent_limits_and_detail_links(tmp_path):
+    import os
+
+    def trace(n, command, *events):
+        run_id = f"{n:032x}"
+        path = tmp_path / f"run-{run_id}.jsonl"
+        path.write_text("".join(json.dumps(dict(e, command=command)) + "\n" for e in events))
+        os.utime(path, (n, n))
+        return f"/runs/{run_id}"
+
+    done = {"event": "run.finished", "success": True}
+    tasks = [trace(n, "run", {"event": "job.finished", "repo": f"team/task-{n}"}, done)
+             for n in range(1, 32)]
+    checks = [trace(n, "monitor", {"event": "job.finished", "repo": f"team/check-{n}"}, done)
+              for n in range(32, 70)]
+
+    home = render(tmp_path, "/")
+    monitoring = render(tmp_path, "/monitoring")
+    assert re.findall('href="(/runs/[^"]+)"', home) == list(reversed(tasks[-30:]))
+    assert re.findall('href="(/runs/[^"]+)"', monitoring) == list(reversed(checks[-30:]))
+    for path, tab in [(tasks[-1], "/"), (checks[-1], "/monitoring")]:
+        detail = render(tmp_path, path)
+        assert 'href="/" class="active" aria-current="page">Tasks</a>' in detail
+        assert f'class="ui-back" href="{tab}"' in detail
+
+
+def test_monitoring_separates_scans_from_executed_jobs_even_in_logs_only_mode(tmp_path):
+    from arondir.telemetry import Trace
+
+    def run(command, event, **fields):
+        trace = Trace(tmp_path, command)
+        trace.emit(event, **fields)
+        trace.emit("run.finished", success=True)
+        return f"/runs/{trace.run_id}"
+
+    checks = [
+        run("run", "queue.idle"), run("run", "job.dispatched", job_run_id="a" * 32),
+        run("reviews", "review_discovery_failed"), run("review-events", "run.started"),
+        run("monitor", "job.finished", repo="acme/checks", pr="https://github.com/acme/checks/pull/42"),
+    ]
+    tasks = [
+        run("reviews", "job.finished", repo="acme/reviews", stage="reviewed"),
+        run("run", "job.started", work_type="pr_maintenance", repo="acme/fix"),
+        run("autoresearch", "job.finished", repo="acme/research"),
+    ]
+    home = render(tmp_path / "logs", "/")
+    monitoring = render(tmp_path / "logs", "/monitoring")
+    assert all(path in home and path not in monitoring for path in tasks)
+    assert all(path in monitoring and path not in home for path in checks)
+    assert "acme/checks #42" in monitoring and "#https" not in monitoring
+    assert 'action="/queue"' not in home + monitoring
+    assert "queue.idle" not in monitoring and "job.dispatched" not in monitoring
+
+
+def test_scan_cache_skips_unchanged_checks_but_reclassifies_new_work(tmp_path, monkeypatch):
+    from arondir import dashboard_runs
+    from arondir.telemetry import Trace
+
+    scan = Trace(tmp_path, "reviews")
+    scan.emit("run.started")
+    index = dashboard_runs.RunIndex()
+    logs = scan.path.parent
+    reads = []
+    read = dashboard_runs.recent_events
+
+    def record(path):
+        reads.append(path.name)
+        return read(path)
+
+    monkeypatch.setattr(dashboard_runs, "recent_events", record)
+    for _ in range(2):
+        assert scan.run_id not in render(logs, "/", run_index=index)
+    assert reads == [scan.path.name]
+    scan.emit("job.started", work_type="pr_review", repo="acme/service")
+    assert scan.run_id in render(logs, "/", run_index=index)
+    assert scan.run_id not in render(logs, "/monitoring", run_index=index)
+    scan.path.unlink()
+    scan.path.symlink_to(tmp_path / "outside")
+    (tmp_path / "outside").write_text('{"event":"job.finished","repo":"private/file"}\n')
+    assert "private/file" not in render(logs, "/", run_index=index)
+    assert render(logs, f"/runs/{scan.run_id}") is None
+
+
+def test_overview_shows_only_the_latest_failed_check_of_each_kind(tmp_path):
+    import os
+
+    from arondir.dashboard_runs import RunIndex
+
+    index = RunIndex()
+
+    def finish(n, command, success):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text(json.dumps(dict(command=command, event="run.finished", success=success)) + "\n")
+        os.utime(path, (n, n))
+
+    finish(1, "monitor", False)
+    finish(2, "monitor", False)
+    finish(3, "reviews", True)
+    render(tmp_path, "/monitoring", run_index=index)
+    page = render(tmp_path, "/", run_index=index)
+    assert 'href="/monitoring?view=attention"' in page and "PR monitor failed" in page
+    assert 'href="/runs/' not in page
+    finish(4, "monitor", True)
+    assert "PR monitor failed" not in render(tmp_path, "/", run_index=index)
+    assert render(tmp_path, "/monitoring", run_index=index).count('href="/runs/') == 4
+
+
+def test_monitoring_alert_uses_the_check_history_window_independently_of_task_volume(tmp_path):
+    import os
+
+    from arondir.dashboard_runs import HISTORY_SIZE, RunIndex
+    from arondir.telemetry import timestamp
+
+    index = RunIndex()
+
+    def write(n, command, event="run.finished", **fields):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text(json.dumps(dict(command=command, event=event, **fields)) + "\n")
+        os.utime(path, (n, n))
+
+    write(1, "monitor", success=False)
+    for n in range(2, HISTORY_SIZE + 3):
+        write(n, "run", success=True)
+    for _ in range(2):
+        home = render(tmp_path, "/", run_index=index)
+        assert "PR monitor failed" in home
+        assert home.count('href="/runs/') == HISTORY_SIZE
+        checks = render(tmp_path, "/monitoring", run_index=index, query={"view": "attention"})
+        assert f'href="/runs/{1:032x}"' in checks
+
+    # Incomplete scans take up history rows too. Never advertise an unreachable failure.
+    for n in range(100, 100 + HISTORY_SIZE - 1):
+        write(n, "reviews", "run.started")
+    write(200, "reviews", "run.started", time=timestamp())
+    assert "PR monitor failed" in render(tmp_path, "/", run_index=index)
+    write(200, "reviews", "run.started")
+    assert "PR monitor failed" not in render(tmp_path, "/", run_index=index)
+    assert f'href="/runs/{1:032x}"' not in render(tmp_path, "/monitoring", run_index=index)
+
+
+def test_long_assignment_keeps_its_type_when_the_start_event_leaves_the_log_tail(tmp_path):
+    from types import SimpleNamespace
+
+    from arondir.cli import process_job
+    from arondir.telemetry import Alerts, Trace
+
+    trace = Trace(tmp_path, "run")
+    job = SimpleNamespace(key="job-1", meta={"work_type": "pr_maintenance", "target_repo": "team/app"})
+
+    def work(_job):
+        for _ in range(130):
+            trace.emit("github.request")
+
+    assert process_job(job, work, trace, Alerts(tmp_path, {}, trace))
+    trace.emit("run.finished", success=True)
+    home = render(tmp_path / "logs", "/")
+    assert "team/app" in home and "PR maintenance" in home
+
+
+def test_executed_review_stays_in_tasks_after_its_job_events_leave_the_log_tail(tmp_path):
+    from arondir.telemetry import Trace
+
+    for command in ("reviews", "review-events"):
+        trace = Trace(tmp_path, command)
+        trace.emit("run.started")
+        trace.emit("job.started", work_type="pr_review")
+        trace.emit("job.finished")
+        for i in range(130):
+            trace.emit("github.request", number=i)
+        trace.emit("run.finished", success=True)
+        logs = trace.path.parent
+        assert trace.run_id in render(logs, "/")
+        assert trace.run_id not in render(logs, "/monitoring")
+        assert 'class="ui-back" href="/"' in render(logs, f"/runs/{trace.run_id}")
+
+
+def test_empty_and_incomplete_traces_are_visible_on_cached_and_initial_loads(tmp_path):
+    from arondir.dashboard_runs import RunIndex
+
+    index = RunIndex()
+    paths = []
+    for n, content in enumerate(("", '{"event":', "malformed\n")):
+        (tmp_path / f"run-{n:032x}.jsonl").write_text(content)
+        paths.append(f"/runs/{n:032x}")
+    for _ in range(2):
+        page = render(tmp_path, "/", query={"view": "attention"}, run_index=index)
+        assert all(f'href="{path}"' in page for path in paths)
+        assert page.count(">Incomplete</span>") == len(paths)
+
+
+def test_resumed_task_uses_latest_attempt_and_keeps_old_log_addressable(tmp_path):
+    import os
+
+    for n, job in [(1, "job-first"), (2, "job-first"), (3, "job-other")]:
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text(json.dumps(dict(command="run", event="run.finished", repo="acme/app",
+                                        job_id=job, success=n != 1)) + "\n")
+        os.utime(path, (n, n))
+    page = render(tmp_path, "/")
+    assert re.findall('href="(/runs/[^"]+)"', page) == [f"/runs/{n:032x}" for n in (3, 2)]
+    assert "Attention" in render(tmp_path, f"/runs/{1:032x}")
+
+
+def test_browser_task_controls_keep_their_state_and_focus_during_refresh(tmp_path):
+    from arondir.dashboard import overview
+    from arondir.dashboard_runs import RunIndex
+
+    choice = ui.TaskChoice("Implementation", "terminal", "Change a repository", "/tasks/new/implementation")
+
+    def body(view):
+        return overview(tmp_path, "/", RunIndex(), {"view": view},
+                        navigation=ui.TaskNavigation(pending=1, choices=[choice]))[1]
+
+    result = _exercise_refresh(tmp_path, body(""), [body("running"), body("running")], """
+        const filter = find(".run-filters");
+        const summary = filter.querySelector("summary");
+        summary.click();
+        await click("#filter-running");
+        const focus = document.activeElement === summary;
+        const picker = find("#task-picker");
+        find("button[popovertarget]").click();
+        await click(".run-refresh a");
+        const open = picker.matches(":popover-open");
+        picker.querySelector("button").click();
+        return [filter.open, focus, find("#filter-running").ariaCurrent, open, picker.matches(":popover-open")];
+    """)
+    assert result == [False, True, "true", True, False]
+
+
+def test_browser_overview_refresh_keeps_cancel_on_the_same_task_after_reorder(tmp_path):
+    from arondir.dashboard import overview
+    from arondir.dashboard_runs import RunIndex
+    from arondir.inbox import InboxClient, InboxWorker
+    from arondir.job_queue import QueueOrder
+
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    worker.write_capabilities({"allowed_repos": ["acme/app"], "mcp": {"enabled": True}}, ["implementation"])
+    inbox = InboxClient(worker.inbox_dir, worker.public_state_dir, worker.logs_dir)
+    for name in ("first", "second"):
+        worker.write_job_projection(dict(job_id=f"job-{name}", title=name, target_repo="acme/app", status="queued",
+                                         stage="queued", job_type="implementation"))
+
+    def body(token):
+        return overview(worker.logs_dir, "/", RunIndex(), {}, inbox=inbox, token=token)[1]
+
+    initial = body("original")
+    QueueOrder().save(worker.inbox_dir, ["mcp:job-second", "mcp:job-first"])
+    result = _exercise_refresh(tmp_path, initial, [body("fresh")], """
+        const cancel = find("#waiting details");
+        cancel.querySelector("summary").click();
+        await click(".run-refresh a");
+        const form = cancel.closest("form");
+        return [find("#waiting .queue-row").dataset.key, cancel.isConnected && cancel.open,
+                form.elements.ref.value, form.elements._csrf.value];
+    """)
+    assert result == ["mcp:job-second", True, "mcp:job-first", "fresh"]

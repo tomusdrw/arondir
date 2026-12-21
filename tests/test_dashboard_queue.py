@@ -60,7 +60,7 @@ def submit(inbox, name, **options):
     return f"mcp:job-{name}"
 
 
-def fields(browser, ref, action, url="/queue"):
+def fields(browser, ref, action, url="/"):
     page = browser.get(url)
     assert page.status_code == 200
     rows = re.findall(r'<form method="post" action="/queue">(.*?)</form>', page.text, re.S)
@@ -72,7 +72,7 @@ def fields(browser, ref, action, url="/queue"):
 def edit(browser, ref, action):
     response = browser.post("/queue", data=fields(browser, ref, action), headers=ORIGIN)
     assert response.status_code == 303
-    assert response.headers["location"].startswith("/queue")
+    assert response.headers["location"].startswith("/?updated=")
 
 
 def test_queue_requires_admin_and_valid_same_origin_forms(controller, browser):
@@ -83,7 +83,7 @@ def test_queue_requires_admin_and_valid_same_origin_forms(controller, browser):
         assert anonymous.get("/queue").headers["location"] == "/login?next=%2Fqueue"
         assert anonymous.post("/queue").status_code == 303
     page = browser.get("/queue")
-    assert 'href="/queue"' in browser.get("/").text
+    assert 'action="/queue"' in browser.get("/").text
     assert "form-action 'self'" in page.headers["content-security-policy"]
     assert page.headers["cache-control"] == "no-store"
     assert "&lt;script&gt;" in page.text and "private instructions" not in page.text and "another/repo" not in page.text
@@ -187,7 +187,7 @@ def test_queue_pages_follow_manual_order_and_move_across_boundaries(controller, 
     assert refs[2] in first and refs[1] not in first
     more = re.search(r'<a data-refresh data-refresh-page [^>]*href="(/queue\?after=[^"]+)">Next', first)[1]
     second = browser.get(more, headers={"X-Arondir-Refresh": "1"}).text
-    assert second.startswith("<main>") and second.endswith("</main>")
+    assert second.startswith('<main data-refresh-seconds="15">') and second.endswith("</main>")
     assert f'<a data-refresh class="ui-refresh" href="{more.split("#")[0]}"' in second
     assert re.findall('data-key="([^"]+)"', second) == [refs[1], refs[0]]
     assert second.count('name="ref"') == 2
@@ -200,6 +200,12 @@ def test_queue_pages_follow_manual_order_and_move_across_boundaries(controller, 
     assert refs[2] in page and refs[1] not in page
     assert refs[1] in browser.get("/queue").text
     assert refs[51] in browser.get("/queue?after=mcp:job-missing").text
+    filtered = browser.get("/?view=waiting").text
+    assert 'href="/?view=waiting&amp;after=' in filtered
+    assert 'action="/queue?view=waiting"' in filtered
+    paused = browser.post("/queue?view=waiting", data=fields(browser, refs[51], "pause"), headers=ORIGIN)
+    assert paused.status_code == 303 and "view=waiting" in paused.headers["location"]
+    assert "Job paused." in browser.get(paused.headers["location"]).text
 
 
 def test_reorder_during_research_eligibility_reselects_in_same_pass(controller, browser):
@@ -453,3 +459,145 @@ def test_one_shot_run_reselects_after_reorder_during_eligibility(controller, bro
     assert cli._run_pass("run", store.config, tmp_path) == 0
     assert checked == ["job-first", "job-second"]
     assert started == ["job-second"]
+
+
+def test_home_combines_queue_live_logs_and_history_without_duplicates(controller, browser):
+    _, inbox, store = controller
+    live = submit(inbox, "live", title="Fix the upload")
+    waiting = submit(inbox, "later", title="Review the migration")
+    running, done, failed = ("a" * 32, "b" * 32, "c" * 32)
+    store.inbox.set_worker_busy(True, command="run", running=[
+        {"ref": live, "run_id": running, "work_type": "implementation", "repo": "example/app"},
+    ])
+    for run_id, event in [
+        (running, {"event": "workflow", "stage": "verifying"}),
+        (done, {"event": "run.finished", "success": True}),
+        (failed, {"event": "job.failed", "blocker": "Needs & input"}),
+    ]:
+        (inbox.logs_dir / f"run-{run_id}.jsonl").write_text(json.dumps(dict(event, command="run")) + "\n")
+    page = browser.get("/")
+    assert "form-action 'self'" in page.headers["content-security-policy"]
+    assert page.text.count(f'href="/runs/{running}"') == 1
+    assert page.text.index("Fix the upload") < page.text.index("Review the migration") < page.text.index("Run history")
+    assert "Verifying" in page.text and "Needs &amp; input" in page.text
+    assert 'href="/queue"' not in page.text and "private instructions" not in page.text
+    assert 'aria-current="page">Tasks</a>' in browser.get("/queue").text
+    attention = browser.get("/?view=attention", headers={"X-Arondir-Refresh": "1"}).text
+    assert failed in attention and running not in attention and done not in attention and waiting not in attention
+    assert "Needs &amp; input" in attention and 'href="/?view=attention"' in attention
+    assert browser.post("/queue", data=fields(browser, waiting, "pause", "/"), headers=ORIGIN).status_code == 303
+    assert "Paused" in browser.get("/").text
+
+
+def test_current_queue_and_slot_take_precedence_over_a_recent_abandoned_attempt(controller, browser):
+    from arondir.telemetry import Trace
+
+    _, inbox, store = controller
+    ref = submit(inbox, "resume", title="Resume work")
+    previous = Trace(inbox.logs_dir.parent, "run")
+    previous.emit("job.started", job_id="job-resume", repo="example/app")
+    page = browser.get("/").text
+    assert f'data-key="{ref}"' in page and previous.run_id not in page
+    current = Trace(inbox.logs_dir.parent, "run")
+    store.inbox.set_worker_busy(True, command="run", running=[
+        {"ref": ref, "run_id": current.run_id, "work_type": "implementation", "repo": "example/app"},
+    ])
+    page = browser.get("/").text
+    assert f'href="/runs/{current.run_id}"' in page and previous.run_id not in page
+    assert browser.get(f"/runs/{previous.run_id}").status_code == 200
+
+
+def test_monitoring_owns_live_checks_and_keeps_cancellation(controller, browser):
+    _, inbox, store = controller
+    ref = submit(inbox, "live", title="Watch the release")
+    waiting = submit(inbox, "later")
+    run_id = "d" * 32
+    store.inbox.set_worker_busy(True, command="monitor", running=[
+        {"ref": ref, "run_id": run_id, "work_type": "pr_maintenance", "repo": "example/app"},
+    ])
+    home = browser.get("/").text
+    assert waiting in home and run_id not in home and "Watch the release" not in home
+    (inbox.logs_dir / f"run-{run_id}.jsonl").write_text('{"event":"job.started","command":"monitor"}\n')
+    page = browser.get("/monitoring")
+    assert page.text.count(f'href="/runs/{run_id}"') == 1 and waiting not in page.text
+    assert "Watch the release" in page.text and "private instructions" not in page.text
+    form = re.search(r'<form method="post" action="([^"]+)">(.*?)</form>', page.text.split("<main", 1)[1], re.S)
+    data = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', form[2]))
+    response = browser.post(form[1], data=dict(data, action="cancel"), headers=ORIGIN)
+    assert response.status_code == 303 and response.headers["location"].startswith("/monitoring")
+    assert store.inbox.has_pending_control("job-live")["cancel"]
+
+
+@pytest.mark.parametrize(("command", "tab"), [("monitor", "/monitoring"), ("reviews", "/")])
+def test_reserved_run_and_its_detail_share_the_worker_slot_before_first_event(controller, browser, command, tab):
+    _, inbox, store = controller
+    run = "e" * 32
+    path = inbox.logs_dir / f"run-{run}.jsonl"
+    path.touch()
+    store.inbox.set_worker_busy(True, command=command, running=[
+        {"run_id": run, "work_type": "pr_maintenance" if command == "monitor" else "pr_review", "repo": "example/app"},
+    ])
+    for content in ("", json.dumps(dict(event="run.started", command=command)) + "\n"):
+        path.write_text(content)
+        assert f'href="/runs/{run}"' in browser.get(tab).text
+        detail = browser.get(f"/runs/{run}").text
+        assert f'class="ui-back" href="{tab}"' in detail and "In progress" in detail
+        assert "example/app" in detail and ">Incomplete</span>" not in detail
+
+
+def test_experiment_row_links_results_to_the_right_run_and_retains_log_and_controls(controller, browser, tmp_path):
+    from arondir.autoresearch_store import write_state
+
+    _, inbox, store = controller
+    jid, run = "1" * 32, "2" * 32
+    store.inbox.set_worker_busy(True, command="run", running=[
+        {"ref": f"research:{jid}", "run_id": run, "work_type": "autoresearch", "repo": "example/app"},
+    ])
+    trace = inbox.logs_dir / f"run-{run}.jsonl"
+    trace.write_text(json.dumps(dict(command="run", event="job.started", repo="example/app",
+                                     research_id=jid, work_type="autoresearch")) + "\n")
+    state = {
+        "repo": "example/app", "status": "researching", "goal_summary": "Reduce <latency>",
+        "iterations_completed": 2, "max_iterations": 10, "run_id": run,
+        "metric": {"name": "latency", "unit": "ms", "baseline": 50, "best": 42, "delta_pct": -16},
+        "experiments": [{"index": 1, "metric": 50}, {"index": 2, "metric": 42}],
+    }
+    write_state(tmp_path / "autoresearch-state", jid, state)
+    home = browser.get("/").text
+    assert f'class="ui-title" href="/autoresearch/{jid}"' in home
+    assert home.count(f'href="/runs/{run}"') == 1
+    assert "Reduce &lt;latency&gt;" in home and "2 of 10 iterations" in home
+    assert 'class="queue-cancel"' in home
+    assert f'href="/autoresearch/{jid}"' in browser.get(f"/runs/{run}").text
+    experiments = browser.get("/autoresearch").text
+    assert "Active experiments" in experiments and "Experiment metric sparkline" in experiments
+    assert "42ms" in experiments
+    assert "experiments" not in browser.get("/api/autoresearch/jobs").json()["jobs"][0]
+    trace.write_text(trace.read_text() + '{"event":"run.finished","command":"run"}\n')
+    store.inbox.set_worker_busy(False)
+    assert f'href="/autoresearch/{jid}"' in browser.get("/?view=finished").text
+    for change in ({"run_id": "3" * 32}, {"repo": "example/other"}):
+        write_state(tmp_path / "autoresearch-state", jid, state | change)
+        page = browser.get("/").text
+        assert f'href="/autoresearch/{jid}"' not in page and f'href="/runs/{run}"' in page
+        assert "Reduce &lt;latency&gt;" not in page
+        assert f'href="/autoresearch/{jid}"' not in browser.get(f"/runs/{run}").text
+
+
+def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_queue(controller, browser):
+    _, inbox, store = controller
+    run_id = "1" * 32
+    job = dict(job_id="job-finished", target_repo="example/app", status="completed", stage="completed",
+               title="Fix <upload>", spec="private instructions", run_ids=[run_id])
+    store.inbox.write_job_projection(job)
+    trace = inbox.logs_dir / f"run-{run_id}.jsonl"
+    event = dict(event="job.finished", command="run", job_id=job["job_id"], repo=job["target_repo"])
+    trace.write_text(json.dumps(event) + '\n{"event":"run.finished"}\n')
+    page = browser.get("/?view=finished").text
+    assert "Fix &lt;upload&gt;" in page and "private instructions" not in page
+    store.inbox.write_job_projection(dict(job, run_ids=["2" * 32]))
+    assert "Fix &lt;upload&gt;" not in browser.get("/").text
+    (inbox.public_state_dir / "queue-jobs.json").write_text("unavailable")
+    page = browser.get("/")
+    assert page.status_code == 200 and "Queue state unavailable" in page.text
+    assert f'href="/runs/{run_id}"' in page.text and 'action="/queue"' not in page.text

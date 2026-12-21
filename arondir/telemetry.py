@@ -52,6 +52,7 @@ class Trace:
         self.command = command
         self.context = {}
         self.last_stage = {}
+        self.executed_job = False
         self.started = time.monotonic()
         self.session = SessionLog(self)
         self.secrets = sorted(
@@ -91,6 +92,13 @@ class Trace:
         record = {k: self._field(k, v) for k, v in (self.context | fields).items()}
         record.update(time=timestamp(), run_id=self.run_id, command=self.command,
                       event=event, elapsed_ms=int(1000 * (time.monotonic() - self.started)))
+        # A review pass can inspect many more PRs after executing a job.
+        # Its bounded log tail must continue to identify it as real work.
+        if self.command in ("reviews", "review-events"):
+            if event == "job.started":
+                self.executed_job = True
+            if self.executed_job:
+                record["executed_job"] = True
         if event == "workflow" and "stage" in record:
             self.last_stage = record
         with self.path.open("a", encoding="utf-8") as out:

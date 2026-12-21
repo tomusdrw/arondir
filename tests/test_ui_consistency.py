@@ -46,19 +46,14 @@ def test_landscapes_share_canvas_fade_and_unique_ids():
 
 
 def test_render_page_shell_nav_active_logout_and_escaping():
-    nav = [
-        ("Activity", "/"),
-        ("Reviews", "/reviews"),
-        ("Autoresearch", "/autoresearch"),
-        ("MCP Sessions", "/mcp/sessions"),
-    ]
+    nav = ui.primary_links(chat=True, config=True, mcp=True)
     page = ui.render_page(
         "Reviews <script>",
         ui.page_heading("Reviews <script>", landscape="reviews", back=("/", "All <runs>"))
         + ui.section_heading("Queue <tag>", count=3)
         + ui.status_pill("Attention <x>", "attention"),
         nav_links=nav,
-        active_href="/reviews",
+        active_href="/",
         refresh_seconds=15,
         show_logout=True,
     )
@@ -68,7 +63,7 @@ def test_render_page_shell_nav_active_logout_and_escaping():
     assert "All &lt;runs&gt;" in page
     assert "Queue &lt;tag&gt;" in page
     assert "Attention &lt;x&gt;" in page
-    assert '<a href="/reviews" class="active" aria-current="page">Reviews</a>' in page
+    assert '<a href="/" class="active" aria-current="page">Tasks</a>' in page
     assert page.count('aria-current="page"') == 1
     assert 'action="/logout"' in page
     assert 'data-refresh-seconds="15"' in page
@@ -275,7 +270,8 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
 
         for route, label, seconds in [
             ("/", "Run history", 15),
-            ("/queue", "No jobs running.", 0),
+            ("/queue", "Run history", 15),
+            ("/monitoring", "No checks recorded yet.", 15),
             (f"/runs/{live.run_id}", "Session log", 2),
             (f"/runs/{live.run_id}?paused=1", "Resume live", 0),
             (f"/runs/{run_id}", "Finished", 0),
@@ -287,22 +283,42 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         ]:
             assert label in _assert_refresh_content(client, route, seconds=seconds)
 
-        # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
+        # Primary and local navigation each have exactly one current destination.
         tab_specs = [
-            ("/", "activity", "Activity"),
-            ("/queue", "queue", "Queue"),
+            ("/", "queue", "Overview"),
+            ("/monitoring", "activity", "Monitoring"),
             ("/chat", "chat", "Chat"),
             ("/reviews", "reviews", "Reviews"),
             ("/autoresearch", "autoresearch", "Autoresearch"),
             ("/mcp/sessions", "mcp", "MCP Sessions"),
-            ("/config", "config", "Config"),
+            ("/config", "config", "Configuration"),
         ]
         for route, landscape_key, nav_label in tab_specs:
             resp = client.get(route)
             assert resp.status_code == 200, route
             _assert_unified_style(resp.text, route)
-            assert f'href="{route}" class="active" aria-current="page">{nav_label}</a>' in resp.text
-            assert resp.text.count('aria-current="page"') == 1
+            primary = re.search(r'<nav class="nav" aria-label="Primary">(.*?)</nav>', resp.text, re.S)[1]
+            assert re.findall(r'<a href="([^"]+)"', primary) == ["/", "/chat", "/config"]
+            assert "Tasks</a>" in primary and "Chat</a>" in primary and "Settings</a>" in primary
+            settings = route in ("/config", "/mcp/sessions")
+            active = "/config" if settings else "/chat" if route == "/chat" else "/"
+            assert f'href="{active}" class="active" aria-current="page">' in primary
+            assert primary.count('aria-current="page"') == 1
+            if route != "/chat":
+                tabs = re.search(r'<nav aria-label="[^"]+" class="ui-tabs">(.*?)</nav>', resp.text, re.S)[1]
+                destinations = ["/config", "/mcp/sessions"] if settings else ["/", "/reviews", "/autoresearch", "/monitoring"]
+                assert re.findall(r'<a href="([^"]+)"', tabs) == destinations
+                assert f'href="{route}" aria-current="page">{nav_label}' in tabs
+                assert tabs.count('aria-current="page"') == 1
+                if not settings:
+                    assert 'Reviews<span class="ui-count">1</span>' in tabs
+                    assert 'id="task-picker" popover' in resp.text
+                    for target in ("implementation", "pr_review", "pr_maintenance"):
+                        assert f'href="/tasks/new/{target}"' in resp.text
+                    assert 'href="/autoresearch/new"' in resp.text
+                    assert 'href="/tasks/new/autoresearch"' not in resp.text
+                else:
+                    assert 'id="task-picker"' not in resp.text
             assert re.search(
                 r'<form method="post" action="/logout"><input type="hidden" name="logout_csrf" value="[0-9a-f]{64}">',
                 resp.text,
@@ -312,8 +328,9 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             _assert_script_policy(resp, interactive=route != "/chat")
             if route != "/chat":
                 assert f'<a data-refresh class="ui-refresh" href="{route}"' in resp.text
-            if route in ("/queue", "/reviews", "/config", "/mcp/sessions"):
+            if route in ("/reviews", "/config", "/mcp/sessions"):
                 assert 'data-refresh-seconds=' not in resp.text
+            if route in ("/", "/monitoring", "/reviews", "/config", "/mcp/sessions"):
                 assert "form-action 'self'" in resp.headers["content-security-policy"]
             if route == "/reviews":
                 assert "PR history" in resp.text and "Scan history" in resp.text
@@ -343,6 +360,10 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             (f"/runs/{live.run_id}?paused=1", 200),
             (chat_url, 200),
             ("/chat/unknown", 404),
+            ("/tasks/new/implementation", 200),
+            ("/tasks/new/pr_review", 200),
+            ("/tasks/new/pr_maintenance", 200),
+            ("/tasks/new/unknown", 404),
             ("/autoresearch/new", 200),
             (f"/autoresearch/{job_id}", 200),
             ("/autoresearch/" + "9" * 32, 404),

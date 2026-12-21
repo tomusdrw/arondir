@@ -7,7 +7,7 @@ Ten dokument jest kanonicznym przewodnikiem po systemie UI projektu Arondir. Ka�
 - `arondir/ui.py` — jedyny shell HTML (`render_page`), słownik tokenów kolorystycznych (`PALETTE`), rejestr ikon SVG (`icon`), ładowanie ilustracji nagłówkowych (`LANDSCAPES`), formatowanie czasów i etykiet (`format_time`, `humanize_label`) oraz helpery komponentów (`page_heading`, `section_heading`, `status_pill`, `count_badge`, `escape`).
 - `arondir/ui.css` — jedyny arkusz CSS dla wszystkich podstron webowych, wstrzykiwany inline w `<style>` przez `render_page`.
 - `arondir/refresh.js` — obsługuje ręczne i automatyczne odświeżanie danych w miejscu.
-- `arondir/landscape-*.svg` — seria 7 spójnych krajobrazów SVG (`420×133`) przypisanych do głównych zakładek (`activity`, `queue`, `chat`, `reviews`, `autoresearch`, `mcp`, `config`).
+- `arondir/landscape-*.svg` — seria 7 spójnych krajobrazów SVG (`420×133`) przypisanych do głównych zakładek (`queue` → Tasks, `activity` → Monitoring, `chat`, `reviews`, `autoresearch`, `mcp`, `config`).
 
 ### Zasady twarde
 

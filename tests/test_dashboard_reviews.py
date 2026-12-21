@@ -79,6 +79,48 @@ def test_dashboard_links_to_requests_and_escapes_github_content(client):
         assert f'value="{value}"' in page.text
 
 
+def test_review_badge_tracks_operator_decisions_without_exposing_request_details(client, tmp_path):
+    headers = {"X-Arondir-Refresh": "1"}
+    for path in ("/", "/queue", "/monitoring"):
+        page = client.get(path, headers=headers).text
+        assert 'Reviews<span class="ui-count">1</span>' in page
+        assert ('href="/reviews#approvals"' in page) == (path != "/monitoring")
+        assert "Acme/Widget" not in page and "alert(1)" not in page
+    response = client.post("/reviews", headers=ORIGIN, data={"_csrf": _token(client), "id": PENDING, "action": "approve"})
+    assert response.status_code == 303
+    decision, = (tmp_path / "inbox/reviews").glob("*.json")
+    assert json.loads(decision.read_text()) == {"action": "approve", "id": PENDING}
+    # Only the worker acknowledges a decision and starts the actual review.
+    path = tmp_path / "public-state/reviews.json"
+    state = json.loads(path.read_text())
+    state["requests"][0]["status"] = "reviewing"
+    path.write_text(json.dumps(state))
+    run = "e" * 32
+    (tmp_path / f"logs/run-{run}.jsonl").write_text(json.dumps({
+        "command": "reviews", "event": "job.started", "work_type": "pr_review", "repo": "Acme/Widget",
+    }) + "\n")
+    tasks = client.get("/", headers=headers).text
+    assert 'href="/reviews#approvals"' not in tasks and 'Reviews<span' not in tasks
+    assert f'href="/runs/{run}"' in tasks and run not in client.get("/monitoring").text
+    path.write_text("{")
+    assert f'href="/runs/{run}"' in client.get("/").text
+
+
+def test_healthy_scan_clears_the_overview_alert_even_if_its_log_was_pruned(client, tmp_path):
+    from arondir.telemetry import Trace
+
+    failed = Trace(tmp_path, "reviews")
+    failed.emit("run.finished", success=False)
+    home = client.get("/").text
+    assert "Review scan failed" in home and failed.run_id not in home
+    path = tmp_path / "public-state/reviews.json"
+    state = json.loads(path.read_text())
+    state["ledger"] = {"scans": [{"finished_at": failed.path.stat().st_mtime + 10, "errors": 0}]}
+    path.write_text(json.dumps(state))
+    assert "Review scan failed" not in client.get("/").text
+    assert failed.run_id in client.get("/monitoring?view=attention").text
+
+
 def test_review_inbox_alone_does_not_expose_autoresearch(client, tmp_path):
     from arondir.autoresearch_store import enqueue_job
 

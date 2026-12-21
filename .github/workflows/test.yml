@@ -144,7 +144,11 @@ jobs:
           assert status == 401, (status, body)
           assert any(k.lower() == "www-authenticate" and v for k, v in headers.items()), headers
 
-          pages = ("/", "/chat", "/reviews", "/autoresearch", "/mcp/sessions")
+          # This container has MCP sessions but no configuration socket.
+          primary = ("/", "/chat", "/mcp/sessions")
+          task_tabs = ("/", "/reviews", "/autoresearch", "/monitoring")
+          draft = "/tasks/new/implementation"
+          pages = primary + task_tabs[1:] + ("/queue", draft)
           for path in pages:
               status, headers, _ = req("GET", path)
               assert status in (302, 303), (path, status)
@@ -156,7 +160,13 @@ jobs:
           cookie = next(v for k, v in headers.items() if k.lower() == "set-cookie").split(";", 1)[0]
           for path in pages:
               status, _, body = req("GET", path, headers={"Cookie": cookie})
-              assert status == 200 and all(f"href=\"{link}\"" in body for link in pages), path
+              assert status == 200, (path, status)
+              header, _, content = body.partition("</header>")
+              for link in primary:
+                  assert f"href=\"{link}\"" in header, (path, link)
+              if path in task_tabs or path == "/queue":
+                  for link in task_tabs + (draft,):
+                      assert f"href=\"{link}\"" in content, (path, link)
           ' || { docker logs arondir-ci-web >&2 || true; exit 1; }
       - if: github.event_name == 'push'
         run: docker save arondir:ci | gzip -1 > "${RUNNER_TEMP}/arondir.tar.gz"

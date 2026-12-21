@@ -243,7 +243,9 @@ def create_app(
     csrf_key = secrets.token_bytes(32)
     logo_bytes = Path(dashboard.__file__).with_name("logo.png").read_bytes()
 
-    inbox: InboxClient | None = None
+    inbox = InboxClient(Path(inbox_dir), Path(public_state_dir), logs_path) if inbox_ui_enabled else None
+    nav = ui.primary_links(chat=inbox_ui_enabled, config=config_socket is not None, mcp=mcp_enabled)
+    settings_href = "/config" if config_socket is not None else "/mcp/sessions"
     auth_provider: ArondirOAuthProvider | None = None
     mcp = None
     mcp_app: Starlette | None = None
@@ -257,23 +259,11 @@ def create_app(
         state=state_dir,
         meta=meta_dir,
         inbox=autoresearch_inbox,
+        inbox_client=inbox,
+        nav_links=nav,
         allowed_hosts=allowed_hosts,
         show_logout=admin_secret is not None,
     )
-    nav = [("Activity", "/")]
-    if inbox_ui_enabled:
-        inbox = InboxClient(Path(inbox_dir), Path(public_state_dir), logs_path)
-        nav.append(("Queue", "/queue"))
-        nav.append(("Chat", "/chat"))
-        nav.append(("Reviews", "/reviews"))
-    if dashboard_app.autoresearch_enabled:
-        nav.append(("Autoresearch", "/autoresearch"))
-    if mcp_enabled:
-        nav.append(("MCP Sessions", "/mcp/sessions"))
-    if config_socket is not None:
-        nav.append(("Config", "/config"))
-    dashboard_app.nav_links = nav if len(nav) > 1 else None
-
     if mcp_enabled:
         if public_state_dir is None or inbox_dir is None or mcp_auth_dir is None:
             raise ValueError("public_state_dir, inbox_dir, and mcp_auth_dir are required when mcp_enabled=True")
@@ -434,6 +424,7 @@ def create_app(
             return redirect
         headers = _to_header_message(request)
         cid = request.path_params.get("conversation_id")
+        kind = request.path_params.get("kind")
         token, cookie = dashboard_app._resolve_page_csrf(headers)
         refresh = 0
         try:
@@ -442,25 +433,32 @@ def create_app(
                 raw = await _dashboard_post_body(request, headers)
                 form = await dashboard_chat.parse_form(request, raw)
                 dashboard_app._verify_csrf(headers, form.get("_csrf"))
+                if cid is None and "draft" in form:
+                    kind = form.get("job_type")
                 try:
                     location = await run_in_threadpool(dashboard_chat.post, inbox, cid, form)
                 except ValueError as exc:
-                    body, status = dashboard_chat.error_page(exc, cid)
+                    body, status = dashboard_chat.error_page(exc, cid, kind=kind)
                     if status == 400:
                         body += await run_in_threadpool(dashboard_chat.correction_form, inbox, cid, form, token)
                     elif status == 409:
                         body += dashboard_chat.unsaved_edits(form)
                 else:
                     return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+            elif kind:
+                caps = await run_in_threadpool(inbox.capabilities)
+                body = dashboard_chat.new_draft(caps, kind, token)
+                status = 200
             else:
                 body, refresh = await run_in_threadpool(
                     dashboard_chat.render, inbox, cid, token, show_research=dashboard_app.autoresearch_enabled,
                 )
                 status = 200
         except Exception as exc:
-            body, status = dashboard_chat.error_page(exc, cid)
+            body, status = dashboard_chat.error_page(exc, cid, kind=kind)
         response = _html_page(
-            title="Chat", body_html=body, status_code=status, nav_links=nav, active_href="/chat",
+            title="New task" if kind else "Chat", body_html=body, status_code=status, nav_links=nav,
+            active_href="/" if kind else "/chat",
             show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request), refresh_seconds=refresh,
             fragment=_is_refresh(request),
         )
@@ -497,7 +495,7 @@ def create_app(
                     raise _HttpError(400, "Ambiguous form fields.")
                 form = {key: values[0] for key, values in fields.items()}
                 dashboard_app._verify_csrf(headers, form.get("_csrf"))
-            return await dashboard_config.page(config_socket, token, form, request.query_params, render)
+            return await dashboard_config.page(config_socket, token, form, request.query_params, render, mcp=mcp_enabled)
         except _HttpError as exc:
             return _dashboard_error("/config", exc.status, exc.message)
         except TimeoutError:
@@ -539,16 +537,22 @@ def create_app(
         except (ValueError, RecursionError):
             return JSONResponse({"error": "Invalid configuration request."}, 400, headers)
 
-    async def queue_endpoint(request: Request) -> Response:
-        assert inbox is not None
+    async def overview_endpoint(request: Request) -> Response:
         redirect = _require_admin(request)
         if redirect is not None:
             return redirect
         headers = _to_header_message(request)
         research = dashboard_app.autoresearch_enabled
         status, error = 200, ""
+        route = request.url.path
+        # A stale POST retains its URL. Polling that URL must keep the same tab.
+        if route == "/queue" and request.query_params.get("monitoring") == "1":
+            route = "/monitoring"
         try:
             if request.method == "POST":
+                assert inbox is not None
+                if route == "/queue":
+                    route = "/"
                 raw = await _dashboard_post_body(request, headers)
                 form = dashboard_app._parse_html_form_post(headers, io.BytesIO(raw))
                 try:
@@ -559,24 +563,31 @@ def create_app(
                     status, error = exc.status, exc.message
                 else:
                     focus = quote(form["ref"][0])
-                    return RedirectResponse(f"/queue?updated={action}&focus={focus}", status_code=303,
-                                            headers={"Cache-Control": "no-store"})
-            token, cookie = dashboard_app._resolve_page_csrf(headers)
-            body = await run_in_threadpool(
-                dashboard_queue.render, inbox, token, research=research, config=config_socket is not None,
-                notice=request.query_params.get("updated"), error=error,
-                after=request.query_params.get("after", ""), focus=request.query_params.get("focus", ""),
+                    location = f"{route}?updated={action}&focus={focus}"
+                    view = request.query_params.get("view")
+                    if view in ("running", "waiting", "attention"):
+                        location += f"&view={view}"
+                    return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+            token, cookie = dashboard_app._resolve_page_csrf(headers) if inbox else ("", "")
+            title, body = await run_in_threadpool(
+                dashboard_app.overview, route, request.query_params, token=token,
+                config=config_socket is not None, error=error,
             )
             response = _html_page(
-                title="Queue", body_html=body, status_code=status, nav_links=nav, active_href="/queue",
-                fragment=_is_refresh(request),
+                title=title, body_html=body, status_code=status, nav_links=nav,
+                active_href="/",
+                fragment=_is_refresh(request), refresh_seconds=15, form_page=inbox is not None,
                 show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request),
             )
-            response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            if cookie:
+                response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
             return response
         except _HttpError as exc:
             return _dashboard_error("/queue", exc.status, exc.message)
         except (OSError, ValueError):
+            if inbox is None:
+                return _dashboard_error(route, 500, "Internal Server Error")
             return _dashboard_error("/queue", 503, "Queue state unavailable")
 
     async def reviews_endpoint(request: Request) -> Response:
@@ -593,8 +604,9 @@ def create_app(
                 return RedirectResponse("/reviews?queued=1", status_code=303, headers={"Cache-Control": "no-store"})
 
             token, cookie = dashboard_app._resolve_page_csrf(headers)
-            body = dashboard_reviews.render(
-                public_state_dir, token, queued=request.query_params.get("queued") == "1",
+            body = await run_in_threadpool(
+                dashboard_reviews.render, public_state_dir, token, task_navigation=dashboard_app.task_navigation,
+                queued=request.query_params.get("queued") == "1",
                 webhook_enabled=bool(webhook_secret),
             )
             response = _html_page(
@@ -602,7 +614,7 @@ def create_app(
                 fragment=_is_refresh(request),
                 body_html=body,
                 nav_links=nav,
-                active_href="/reviews",
+                active_href="/",
                 show_logout=admin_secret is not None,
                 logout_csrf=_logout_csrf(request),
             )
@@ -767,7 +779,7 @@ def create_app(
                         + '<div class="banner error" role="alert">This authorization request is unknown, expired, or has already been used.</div>'
                     ),
                     nav_links=nav,
-                    active_href="/mcp/sessions",
+                    active_href=settings_href,
                     show_logout=admin_secret is not None,
                     logout_csrf=logout_csrf,
                     status_code=400,
@@ -811,7 +823,7 @@ def create_app(
                 title="Authorize MCP Client",
                 body_html=body,
                 nav_links=nav,
-                active_href="/mcp/sessions",
+                active_href=settings_href,
                 show_logout=admin_secret is not None,
                 logout_csrf=logout_csrf,
                 form_page=False,
@@ -830,7 +842,7 @@ def create_app(
                 title="Forbidden",
                 body_html=page_heading("Forbidden") + '<div class="banner error" role="alert">Invalid or missing CSRF token.</div>',
                 nav_links=nav,
-                active_href="/mcp/sessions",
+                active_href=settings_href,
                 show_logout=admin_secret is not None,
                 logout_csrf=logout_csrf,
                 status_code=403,
@@ -857,7 +869,7 @@ def create_app(
                     title="Bad Request",
                     body_html=page_heading("Bad Request") + '<div class="banner error" role="alert">Unsupported consent action.</div>',
                     nav_links=nav,
-                    active_href="/mcp/sessions",
+                    active_href=settings_href,
                     show_logout=admin_secret is not None,
                     logout_csrf=logout_csrf,
                     status_code=400,
@@ -868,7 +880,7 @@ def create_app(
                 title="Authorization error",
                 body_html=page_heading("Authorization error") + f'<div class="banner error" role="alert">{escape(exc)}</div>',
                 nav_links=nav,
-                active_href="/mcp/sessions",
+                active_href=settings_href,
                 show_logout=admin_secret is not None,
                 logout_csrf=logout_csrf,
                 status_code=status,
@@ -975,7 +987,7 @@ def create_app(
             else ""
         )
         body = (
-            page_heading("MCP Sessions", landscape="mcp", meta_html=heading_meta)
+            ui.settings_heading("/mcp/sessions", both=config_socket is not None, meta_html=heading_meta)
             + "".join(banners)
             + f'<section>{section_heading("Active sessions", count=len(active_rows), action_html=refresh_link)}'
             f'<div class="ui-card">{active_html}</div></section>'
@@ -1006,7 +1018,7 @@ def create_app(
             fragment=fragment,
             body_html=body,
             nav_links=nav,
-            active_href="/mcp/sessions",
+            active_href=settings_href,
             show_logout=admin_secret is not None,
             logout_csrf=logout_csrf,
             status_code=status_code,
@@ -1035,7 +1047,7 @@ def create_app(
                 title="Forbidden",
                 body_html=page_heading("Forbidden") + '<div class="banner error" role="alert">Invalid or missing CSRF token.</div>',
                 nav_links=nav,
-                active_href="/mcp/sessions",
+                active_href=settings_href,
                 show_logout=admin_secret is not None,
                 logout_csrf=logout_csrf,
                 status_code=403,
@@ -1078,14 +1090,16 @@ def create_app(
     routes: list[BaseRoute] = [
         Route("/healthz", healthz, methods=["GET"]),
         Route("/logo.png", logo, methods=["GET"]),
-        Route("/", dashboard_endpoint, methods=["GET"]),
+        Route("/", overview_endpoint, methods=["GET"]),
+        Route("/monitoring", overview_endpoint, methods=["GET"]),
         Route("/runs/{run_id:str}", dashboard_endpoint, methods=["GET"]),
     ]
 
     if inbox_ui_enabled:
+        routes.append(Route("/tasks/new/{kind:str}", chat_endpoint, methods=["GET"]))
         routes.append(Route("/chat", chat_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/chat/{conversation_id:str}", chat_endpoint, methods=["GET", "POST"]))
-        routes.append(Route("/queue", queue_endpoint, methods=["GET", "POST"]))
+        routes.append(Route("/queue", overview_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/reviews", reviews_endpoint, methods=["GET", "POST"]))
 
     if config_socket is not None:
