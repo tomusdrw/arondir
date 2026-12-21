@@ -1,10 +1,12 @@
-"""Bounded JSON replies for the worker's tool-free drafting assistants."""
+"""Shared model replies and bounded, tool-free calls to the worker's local endpoint."""
 
 import http.client
 import json
+import re
 import time
 
-from .sandbox import _endpoint
+from .config import DEFAULT_REASONING_EFFORT
+from .sandbox import _endpoint, apply_reasoning
 
 
 class ModelHTTPError(Exception):
@@ -13,18 +15,73 @@ class ModelHTTPError(Exception):
         super().__init__(f"HTTP {status}")
 
 
-def request_json(
-    active: dict, messages: list[dict], *, timeout_limit: int, max_bytes: int, reasoning_effort: str | None = None,
-) -> dict:
+class InvalidReply(ValueError):
+    """A completed model response did not contain one JSON object."""
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise InvalidReply("Each JSON field must occur only once")
+    return fields
+
+
+def _invalid_constant(_):
+    raise InvalidReply("JSON numbers must be finite")
+
+
+def json_object(output: str) -> dict:
+    """Accept one complete object, optionally enclosed in a single Markdown fence."""
+    if not isinstance(output, str):
+        raise InvalidReply("Harness result must be JSON text")
+    output = output.strip().removeprefix("\ufeff").strip()
+    fence = re.fullmatch(r"(```|~~~)[ \t]*(?:json)?[ \t]*\r?\n(.*)\n[ \t]*\1", output, re.I | re.S)
+    if fence:
+        output = fence[2]
+    try:
+        data = json.loads(output, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+    except InvalidReply:
+        raise
+    except json.JSONDecodeError as error:
+        raise InvalidReply(
+            f"Harness returned invalid JSON at line {error.lineno}, column {error.colno}: {error.msg}"
+        ) from None
+    except (ValueError, RecursionError):
+        raise InvalidReply("Harness returned invalid or excessively nested JSON") from None
+    if not isinstance(data, dict):
+        raise InvalidReply("Harness result must be a JSON object")
+    return data
+
+
+def request_json(active: dict, messages: list[dict], *, timeout_limit: int, max_bytes: int,
+                 retry_format: bool = False) -> dict:
     """Use only the active loopback endpoint. Never forward credentials or follow redirects."""
+    deadline = time.monotonic() + min(active["timeout"], timeout_limit)
+    content = _complete(active, messages, deadline, max_bytes)
+    try:
+        return json_object(content)
+    except InvalidReply:
+        if not retry_format:
+            raise
+    # Retry the original request once, without replaying malformed provider text.
+    feedback = "Return just the requested JSON object, without commentary."
+    retry = list(messages)
+    if retry and retry[0]["role"] == "system":
+        retry[0] = retry[0] | {"content": retry[0]["content"] + "\n" + feedback}
+    else:
+        retry.insert(0, {"role": "system", "content": feedback})
+    return json_object(_complete(active, retry, deadline, max_bytes))
+
+
+def _complete(active, messages, deadline, max_bytes):
     scheme, host, port, path = _endpoint(active["endpoint"])
     connection = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-    timeout = min(active["timeout"], timeout_limit)
-    deadline = time.monotonic() + timeout
+    timeout = deadline - time.monotonic()
+    if timeout <= 0:
+        raise TimeoutError
     client = connection(host, port=port, timeout=timeout)
     payload = {"model": active["model"], "messages": messages, "stream": False}
-    if reasoning_effort is not None:
-        payload["reasoning_effort"] = reasoning_effort
+    apply_reasoning(payload, active.get("reasoning_effort", DEFAULT_REASONING_EFFORT))
     try:
         client.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
         with client.getresponse() as response:
@@ -43,10 +100,4 @@ def request_json(
     choice = json.loads(raw)["choices"][0]
     if choice.get("finish_reason") not in (None, "stop"):
         raise ValueError("Incomplete response")
-    content = choice["message"]["content"].strip()
-    if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
-        content = content.partition("\n")[2][:-3]
-    answer = json.loads(content)
-    if not isinstance(answer, dict):
-        raise ValueError("Expected a JSON object")
-    return answer
+    return choice["message"]["content"]

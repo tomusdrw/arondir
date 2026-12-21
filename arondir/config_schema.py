@@ -3,7 +3,10 @@
 import re
 
 from .autoresearch_store import _valid_branch
-from .config import DEFAULT_REPAIR_ROUNDS, DEFAULT_RULES_FILE, MAX_WORKERS, MCP_SCOPES, MERGE_METHODS
+from .config import (
+    DEFAULT_REASONING_EFFORT, DEFAULT_REPAIR_ROUNDS, DEFAULT_RULES_FILE,
+    MAX_WORKERS, MCP_SCOPES, MERGE_METHODS, REASONING_EFFORTS,
+)
 from .sandbox import HarnessError, _endpoint
 
 
@@ -37,6 +40,10 @@ SCHEMA = _table(
     data_dir=_field("string", "Private worker state. Must match the deployment.", "~/.local/state/arondir"),
     endpoint=_field("string", "Loopback OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1."),
     model=_field("string", "Local model ID for the worker and this assistant."),
+    reasoning_effort=_field(
+        "string", "Reasoning effort for all model calls. Use default to omit the parameter.",
+        DEFAULT_REASONING_EFFORT, enum=list(REASONING_EFFORTS),
+    ),
     rules_file=_field("string", "Host path for OpenCode instructions. Empty disables them. Limit 16 KiB.", DEFAULT_RULES_FILE),
     timeout=_field("integer", "Time limit for a model task, in seconds.", 900),
     git_timeout=_field("integer", "Git and GitHub timeout in seconds. Defaults to 60 for the queue and 90 for targets."),

@@ -133,6 +133,16 @@ def test_a_reformat_cannot_reverse_a_recognized_review_verdict(model_job, tmp_pa
         worker._ask_structured(job, "reviewing", tmp_path, job.body, schema="shape")
 
 
+def test_a_reformat_cannot_authorize_actions_on_review_threads(model_job, tmp_path):
+    worker, job = model_job
+    worker.harness.ask.side_effect = [
+        "Fixed a missing docstring.",
+        '{"changed":true,"addressed":[10],"replies":[{"id":10,"body":"Resolved."}]}',
+    ]
+    result = worker._ask_structured(job, "maintaining", tmp_path, job.body, schema="shape")
+    assert result["changed"] is True and not result.get("addressed") and not result.get("replies")
+
+
 @pytest.mark.parametrize("ambiguous", [
     '{"verdict": [], "body": "OK"}',
     '{"verdict":"REQUEST_CHANGES","verdict":"APPROVE"}',

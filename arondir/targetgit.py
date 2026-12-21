@@ -44,7 +44,7 @@ class TargetGit:
         self.remote = f"https://github.com/{repo}.git"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None):
+    def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None, index_file=None):
         remote = not local_only and args[0] in {"ls-remote", "fetch", "push"}
         env = {k: v for k, v in github_env(self.app, remote=remote).items() if not k.startswith("GIT_")}
         env.update(
@@ -52,6 +52,8 @@ class TargetGit:
             GIT_TERMINAL_PROMPT="0",
         )
         argv = ["git"]
+        if index_file is not None:
+            env["GIT_INDEX_FILE"] = str(index_file)
         if git_dir is not None:
             argv.extend(["--git-dir", str(git_dir)])
         if work_tree is not None:
@@ -362,6 +364,39 @@ class TargetGit:
             source,
             skip_top=lambda name: name.lower() == ".git" or name == ".auto" or name.startswith(".pi")
         )
+
+    def export_index(self, destination: Path, *, tree=None):
+        """Export exactly the staged files, excluding even ignored files in the controller."""
+        destination.mkdir(mode=0o700)
+        try:
+            export = ("checkout-index", "--all", f"--prefix={destination.absolute()}/")
+            if tree is None:
+                self.git(*export)
+            else:
+                # Read the original baseline without touching staged repairs or a pending merge.
+                if not SHA.fullmatch(tree):
+                    raise TargetGitError("Invalid baseline tree")
+                with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                    index = Path(tmp).absolute() / "index"
+                    self.git("read-tree", tree, index_file=index)
+                    self.git(*export, index_file=index)
+            self._validate_copy_source(destination)
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
+
+    def restore_setup_tree(self, tree):
+        """Restore the verified pre-search index while keeping the original commit as the parent."""
+        if not SHA.fullmatch(tree):
+            raise TargetGitError("Invalid setup tree")
+        self.git("read-tree", "--reset", "-u", tree)
+
+    def staged_paths(self, base=None):
+        """Include both sides of renames when checking protected inputs."""
+        if base is not None and not SHA.fullmatch(base):
+            raise TargetGitError("Invalid comparison tree")
+        names = self.git("diff", "--cached", "--no-renames", "--name-only", "-z", base or "HEAD")[1]
+        return [os.fsdecode(name) for name in names.split(b"\0") if name]
 
     def changed_files(self):
         names = self.git("diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMRT")[1]

@@ -37,8 +37,9 @@
   staged diffs to detect no progress or cycles. Allow one explicit request to
   recheck unchanged code for a suspected transient failure.
 - Repeat privacy validation and all required checks from the start on each
-  changed candidate. Keep Pi's original checkpoint isolated. When the repaired
-  change differs, label the measurements as taken before repair.
+  changed candidate. Keep Pi's original checkpoint isolated. Review and
+  remeasure every repaired Git tree against the frozen baseline. Discard
+  earlier measurements if a repair loses the improvement.
 - Run `uv run pytest -q tests/test_delivery.py tests/test_autoresearch_workflow.py tests/test_workflow.py tests/test_harness.py tests/test_workers.py`
   to cover multi-round publication, environment recovery, sandbox isolation,
   cancellation and automatic assessment in serial and parallel workers.
@@ -54,7 +55,9 @@
   requires intervention. For project errors, retry the frozen install on the
   repaired tree. The setup patch alone cannot qualify as an optimization.
 - Maintain the original Autoresearch PR through the regular CI and feedback
-  workflow in a separate directory. Keep the experiment metrics and history.
+  workflow in a separate directory. Preserve experiment history. Verify
+  the repaired PR against the same baseline and attach its new samples to
+  the job only after the verified commit reaches the remote branch.
   Check the author, branch, expected commit, cancellation and authorization
   before acting. Reconcile interrupted pushes or replies on restart.
 - Use private planning notes unless the repository needs a plan file. A plan

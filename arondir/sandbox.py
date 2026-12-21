@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .config import DEFAULT_REASONING_EFFORT
 from .discovery import PreparationBlocked
 
 
@@ -87,6 +88,14 @@ def _endpoint(value):
         raise HarnessError("The model endpoint must be a loopback HTTP OpenAI-compatible base URL") from exc
 
 
+def apply_reasoning(payload, effort):
+    """Apply the operator's choice even when a sandbox client supplies its own setting."""
+    if effort == "default":
+        payload.pop("reasoning_effort", None)
+    else:
+        payload["reasoning_effort"] = effort
+
+
 class _ModelRequest(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(max(0.01, self.server.deadline - time.monotonic()))
@@ -117,6 +126,7 @@ class _ModelRequest(BaseHTTPRequestHandler):
                     payload.get("model") != self.server.model):
                 self.send_error(400)
                 return
+            apply_reasoning(payload, self.server.reasoning_effort)
             client.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
             with client.getresponse() as upstream:
                 if upstream.status >= 300:
@@ -169,10 +179,11 @@ class _ModelSocket(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 @contextlib.contextmanager
-def _model_socket(path, endpoint, model, timeout):
+def _model_socket(path, endpoint, model, timeout, *, reasoning_effort=DEFAULT_REASONING_EFFORT):
     with _ModelSocket(str(path), _ModelRequest) as server:
         server.endpoint = endpoint
         server.model = model
+        server.reasoning_effort = reasoning_effort
         server.deadline = time.monotonic() + timeout
         server.diagnostics = deque(maxlen=8)
         worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)

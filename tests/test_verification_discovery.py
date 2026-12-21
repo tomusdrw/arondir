@@ -248,7 +248,6 @@ def test_candidate_setup_repair_retains_new_checks_and_private_evidence(tmp_path
     worker, job, target = fixture(tmp_path)
     write_package(target.work, {"lint": "eslint"})
     target.stage = lambda: (target.work / "package.json").read_bytes()
-    target.changed_files = lambda: ["package.json"]
     monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: tmp_path / "runtime")
     attempts = []
 
@@ -265,5 +264,6 @@ def test_candidate_setup_repair_retains_new_checks_and_private_evidence(tmp_path
 
     worker.harness.project_checks.side_effect = install
     worker.harness.ask.side_effect = repair
-    assert worker._verify_changes(job, target, REPO, context=job.body) == ["package.json"]
+    worker._verify_changes(job, target, REPO, context=job.body)
+    assert json.loads(target.stage())["scripts"] == {"test": "runner"}
     assert attempts == [["pnpm lint"], ["pnpm lint", "pnpm test"]]

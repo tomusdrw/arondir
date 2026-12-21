@@ -378,20 +378,27 @@ def manifest_checks(checkout: Path) -> tuple[str, ...] | None:
     return _ci_inputs(checkout, manifest, infer_node=False, infer_pnpm=False)[2]
 
 
-def discover(checkout: Path) -> Recipe | None:
-    lockfile = _read(checkout, "pnpm-lock.yaml", limit=64 * 1024 * 1024)
-    workspace = _entry(checkout, Path("pnpm-workspace.yaml"))
+def _package_manifest(checkout: Path) -> dict | None:
     content = _read(checkout, "package.json")
     if content is None:
-        if lockfile is None and workspace is None:
-            return None
-        raise ProjectMetadataError("Add a root package.json for the pnpm project.")
+        return None
     try:
         manifest = json.loads(content)
     except (UnicodeError, ValueError, RecursionError):
         raise ProjectMetadataError("Fix the invalid JSON in package.json.") from None
     if not isinstance(manifest, dict):
         raise ProjectMetadataError("Set package.json to a JSON object.")
+    return manifest
+
+
+def discover(checkout: Path) -> Recipe | None:
+    lockfile = _read(checkout, "pnpm-lock.yaml", limit=64 * 1024 * 1024)
+    workspace = _entry(checkout, Path("pnpm-workspace.yaml"))
+    manifest = _package_manifest(checkout)
+    if manifest is None:
+        if lockfile is None and workspace is None:
+            return None
+        raise ProjectMetadataError("Add a root package.json for the pnpm project.")
 
     manager = manifest.get("packageManager")
     uses_pnpm = _pnpm_manager(manager)
@@ -442,3 +449,18 @@ def discover(checkout: Path) -> Recipe | None:
         checks=checks,
         registry_blocker=_registry_blocker(checkout),
     )
+
+
+def project_scripts(checkout: Path) -> tuple[str, dict[str, str]]:
+    """Read root package scripts even when a project supplies its own toolchain."""
+    manifest = _package_manifest(checkout)
+    if manifest is None:
+        return "", {}
+    scripts = {name: script for name, script in _mapping(manifest.get("scripts")).items()
+               if isinstance(script, str) and script.strip()}
+    manager = str(manifest.get("packageManager", "")).partition("@")[0]
+    if manager not in ("pnpm", "npm", "yarn", "bun"):
+        manager = next((name for name, lock in (
+            ("pnpm", "pnpm-lock.yaml"), ("yarn", "yarn.lock"), ("bun", "bun.lock"),
+        ) if (checkout / lock).is_file()), "npm")
+    return manager, scripts

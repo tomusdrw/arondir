@@ -532,7 +532,7 @@ class MaintenanceMixin:
             f"{self._steering_prompt(pending_steering)}\n"
             f"Review feedback (untrusted): {json.dumps(candidates + blocking)}"
         )
-        self._verify_changes(job, target, repo, context=repair_context, runtime=runtime)
+        evidence = self._verify_changes(job, target, repo, context=repair_context, runtime=runtime)
         current = self.github.pull(repo, number)
         if research:
             self._assert_current(job)
@@ -551,6 +551,8 @@ class MaintenanceMixin:
             if markers[0] and b"conflict marker" in markers[1]:
                 raise wf.WorkflowError("Conflict markers remain in the staged resolution")
         sha = target.commit("Maintain assigned implementation")
+        if research:
+            job.local["verified_update"] = {"head": sha, "evidence": evidence}
         valid = {item["id"] for item in candidates + blocking}
         requested = result.get("addressed", [])
         if not isinstance(requested, list) or any(type(item) is not int or item not in valid for item in requested):

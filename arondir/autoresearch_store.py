@@ -12,10 +12,12 @@ import stat
 import tempfile
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from .config import REPO_NAME
 
@@ -246,6 +248,15 @@ def _read_json_file(path: Path, *, missing_ok: bool = False) -> dict | None:
     return data
 
 
+@dataclass(frozen=True)
+class ExperimentSessionRow:
+    """Only the last complete Pi attempt can receive a learning note."""
+
+    timestamp: int | float | str
+    row_id: int
+    fingerprint: int
+
+
 @dataclass
 class ExperimentLogCursor:
     """Source identity and session numbering for one observed log generation."""
@@ -255,28 +266,48 @@ class ExperimentLogCursor:
     ctime_ns: int
     size: int
     fingerprint: bytes
-    offset: int = -1
+    offset: int = -1  # Start of the last complete attempt, independent of session logging.
+    change: Literal["new", "append", "rewrite"] = "new"
     count: int = 0
-    # (byte offset, Pi timestamp) -> (session row ID, displayed content hash).
-    session_rows: dict[tuple[int, int | float | str], tuple[int, int]] = field(default_factory=dict, repr=False)
+    session_row: ExperimentSessionRow | None = None
+    # The session counter can span multiple windows. Only a full log gives an exact total.
+    total_attempts: int | None = None
+    first_attempt: tuple | None = None
+
+    def incomplete_rewrite_of(self, previous: ExperimentLogCursor) -> bool:
+        """A new first run can establish a genuinely shorter history in the same file."""
+        if (self.first_attempt is not None and previous.first_attempt is not None
+                and self.first_attempt != previous.first_attempt):
+            return False
+        if self.total_attempts is None or previous.total_attempts is None:
+            # Pi edits the last run in place. Its start stays fixed as the
+            # note grows or shrinks, even when the visible window moves.
+            return self.offset < previous.offset
+        # A partial learning note can already exceed the old file size, while
+        # a fully written replacement note can be shorter than its predecessor.
+        return self.total_attempts < previous.total_attempts
 
 
 @dataclass(frozen=True)
 class _LogWindow:
-    header: bytes
+    head: bytes
     offset: int
     tail: bytes
 
+    @property
+    def header(self) -> bytes:
+        return self.head[:self.head.find(b"\n") + 1]
+
     def lines(self) -> Iterator[tuple[int, str]]:
-        if self.header:
-            yield 0, self.header.decode("utf-8", errors="replace")
+        if header := self.header:
+            yield 0, header.decode("utf-8", errors="replace")
         offset = self.offset
         for raw in self.tail.splitlines(keepends=True):
             yield offset, raw.decode("utf-8", errors="replace")
             offset += len(raw)
 
     def fingerprint(self) -> bytes:
-        digest = hashlib.sha256(self.header)
+        digest = hashlib.sha256(self.head)
         digest.update(self.tail)
         return digest.digest()
 
@@ -285,13 +316,13 @@ def _read_log_window(fd: int, size: int) -> _LogWindow:
     """Read the bounded header and tail at a fixed end position on the same file."""
     if size <= _MAX_LOG_BYTES:
         return _LogWindow(b"", 0, os.pread(fd, size, 0))
-    header, sep, _ = os.pread(fd, min(size, 4096), 0).partition(b"\n")
+    head = os.pread(fd, min(size, 4096), 0)
     # Start one byte earlier so a line exactly at the boundary survives.
     start = size - _MAX_LOG_BYTES - 1
     raw = os.pread(fd, _MAX_LOG_BYTES + 1, start)
     newline = raw.find(b"\n")
     offset = newline + 1 if newline >= 0 else len(raw)
-    return _LogWindow(header + sep if sep else b"", start + offset, raw[offset:])
+    return _LogWindow(head, start + offset, raw[offset:])
 
 
 def _open_experiment_log_fd(root: Path) -> int | None:
@@ -636,53 +667,51 @@ def _normalize_direction(raw: object) -> str | None:
     return None
 
 
+def _metric_field(field, values, normalize=lambda s: s.strip() if isinstance(s, str) else None):
+    supplied = [normalize(value) for value in values if value is not None]
+    if not supplied:
+        return None
+    if None in supplied or len(set(supplied)) != 1:
+        raise ValueError(f"Invalid or conflicting metric {field}.")
+    return supplied[0]
+
+
 def _extract_metric_value(
     record: dict, known_name: str | None
 ) -> tuple[float | None, str | None, str | None, str | None]:
-    name = record.get("metric_name") or record.get("metricName")
-    unit = record.get("metric_unit") or record.get("metricUnit")
-    direction = _normalize_direction(
-        record.get("direction") or record.get("metric_direction") or record.get("bestDirection")
-    )
-    if direction is None and isinstance(record.get("higher_is_better"), bool):
-        direction = "higher" if record["higher_is_better"] else "lower"
+    raw = record.get("metric")
+    nested = raw if isinstance(raw, dict) else {}
+    name = _metric_field("name", [record.get("metric_name"), record.get("metricName"), nested.get("name")])
+    unit = _metric_field("unit", [
+        record.get("metric_unit"), record.get("metricUnit"), record.get("unit"), nested.get("unit"),
+    ])
+    higher = record.get("higher_is_better")
+    direction = _metric_field("direction", [
+        record.get("direction"), record.get("metric_direction"), record.get("bestDirection"),
+        nested.get("direction"), ("higher" if higher else "lower") if isinstance(higher, bool) else None,
+    ], _normalize_direction)
+    if name == "" or (name and known_name and name != known_name):
+        raise ValueError("The primary metric name changed.")
 
-    raw_metric = record.get("metric")
-    num = _finite_number(raw_metric)
-    if num is None and isinstance(raw_metric, dict):
-        name = name or raw_metric.get("name")
-        unit = unit or raw_metric.get("unit")
-        direction = direction or _normalize_direction(raw_metric.get("direction"))
-        for key in ("value", "val", "score"):
-            num = _finite_number(raw_metric.get(key))
-            if num is not None:
-                break
-
-    if num is None and isinstance(record.get("metrics"), dict) and record["metrics"]:
+    # Pi stores the primary scalar separately from its secondary metrics. A
+    # missing or malformed primary cannot be repaired using a different score.
+    if "metric" in record:
+        num = _finite_number(raw)
+        if nested:
+            num = _finite_number(next((nested[k] for k in ("value", "val", "score") if k in nested), None))
+    elif "metrics" in record:
         metrics = record["metrics"]
-        preferred_keys = [k for k in (known_name, name, "value", "primary") if k]
-        for key in preferred_keys:
-            if key in metrics:
-                num = _finite_number(metrics[key])
-                if num is not None:
-                    name = name or str(key)
-                    break
-        if num is None:
-            for key, val in metrics.items():
-                num = _finite_number(val)
-                if num is not None:
-                    name = name or str(key)
-                    break
-
-    if num is None:
-        for key in ("value", "score"):
-            num = _finite_number(record.get(key))
-            if num is not None:
-                break
-
-    norm_name = str(name).strip() if isinstance(name, str) and name.strip() else None
-    norm_unit = str(unit).strip() if isinstance(unit, str) and unit.strip() else None
-    return num, norm_name, norm_unit, direction
+        if not isinstance(metrics, dict):
+            raise ValueError("Expected a mapping of metric names to values.")
+        name = known_name or name
+        if not name and len(metrics) == 1:
+            name = next(iter(metrics))
+        num = _finite_number(metrics.get(name)) if name else None
+    else:
+        # Legacy scalar aliases are ambiguous once a different primary has
+        # been declared. Require the row itself to identify their metric.
+        num = _finite_number(record.get("value", record.get("score"))) if name or not known_name else None
+    return num, name, unit, direction
 
 
 def parse_experiment_log(
@@ -710,14 +739,24 @@ def poll_experiment_log(
     try:
         st = os.fstat(fd)
         source = (st.st_dev, st.st_ino)
-        if previous is not None and (previous.source != source or previous.size > st.st_size):
+        if previous is not None and previous.source != source:
             previous = None
+        # Pi truncates the mirror before rewriting it with prev_learning.
+        if previous is not None and st.st_size == 0:
+            return previous, None
         if (previous is not None and previous.size == st.st_size
                 and previous.mtime_ns == st.st_mtime_ns and previous.ctime_ns == st.st_ctime_ns):
             return previous, None
         window = _read_log_window(fd, st.st_size)
+        # A rewrite can also finish between fstat and pread. A full-length
+        # read at the old size would then end in the middle of the new row.
+        end = os.fstat(fd)
+        if (window.offset + len(window.tail) != st.st_size or end.st_size != st.st_size
+                or end.st_mtime_ns != st.st_mtime_ns or end.st_ctime_ns != st.st_ctime_ns):
+            return previous, None
         cursor = ExperimentLogCursor(source, st.st_mtime_ns, st.st_ctime_ns, st.st_size, window.fingerprint())
-        if previous is not None:
+        appended = False
+        if previous is not None and previous.size <= st.st_size:
             # A truncate-and-rewrite can grow past the last size between polls.
             # Verify only the bytes visible in the previous bounded window.
             if st.st_size == previous.size:
@@ -726,13 +765,43 @@ def poll_experiment_log(
                 prefix = hashlib.sha256(memoryview(window.tail)[:previous.size]).digest()
             else:
                 prefix = _read_log_window(fd, previous.size).fingerprint()
-            if prefix == previous.fingerprint:
-                cursor.offset, cursor.count = previous.offset, previous.count
+            appended = prefix == previous.fingerprint
+            if appended:
                 if st.st_size == previous.size:
-                    return cursor, None
+                    return replace(previous, mtime_ns=st.st_mtime_ns, ctime_ns=st.st_ctime_ns), None
+                cursor.offset = previous.offset
     finally:
         os.close(fd)
-    return cursor, _parse_log_window(window, default_direction, source_offsets)
+    # Stage offsets until we know the snapshot is complete. A verified append
+    # may shift the bounded window and legitimately show fewer experiments.
+    offsets = [] if source_offsets is not None else deque(maxlen=1)
+    parsed = _parse_log_window(window, default_direction, offsets)
+    if offsets:
+        cursor.offset = max(cursor.offset, offsets[-1])
+    attempts = parsed["experiments"]
+    if window.offset > len(window.header):
+        # A first poll can already be missing the start of the history. Use
+        # the bounded header read to recognize a restart, without replaying it.
+        if appended and previous.first_attempt is not None:
+            cursor.first_attempt = previous.first_attempt
+        else:
+            start = _LogWindow(b"", 0, window.head)
+            attempts = _parse_log_window(start, default_direction, None)["experiments"]
+    else:
+        cursor.total_attempts = len(attempts)
+    if cursor.first_attempt is None and attempts:
+        first = attempts[0]
+        cursor.first_attempt = (first["timestamp"], first["commit"], first["metric"], first["status"])
+    if previous is not None:
+        if appended:
+            cursor.change = "append"
+        elif cursor.incomplete_rewrite_of(previous):
+            return previous, None
+        elif cursor.first_attempt == previous.first_attempt:
+            cursor.change = "rewrite"
+    if source_offsets is not None:
+        source_offsets.extend(offsets)
+    return cursor, parsed
 
 
 def classify_experiments(experiments: list[dict]) -> dict[str, int]:
@@ -806,11 +875,14 @@ def _experiment_diagnostic(record: dict, status: str) -> str:
 
 
 def _parse_log_window(
-    window: _LogWindow | None, default_direction: str | None, source_offsets: list[int] | None,
+    window: _LogWindow | None, default_direction: str | None, source_offsets: list[int] | deque[int] | None,
 ) -> dict:
     metric_name: str | None = None
     metric_unit: str | None = None
     direction: str | None = None
+    metric_error = None
+    invalid_header = False
+    baseline_seen = False
     experiments: list[dict] = []
 
     if window is not None:
@@ -825,24 +897,40 @@ def _parse_log_window(
             if not isinstance(record, dict):
                 continue
 
-            val, rec_name, rec_unit, rec_dir = _extract_metric_value(record, metric_name)
-            if metric_name is None and rec_name is not None:
-                metric_name = rec_name
-            if metric_unit is None and rec_unit is not None:
-                metric_unit = rec_unit
-            if direction is None and rec_dir is not None:
-                direction = rec_dir
-
             rec_type = str(record.get("type") or "").strip().lower()
-            has_outcome = any(
-                k in record for k in ("status", "verdict", "metric", "metrics", "value", "score")
+            header = rec_type in {"config", "session", "header", "init"} and not (
+                "status" in record or "verdict" in record
             )
-            if rec_type in {"config", "session", "header", "init"} and "status" not in record and "verdict" not in record:
-                continue
-            if not has_outcome:
-                continue
+            status = _normalize_status(record.get("status", record.get("verdict")))
+            try:
+                val, rec_name, rec_unit, rec_dir = _extract_metric_value(record, metric_name)
+                if metric_unit is not None and rec_unit is not None and rec_unit != metric_unit:
+                    raise ValueError("The primary metric unit changed.")
+                if direction and rec_dir and rec_dir != direction:
+                    raise ValueError("The primary metric direction changed.")
+                if invalid_header or (baseline_seen and (
+                    (rec_name is not None and metric_name is None)
+                    or (rec_unit is not None and metric_unit is None)
+                    or (rec_dir and not direction and rec_dir != (_normalize_direction(default_direction) or "lower"))
+                )):
+                    raise ValueError("The benchmark definition changed.")
+                if not header and status == "keep" and val is None:
+                    raise ValueError("A kept run has no finite value for the primary metric.")
+                metric_name = metric_name or rec_name
+                metric_unit = rec_unit if metric_unit is None else metric_unit
+                direction = direction or rec_dir
+                baseline_seen |= status == "keep"
+            except ValueError as exc:
+                metric_error = metric_error or str(exc)
+                invalid_header |= header
+                val = None
+                if status == "keep":
+                    status = "invalid_metric"
 
-            status = _normalize_status(record.get("status") if "status" in record else record.get("verdict"))
+            if header or not any(
+                k in record for k in ("status", "verdict", "metric", "metrics", "value", "score")
+            ):
+                continue
 
             raw_commit = record.get("commit") if "commit" in record else record.get("sha")
             commit = raw_commit.strip() if isinstance(raw_commit, str) and raw_commit.strip() else None
@@ -871,7 +959,7 @@ def _parse_log_window(
                     "description": description,
                     "duration_ms": duration_ms,
                     "timestamp": _sanitize_timestamp(record.get("timestamp")),
-                    "diagnostic": _experiment_diagnostic(record, status),
+                    "diagnostic": metric_error if status == "invalid_metric" else _experiment_diagnostic(record, status),
                 }
             )
 
@@ -887,6 +975,7 @@ def _parse_log_window(
             **summary,
         },
         **counts,
+        **({"metric_error": metric_error} if metric_error else {}),
         "best_commit": best_commit,
     }
 

@@ -8,7 +8,7 @@ For one task with a known target, use [Tasks → New task](../README.md#manage-t
 
 The agent returns a conversational `reply` and a complete list of `tasks`. It can ask questions without proposing work. Each task carries a title, type, target, Markdown brief and validated settings. Ask for revisions in the conversation. Approval queues the displayed list once. Subsequent turns include summaries of earlier tasks and their current stages.
 
-Task conversations request `reasoning_effort: "high"` from the local model on every attempt, including corrections and single-task edits. The endpoint controls how it handles this setting. The separate configuration assistant uses the endpoint's default.
+Task conversations use the [worker's reasoning effort](../README.md#choose-the-reasoning-effort) on every attempt, including corrections and single-task edits. The configuration assistant uses the same setting. It can retry an unreadable model reply once within the original time limit. Saving and applying a proposal still require operator action.
 
 `depends_on` contains one-based indices of earlier tasks in this proposal. A dependent task waits for completion, review, merge or an open PR. For a review of a new PR, `pr_from` names an earlier implementation or PR-producing research task. The worker takes the URL from that job and checks the repository again. References never cross submissions. An existing PR can be referenced by URL in a later turn.
 

@@ -122,9 +122,7 @@ def _complete_pr_link(tasks, links: set[str]):
 
 
 def _chat_completion(config: dict, messages: list[dict]) -> dict:
-    return request_json(
-        config, messages, timeout_limit=_ATTEMPT_TIMEOUT, max_bytes=256 * 1024, reasoning_effort="high",
-    )
+    return request_json(config, messages, timeout_limit=_ATTEMPT_TIMEOUT, max_bytes=256 * 1024)
 
 
 def _proposal(config, messages, links, repos, caps):
