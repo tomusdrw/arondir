@@ -266,6 +266,8 @@ By default the app reviews existing and new open, ready PRs by people, including
 | `auto_review_bots` | `false` | Set to `true` to include PRs from other bots. |
 | `auto_review_drafts` | `false` | Set to `true` for comment-only draft feedback. Marking the PR ready starts a new review even on the same commit. |
 
+When `auto_review_bots = false`, a direct request or authorized command for another bot’s PR follows the [review on request](#review-on-request) rules. It needs separate consent, waits for a ready PR and receives no automatic check. Commands cannot override a disabled owner or reviewing-app setting.
+
 Arondir posts a GitHub review with a summary and inline comments for findings on verified diff lines. New commits follow [the configured delay](#what-triggers-another-review). Use `@arondir-bot stop` or **Tasks → Reviews → Stop watching** for one PR. Removing the repository from `auto_review_repos` stops unsolicited follow-up. Direct requests and commands keep their own consent rules.
 
 To show an optional **Arondir Review** check on the reviewed commit, grant the app [**Checks → Read and write**](https://docs.github.com/en/rest/checks/runs#create-a-check-run), [approve the permission change on the installation](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration) and set `publish_checks = true`. The check links to the submitted review. Approval reports success, comments report neutral and requested changes report failure. Check write errors appear in **Tasks → Reviews** and leave review submission enabled.
