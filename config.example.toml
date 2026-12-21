@@ -16,6 +16,9 @@ data_dir = "~/.local/state/arondir"
 # OpenAI-compatible local model server listening on loopback.
 endpoint = "http://127.0.0.1:8080/v1"
 model = "local-coder"
+# Applies to OpenCode, Pi and both chat assistants. Use "default" to omit
+# the request parameter on servers without reasoning effort support.
+reasoning_effort = "high"  # default, low, medium, high
 # Arondir czyta plik UTF-8 na hoście przed każdym zadaniem OpenCode, także recenzją.
 # Ścieżki względne liczy od katalogu tego pliku TOML.
 # Pusty ciąg "" lub same białe znaki wyłączają reguły.
@@ -53,7 +56,8 @@ toolchains = []
 # Supply the PEM via ARONDIR_GITHUB_APP_PRIVATE_KEY or set a worker-only file.
 # private_key_file = "github-app.pem"  # Relative to this TOML file
 
-# Optional overrides for discovered checks. Other projects can specify their own checks here.
+# Implementation jobs use these overrides in place of discovered checks.
+# Autoresearch combines these with discovery, the root build script and checks_cmd.
 [checks]
 "example-org/widget" = ["python3 -m unittest discover -s tests"]
 # "*" = ["make test"]

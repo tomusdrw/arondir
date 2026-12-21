@@ -9,10 +9,10 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from arondir.discovery import PreparationBlocked, ProjectMetadataError
-from arondir.harness import Harness, HarnessError, _answer, _model_socket
+from arondir.harness import Harness, HarnessError, _OpenCodeAnswer, _answer, _model_socket, ask_structured
 from arondir.session_log import read_session
 from arondir.telemetry import Trace
 
@@ -34,6 +34,7 @@ class SyntheticModel(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         body = json.loads(self.rfile.read(length))
+        self.server.efforts.append(body.get("reasoning_effort"))
         if body["model"] != "fixture-model":
             self.send_error(400)
             return
@@ -63,6 +64,99 @@ class SyntheticModel(BaseHTTPRequestHandler):
 
 
 class HarnessTests(unittest.TestCase):
+    def test_editing_stages_restate_reports_without_repeating_the_edit_or_authorizing_replies(self):
+        for stage, report in (
+            ("planning", {"plan_path": "docs/plans/feature.md", "public_title": "Add feature"}),
+            ("implementing", {"public_summary": "Added the feature."}),
+            ("maintaining", {"changed": True, "reason": "Repaired the build."}),
+        ):
+            with self.subTest(stage=stage):
+                harness = Mock()
+                harness.ask.return_value = "Final report with some extra prose"
+                harness.reason.return_value = dict(report, addressed=[23], replies=[{"id": 23, "body": "Posted"}])
+                self.assertEqual(ask_structured(harness, stage, Path("."), "private task"), report)
+                harness.ask.assert_called_once()
+                harness.reason.assert_called_once()
+                self.assertEqual(harness.reason.call_args.args[0], "format_report")
+                self.assertEqual(harness.reason.call_args.args[2], {"report": harness.ask.return_value})
+                self.assertNotIn("private task", str(harness.reason.call_args))
+
+    def test_unclear_edit_report_cannot_create_a_new_decision(self):
+        harness = Mock()
+        harness.ask.return_value = "Not sure what happened"
+        harness.reason.return_value = {"approved": True}
+        with self.assertRaisesRegex(HarnessError, "substantiate"):
+            ask_structured(harness, "maintaining", Path("."), "private task")
+        harness.ask.assert_called_once()
+        harness.reason.assert_called_once()
+
+    def test_reviews_retry_original_evidence_once_and_ignore_unparseable_answers(self):
+        for stage in ("reviewing", "benchmark_review", "research_review"):
+            with self.subTest(stage=stage):
+                harness = Mock()
+                harness.ask.side_effect = ["private invalid text", "private invalid text again"]
+                with self.assertRaisesRegex(HarnessError, "after one retry") as error:
+                    ask_structured(harness, stage, Path("."), "evidence", attachments=Path("files"))
+                self.assertEqual(harness.ask.call_count, 2)
+                self.assertEqual(harness.ask.call_args.args[:2], (stage, Path(".")))
+                self.assertIn("evidence", harness.ask.call_args.args[2])
+                self.assertEqual(harness.ask.call_args.kwargs, {"attachments": Path("files")})
+                self.assertNotIn("private invalid", str(error.exception) + str(harness.ask.call_args))
+                harness.reason.assert_not_called()
+
+    def test_complete_rejections_never_trigger_a_second_opinion(self):
+        harness = Mock()
+        harness.ask.return_value = '```json\n{"approved": false, "reason": "No offline browser."}\n```'
+        self.assertFalse(ask_structured(harness, "benchmark_review", Path("."), "evidence")["approved"])
+        harness.ask.assert_called_once()
+        harness.reason.assert_not_called()
+
+    def test_autoresearch_transcripts_stay_out_of_activity_and_session_logs(self):
+        for stage in ("benchmark_setup", "benchmark_review", "research_review"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                trace = Trace(Path(directory), "run")
+                trace.emit("sandbox_started", stage=stage)
+                answer = _OpenCodeAnswer(trace.emit, session=trace.session, stage=stage)
+                for event in [
+                    {"type": "tool_use", "part": {"tool": "bash", "state": {
+                        "input": {"command": "cat .auto/measure.sh # private goal"},
+                        "output": "private script", "status": "completed", "time": {"start": 2, "end": 7},
+                    }}},
+                    {"type": "tool_use", "part": {"tool": "read", "state": {"input": {"path": "private.py"}}}},
+                    {"type": "tool_use", "part": {"tool": "private_tool", "state": {"status": "private_status"}}},
+                    {"type": "private_event"},
+                    {"type": "text", "part": {"text": "private rejection"}},
+                    {"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": 42}}},
+                ]:
+                    answer.consume(json.dumps(event))
+                self.assertEqual(answer.finish(), "private rejection")
+                rows = read_session(trace.path.parent, trace.run_id)
+                self.assertEqual([row["title"] for row in rows], ["Started"])
+                events = [json.loads(line) for line in trace.path.read_text().splitlines()]
+                self.assertNotIn("private", str(events))
+                self.assertTrue(any(event.get("duration_ms") == 5 for event in events))
+                self.assertEqual(events[-1]["usage"], {"input": 42})
+
+    def test_autoresearch_errors_expose_only_classified_diagnostics(self):
+        error = {"type": "error", "error": {"name": "private_name", "data": {
+            "statusCode": 400, "message": "context length exceeded. private goal",
+        }}}
+        for stage in ("benchmark_setup", "benchmark_review", "research_review"):
+            with self.subTest(stage=stage):
+                emit, session = Mock(), Mock()
+                answer = _OpenCodeAnswer(emit, session=session, stage=stage)
+                with self.assertRaisesRegex(HarnessError, "HTTP 400, context limit exceeded") as caught:
+                    answer.consume(json.dumps(error))
+                self.assertNotIn("private", str(caught.exception) + str(emit.mock_calls))
+                session.record.assert_not_called()
+
+    def test_read_only_retry_can_return_a_concrete_review(self):
+        harness = Mock()
+        harness.ask.side_effect = ["See my findings above.", '{"verdict":"COMMENT","body":"Missing coverage."}']
+        self.assertEqual(ask_structured(harness, "reviewing", Path("."), "diff")["verdict"], "COMMENT")
+        self.assertEqual(harness.ask.call_count, 2)
+        harness.reason.assert_not_called()
+
     def test_prepared_runtime_is_available_only_to_model_stages_that_request_it(self):
         self._require_sandbox()
         with tempfile.TemporaryDirectory() as directory:
@@ -328,6 +422,7 @@ class HarnessTests(unittest.TestCase):
             ("127.0.0.1", 0), SyntheticModel,
         ) as model:
             model.task_messages = []
+            model.efforts = []
             rules = Path(directory) / "rules.md"
             rules.write_text("Zachowaj {{KEY}}.", encoding="utf-8")
             checkout = Path(directory) / "work"
@@ -355,6 +450,7 @@ class HarnessTests(unittest.TestCase):
                 model.shutdown()
                 worker.join()
             self.assertEqual(answer, "synthetic smoke success")
+            self.assertEqual(set(model.efforts), {"high"})
             expected = "# Reguły agentów (globalne)\n\nZachowaj {{KEY}}.\n\n---\n\n" + task
             received = "\n".join(model.task_messages)
             self.assertIn(expected, received)

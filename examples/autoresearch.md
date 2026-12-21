@@ -15,3 +15,7 @@ metric_direction: lower
 
 Profile the unit test suite and eliminate redundant setup or I/O without
 weakening assertions or skipping tests. Keep changes focused and maintainable.
+
+Use the fixed test selection and fixtures in the benchmark. Measure elapsed
+time from test runner startup until the last test passes. The benchmark
+prints one line such as `METRIC test_ms=1240` on stdout.
