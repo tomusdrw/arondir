@@ -15,7 +15,9 @@ from arondir.inbox import (
     InboxClient,
     InboxError,
     InboxWorker,
+    dashboard_url,
     is_session_revoked,
+    publish_dashboard_url,
     validate_attachments,
 )
 
@@ -29,6 +31,24 @@ def _setup_dirs(tmp_path: Path) -> tuple[InboxWorker, InboxClient]:
         tmp_path / "logs",
     )
     return worker, client
+
+
+def test_dashboard_address_override_and_removal(tmp_path, monkeypatch):
+    worker, client = _setup_dirs(tmp_path)
+    monkeypatch.setenv("ARONDIR_MCP_PUBLIC_URL", "https://worker.example.org/")
+    publish_dashboard_url(client.inbox_dir, "http://[::1]:8765/")
+    assert dashboard_url(worker.inbox_dir) == "https://worker.example.org"
+    monkeypatch.delenv("ARONDIR_MCP_PUBLIC_URL")
+    assert dashboard_url(worker.inbox_dir) == "http://[::1]:8765"
+    publish_dashboard_url(client.inbox_dir, None)
+    assert not dashboard_url(worker.inbox_dir)
+    assert not worker.pending_files()
+
+    path = worker.inbox_dir / "dashboard-url.json"
+    path.write_text(json.dumps("https://example.org/?secret=1"))
+    assert not dashboard_url(worker.inbox_dir)
+    publish_dashboard_url(client.inbox_dir, "https://user:password@example.org")
+    assert not path.exists()
 
 
 def test_validate_attachments_rejects_traversal_absolute_duplicate_and_oversize(tmp_path: Path):

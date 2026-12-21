@@ -1,7 +1,13 @@
 import json
 import os
+from html import escape
 
+import pytest
+from starlette.testclient import TestClient
+
+from arondir.autoresearch_store import write_state
 from arondir.telemetry import Alerts, Trace
+from arondir.web import create_app
 
 
 def test_trace_scopes_events_and_redacts(tmp_path, monkeypatch):
@@ -134,7 +140,8 @@ def test_delivery_intent_is_committed_before_smtp(tmp_path, monkeypatch):
     alerts.issue("job", "failed", "check failed")
 
 
-def test_blocked_report_links_only_to_github_work_items(tmp_path, monkeypatch):
+def test_blocked_report_rejects_unsafe_work_item_links(tmp_path, monkeypatch):
+    monkeypatch.delenv("ARONDIR_MCP_PUBLIC_URL", raising=False)
     trace = Trace(tmp_path, "monitor")
     alerts = Alerts(tmp_path, {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]}, trace)
     messages = []
@@ -146,10 +153,12 @@ def test_blocked_report_links_only_to_github_work_items(tmp_path, monkeypatch):
     assert 'Decision needed' in report
     assert "Choose &lt;A&gt; or B" in report
     assert f'href="{url}"' in report and "Open pull request #42" in report
-    assert 'href=' not in unsafe and 'javascript:' not in unsafe
+    assert 'javascript:' not in unsafe + messages[1].get_body(("plain",)).get_content()
+    assert 'href="https://github.com/example/widget"' in unsafe
 
 
 def test_completed_autoresearch_email_renders_and_deduplicates(tmp_path, monkeypatch):
+    monkeypatch.delenv("ARONDIR_MCP_PUBLIC_URL", raising=False)
     trace = Trace(tmp_path, "run")
     config = {"enabled": True, "from": "worker@example.org", "to": ["ops@example.org"]}
     sent = []
@@ -188,5 +197,61 @@ def test_completed_autoresearch_email_renders_and_deduplicates(tmp_path, monkeyp
     assert len(sent) == 2
     no_pr_html = sent[1].get_body(("html",)).get_content()
     assert "Autoresearch complete" in no_pr_html
-    assert "href=" not in no_pr_html
+    assert "/pull/" not in no_pr_html and "/autoresearch/" not in no_pr_html
+    assert "/runs/" not in no_pr_html and trace.path.name in no_pr_html
+
+
+def test_email_opens_exact_experiment_run_and_log_from_separate_web_container(tmp_path, monkeypatch):
+    monkeypatch.delenv("ARONDIR_MCP_PUBLIC_URL", raising=False)
+    origin = "https://arondir.example.org:8765"
+    job_id = "1" * 32
+    state = tmp_path / "autoresearch-state"
+    write_state(state, job_id, {"repo": "example/widget", "goal_summary": "Reduce latency", "status": "completed"})
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="autoresearch")
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    sent = []
+    monkeypatch.setattr(alerts, "_send", sent.append)
+
+    app = create_app(logs_dir=tmp_path / "logs", state_dir=state, inbox_dir=tmp_path / "inbox",
+                     public_url=origin + "/", admin_password="password")
+    with TestClient(app, base_url=origin) as client:
+        client.get("/", headers={"host": "untrusted.example.org"})
+        alerts.notify_autoresearch_complete(job_id, "example/widget", "Status: completed (no_improvement)")
+        message, = sent
+        plain = message.get_body(("plain",)).get_content()
+        html = message.get_body(("html",)).get_content()
+        job_url = f"{origin}/autoresearch/{job_id}"
+        run_url = f"{origin}/runs/{trace.run_id}"
+        log_url = run_url + "?paused=1&open=event-log#event-log"
+        for link in (job_url, run_url, log_url, "https://github.com/example/widget"):
+            assert f'href="{escape(link)}"' in html
+            assert link in plain
+        assert "untrusted.example.org" not in plain + html
+        assert "Open autoresearch job" in html
+
+        login = client.get(job_url)
+        assert login.url.path == "/login"
+        job = client.post("/login", data={"password": "password", "next": login.url.params["next"]})
+        assert job.status_code == 200 and "Reduce latency" in job.text
+        assert trace.run_id in client.get(run_url).text
+        log = client.get(log_url)
+        assert '<details class="diag-box" open>' in log.text and "sandbox_started" in log.text
+
+
+@pytest.mark.parametrize("bad_url", [
+    "javascript:alert(1)", "//bad.test", "https://a:b@bad.test", "https://bad.test/?token=secret",
+    "https://bad.test/#frag", "https://bad.test:65536", "https://[bad", 'https://bad.test" onclick="x',
+])
+def test_invalid_dashboard_address_does_not_break_alerts(tmp_path, monkeypatch, bad_url):
+    monkeypatch.setenv("ARONDIR_MCP_PUBLIC_URL", bad_url)
+    trace = Trace(tmp_path, "monitor")
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    sent = []
+    monkeypatch.setattr(alerts, "_send", sent.append)
+    alerts.issue("command:monitor", "failed", "Timeout")
+    for kind in ("plain", "html"):
+        body = sent[0].get_body((kind,)).get_content()
+        assert bad_url not in body and "/runs/" not in body
+        assert trace.path.name in body
 

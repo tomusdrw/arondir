@@ -77,6 +77,10 @@ The editor uses the host's `github.specs` identity to verify and sync the privat
 
 With sync enabled, a failed fetch or invalid configuration prevents worker startup. Restore a valid file in Git if it was changed or removed. To return to the host configuration, disable `ARONDIR_CONFIG_SYNC` and restart the service.
 
+### Email links
+
+Set `ARONDIR_MCP_PUBLIC_URL` to the dashboard origin recipients can reach, including any published port. If this is already set on the web container, the worker can read it from `inbox/dashboard-url.json`. The worker's own environment setting takes precedence. [Email alerts](../README.md#diagnostics-and-email) use the existing dashboard sign-in and work with MCP disabled.
+
 ### Review approvals and webhooks
 
 Enable [automatic PR reviews](../README.md#automatic-pr-reviews) in the worker TOML. Protect the dashboard with Nori authentication or set `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can authorize public reviews within the worker's `allowed_repos`. The **Reviews** tab at `/reviews` reads `public-state/reviews.json` and sends decisions through `inbox/reviews/`. Consent, delayed reviews and pending GitHub writes persist in the worker's private `review-watch.json`.

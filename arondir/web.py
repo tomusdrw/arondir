@@ -34,7 +34,7 @@ from arondir.config import MCP_SCOPES
 from arondir.config_socket import MAX_REQUEST_BYTES, request_editor
 from arondir.dashboard import DashboardApp
 from arondir.dashboard_autoresearch import LOOPBACK_HOSTS, MAX_BODY_BYTES, _HttpError, request_body_length
-from arondir.inbox import InboxClient
+from arondir.inbox import InboxClient, publish_dashboard_url
 from arondir.mcp_auth import ArondirOAuthProvider, ConsentError
 from arondir.mcp_server import create_mcp_server
 from arondir.review_hook import review_webhook
@@ -1101,6 +1101,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        if inbox_dir is not None:
+            publish_dashboard_url(inbox_dir, public_url)
         if mcp is not None:
             async with mcp.session_manager.run():
                 yield
@@ -1160,7 +1162,8 @@ def main() -> None:
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--mcp-enabled", action="store_true", default=None)
-    parser.add_argument("--public-url", default=None)
+    parser.add_argument("--public-url", default=None,
+                        help="Dashboard origin for email links and OAuth (default: ARONDIR_MCP_PUBLIC_URL)")
     parser.add_argument(
         "--allowed-host",
         action="append",
