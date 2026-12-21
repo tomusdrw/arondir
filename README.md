@@ -351,7 +351,7 @@ The private cache under `data_dir/autoresearch-benchmarks/` stores up to 16 scri
 
 The JSON API retains the original attempt numbers and exposes `setup_count`, `kept_count`, `benchmark_reused` and each attempt's `phase`. Older complete histories are classified on read. Only newly observed baselines can populate the cache.
 
-By default, the next `arondir run` resumes an interrupted search from its best kept commit or the starting commit within the remaining time and attempt budgets. Set `resume_on_restart = false` to finalize existing results immediately on restart. Harness and verification failures remain terminal. You can retry finished inbox jobs from the dashboard or JSON API.
+By default, the next `arondir run` resumes an interrupted search from its best kept commit or the starting commit within the remaining time and attempt budgets. Set `resume_on_restart = false` to finalize existing results immediately on restart. A failed final verification can trigger one [Prettier repair](#automatic-project-preparation) before publication. Unresolved verification and harness failures remain terminal. You can retry finished inbox jobs from the dashboard or JSON API.
 
 ### Autoresearch settings
 
@@ -444,6 +444,8 @@ Preparation runs in three steps:
 
 Missing inputs or unsupported dependencies create an actionable blocker in the private assignment and an email when alerts are enabled. Arondir retries through its existing queue after the retry delay. If a project needs a private registry, prepare a credential-free offline bundle outside Arondir. Place `bin/node`, `bin/pnpm`, the files those executables need, and the pnpm `store/` in the exact `data_dir/provided-runtimes/…` directory named in the blocker. The next attempt validates it by running the same frozen offline install. Keep registry credentials out of the bundle. Transient download failures can recover automatically.
 
+When a prepared pnpm project reports a Prettier formatting failure, Arondir can repair it during implementation, PR maintenance or final Autoresearch verification. Every reported source file must be part of the proposed change. Arondir runs the project's local `prettier --write` on those files in a fresh offline sandbox. It copies back only those files, checks the revised diff for private content and reruns the full verification list from the beginning. It attempts this once per candidate. Successful retries appear in **Recent steps** and do not send a failure alert.
+
 If the clean base has a missing or inconsistent lockfile, fix it on the target branch. A queued implementation becomes eligible for retry after 15 minutes. For a manual assignment, rerun `arondir run path/to/spec.md`. When the model introduces a missing, malformed, or out-of-date lockfile during implementation, Arondir passes the diagnostic back to the model for repair. If verification instead needs a missing package from an offline store, Arondir saves the candidate and resumes verification after the store is supplied.
 
 Other project types can use operator-provided checks and toolchains. Set the top-level `auto_prepare = false` to use that path for pnpm projects too.
@@ -484,7 +486,7 @@ New runs keep up to 4,000 entries with up to 4,000 characters per body in `data_
 
 Open a run to see its outcome and any next step. **Recent steps** shows up to six stages in order, including individual verification checks and retries. The timeline uses the latest worker events, so the first visible step can be partway through a long run. **Run details** shows available timing, notification status and the run ID. For a failed verification check, **Check output** shows a redacted excerpt from that attempt. Older Autoresearch runs can recover this from their matching experiment snapshot. If no output was saved, use the check number to find and rerun the command locally.
 
-Select **Ask agent** to have the worker's local model explain the failure and suggest a prompt for fixing the code or configuration. Review the suggestion before using **Copy prompt**. This action cannot run tools or edit files. It requires the inbox and public state mounts, a running `arondir serve` worker with `[mcp]` enabled, both `jobs:read` and `jobs:submit`, and an allowed repository. The worker saves the answer privately alongside the trace until it expires.
+When a task ends in failure, the worker automatically queues a local assessment and a suggested prompt for fixing the code or configuration. The dashboard updates while the model works. **Ask agent** remains available for earlier failures and **Try again** retries an unsuccessful assessment. Review the suggestion before using **Copy prompt**. The diagnosis has no tools and cannot edit files. It requires a running `arondir serve` worker with `[mcp]` enabled, both `jobs:read` and `jobs:submit`, and an allowed repository. Mount the inbox and public state in the dashboard to see the response. The private answer expires with the trace.
 
 Expand **Latest events** for a plain-text log, newest first. Each line shows the UTC time, event name and relevant `key=value` fields. The stage, repository and job appear when they change. During a live session, **Pause updates & view log** pauses updates while the worker keeps running. Diagnostic links from email open the log directly.
 

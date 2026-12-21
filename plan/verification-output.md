@@ -17,11 +17,26 @@
   event carries only the entry ID and status metadata. Match the attempt
   before reading its output. For legacy experiments, require a matching
   repository, run ID and failed verification snapshot.
-- The run form queues a fingerprint in `inbox/diagnoses` after a same-origin
-  CSRF check. The draft worker checks the active policy and reconstructs the
-  evidence from its own files. The model has no tools. The private answer
+- After `run.finished`, queue a fingerprint in `inbox/diagnoses` for eligible
+  failures. Use the same queue for manual requests after a same-origin CSRF
+  check. Successful repairs and questions awaiting input skip automatic review.
+  The draft worker checks the active policy and reconstructs the evidence
+  from its own files. The model has no tools. The private answer
   expires with the trace. Keep the web container's logs mount read-only.
 - Exercise the form, worker, redaction, retries and retention with
   `uv run pytest -q tests/test_run_diagnostics.py tests/test_dashboard_run.py`.
   Run `uv run pytest -q tests/test_dashboard.py -k browser` to check the
   clipboard and refresh behavior.
+
+## Automatic formatting
+
+- Prepared pnpm candidates get one repair attempt for a recognized Prettier
+  report. Require every file to belong to the staged change. Treat all output
+  as untrusted, invoke the local formatter with fixed arguments in a disposable
+  installation and copy only the selected source contents.
+- Rebuild the proposed diff, repeat privacy validation and start verification
+  from the first check. Autoresearch keeps the measured experiment and skips
+  publication if formatting removes the entire change.
+- Run `uv run pytest -q tests/test_autoresearch_workflow.py tests/test_harness.py tests/test_workers.py`
+  to cover publication, sandbox isolation and automatic diagnosis in both
+  single-worker and parallel runs.

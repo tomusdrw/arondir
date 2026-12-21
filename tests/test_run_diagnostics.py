@@ -242,3 +242,23 @@ def test_worker_uses_only_evidence_visible_without_the_experiment_mount(env, tmp
         serve_drafts(lambda: config, stop)
         assert "Reproduce check 1." in client.get(route).text
         assert json.loads(model.call_args.args[1][-1]["content"])["output"] == ""
+
+
+def test_automatic_assessment_keeps_the_final_check_when_repair_is_unavailable(tmp_path, monkeypatch):
+    trace = Trace(tmp_path, "run")
+    with trace.scope(repo=REPO):
+        entry = trace.session.record("verification", "check", "Verification check 1", "lint failed", status="error")
+        trace.emit("workflow", stage="verification", check_number=1, exit_status=1, verification_entry=entry)
+        trace.emit("sandbox_finished", stage="formatting", status=127)
+        trace.emit("job.failed", error_type="VerificationFailure")
+    trace.emit("run.finished", success=False)
+    config = {"data_dir": str(tmp_path), "allowed_repos": [REPO], "mcp": {"enabled": True}}
+    model = Mock(return_value={"assessment": "Check the output.", "prompt": "Run the checks."})
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+    for change in ({"allowed_repos": []}, {"mcp": {"enabled": False}},
+                   {"mcp": {"enabled": True, "max_scopes": ["jobs:read"]}}):
+        run_diagnostics.schedule_failure({**config, **change}, trace.run_id)
+        assert not run_diagnostics.process_diagnosis(config)
+    run_diagnostics.schedule_failure(config, trace.run_id)
+    assert run_diagnostics.process_diagnosis(config)
+    assert json.loads(model.call_args.args[1][-1]["content"])["output"] == "lint failed"

@@ -1,4 +1,4 @@
-"""Private run evidence and on-demand, tool-free advice from the worker."""
+"""Private run evidence and tool-free advice for failed runs."""
 
 from __future__ import annotations
 
@@ -91,12 +91,14 @@ def _check_output(logs, state_dir, run, check):
     return output
 
 
-def failure_for(logs, state_dir, run):
+def failure_for(logs, state_dir, run, *, automatic=False):
     """Use only the last check attempt and its exact private entry, never arbitrary trace output."""
     if run.status != "Attention":
         return None
     events = run.job_events
     report = next((e for e in reversed(events) if e.get("event") in ("job.finished", "job.failed", "run.failed")), {})
+    if automatic and report.get("event") == "job.finished" and report.get("stage") != "failed":
+        return None
     problem = run.blocker or report.get("error_type")
     if not isinstance(problem, str) or not problem or report.get("outcome") == "awaiting_input":
         return None
@@ -163,13 +165,39 @@ def enqueue(inbox, state_dir, run_id):
     caps = inbox.capabilities()
     if not diagnosis(inbox, caps, run, failure):
         raise ValueError("Diagnosis unavailable for this run.")
-    queue = inbox.inbox_dir / "diagnoses"
+    _queue(inbox.inbox_dir, inbox.logs_dir, run_id, failure.fingerprint(), retry=True)
+
+
+def schedule_failure(config, run_id):
+    """Only final failures get automatic advice. Waits and recovered attempts stay quiet."""
+    policy = config.get("mcp", {})
+    if not policy.get("enabled") or not JOB_ID_RE.fullmatch(run_id):
+        return
+    root = Path(config["data_dir"])
+    logs = root / "logs"
+    events = read_run(logs, run_id)
+    if not events or events[-1].get("event") != "run.finished" or events[-1].get("success") is not False:
+        return
+    run = Run(logs, run_id, events)
+    failure = failure_for(logs, root / "autoresearch-state", run, automatic=True)
+    if _allowed(failure, policy, config.get("allowed_repos", [])):
+        _queue(root / "inbox", logs, run_id, failure.fingerprint(), retry=False)
+
+
+def _queue(inbox, logs, run_id, key, *, retry):
+    queue = inbox / "diagnoses"
+    if inbox.is_symlink() or queue.is_symlink():
+        raise ValueError("Invalid diagnosis queue")
     with cache_lock(queue, fcntl.LOCK_EX):
-        if diagnosis(inbox, caps, run, failure).get("status") in ("pending", "ready"):
+        path = queue / f"{run_id}.json"
+        if _pending(path) and _read_json(path, max_bytes=128) == key:
             return
-        if sum(1 for path in queue.glob("*.json") if _pending(path)) >= _MAX_PENDING:
+        result = _result(logs, run_id, key)
+        if result and (not retry or result["status"] == "ready"):
+            return
+        if sum(1 for item in queue.glob("*.json") if _pending(item)) >= _MAX_PENDING:
             raise ValueError("The agent queue is full. Try again later.")
-        _atomic_write_json(queue / f"{run_id}.json", failure.fingerprint())
+        _atomic_write_json(path, key)
 
 
 def _answer(config, failure):
