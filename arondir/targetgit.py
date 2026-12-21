@@ -334,9 +334,9 @@ class TargetGit:
         self._work_git("reset", "--hard", resolved)
         self._work_git("clean", "-ffdx", "-e", "/.auto")
 
-    def _stage_work(self, *, skip_top=None) -> bytes:
+    def _stage_work(self, source, *, skip_top=None) -> bytes:
         # Validate work/ before wiping controller/ so validation failures leave controller/ intact.
-        self._validate_copy_source(self.work, skip_top=skip_top)
+        self._validate_copy_source(source, skip_top=skip_top)
         # Remove the controller worktree contents so deletions are carried across.
         for entry in self.control.iterdir():
             if entry.name == ".git":
@@ -345,19 +345,21 @@ class TargetGit:
                 shutil.rmtree(entry)
             else:
                 entry.unlink()
-        self._copy_validated(self.work, self.control, skip_top=skip_top)
+        self._copy_validated(source, self.control, skip_top=skip_top)
         self.git("add", "--all", "--", ".")
         return self.git("diff", "--cached", "--no-ext-diff", "--binary")[1]
 
     def stage(self):
-        return self._stage_work()
+        return self._stage_work(self.work)
 
-    def stage_autoresearch(self) -> bytes:
-        """Transfer clean winning files from work/ into controller/ without .git, .auto, or .pi*."""
-        top_git = self.work / ".git"
+    def stage_autoresearch(self, source=None) -> bytes:
+        """Stage a winner or its repaired copy without .git, .auto, or .pi*."""
+        source = self.work if source is None else source
+        top_git = source / ".git"
         if top_git.is_symlink() or (top_git.exists() and not top_git.is_dir()):
             raise TargetGitError("Nested Git metadata in repository work")
         return self._stage_work(
+            source,
             skip_top=lambda name: name.lower() == ".git" or name == ".auto" or name.startswith(".pi")
         )
 

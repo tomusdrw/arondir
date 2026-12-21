@@ -14,6 +14,7 @@ MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:m
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
 MAX_WORKERS = 64
+DEFAULT_REPAIR_ROUNDS = 4
 
 
 def _mailbox(value):
@@ -156,6 +157,9 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
             raise ValueError(f"{key} must be a positive integer")
     if config["workers"] > MAX_WORKERS:
         raise ValueError(f"workers must be at most {MAX_WORKERS}")
+    rounds = config.setdefault("max_repair_rounds", DEFAULT_REPAIR_ROUNDS)
+    if type(rounds) is not int or rounds < 0:
+        raise ValueError("max_repair_rounds must be a non-negative integer")
     if type(config.setdefault("auto_prepare", True)) is not bool:
         raise ValueError("auto_prepare must be a boolean")
     checks = config.setdefault("checks", {})

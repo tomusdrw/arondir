@@ -26,6 +26,17 @@ def test_workers_default_and_editor_override(tmp_path):
     assert parse(BASE + "workers = 2", path, strict=True)["workers"] == 2
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_verification_repair_budget(tmp_path, strict):
+    path = tmp_path / "config.toml"
+    assert parse(BASE, path, strict=strict)["max_repair_rounds"] == 4
+    for rounds in (0, 1, 8):
+        assert parse(BASE + f"max_repair_rounds = {rounds}", path, strict=strict)["max_repair_rounds"] == rounds
+    for bad in ("-1", "false", "1.5"):
+        with pytest.raises(ValueError, match="max_repair_rounds"):
+            parse(BASE + f"max_repair_rounds = {bad}", path, strict=strict)
+
+
 @pytest.mark.parametrize("value", ["false", "0", "-1", "1.5", '"2"'])
 def test_invalid_worker_count_rejected(tmp_path, value):
     with pytest.raises(ValueError, match="workers"):

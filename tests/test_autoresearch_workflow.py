@@ -136,7 +136,8 @@ class _FakeHarness:
 
     def ask(self, stage, checkout, prompt, *, runtime=None):
         self.ask_calls += 1
-        raise AssertionError(f"OpenCode ask must not be called during autoresearch ({stage})")
+        assert stage == "repairing" and "Latest failure" in prompt
+        return "I could not find a safe change."
 
     def check(self, checkout: Path, command: str) -> str:
         self.checked.append((checkout, command))
@@ -646,6 +647,7 @@ def test_autoresearch_verification_failure_is_terminal_failed(tmp_path):
     wf.run(job)
 
     assert len(harness.checked) == 1
+    assert harness.ask_calls == 1
     assert github.create_calls == 0
     assert job.meta["status"] == "failed"
     assert job.meta["implementation_status"] == "failed"
@@ -1945,77 +1947,82 @@ def test_same_research_reuses_only_baseline_scripts_in_a_clean_sandbox(tmp_path)
     assert not autoresearch_store.read_state(tmp_path / "data/autoresearch-state", aged_id)["benchmark_reused"]
 
 
-@pytest.mark.parametrize("outcome", ["fixed", "failed_again", "unrelated", "privacy", "empty"])
-def test_winning_candidate_gets_one_scoped_prettier_repair(tmp_path, monkeypatch, outcome):
-    source = "src/component.tsx"
-    remote = _setup_remote(tmp_path, files={
-        "package.json": '{"packageManager":"pnpm@10.9.0","scripts":{"lint":"prettier --check src"}}',
-        ".node-version": "24", "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
-        source: "export const score = 1\n", "src/unrelated.tsx": "export const original = 1\n",
-    })
-    config = _make_config(tmp_path / "data", checks={"*": ["pnpm build", "pnpm lint", "pnpm test"]})
-    runtime = tmp_path / "prepared-runtime"
-    monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: runtime)
-    _, job, job_id = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Improve the score"})
-    candidate = "export const score=2\n"
-    formatted = "export const score = 2\n"
+@pytest.mark.parametrize("outcome", ["fixed", "limit", "cycle", "unchanged", "cancel", "privacy", "empty", "no_agent"])
+def test_winner_repaired_across_different_failed_checks(tmp_path, outcome):
+    remote = _setup_remote(tmp_path)
+    commands = ["grep -q fast app.py", "grep -q valid app.py || echo syntax-error >&2; grep -q valid app.py",
+                "grep -q robust app.py || echo edge-case >&2; grep -q robust app.py"]
+    config = _make_config(tmp_path / "data", checks={"*": commands})
+    if outcome == "limit":
+        config["max_repair_rounds"] = 1
+    _, job, job_id = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Optimize the search"})
 
     def keep(checkout, prompt, **_):
-        sha = _work_commit(checkout, source, candidate, "Improved score")
+        sha = _work_commit(checkout, "app.py", "# fast\n", "Improved search")
         _write_log(checkout, [{"status": "keep", "metric": 2, "commit": sha, "description": "Better score"}])
         return PiRunResult(stop_reason="completed", exit_status=0, best_commit=sha,
                            log=autoresearch_store.parse_experiment_log(checkout))
 
-    checks = []
-    calls = []
-
-    class Prepared(_FakeHarness):
-        def project_checks(self, checkout, selected, commands, on_check):
-            assert selected == runtime
-            for number, command in enumerate(commands, 1):
-                def execute():
-                    checks.append(command)
-                    if command == "pnpm lint" and (not calls or outcome == "failed_again"):
-                        path = "src/unrelated.tsx" if outcome == "unrelated" else source
-                        raise HarnessError(f"Sandbox verification exited with status 1\n[warn] {path}\n"
-                                           "[warn] Code style issues found in the above file. Run Prettier with --write to fix.")
-                    if calls:
-                        assert (checkout / source).read_text() == formatted
-                    return "passed"
-                on_check(number, command, execute)
-
-        def format_prettier(self, checkout, selected, sources):
-            calls.append(sources)
-            assert selected == runtime and sources == {source: candidate.encode()}
-            if outcome == "empty":
-                return {source: b"export const score = 1\n"}
-            if outcome == "privacy":
-                return {source: b"// /home/operator/private\n"}
-            return {source: formatted.encode()}
+    class Agent(_FakeHarness):
+        def ask(self, stage, checkout, prompt, **kwargs):
+            self.ask_calls += 1
+            assert stage == "repairing" and "Optimize the search" in prompt
+            assert not (checkout / ".auto").exists() and not (checkout / ".git").exists()
+            source = checkout / "app.py"
+            if self.ask_calls == 1:
+                assert "syntax-error" in prompt and "edge-case" not in prompt
+                assert source.read_text() == "# fast\n"
+                if outcome == "no_agent":
+                    raise HarnessError("Private model log")
+                if outcome == "unchanged":
+                    return "I think this was fixed."
+                if outcome == "cancel":
+                    autoresearch_store.request_cancel(tmp_path / "data/inbox", job_id)
+                if outcome == "privacy":
+                    source.write_text("# fast, valid, robust /home/operator/data\n")
+                elif outcome == "empty":
+                    source.write_text("def run():\n    return 'baseline'\n")
+                else:
+                    source.write_text("# fast, valid\n")
+                (checkout / ".auto").mkdir()
+                (checkout / ".auto/log.jsonl").write_text("do not publish or overwrite the winner")
+                return "Fixed the parser."
+            assert self.ask_calls == 2 and "Fixed the parser." in prompt and "edge-case" in prompt
+            assert source.read_text() == "# fast, valid\n"
+            source.write_text("# fast\n" if outcome == "cycle" else "# fast, valid, robust\n")
+            return "Handled the edge case."
 
     events = []
-    github, pi = _FakeGitHub(remote), _FakePiHarness(keep)
-    wf = _make_workflow(config, remote, github, Prepared(), pi, events)
+    github, pi, agent = _FakeGitHub(remote), _FakePiHarness(keep), Agent()
+    wf = _make_workflow(config, remote, github, agent, pi, events)
     if outcome == "privacy":
         with pytest.raises(WorkflowError, match="private"):
             wf.run(job)
     else:
         wf.run(job)
     assert len(pi.calls) == 1
-    assert len(calls) == (0 if outcome == "unrelated" else 1)
-    assert checks[:2] == ["pnpm build", "pnpm lint"]
-    assert "Code style issues" not in str(events)
+    work = pi.calls[0]["checkout"]
+    assert (work / "app.py").read_text() == "# fast\n"
+    assert autoresearch_store.parse_experiment_log(work)["kept_count"] == 1
+    assert "Fixed the parser" not in str(events) and "edge-case" not in str(events)
     state = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", job_id)
-    if outcome == "empty":
-        assert not github.pulls and state["status"] == "completed" and state["stop_reason"] == "no_improvement"
-    elif outcome == "fixed":
-        assert checks[2:] == ["pnpm build", "pnpm lint", "pnpm test"]
-        assert state["status"] == "pr_open" and state["verification_summary"] == "3 configured checks passed."
-        assert _git(remote, "show", f"{state['head']}:{source}") == formatted.strip()
-        assert _git(remote, "diff", "--name-only", "main", state["head"]) == source
-        assert any(e.get("formatter") == "prettier" for _, e in events)
+    checks = [cmd for _, cmd in agent.checked]
+    assert checks[:2] == commands[:2]
+    assert agent.ask_calls == (2 if outcome in ("fixed", "cycle") else 1)
+    if outcome == "fixed":
+        assert checks == commands[:2] + commands + commands
+        assert state["status"] == "pr_open" and "3 configured checks passed" in state["verification_summary"]
+        assert "before the verification fixes" in github.create_payloads[0]["body"]
+        assert _git(remote, "show", f"{state['head']}:app.py") == "# fast, valid, robust"
+        assert _git(remote, "diff", "--name-only", "main", state["head"]) == "app.py"
+        assert [e["repair_round"] for name, e in events if name == "repair.finished"] == [1, 2]
+    elif outcome == "cancel":
+        assert not github.pulls and state["status"] == "cancelled" and len(checks) == 2
+    elif outcome == "empty":
+        assert not github.pulls and state["stop_reason"] == "no_improvement" and len(checks) == 2
     else:
         assert not github.pulls and state["status"] == "failed"
-        assert checks[2:] == (["pnpm build", "pnpm lint"] if outcome == "failed_again" else [])
         if outcome != "privacy":
-            assert "Code style issues" in state["diagnostic_tail"]
+            progressed = outcome in ("limit", "cycle")
+            assert checks == commands[:2] + (commands if progressed else [])
+            assert ("edge-case" if progressed else "syntax-error") in state["diagnostic_tail"]

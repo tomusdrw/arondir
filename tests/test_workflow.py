@@ -550,50 +550,68 @@ def test_environment_request_resumes_with_operator_supplied_offline_tools(tmp_pa
         worker._check(job, "example/project", checkout)
 
 
-def test_prettier_repair_accepts_complete_reports_and_literal_source_paths_only():
-    from arondir.formatting import prettier_paths
-
-    first = "Sandbox verification exited with status 1\n"
-    end = "[warn] Code style issues found in the above file. Run Prettier with --write to fix."
-    assert prettier_paths(first + "\033[33m[warn]\033[0m ./src/file.tsx\n" + end) == ["src/file.tsx"]
-    assert prettier_paths(first + "[warn] src/a.js\n[warn] src/b.css\n" + end.replace("the above file", "2 files")) == [
-        "src/a.js", "src/b.css",
-    ]
-    for name in ("../outside.ts", "/root/path.ts", "src/../file.js", ".git/config.js", "node_modules/a.js",
-                 "src/*.js", "a;echo x.js", "package.json", "pnpm-lock.yaml", ".auto/prompt.md"):
-        assert not prettier_paths(first + f"[warn] {name}\n" + end)
-    assert not prettier_paths(first + "[warn] src/a.ts\n" + end.replace("the above file", "2 files"))
-    assert not prettier_paths(first + "[warn] src/a.ts\n" + end.replace("--write", "--other"))
-    assert not prettier_paths(first.replace("status 1", "status 2") + "[warn] src/a.ts\n" + end)
-
-
-def test_implementation_rechecks_the_formatted_diff_and_rejects_later_writes(tmp_path, monkeypatch):
+def test_repair_keeps_required_commands_and_protects_the_verified_files(tmp_path):
+    from contextlib import nullcontext
     from unittest.mock import Mock
 
     import pytest
-    from arondir.workflow import VerificationFailure, WorkflowError
+    from arondir.harness import HarnessError
+    from arondir.workflow import WorkflowError
 
     harness = Mock()
-    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, lambda *args, **kwargs: None)
-    target = Mock(work=tmp_path, control=tmp_path)
-    target.changed_files.return_value = ["src.ts"]
-    target.stage.side_effect = lambda: (tmp_path / "src.ts").read_bytes()
-    harness.format_prettier.return_value = {"src.ts": b"const value = 2\n"}
-    report = ("Sandbox verification exited with status 1\n[warn] src.ts\n"
-              "[warn] Code style issues found in the above file. Run Prettier with --write to fix.")
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, Mock())
+    job = Job()
+    job.local = {}
+    source = tmp_path / "source.py"
+    source.write_text("before")
+    target = Mock(work=tmp_path)
+    target.stage.side_effect = source.read_bytes
+    target.changed_files.return_value = ["source.py"]
+    worker._environment = Mock(side_effect=[
+        nullcontext((None, ["required-check"])), nullcontext((None, ["added-check"])),
+    ])
+    executed = []
 
-    def check(job, repo, checkout):
-        if (checkout / "src.ts").read_bytes() == b"const value=2\n":
-            raise VerificationFailure("Verification check 1 failed with status 1", report, runtime=tmp_path)
-        if modify:
-            (checkout / "src.ts").write_text("unexpected edit")
+    def check(checkout, command):
+        executed.append(command)
+        if source.read_text() == "before":
+            raise HarnessError("Sandbox verification exited with status 1\nprivate diagnostic")
+        if command == "added-check":
+            source.write_text("written by verification")
+        return "ok"
 
-    monkeypatch.setattr(worker, "_check", check)
-    modify = False
-    (tmp_path / "src.ts").write_text("const value=2\n")
-    assert worker._verify_changes(Job(), target, "example/project") == ["src.ts"]
-    assert (tmp_path / "src.ts").read_text() == "const value = 2\n"
-    modify = True
-    (tmp_path / "src.ts").write_text("const value=2\n")
+    def ask(stage, checkout, prompt):
+        assert stage == "repairing" and "private diagnostic" in prompt
+        source.write_text("repaired")
+        return "Changed a file."
+
+    harness.ask.side_effect = ask
+    harness.check.side_effect = check
     with pytest.raises(WorkflowError, match="Verification modified"):
-        worker._verify_changes(Job(), target, "example/project")
+        worker._verify_changes(job, target, "example/project", context="Fix it")
+    assert executed == ["required-check", "required-check", "added-check"]
+    assert "private diagnostic" not in str(worker.emit.call_args_list)
+
+
+def test_one_evidence_based_recheck_without_edits_and_no_credential_disclosure(tmp_path):
+    from unittest.mock import Mock
+
+    import pytest
+    from arondir.harness import HarnessError
+    from arondir.workflow import VerificationFailure
+
+    job = Job()
+    job.local = {}
+    target = Mock(work=tmp_path)
+    target.stage.return_value = b"candidate"
+    for rounds, calls in ((4, 2), (0, 0)):
+        harness = Mock()
+        harness.check.side_effect = HarnessError("Sandbox verification exited with status 1\nprivate output")
+        harness.ask.return_value = "RETRY"
+        worker = Workflow({"data_dir": str(tmp_path), "owner": "worker", "max_repair_rounds": rounds,
+                           "checks": {"*": ["check --token dangerous-value"]}}, harness, Mock())
+        with pytest.raises(VerificationFailure):
+            worker._verify_changes(job, target, "example/project", context="Keep checks enabled")
+        assert harness.ask.call_count == calls and harness.check.call_count == (2 if rounds else 1)
+        assert "dangerous-value" not in str(harness.ask.call_args_list)
+        assert "private output" not in str(harness.ask.call_args_list)

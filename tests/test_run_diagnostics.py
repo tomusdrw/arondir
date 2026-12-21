@@ -249,7 +249,11 @@ def test_automatic_assessment_keeps_the_final_check_when_repair_is_unavailable(t
     with trace.scope(repo=REPO):
         entry = trace.session.record("verification", "check", "Verification check 1", "lint failed", status="error")
         trace.emit("workflow", stage="verification", check_number=1, exit_status=1, verification_entry=entry)
-        trace.emit("sandbox_finished", stage="formatting", status=127)
+        for _ in range(125):
+            trace.emit("harness_event", stage="repairing", kind="step_start")
+        trace.emit("sandbox_finished", stage="repairing", status=127)
+        trace.emit("repair.finished", stage="repairing", repair_round=1, outcome="unavailable",
+                   check_number=1, exit_status=1, verification_entry=entry)
         trace.emit("job.failed", error_type="VerificationFailure")
     trace.emit("run.finished", success=False)
     config = {"data_dir": str(tmp_path), "allowed_repos": [REPO], "mcp": {"enabled": True}}

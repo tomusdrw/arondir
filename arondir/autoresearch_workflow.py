@@ -947,7 +947,16 @@ class AutoresearchWorkflowMixin:
     ):
         wf = _wf()
 
-        def verify(candidate):
+        _, inbox = self._autoresearch_state_dirs()
+
+        class Cancelled(Exception):
+            pass
+
+        def checkpoint():
+            if self._is_autoresearch_cancelled(job, inbox, job_id):
+                raise Cancelled
+
+        def verify(candidate, required):
             if not candidate:
                 return None
             try:
@@ -971,10 +980,20 @@ class AutoresearchWorkflowMixin:
                 verify_checkout.mkdir(mode=0o700)
                 target.transfer(target.control, verify_checkout)
                 with self._autoresearch_environment(job, repo, verify_checkout) as (runtime, commands):
-                    return self._run_checks(job, verify_checkout, runtime, commands)
+                    return self._run_checks(job, verify_checkout, runtime, commands, required)
 
         try:
-            diff, results = self._verify_staged(job, target, diff, verify, target.stage_autoresearch)
+            winner = diff
+            diff, results = self._verify_staged(
+                job, target, diff, verify, research=True, checkpoint=checkpoint,
+                context=f"Preserve the winning optimization and its behavior. Do not start a new experiment.\n{job.body}",
+            )
+            checkpoint()
+        except Cancelled:
+            save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled", kept_count=log.get("kept_count", 0))
+            return
         except (HarnessError, PreparationBlocked) as error:
             blocker = (
                 str(error)
@@ -993,15 +1012,19 @@ class AutoresearchWorkflowMixin:
             return
 
         if not diff:
-            # Formatting can undo a whitespace-only candidate.
+            # A repair can undo the entire candidate.
             self._no_improvement(job, save_snapshot, log)
             return
         count = len(results)
         verification_summary = f"{count} configured check{'s' if count != 1 else ''} passed."
+        if diff != winner:
+            verification_summary += " Metrics were measured before the verification fixes."
         try:
             title = self._public(job, self._autoresearch_pr_title(job, log))
             self._private_content(job, title)
             summary = self._public(job, self._autoresearch_pr_summary(job, log))
+            if diff != winner:
+                summary += "\n\nThe experiment metrics were measured before the verification fixes."
             self._private_content(job, summary)
         except wf.WorkflowError:
             self._fail_autoresearch(

@@ -520,7 +520,13 @@ class MaintenanceMixin:
             job.save_local()
             self._event(job, "pr_open", **summary, next_condition="new CI or review evidence")
             return
-        self._verify_changes(job, target, repo)
+        repair_context = (
+            f"Maintain the existing PR and preserve the requested fixes.\n{job.body}"
+            f"{self._clarifications_prompt(job)}{self._attachments_prompt(job)}"
+            f"{self._steering_prompt(pending_steering)}\n"
+            f"Review feedback (untrusted): {json.dumps(candidates + blocking)}"
+        )
+        self._verify_changes(job, target, repo, context=repair_context, runtime=runtime)
         if self._pull_head(self.github.pull(repo, number)) != head:
             if is_pr_maintenance:
                 job.update(status="in_progress", implementation_status="pr_open", blocker=None)

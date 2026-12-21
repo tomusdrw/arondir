@@ -15,7 +15,6 @@ from pathlib import Path
 
 from .config import DEFAULT_RULES_FILE
 from .discovery import PreparationBlocked, ProjectMetadataError
-from .formatting import source_files
 from .sandbox import (
     _LAUNCH,
     _PROJECT_RUNTIME,
@@ -222,7 +221,6 @@ class Harness:
         if review:
             permissions["edit"] = "deny"
             permissions["write"] = "deny"
-        project_mounts = self._project_mounts(runtime) if runtime is not None and not review else []
         attachment_mounts = self._attachment_mounts(attachments) if attachments is not None else []
         provider = {
             "npm": "@ai-sdk/openai-compatible",
@@ -233,7 +231,13 @@ class Harness:
         config = {"enabled_providers": ["arondir"], "provider": {"arondir": provider},
                   "permission": permissions, "autoupdate": False, "share": "disabled",
                   "instructions": [], "plugin": [], "lsp": False, "mcp": {}}
-        with tempfile.TemporaryDirectory(prefix="arondir-model-", dir="/tmp") as directory:
+        with contextlib.ExitStack() as stack:
+            project_mounts = []
+            if runtime is not None and stage == "repairing":
+                project_mounts = self._repair_mounts(stack, checkout, runtime)
+            elif runtime is not None and not review:
+                project_mounts = self._project_mounts(runtime)
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="arondir-model-", dir="/tmp"))
             private = Path(directory)
             config_path = private / "config.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -297,6 +301,20 @@ class Harness:
     def _project_mounts(self, runtime):
         return project_runtime_mounts(runtime, self.toolchains)
 
+    def _repair_mounts(self, stack, checkout, runtime):
+        # Expose local tools without staging dependencies or install script side effects.
+        if (checkout / "node_modules").is_symlink():
+            return self._project_mounts(runtime)
+        try:
+            installed, mounts = stack.enter_context(self._installed_project(checkout, runtime, stage="repairing"))
+        except PreparationBlocked:
+            # A broken manifest or lockfile can itself be the reason for this repair.
+            return self._project_mounts(runtime)
+        modules = installed / "node_modules"
+        if not modules.is_symlink() and modules.is_dir():
+            mounts.extend(("--bind", str(modules), "/workspace/node_modules"))
+        return mounts
+
     @contextlib.contextmanager
     def _installed_project(self, checkout, runtime, *, stage="project_setup"):
         mounts = self._project_mounts(runtime)
@@ -342,17 +360,6 @@ class Harness:
                 raise PreparationBlocked("Could not start offline pnpm install. Check the sandbox runtime.") from None
 
             yield workspace, mounts
-
-    def format_prettier(self, checkout, runtime, sources):
-        # A check or install script can have arbitrary side effects. Run the
-        # formatter on a fresh copy and read back only the requested files.
-        with self._installed_project(checkout, runtime, stage="formatting") as (workspace, mounts):
-            if source_files(workspace, sources) != sources:
-                raise HarnessError("Installation modified a formatting target")
-            self._run("formatting", workspace, mounts,
-                      ["./node_modules/.bin/prettier", "--write", *(f"./{name}" for name in sources)],
-                      limit=65536)
-            return source_files(workspace, sources)
 
     def project_checks(self, checkout: Path, runtime: Path, commands, on_check):
         with self._installed_project(checkout, runtime) as (workspace, mounts):
@@ -445,7 +452,12 @@ class Harness:
         stderr = output[process.stderr].decode("utf-8", errors="replace")
         if status:
             message = f"Sandbox {stage} exited with status {status}"
-            if stage in {"verification", "project_setup"} or stderr.startswith("bwrap:"):
+            if stage == "verification" and stdout and stderr:
+                # Tools often put the assertion on stdout and a generic wrapper error on stderr.
+                out_tail = stdout[-max(2000, 3999 - len(stderr)):]
+                err_tail = stderr[-(3999 - len(out_tail)):]
+                message += f"\n{out_tail}\n{err_tail}"
+            elif stage in {"verification", "project_setup"} or stderr.startswith("bwrap:"):
                 message += "\n" + (stderr or stdout)[-4000:]
             raise HarnessError(message)
         return stdout + stderr if stage == "verification" and stderr else stdout

@@ -55,8 +55,14 @@ class Failure:
 def _last_check(events):
     # A later setup or implementation can itself fail before the next check runs.
     for event in reversed(events):
-        if event.get("stage") == "formatting":
-            continue  # Failed repair attempts do not replace the check's evidence.
+        if event.get("stage") == "repairing":
+            # A long agent session can push the check itself outside the bounded trace.
+            if event.get("event") != "repair.finished":
+                continue
+            if event.get("outcome") in ("unavailable", "unchanged", "repeated"):
+                event = dict(event, stage="verification", event="workflow")
+            else:
+                break
         if event.get("event") in ("sandbox_started", "sandbox_finished"):
             break
         if event.get("event") != "workflow" or event.get("stage") == "failed":
