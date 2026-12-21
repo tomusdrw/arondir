@@ -426,7 +426,7 @@ Dodaj `--state /path/to/data_dir/autoresearch-state`, żeby czytać wyniki ekspe
 
 Automatic updates and **Refresh** fetch the current view in the background. You can keep reading an open section or composing a message while the data changes. **Activity** checks every 15 seconds. **Autoresearch** checks every 5 seconds during a job and every 15 seconds on an idle job list. Job details include diagnostics, the playbook from `.auto/prompt.md` and experiment results. Use **Retry job** to run an eligible finished job again.
 
-Automatic checks pause in hidden tabs. A failed refresh leaves the last available data on screen with a warning. A live view retries temporary failures. If your session expires, copy any unsaved text before choosing **Sign in again**.
+Automatic checks pause in hidden tabs. A failed refresh leaves the last available data on screen with a warning. After temporary failures, the panel gradually increases the interval up to one minute and honors longer delays requested by the server. A successful update restores the usual interval. If your session expires, copy any unsaved text before choosing **Sign in again**.
 
 Open **Activity → Live log** to follow a running Pi or OpenCode session. **Session log** shows the latest 40 entries in reading order, with the newest at the bottom. Live sessions update every two seconds. Scroll to the bottom to follow new entries or scroll up to read earlier ones. Assistant replies appear inline. Select a one-line summary to expand it and pause updates. You can open several entries together and select a summary again to collapse it. Use **Older entries** to browse history and **Resume live** to catch up. Each **Autoresearch** job also links its two latest entries to their details in the session log.
 

@@ -331,6 +331,37 @@ def test_browser_applies_new_disclosure_defaults_unless_the_reader_toggled_them(
     assert result == [[True, False, True], [False, False, True]]
 
 
+def test_browser_backs_off_transient_refresh_errors_and_resets_after_success(tmp_path):
+    delays = _exercise_refresh(tmp_path, "Live", [], """
+        const now = Date.UTC(2026, 11, 21);
+        Date.now = () => now;
+        const delays = [];
+        return await new Promise(done => {
+          window.fetch = async () => {
+            // Advance the scheduled polls without waiting minutes for the retries.
+            window.setTimeout = (run, ms) => {
+              delays.push(ms);
+              if (delays.length === 9) done(delays);
+              else queueMicrotask(run);
+            };
+            const attempt = delays.length;
+            if (attempt === 0) throw new TypeError("Offline");
+            if (attempt < 5) return new Response("", {status: 503});
+            if (attempt < 7) {
+              const retry = attempt === 5 ? "75" : new Date(now + 90000).toUTCString();
+              return new Response("", {status: 429, headers: {"Retry-After": retry}});
+            }
+            if (attempt === 7) return new Response('<main data-refresh-seconds="2">Recovered</main>',
+                                                 {headers: {"Content-Type": "text/html"}});
+            return new Response("", {status: 503});
+          };
+        });
+    """, seconds=2)
+    assert 2000 < delays[0] < delays[1] < delays[2] < delays[3] < delays[4] <= 60000
+    assert delays[5:8] == [75000, 90000, 2000]
+    assert 2000 < delays[8] <= 4000
+
+
 def test_browser_task_refresh_keeps_the_open_batch_and_original_draft_revision(tmp_path):
     from arondir.dashboard_chat import _conversation, _started
 

@@ -4,6 +4,8 @@ const readerToggles = new WeakSet();
 const serverOpen = new WeakSet(main.querySelectorAll("details[open]"));
 let timer;
 let request;
+let failures = 0;
+let retryAt = 0;
 
 function key(node) {
   if (node.nodeType !== Node.ELEMENT_NODE) return node.nodeName;
@@ -101,8 +103,26 @@ function schedule() {
   clearTimeout(timer);
   const seconds = Number(main.dataset.refreshSeconds);
   if (seconds > 0 && !document.hidden && !request) {
-    timer = setTimeout(() => refresh(), seconds * 1000);
+    const delay = Math.max(seconds * 1000, retryAt - Date.now());
+    // Long Retry-After deadlines must not overflow the browser's timer.
+    timer = delay > 2147483647 ? setTimeout(schedule, 2147483647) : setTimeout(() => refresh(), delay);
   }
+}
+
+function deferPoll(response) {
+  const seconds = Number(main.dataset.refreshSeconds);
+  if (!seconds) return;
+  if (response && !response.ok && response.status < 500 && ![408, 429].includes(response.status)) {
+    delete main.dataset.refreshSeconds;
+    return;
+  }
+  // Spread retries over the last fifth of an exponentially growing interval.
+  failures = Math.min(failures + 1, 6);
+  const limit = Math.min(60000, seconds * 1000 * 2 ** failures);
+  const now = Date.now();
+  const hint = response?.headers.get("Retry-After");
+  const deadline = /^\d+$/.test(hint) ? now + Number(hint) * 1000 : Date.parse(hint);
+  retryAt = Math.max(now + limit * (0.8 + Math.random() * 0.2), Number.isFinite(deadline) ? deadline : 0);
 }
 
 const notice = document.createElement("div");
@@ -124,8 +144,9 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
   const editor = trigger?.closest("#config-editor")?.querySelector("#config-text");
   const draft = editor?.value;
   trigger?.setAttribute("aria-busy", "true");
+  let response;
   try {
-    const response = await fetch(url, {
+    response = await fetch(url, {
       method: body ? "POST" : "GET", body,
       headers: { "X-Arondir-Refresh": "1" },
       mode: "same-origin", redirect: "error", cache: "no-store",
@@ -141,7 +162,6 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
       main.prepend(notice);
       return;
     }
-    if ([403, 404, 410].includes(response.status)) delete main.dataset.refreshSeconds;
     if (!response.ok || !response.headers.get("content-type")?.startsWith("text/html")) {
       throw new Error("Refresh failed");
     }
@@ -160,8 +180,12 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
     notice.remove();
     update(next, trigger, url);
     if (editor && !body) editor.value = editor.defaultValue;
+    failures = 0;
+    retryAt = 0;
   } catch {
-    if (!controller.signal.aborted && !notice.isConnected) {
+    if (controller.signal.aborted) return;
+    deferPoll(response);
+    if (!notice.isConnected) {
       notice.textContent = "Could not refresh. The last available data is still shown.";
       main.prepend(notice);
     }
