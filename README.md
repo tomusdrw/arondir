@@ -237,19 +237,35 @@ Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The
    trusted_repos = []
    ```
 
-3. Request a review from the `owner` user on an open PR, even when `github.pr_review = "app"`. The app publishes as `<app-slug>[bot]`. Its review can leave the user's request pending on GitHub. Arondir tracks the submitted review to avoid repeating it. Open **Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews until that PR closes. For all current and future direct requests in that repository, select **Trust repository** and confirm with **Trust & review**.
+3. On an open PR, request a review from the `owner` user or [post a command for the GitHub App](#github-app-review-commands). With `github.pr_review = "app"`, the app publishes as `<app-slug>[bot]`. GitHub may keep the user's request pending after the app responds. Arondir tracks the submitted review to avoid repeating it.
+4. Open **Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews of that PR. To allow all current and future requests in that repository, including comment commands, select **Trust repository** and confirm with **Trust & review**.
 
 Use **Ignore** for a pending request. Expand an **In progress** row to open the latest review, check the earliest follow-up time in UTC or **Stop watching**. Ignoring or stopping a PR lasts until closure. Expand **Trusted repositories** to revoke a dashboard grant. Explicit single-PR grants and configuration grants remain independent. **Refresh** updates the worker's latest status and remaining wait time in place. Your choices stay with the same pull requests.
 
-Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments, mentions on untracked PRs and self-reviews do not start a review. Drafts wait until ready. The opt-in mode runs independently of manual, queue and MCP assignments.
+Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments, ordinary mentions and self-reviews do not start a review. Drafts wait until ready. The opt-in mode runs independently of manual, queue and MCP assignments.
+
+### GitHub App review commands
+
+With automatic reviews enabled and `github.pr_review = "app"`, post one command as the entire comment in the PR's **Conversation** tab. Replace `arondir-bot` with your app's slug. Both `@arondir-bot` and `@arondir-bot[bot]` work. You can leave **Reviewers** empty.
+
+| Comment | Effect |
+| --- | --- |
+| `@arondir-bot review` | Request a general review and follow-up. |
+| `@arondir-bot review security` | Prioritize security, including access control, data exposure and unsafe inputs. |
+| `@arondir-bot rereview` | Request a fresh review immediately, even on the same commit. |
+| `@arondir-bot stop` | Stop automatic reviews on this PR and clear its single-PR grant. A newer review command can resume them. |
+
+The author must be a human repository owner, member or collaborator with current write access. Arondir checks GitHub permissions again before publishing. The latest eligible command wins. Deleting the active command, editing it away or losing write access suspends follow-up. Post a new comment to resume. A dashboard **Ignore** or **Stop watching** remains in effect until closure.
+
+The same repository allowlist, dashboard consent, draft, author and required-check rules apply. Arondir never publishes a review of its own PR. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
 
 ### What triggers another review
 
-Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, even on the same commit, or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing, merging or explicitly withdrawing a request stops follow-up.
+Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, a new review command or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing, merging or explicitly withdrawing a request stops follow-up.
 
 The worker checks up to `monitor_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first.
 
-Without a webhook, the worker checks known PRs every `poll_seconds` using batched GitHub queries. It reuses [GitHub CLI review-request search](https://cli.github.com/manual/gh_search_prs) results for two minutes between searches for up to 1,000 open requests. Running `arondir reviews` bypasses both optimizations. The worker rechecks GitHub identity, current PR and authorization before publication. It saves pending reviews privately so a restart can reconcile an accepted review.
+Without a webhook, the worker checks known PRs every `poll_seconds` using batched GitHub queries. It caches [GitHub CLI search](https://cli.github.com/manual/gh_search_prs) results for two minutes. App mode also searches open PR comments for the app slug. Each search covers up to 1,000 recently updated open PRs. New comments can take time to appear in the GitHub search index. Enable **Issue comments** on the signed webhook for faster discovery. Running `arondir reviews` bypasses both optimizations. The worker rechecks GitHub identity, current PR and authorization before publication. It saves pending reviews privately so a restart can reconcile an accepted review.
 
 ### If a review appears stuck
 

@@ -23,12 +23,16 @@ class Polls:
             "base": {"ref": "main", "repo": {"id": 456, "full_name": "Acme/Lib"}},
         } for i in range(1, count+1)}
         self.searches, self.pulls, self.batches, self.jobs = [], [], [], []
+        self.command_searches = []
         self.failure = ""
         self.comments = []
 
     def gh(self, args, op, **kwargs):
         if args[:3] == ["gh", "search", "prs"]:
-            self.searches.append(self.now)
+            if "--match" in args:
+                self.command_searches.append(self.now)
+            else:
+                self.searches.append(self.now)
             result = [{"url": f"https://github.com/acme/lib/pull/{k}"} for k in self.prs]
             result.append({"url": "https://github.com/outside/repo/pull/42"})
         elif args[4] == "user":
@@ -157,6 +161,7 @@ def test_switching_review_accounts_refreshes_visibility_and_rechecks_authorship(
     scans.poll(60)
     scans.poll(90)
     assert scans.searches == [0, 30, 60]
+    assert scans.command_searches == [30, 60]
     assert not scans.batches
 
 

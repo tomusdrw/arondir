@@ -499,7 +499,10 @@ def test_automatic_app_review_finds_user_request_and_recovers_lost_response(app_
         assert kwargs["env"]["GH_TOKEN"].startswith("installation-")
         assert KEY not in kwargs["env"]
         calls.append(argv)
-        if argv[:3] == ["gh", "search", "prs"]:
+        if argv[:5] == ["gh", "search", "prs", "--match", "comments"]:
+            assert '"green-elf"' in argv
+            result = []
+        elif argv[:3] == ["gh", "search", "prs"]:
             assert argv[3:5] == ["--review-requested", "worker"]
             result = [{"url": url}]
         elif argv[4] == "repos/acme/lib/pulls/7":
@@ -538,7 +541,9 @@ def test_automatic_app_review_finds_user_request_and_recovers_lost_response(app_
             assert poll()
     assert len(reviews) == 1
     assert harness.ask.call_count == 1 and git.call_args.args[2] == "green-elf[bot]"
-    assert sum(argv[:3] == ["gh", "search", "prs"] for argv in calls) == 1
+    assert [argv[3] for argv in calls if argv[:3] == ["gh", "search", "prs"]] == [
+        "--review-requested", "--match",
+    ]
     state = (tmp_path / "review-watch.json").read_text()
     assert "pullrequestreview-77" in state and "installation-" not in state
     assert json.loads(state)["owner"] == "worker"

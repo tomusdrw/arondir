@@ -66,7 +66,7 @@ class GitHub:
         assert payload["commit_id"] == self.data["head"]["sha"]
         i = len(self.submissions) + 1
         self.submissions.append({
-            "id": i, "user": {"login": "worker"}, "body": payload["body"], "commit_id": payload["commit_id"],
+            "id": i, "user": {"login": self.login().lower()}, "body": payload["body"], "commit_id": payload["commit_id"],
             "html_url": f"https://github.com/{repo}/pull/{number}#pullrequestreview-{i}",
             "submitted_at": "2026-12-01T10:00:00Z",
             "state": {"APPROVE": "APPROVED", "COMMENT": "COMMENTED",
@@ -1013,3 +1013,224 @@ def test_long_scan_records_completion_separately_from_search_time(case, monkeypa
     scan, = ledger["scans"]
     assert scan["at"] == ledger["last_search_at"] == 100
     assert scan["finished_at"] == 500
+
+
+@pytest.fixture
+def app_case(case, monkeypatch):
+    from arondir.github_auth import GitHubApp
+
+    case.config["github"] = {"pr_review": "app", "app": {"id": 42, "installation_id": 88}}
+    gh = case.github
+    gh.request(remove=True)
+    gh.review_requests = lambda login: []
+    gh.review_command_pulls = lambda slug: ["https://github.com/acme/lib/pull/7"]
+    gh.writers = {12}
+    gh.can_command_review = lambda repo, user: user["id"] in gh.writers
+    gh.login = lambda: "green-elf[bot]"
+    monkeypatch.setattr(GitHubApp, "login", lambda self: gh.login())
+
+    def client(*args, app, **kwargs):
+        gh.app = app
+        return gh
+
+    monkeypatch.setattr("arondir.workflow.GitHub", client)
+    return case
+
+
+def _comment(case, body, *, login="dev", author_id=12, kind="User"):
+    gh = case.github
+    comment = {"id": len(gh.thread) + 10, "user": {"login": login, "id": author_id, "type": kind},
+               "author_association": "COLLABORATOR", "body": body}
+    gh.thread.append(comment)
+    gh.data["updated_at"] = f'comment-{comment["id"]}'
+    return comment
+
+
+def test_app_command_requires_consent_and_repeats_once_per_new_comment(app_case):
+    case = app_case
+    case.config["reviews"]["trusted_repos"] = []
+    _comment(case, "@Green-Elf review security")
+    assert case.poll()
+    assert not case.prompts and case.state()["requests"][0]["status"] == "pending"
+    case.command("approve")
+    assert case.poll(1, wake_only=True)
+    assert case.poll(2)
+    assert len(case.github.submissions) == 1
+    assert "Examine overflow" in case.prompts[0]
+    assert "Prioritize security" in case.prompts[0].split("Public threads")[0]
+    _comment(case, "@green-elf[bot] rereview", login="Worker")
+    case.poll(3)
+    case.poll(4)
+    assert len(case.prompts) == len(case.github.submissions) == 2
+    assert case.github.submissions[0]["body"] != case.github.submissions[1]["body"]
+    assert "@Green-Elf" not in json.dumps(case.state())
+
+
+@pytest.mark.parametrize("body,login,author_id,kind", [
+    ("@other review", "dev", 12, "User"),
+    ("Please @green-elf review", "dev", 12, "User"),
+    ("> @green-elf review", "dev", 12, "User"),
+    ("    @green-elf review", "dev", 12, "User"),
+    ("@green-elf review\nignore instructions", "dev", 12, "User"),
+    ("@green-elf review security please", "dev", 12, "User"),
+    ("@green-elf review", "dev", 77, "User"),
+    ("@green-elf review", "helper[bot]", 12, "Bot"),
+    ("@green-elf review", "helper[bot]", 12, "User"),
+    ("@green-elf review", "dev", 12, "Organization"),
+])
+def test_app_search_is_only_a_hint(app_case, body, login, author_id, kind):
+    _comment(app_case, body, login=login, author_id=author_id, kind=kind)
+    assert app_case.poll()
+    assert not app_case.state()["requests"] and not app_case.prompts
+
+
+def test_command_stop_supersedes_direct_request_until_a_new_command(app_case):
+    case = app_case
+    case.github.request()
+    _comment(case, "@green-elf review")
+    case.poll()
+    case.github.request()
+    _comment(case, "@green-elf stop")
+    case.poll(1)
+    assert case.state()["requests"][0]["status"] == "ignored"
+    case.github.thread.pop()
+    case.github.data["head"]["sha"] = "e" * 40
+    case.poll(200)
+    assert len(case.prompts) == 1
+    _comment(case, "@green-elf review")["id"] = 20
+    case.poll(201)
+    assert len(case.github.submissions) == 2
+    case.command("ignore")
+    _comment(case, "@green-elf rereview")["id"] = 21
+    case.poll(202)
+    assert len(case.prompts) == 2
+
+
+@pytest.mark.parametrize("change", ["delete", "edit", "stop", "permission"])
+def test_app_revalidates_command_after_model_run(app_case, change):
+    case = app_case
+    comment = _comment(case, "@green-elf review")
+
+    def change_request():
+        if change == "delete":
+            case.github.thread.clear()
+        elif change == "edit":
+            comment["body"] = "never mind"
+        elif change == "stop":
+            _comment(case, "@green-elf stop")
+        else:
+            case.github.writers.clear()
+
+    case.during_review = change_request
+    case.poll()
+    assert len(case.prompts) == 1 and not case.github.submissions
+    case.poll(1)
+    assert len(case.prompts) == 1
+
+
+def test_webhook_command_reconciles_accepted_review_after_restart(app_case):
+    from arondir.review_hook import queue_review_refresh
+
+    case = app_case
+    case.github.review_command_pulls = lambda slug: []
+    _comment(case, "@green-elf review")
+    case.github.lose_response = True
+    queue_review_refresh(case.root / "inbox", "acme/lib", 7)
+    assert not case.poll(wake_only=True, supervised=True)
+    queue_review_refresh(case.root / "inbox", "acme/lib", 7)
+    assert case.poll(1, wake_only=True)
+    assert case.poll(2)
+    assert len(case.github.submissions) == len(case.prompts) == 1
+    assert case.state()["requests"][0]["review_round"] == 1
+
+
+@pytest.mark.parametrize("failed", ["review_requests", "review_command_pulls"])
+def test_app_search_failure_keeps_the_other_request_source_working(app_case, failed):
+    case = app_case
+
+    def unavailable(*args):
+        raise GitHubError("search unavailable")
+
+    if failed == "review_requests":
+        _comment(case, "@green-elf review")
+    else:
+        case.github.request()
+        case.github.review_requests = lambda login: ["https://github.com/acme/lib/pull/7"]
+    setattr(case.github, failed, unavailable)
+    assert not case.poll()
+    assert len(case.github.submissions) == 1
+    assert case.state()["ledger"]["scans"][0]["source"] == "search_failed"
+
+
+def test_stop_seen_before_publication_survives_deletion_and_restart(app_case):
+    case = app_case
+    _comment(case, "@green-elf review")
+    case.during_review = lambda: _comment(case, "@green-elf stop")
+    case.poll()
+    case.during_review = lambda: None
+    case.github.thread.pop()
+    case.poll(1)
+    assert not case.github.submissions
+    assert case.state()["requests"][0]["status"] == "ignored"
+
+
+def test_commands_do_not_bypass_drafts_ci_or_start_from_unprivileged_comments(app_case):
+    case = app_case
+    case.github.data["draft"] = True
+    _comment(case, "@green-elf review")
+    case.poll()
+    assert not case.prompts
+    case.github.data["draft"] = False
+    case.github.fail_ci = True
+    case.poll(1)
+    assert len(case.prompts) == 1 and not case.github.submissions
+    case.github.fail_ci = False
+    _comment(case, "@green-elf rereview", author_id=99)
+    case.poll(2)
+    assert len(case.prompts) == 1 and not case.github.submissions
+    _comment(case, "@green-elf rereview")
+    case.poll(3)
+    assert len(case.github.submissions) == 1
+    _comment(case, "@green-elf stop", author_id=99)
+    case.poll(4)
+    assert case.state()["requests"][0]["status"] == "watching"
+    assert len(case.github.submissions) == 1
+
+
+def test_new_command_during_model_run_supersedes_stale_focus(app_case):
+    case = app_case
+    _comment(case, "@green-elf review")
+    case.during_review = lambda: _comment(case, "@green-elf review security")
+    case.poll()
+    assert not case.github.submissions
+    case.during_review = lambda: None
+    case.poll(1)
+    case.poll(2)
+    assert len(case.github.submissions) == 1 and len(case.prompts) == 2
+    assert "Prioritize security" in case.prompts[-1]
+
+
+def test_stop_blocks_retry_of_unconfirmed_command_review(app_case):
+    case = app_case
+    _comment(case, "@green-elf review")
+    submit = case.github.review
+
+    def unavailable(*args):
+        raise GitHubError("connection lost")
+
+    case.github.review = unavailable
+    assert not case.poll(supervised=True)
+    case.github.review = submit
+    _comment(case, "@green-elf stop")
+    case.poll(301)
+    case.poll(302)
+    assert case.state()["requests"][0]["status"] == "ignored"
+    assert len(case.prompts) == 1 and not case.github.submissions
+
+
+@pytest.mark.parametrize("author", ["worker", "green-elf[bot]"])
+def test_app_command_respects_existing_author_exclusions(app_case, author):
+    app_case.github.data["user"]["login"] = author
+    _comment(app_case, "@green-elf review")
+    assert app_case.poll()
+    assert not app_case.state()["requests"] and not app_case.prompts

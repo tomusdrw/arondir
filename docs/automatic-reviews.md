@@ -15,6 +15,14 @@ The `pr_review` setting in the [local GitHub configuration](../README.md#choose-
 
 Automatic discovery skips PRs authored by `owner` or the reviewing account, even in trusted repositories. A GitHub App can review an owner-authored PR through a manual or MCP assignment with explicit publication consent.
 
+## Review commands
+
+With the app identity, search for both direct requests to the owner and top-level comments containing the authenticated app slug. Either search can supply candidates if the other fails. Only a complete scan of both sources updates the search cache. Webhooks and search results carry no command authority.
+
+[Command parsing](../arondir/review_commands.py) accepts only a standalone command. Read the PR conversation from GitHub in ascending ID order, then check candidates newest first. Require a human with a matching GitHub account ID and current write permission. Keep the same operator consent and self-review checks as direct requests. Recognized commands are excluded from ordinary discussion triggers so a rejected command cannot start another round as a message.
+
+The private row stores the selected command. Its comment ID is a lower bound for later scans. A deleted or revoked command suspends the watch at that ID, and a stop requires a newer command to resume. The operator's ignore flag is independent and takes precedence. The review snapshot includes the command so a new ID skips the push delay and CI backoff without bypassing required checks. Compare it with the latest authorized command again before publication, including saved writes. Reconcile already accepted reviews by marker first.
+
 ## Polling and freshness
 
 The private state caches allowed search results for two minutes across restarts. A change to the owner, reviewing account, app installation or allowlist invalidates the cache. For idle rows, `GitHub.review_activity` checks up to 50 GitHub node IDs per query. Only an unchanged, complete result can skip a PR read. Missing data, webhook hints, changed consent, pending submissions and due timers take the regular inspection path. A full refresh after five minutes catches discussion edits with unchanged timestamps. See the [polling tests](../tests/test_review_polling.py) for call counts and fallback behavior.

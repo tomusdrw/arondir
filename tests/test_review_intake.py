@@ -260,3 +260,30 @@ def test_review_diagnostic_links_to_the_saved_failure_trace_only(tmp_path, monke
         html = client.get("/reviews").text
         assert f'href="/runs/{run_id}"' in html and "No open requests" in html
         assert not re.search(r'href="/runs/(?!' + run_id + r')', html)
+
+
+def test_command_discovery_searches_open_pr_comments(monkeypatch):
+    def gh(args, op, **kwargs):
+        assert args[:3] == ["gh", "search", "prs"]
+        assert args[args.index("--match")+1] == "comments"
+        assert args[args.index("--state")+1] == "open"
+        assert '"green-elf"' in args
+        return SimpleNamespace(returncode=0, stdout='[{"url":"https://github.com/acme/lib/pull/7"}]')
+
+    client = GitHub()
+    monkeypatch.setattr(client, "_run", gh)
+    assert client.review_command_pulls("green-elf") == ["https://github.com/acme/lib/pull/7"]
+
+
+@pytest.mark.parametrize("permission,user_id,allowed", [
+    ("admin", 12, True), ("write", 12, True), ("read", 12, False), ("triage", 12, False),
+    ("none", 12, False), ("admin", 22, False),
+])
+def test_review_command_checks_current_write_permission_and_identity(monkeypatch, permission, user_id, allowed):
+    def api(path):
+        assert path == "repos/acme/lib/collaborators/dev/permission"
+        return {"user": {"id": user_id, "login": "dev"}, "permission": permission}
+
+    client = GitHub()
+    monkeypatch.setattr(client, "api", api)
+    assert client.can_command_review("acme/lib", {"login": "dev", "id": 12}) is allowed
