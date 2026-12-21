@@ -69,12 +69,17 @@ def _preview(text, error_line=None):
     return '<pre class="config-preview" tabindex="0">' + "\n".join(rows) + '</pre>'
 
 
-def _proposal(turn, text):
+def _matches(turn, draft):
+    return turn["draft"] == draft["text"] and (not turn["revision"] or turn["revision"] == draft["revision"])
+
+
+def _proposal(turn, draft):
     proposed = turn["result"]["text"]
     if not proposed:
         return ""
-    # Show the old and new values side by side with the draft, before making any change.
-    lines = unified_diff(turn["draft"].splitlines(), proposed.splitlines(), n=1, lineterm="")
+    # For a merge, show exactly what the operator would change in the winning file.
+    before = turn["result"].get("latest", turn["draft"])
+    lines = unified_diff(before.splitlines(), proposed.splitlines(), n=1, lineterm="")
     diff = []
     for index, line in enumerate(lines):
         if index < 2:
@@ -84,9 +89,12 @@ def _proposal(turn, text):
             break
         tag = {"+": "ins", "-": "del"}.get(line[:1], "span")
         diff.append(f"<{tag}>{escape(line)}</{tag}>")
-    if text == proposed:
+    if "latest" in turn["result"] and _matches(turn, draft):
+        control = (f'<button class="btn-sm" name="action" value="use-{turn["id"]}">'
+                   'Use merged draft</button>')
+    elif draft["text"] == proposed:
         control = status_pill("In editor", icon_name="check")
-    elif text == turn["draft"]:
+    elif _matches(turn, draft):
         control = (f'<button class="ui-btn-secondary btn-sm" name="action" value="use-{turn["id"]}">'
                    'Apply to editor</button>')
     else:
@@ -97,7 +105,20 @@ def _proposal(turn, text):
     )
 
 
-def _conversation(history, text):
+def _merge_review(turn, draft):
+    fields = ", ".join(f'<code>{escape(key)}</code>' for key in turn["result"]["overlap"])
+    warning = ""
+    if fields:
+        warning = f'<div class="banner notice">Both versions changed {fields}. Check the proposed values.</div>'
+    return (
+        '<section class="ui-card ui-card-pad config-merge">'
+        '<h2>Review merged changes</h2>'
+        '<p>These changes are relative to the latest file in Git. You can edit the result before saving.</p>'
+        + warning + _proposal(turn, draft) + '</section>'
+    )
+
+
+def _conversation(history, draft, merge):
     turns = history["turns"]
     if not turns:
         starters = "".join(
@@ -112,7 +133,9 @@ def _conversation(history, text):
         if turn["error"]:
             reply = f'<p class="banner error" role="alert">{escape(turn["error"])}</p>'
         elif turn["result"]:
-            reply = f'<p>{escape(turn["result"]["reply"])}</p>' + _proposal(turn, text)
+            reply = f'<p>{escape(turn["result"]["reply"])}</p>'
+            if turn is not merge:
+                reply += _proposal(turn, draft)
         else:
             reply = '<button name="action" value="latest" class="ui-btn-secondary">Check reply</button>'
         parts.append(f'<article><p class="config-question">{escape(turn["message"])}</p>{reply}</article>')
@@ -144,10 +167,19 @@ def _heading(info):
 
 def _render(csrf, draft, info, history, *, message="", notice="", error=None, validated=False):
     text = draft["text"]
-    if info["initial"]:
+    merge = None
+    if history["turns"]:
+        turn = history["turns"][-1]
+        if "latest" in (turn["result"] or {}) and _matches(turn, draft):
+            merge = turn
+    conflict = error and error.get("turn")
+    reviewing = merge is not None or bool(conflict)
+    if reviewing:
+        help_text = "This is your original draft. Review the merge above before saving."
+    elif info["initial"]:
         help_text = "Creates the file in Git and applies it to the worker."
     elif info["pending"]:
-        help_text = "Waiting for the current worker pass to finish."
+        help_text = "Applying the previous save. Use Validate to check again without losing edits."
     elif info["saved"] and info["active"] != info["digest"]:
         help_text = "Saved in Git. The worker is using a different version."
     else:
@@ -156,14 +188,30 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
     if validated:
         banner = (f'<div class="ui-card ui-settings config-validation"><details open>'
                   f'<summary>{icon("check")}Valid draft · Preview{_CHEVRON}</summary>{_preview(text)}</details></div>')
-    if error:
+    if conflict:
+        banner = (
+            '<div class="banner notice config-conflict" role="alert">'
+            '<div><strong>A newer version was saved.</strong>'
+            '<div>Your draft is unchanged. The agent is merging your edits into the latest file.</div></div>'
+            f'<button name="action" value="review-{int(conflict)}" class="btn-sm">Review merge</button></div>'
+        )
+    elif error and error.get("merge_failed"):
+        banner = (
+            '<div class="banner notice" role="alert"><strong>Merge failed.</strong> '
+            f'{escape(error["error"])}<div>Retry Save &amp; apply or '
+            '<a href="/config" target="_blank" rel="noopener noreferrer">open the latest file in a new tab</a>'
+            ' to copy your edits manually.</div></div>'
+        )
+    elif error:
         line = error.get("line")
         location = f'Line {int(line)} · ' if line else ""
         repair = ('<button name="action" value="repair" class="ui-btn-secondary btn-sm">Ask agent to repair</button>'
                   if error.get("status") == 422 else "")
         preview = _preview(text, line) if line else ""
         banner = f'<div class="banner error" role="alert">{location}{escape(error["error"])} {repair}{preview}</div>'
-    disabled = " disabled" if info["pending"] else ""
+    if merge and not conflict:
+        banner += _merge_review(merge, draft)
+    disabled = " disabled" if info["pending"] or reviewing else ""
     clear = ('<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text">Clear</button>'
              if history["turns"] else "")
     eol = "crlf" if "\r\n" in text else "lf"
@@ -193,7 +241,7 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
     </div>
     <div class="ui-card config-panel" id="config-agent">
       <div class="config-toolbar"><h2>{icon("chat")}Configuration agent</h2>{clear}</div>
-      <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, text)}</div>
+      <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
       <div class="field">
         <label for="config-message">Ask about this draft or describe a change</label>
         <textarea id="config-message" name="message" rows="3" maxlength="4000"
@@ -251,16 +299,21 @@ async def page(socket, csrf, form, query, render):
     try:
         if form is None:
             until = int(query.get("until", 0))
-            if "turn" in query:
-                turn_id = int(query["turn"])
+            if "turn" in query or "merge" in query:
+                merging = "merge" in query
+                turn_id = int(query["merge" if merging else "turn"])
                 history = await call("conversation", before=turn_id + 1)
                 turns = history["turns"]
                 if not turns or turns[-1]["id"] != turn_id or not turns[-1]["revision"]:
                     raise EditorError(404, "This draft is no longer available.")
                 turn = turns[-1]
                 if not (turn["result"] or turn["error"]):
+                    if merging:
+                        return _progress(render, "Merging your edits", "The agent is preparing a draft for review.", until)
                     return _progress(render, "Waiting for the agent", turn["message"], until)
                 draft = {"text": turn["draft"], "revision": turn["revision"]}
+                if merging and turn["error"]:
+                    error = {"status": 200, "merge_failed": True, "error": turn["error"]}
             else:
                 if "applying" in query and (await call("status"))["pending"]:
                     return _progress(render, "Applying configuration", "Saved in Git. Waiting for the current pass to finish.", until)
@@ -276,8 +329,10 @@ async def page(socket, csrf, form, query, render):
             message = form.get("message", "")
             action = form["action"]
             if action == "save_apply":
-                await call("save_apply", **draft)
-                return _wait_for("applying=1")
+                status, result = await request_editor(socket, "save_apply", draft)
+                if status == 200:
+                    return _wait_for("applying=1")
+                error = {"status": status, **result}
             elif action == "check":
                 await call("inspect", **draft, validate=True)
                 validated = True
@@ -288,14 +343,19 @@ async def page(socket, csrf, form, query, render):
                 result = await call("message", **draft, after=int(form["after"]), repair=action == "repair",
                                     message=_REPAIR if action == "repair" else prompt)
                 return _wait_for(f'turn={result["submitted"]}')
-            elif action.startswith("use-"):
-                turn_id = int(action[4:])
+            elif action.startswith(("use-", "review-")):
+                turn_id = int(action.split("-", 1)[1])
                 history = await call("conversation", before=turn_id + 1)
                 turn = history["turns"][-1] if history["turns"] else None
-                if (not turn or turn["id"] != turn_id or not turn["result"]
-                        or not turn["result"]["text"] or turn["draft"] != text):
+                if not turn or turn["id"] != turn_id or not _matches(turn, draft):
                     raise EditorError(409, "The draft or conversation changed. Ask for a new proposal.")
+                if action.startswith("review-"):
+                    return _wait_for(f"merge={turn_id}")
+                if not turn["result"] or not turn["result"]["text"]:
+                    raise EditorError(409, "No proposal is available for this draft.")
                 draft["text"] = turn["result"]["text"]
+                if "revision" in turn["result"]:
+                    draft["revision"] = turn["result"]["revision"]
                 notice = "Proposal copied to the editor. Review it before saving."
             elif action.startswith("before-"):
                 history = await call("conversation", before=int(action[7:]))

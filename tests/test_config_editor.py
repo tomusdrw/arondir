@@ -5,6 +5,7 @@ import re
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -113,6 +114,28 @@ def test_first_click_creates_file_but_deletion_is_not_recreated(initial, tmp_pat
     git(writer, "push", "origin", "live/eu")
     with pytest.raises(EditorError, match="removed"):
         initial.start()
+
+
+def test_read_overlapping_the_first_save_does_not_report_a_deletion(initial, monkeypatch):
+    base = initial.read()
+    entered, release = threading.Event(), threading.Event()
+    read_text = coordination._Git.read_text
+
+    def read_old_head(*args):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return read_text(*args)
+
+    monkeypatch.setattr(coordination._Git, "read_text", read_old_head)
+    with ThreadPoolExecutor(1) as pool:
+        reading = pool.submit(initial.read)
+        try:
+            assert entered.wait(3)
+            saved = initial.save(base | {"text": base["text"] + "monitor_limit = 7\n"})
+        finally:
+            release.set()
+        assert reading.result(timeout=3)["revision"] in (base["revision"], saved["revision"])
 
 
 @pytest.mark.parametrize("failure", ["crash", "lost"])
@@ -391,19 +414,11 @@ def test_conversation_survives_reload_and_proposals_remain_drafts(editor, tmp_pa
         data = {"message": "Set the monitor limit", "text": snapshot["text"]}
         assert client.post(path, json=data, headers=headers).status_code == 200
 
-        def finished():
-            for _ in range(100):
-                turn = client.get(path).json()["turns"][-1]
-                if turn.get("result") or turn.get("error"):
-                    return turn
-                time.sleep(0.01)
-            pytest.fail("Conversation did not finish")
-
-        first = finished()
+        first = _finished_turn(client)
         assert first["result"]["text"] == new and first["changes"]
         assert client.post(path, json=data, headers=headers).status_code == 409
         assert client.post(path, json=data | {"after": first["id"]}, headers=headers).status_code == 200
-        second = finished()
+        second = _finished_turn(client)
         assert second["result"]["text"] is None
         assert replies[1][1:3] == [{"role": "user", "content": data["message"]}, {"role": "assistant", "content": "Test"}]
         assert head(editor) == snapshot["head"]
@@ -469,6 +484,145 @@ def test_remote_file_must_be_small_and_regular(initial, tmp_path, kind):
 
 def _fields(response):
     return dict(re.findall('type="hidden" name="([^"]+)" value="([^"]*)"', response.text))
+
+
+def _finished_turn(client):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        turn = client.get("/api/config/conversation").json()["turns"][-1]
+        if turn["result"] or turn["error"]:
+            return turn
+        time.sleep(0.01)
+    pytest.fail("The agent did not finish")
+
+
+def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tmp_path, monkeypatch):
+    base = editor.active_text
+    first = base.replace("timeout = 110", "timeout = 150")
+    second = base + "monitor_limit = 7\n"
+    merged = first + "monitor_limit = 7\n"
+    requests = []
+
+    def respond(config, messages):
+        requests.append(json.loads(messages[-1]["content"]))
+        return "Kept the new timeout and added your limit.", merged
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        one = _fields(client.get("/config")) | {"action": "save_apply", "text": first}
+        two = _fields(client.get("/config")) | {"action": "save_apply", "text": second}
+        assert client.post("/config", data=one, headers=headers).status_code == 303
+        winner = editor.read()
+        conflict = client.post("/config", data=two, headers=headers)
+        assert conflict.status_code == 409 and "monitor_limit = 7" in conflict.text
+        assert _fields(conflict)["revision"] == two["revision"]
+        assert 'value="review-1"' in conflict.text and 'http-equiv="refresh"' not in conflict.text
+        assert editor.activate()["timeout"] == 150
+        turn = _finished_turn(client)
+        assert requests[0]["base"] == base and requests[0]["draft"] == second and requests[0]["latest"] == first
+        assert turn["revision"] == two["revision"] and turn["draft"] == second
+        assert turn["result"]["text"] == merged and turn["result"]["revision"] == winner["revision"]
+        review = client.post("/config", data=two | {"action": "review-1"}, headers=headers)
+        assert review.status_code == 303
+        result = client.get(review.headers["location"])
+        assert _fields(result)["revision"] == two["revision"]
+        assert "<ins>+monitor_limit = 7</ins>" in result.text and "<ins>+timeout" not in result.text
+        accept = two | {"action": "use-1"}
+        for edit in ({"text": second + "# changed"}, {"revision": winner["revision"]}):
+            assert client.post("/config", data=accept | edit, headers=headers).status_code == 409
+        chosen = client.post("/config", data=accept, headers=headers)
+        assert chosen.status_code == 200 and "timeout = 150" in chosen.text and "monitor_limit = 7" in chosen.text
+        assert _fields(chosen)["revision"] == winner["revision"]
+        assert head(editor) == winner["head"] and editor.mirror.read_text() == first and not editor.pending
+        saving = _fields(chosen) | {"action": "save_apply", "text": merged}
+        assert client.post("/config", data=saving, headers=headers).status_code == 303
+        assert editor.read()["text"] == merged
+        assert editor.activate()["monitor_limit"] == 7
+
+
+def test_merge_uses_the_original_revision_after_restart_and_rechecks_before_save(initial, tmp_path, monkeypatch):
+    original = initial.read()
+    draft = original["text"] + "monitor_limit = 7\n"
+    first = original["text"].replace("timeout = 90", "timeout = 200")
+    initial.save(original | {"text": first})
+    editor = ConfigEditor(initial.path, load(initial.path))
+    editor.start()
+    proposals = []
+
+    def respond(config, messages):
+        data = json.loads(messages[-1]["content"])
+        proposals.append(data)
+        return "Merged", data["latest"] + "monitor_limit = 7\n"
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        form = _fields(client.get("/config")) | {"action": "save_apply", "text": draft, "revision": original["revision"]}
+        assert client.post("/config", data=form, headers=headers).status_code == 409
+        assert _finished_turn(client)["result"]
+        third = first.replace("timeout = 200", "timeout = 220")
+        publish(tmp_path / "writer", CONFIG_PATH, third)
+        chosen = client.post("/config", data=form | {"action": "use-1"}, headers=headers)
+        assert chosen.status_code == 200
+        saving = _fields(chosen) | {"action": "save_apply", "text": first + "monitor_limit = 7\n"}
+        assert client.post("/config", data=saving, headers=headers).status_code == 409
+        assert _finished_turn(client)["result"]["text"] == third + "monitor_limit = 7\n"
+        assert [p["base"] for p in proposals] == [original["text"], first]
+        assert editor.read()["text"] == third and not editor.pending
+
+
+def test_overlapping_edit_shows_both_values_even_when_proposal_matches_draft(editor, tmp_path, monkeypatch):
+    draft = editor.active_text.replace("timeout = 110", "timeout = 125")
+    latest = editor.active_text.replace("timeout = 110", "timeout = 150")
+    monkeypatch.setattr(config_editor, "_complete", lambda *_: ("Use your timeout.", draft))
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        form = _fields(client.get("/config")) | {"text": draft}
+        publish(tmp_path / "writer", CONFIG_PATH, latest)
+        assert client.post("/config", data=form | {"action": "save_apply"}, headers=headers).status_code == 409
+        assert _finished_turn(client)["result"]
+        response = client.get("/config?turn=1")
+        assert "Both versions changed" in response.text and "<code>timeout</code>" in response.text
+        assert "<del>-timeout = 150</del>" in response.text and "<ins>+timeout = 125</ins>" in response.text
+        assert 'value="use-1"' in response.text
+        accepted = client.post("/config", data=form | {"action": "use-1"}, headers=headers)
+        assert _fields(accepted)["revision"] == editor.read()["revision"] != form["revision"]
+        assert editor.read()["text"] == latest and not editor.pending
+
+
+@pytest.mark.parametrize("bad_proposal", ["revert", "drop", "extra", "credentials", "invalid", "empty"])
+def test_unsafe_merge_keeps_recoverable_draft_and_never_queues(editor, tmp_path, monkeypatch, bad_proposal):
+    base = editor.active_text
+    latest = base + "\n[reviews]\ndelay_seconds = 180\n"
+    draft = base + "monitor_limit = 5\n"
+    merged = draft + "\n[reviews]\ndelay_seconds = 180\n"
+    proposal = {
+        "revert": draft,
+        "drop": latest,
+        "extra": merged.replace("timeout = 110", "timeout = 100"),
+        "credentials": merged + "# ghp_" + "X" * 30,
+        "invalid": merged + "broken = [",
+        "empty": None,
+    }[bad_proposal]
+    monkeypatch.setattr(config_editor, "_complete", lambda *_: ("Proposed merge", proposal))
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        form = _fields(client.get("/config")) | {"action": "save_apply", "text": draft}
+        publish(tmp_path / "writer", CONFIG_PATH, latest)
+        assert client.post("/config", data=form, headers=headers).status_code == 409
+        assert _finished_turn(client)["error"]
+        review = client.post("/config", data=form | {"action": "review-1"}, headers=headers)
+        response = client.get(review.headers["location"])
+        assert _fields(response)["revision"] == form["revision"]
+        assert "monitor_limit = 5" in response.text and 'value="use-1"' not in response.text
+        assert 'href="/config" target="_blank"' in response.text
+        assert "ghp_" not in response.text
+        assert editor.read()["text"] == latest and not editor.pending
 
 
 def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, monkeypatch):
@@ -623,9 +777,64 @@ def test_editor_socket_is_private_at_bind_and_restores_umask(tmp_path, monkeypat
         os.umask(previous)
 
 
-def test_git_save_does_not_block_status_or_chat(editor, tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
+def test_config_pages_can_read_the_same_revision_concurrently(editor, tmp_path, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    snapshot = editor._snapshot
 
+    def slow_first(git, **options):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return snapshot(git, **options)
+
+    monkeypatch.setattr(editor, "_snapshot", slow_first)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    with serve_editor(tmp_path, editor), TestClient(app) as client, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.get, "/config")
+        try:
+            assert entered.wait(3)
+            second = pool.submit(client.get, "/config").result(timeout=2)
+            assert second.status_code == 200 and 'id="config-text"' in second.text
+            assert not first.done()
+        finally:
+            release.set()
+        assert _fields(first.result(timeout=3))["revision"] == _fields(second)["revision"]
+
+
+def test_simultaneous_writers_report_the_new_revision_even_before_activation(editor, tmp_path, monkeypatch):
+    draft = editor.read()
+    first = draft | {"text": draft["text"] + "monitor_limit = 5\n"}
+    second = draft | {"text": draft["text"] + "retention_days = 7\n"}
+    entered, release = threading.Event(), threading.Event()
+    commit = editor._commit
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(5)
+        return commit(*args)
+
+    monkeypatch.setattr(editor, "_commit", slow)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    with serve_editor(tmp_path, editor), TestClient(app) as client, ThreadPoolExecutor(2) as pool:
+        headers = {"origin": "http://testserver", "x-arondir-csrf": _fields(client.get("/config"))["_csrf"]}
+        saving = pool.submit(editor.save, first, apply=True)
+        try:
+            assert entered.wait(3)
+            other = pool.submit(client.post, "/api/config/save", json=second, headers=headers)
+            assert client.get("/api/config").json()["text"] == draft["text"]
+        finally:
+            release.set()
+        saved = saving.result(timeout=3)
+        for conflict in (other.result(timeout=3), client.post("/api/config/save", json=second, headers=headers)):
+            assert conflict.status_code == 409
+            assert conflict.json()["code"] == "stale_revision"
+            assert conflict.json()["revision"] == saved["revision"]
+        assert head(editor) == saved["head"]
+        assert editor.mirror.read_text() == first["text"]
+        assert editor.activate()["monitor_limit"] == 5
+
+
+def test_git_save_does_not_block_status_or_chat(editor, tmp_path, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
     commit = editor._commit

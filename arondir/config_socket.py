@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from threading import BoundedSemaphore, Thread
 
 from .autoresearch_store import _ensure_dir
-from .config_editor import EditorError
+from .config_editor import EditorError, StaleRevision
 
 MAX_REQUEST_BYTES = 512 * 1024
 _MAX_RESPONSE_BYTES = 12 * 1024 * 1024
@@ -21,7 +21,17 @@ def _dispatch(editor, action, body):
     if action == "read":
         return editor.read()
     if action in ("save", "save_apply"):
-        return editor.save(body, apply=action == "save_apply")
+        try:
+            return editor.save(body, apply=action == "save_apply")
+        except StaleRevision as exc:
+            if action == "save_apply":
+                # The write lock has been released. Only the interactive editor starts a merge.
+                try:
+                    editor.chat.remember(exc.latest)
+                    exc.turn = editor.chat.submit(editor, body, merge_target=exc.latest)["submitted"]
+                except EditorError as error:
+                    raise EditorError(409, f"{exc} {error}") from None
+            raise
     if action == "apply":
         return editor.apply(body)
     if action == "status":
@@ -49,6 +59,10 @@ class _Handler(socketserver.StreamRequestHandler):
             data = json.loads(raw)
             result = _dispatch(self.server.editor, data["action"], data["body"])
             response = [200, result]
+        except StaleRevision as exc:
+            response = [exc.status, {"error": str(exc), "code": "stale_revision", "revision": exc.latest["revision"]}]
+            if exc.turn:
+                response[1]["turn"] = exc.turn
         except EditorError as exc:
             response = [exc.status, {"error": str(exc), "line": exc.line}]
         except (ValueError, KeyError, TypeError, RecursionError):

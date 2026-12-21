@@ -1255,6 +1255,26 @@ main .chat-job code { font-size: 12px; }
 .config-proposal summary { display: flex; align-items: center; gap: 6px; color: var(--pine); font-weight: 600; }
 .config-proposal details { margin: 10px 0; }
 .config-validation { margin: 0 0 18px; }
+.config-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.config-merge { margin-bottom: 18px; }
+.config-merge h2 { margin: 0; }
+.config-merge p { margin: 4px 0 12px; color: var(--quiet); }
+.config-merge .config-proposal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  overflow-wrap: anywhere;
+}
+.config-merge .config-proposal > pre { width: 100%; margin: 0; }
+.config-merge .config-proposal details { margin: 0; }
+.config-merge .config-proposal details[open] { width: 100%; }
 .config-preview {
   max-height: 240px;
   margin: 10px 0 0;
