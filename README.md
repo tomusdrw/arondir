@@ -255,17 +255,27 @@ arondir autoresearch cancel JOB_ID
 
 Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/inbox/` for the worker to claim; with `--now`, it runs immediately under `worker.lock`. You can also queue or run Markdown specs like [the example autoresearch spec](examples/autoresearch.md) with `work_type: autoresearch` and the same optional frontmatter fields (`base_branch`, `public_title`, `max_iterations`, `max_minutes`, `open_pr`, `measure_cmd`, `checks_cmd`, `metric_name`, `metric_unit`, `metric_direction`).
 
-When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting Pi. It gives Pi the applicable checks up front and creates `.auto/checks.sh` if missing. Commands flagged as containing credentials stay out of the prompt and script. Arondir independently verifies the winning change before opening a PR.
+### Running an offline benchmark
+
+When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting Pi. Arondir gives Pi these checks up front and refreshes the generated block at the start of `.auto/checks.sh` on each launch. Put extra project checks after the block. Existing scripts larger than 128 KiB stay intact and Pi gets the commands in its prompt. Arondir skips checks flagged as containing credentials when preparing Pi and independently verifies the winning change before opening a PR.
 
 Arondir asks Pi to smoke-test the measurement offline on the unchanged checkout before recording a baseline. Use local fixtures for inputs that normally require network access. If you omit `measure_cmd`, the worker can save `.auto/measure.sh` and top-level helper scripts when it observes a successful numeric baseline on the starting commit. A later run with the same submission source (including MCP session), repository, branch, goal, metric settings and checks can start with those scripts. Pi must review them and measure a fresh baseline.
 
-The private cache under `data_dir/autoresearch-benchmarks/` stores up to 16 scripts totaling 128 KiB per entry. It excludes `checks.sh`, configuration, logs and previous scores. Worker cleanup expires entries older than `retention_days`.
+The private cache under `data_dir/autoresearch-benchmarks/` stores up to 16 scripts totaling 128 KiB per entry. It excludes `checks.sh`, configuration, logs and previous scores. Entries older than `retention_days` are ignored immediately and removed during worker cleanup.
 
-The dashboard separates initial measurement and check failures from experiments. The first numeric `keep` is the baseline. The dashboard counts subsequent keeps as changes. Every attempt logged by Pi still consumes the iteration budget. The JSON API retains the original attempt numbers and `kept_count` including the baseline, and exposes `setup_count`, `benchmark_reused` and each attempt's `phase`. If Pi finishes or runs out of time with only setup failures or an empty log, the job ends with `benchmark_setup_failed`. Failures include Pi's rollback reason and follow-up explanation when available. Older complete histories are classified on read, without rewriting stored jobs.
+### Reading results and retrying
+
+1. Open a job under **Autoresearch** and expand **Benchmark setup** to inspect failures. Pi can add a follow-up explanation when it starts the next attempt. If Pi finishes or exhausts its budget with only setup failures or an empty log, the job ends with `benchmark_setup_failed`.
+2. Read **Total attempts** against the iteration budget. For example, two failed builds, a baseline and one kept improvement consume four attempts. The dashboard shows two setup failures, one kept change and zero experiment crashes. The CLI and JSON API count both the baseline and improvement as keeps.
+3. Use **Retry job** on a finished inbox job to repeat the search. Look for **Reused measurement scripts** or run `arondir autoresearch status JOB_ID` and check for `benchmark_reused: true`. The flag means scripts were loaded for review. Pi may adapt them to the new revision. To specify a different measurement, submit a new job with `--measure-cmd`.
+
+The JSON API retains the original attempt numbers and exposes `setup_count`, `kept_count`, `benchmark_reused` and each attempt's `phase`. Older complete histories are classified on read. Only newly observed baselines can populate the cache.
 
 By default, the next `arondir run` resumes an interrupted search from its best kept commit or the starting commit within the remaining time and attempt budgets. Set `resume_on_restart = false` to finalize existing results immediately on restart. Harness and verification failures remain terminal. You can retry finished inbox jobs from the dashboard or JSON API.
 
-Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml):
+### Autoresearch settings
+
+Configure defaults and hard ceilings under `[autoresearch]` in [config.example.toml](config.example.toml).
 
 - `enabled`: enable or disable UI/API/CLI/MCP autoresearch submissions (`true`).
 - `pi_bin`, `extension_path`: optional overrides for source installs (container defaults to `/opt/pi/bin/pi` and `/opt/pi/pi-autoresearch`).
