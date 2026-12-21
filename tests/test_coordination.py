@@ -1148,3 +1148,57 @@ def test_serve_picks_up_git_and_inbox_work_together_at_startup(tmp_path, monkeyp
     monkeypatch.setattr(Workflow, "run", finish)
     assert cli.serve(config, root, stop_event=stop, inbox_interval=0.01) == 0
     assert sorted(started) == ["job-inbox", REL]
+
+
+def test_second_git_cancellation_during_first_push_prevents_claim(tmp_path, monkeypatch):
+    from arondir.job_queue import QueueOrder
+
+    remote = Queue(tmp_path)
+    second = "project/requirements/second.md"
+    remote.write(second, SPEC.replace("issues/12", "issues/13"))
+    store = remote.store()
+    with store._git() as git_repo:
+        refs = {job.path: job.queue_ref for job in store._queued(git_repo)}
+    QueueOrder(git=True, cancelling={refs[REL]}).save(store.inbox_dir, [refs[second]])
+    write = store._write
+
+    def cancel_during_push(git_repo, path, spec, changes):
+        if path == REL:
+            order = QueueOrder.read(store.inbox_dir, git=True)
+            order.cancelling.add(refs[second])
+            order.save(store.inbox_dir, [])
+        return write(git_repo, path, spec, changes)
+
+    monkeypatch.setattr(store, "_write", cancel_during_push)
+    assert store.next_job() is None
+    for path in (REL, second):
+        contents = git(remote.remote, "show", f"main:{path}")
+        assert "status: cancelled" in contents and "claimed_by" not in contents
+    assert not QueueOrder.read(store.inbox_dir, git=True).cancelling
+
+
+def test_slow_eligibility_allows_another_worker_to_finish_git_update(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    remote = Queue(tmp_path)
+    second = "project/requirements/second.md"
+    remote.write(second, SPEC.replace("issues/12", "issues/13"))
+    store = remote.store()
+    active = store.next_job()
+    assert active.path == REL
+    completed = []
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def eligible(job):
+            if job.path == REL:
+                return False
+            if not completed:
+                # Model a network check that finishes after the first worker's push.
+                saved = pool.submit(active.update, status="completed", implementation_status="completed")
+                saved.result(timeout=3)
+                completed.append(True)
+            return True
+
+        assert store.next_job(eligible=eligible).path == second
+    assert "status: completed" in remote.spec()
+    assert "claimed_by: controller" in git(remote.remote, "show", f"main:{second}")

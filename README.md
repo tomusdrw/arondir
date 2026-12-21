@@ -43,7 +43,7 @@ Edit the [example configuration](config.example.toml) for your login, repository
 
 #### Run independent jobs in parallel
 
-Set `workers` at the top level of the TOML file, before the first table. Start with two if the host and model server can handle two concurrent tasks.
+Set `workers` at the top level of the TOML file, before the first table. The supported range is 1–64. Start with two if the host and model server can handle two concurrent tasks. Each active job needs its own checkout and sandbox.
 
 ```toml
 workers = 2

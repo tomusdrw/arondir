@@ -229,3 +229,64 @@ def test_idle_slot_does_not_recheck_unavailable_pr_on_each_inbox_poll(queue, mon
     assert cli._run_pass("run", config, tmp_path, inbox=inbox, inbox_interval=0.01, stopping=stop.is_set) == 0
     assert requests and len(polls) >= 3
     assert len(requests) == polls[0]
+
+
+def test_worker_startup_errors_keep_exception_details_in_private_trace(queue, monkeypatch, tmp_path):
+    from arondir.coordination import Store
+
+    config, inbox, client = queue
+    submit(client, "private")
+    job = Store(config, lambda *args, **kwargs: None).next_job()
+    trace = cli._trace(tmp_path, "run", config)
+    alerts = []
+
+    def fail(*args):
+        raise RuntimeError("private customer detail")
+
+    monkeypatch.setattr(cli, "_workflow", fail)
+    monkeypatch.setattr(cli.Alerts, "issue", lambda self, *args, **kwargs: alerts.append((args, kwargs)))
+    assert not cli._execute_job(job, config, trace)
+    assert "private customer detail" in trace.path.read_text()
+    assert "private customer detail" not in repr(alerts)
+    assert "RuntimeError" in repr(alerts) and "private run log" in repr(alerts)
+
+
+@pytest.mark.parametrize("git", [False, True])
+def test_busy_controller_retries_queue_only_wakeup(queue, monkeypatch, tmp_path, git):
+    from arondir.job_queue import QueueOrder
+
+    config, inbox, _ = queue
+    if git:
+        config["specs_url"] = str(tmp_path / "example.git")
+    runs, waits = [], []
+
+    class Stop:
+        def is_set(self):
+            return len(waits) == 3
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                QueueOrder(git=git).save(inbox.inbox_dir, [])
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif len(waits) == 2:
+                fcntl.flock(held, fcntl.LOCK_UN)
+
+    def supervise(args, *rest):
+        if args.command == "run":
+            runs.append((len(waits), args.inbox_only))
+        return True
+
+    monkeypatch.setattr(cli, "supervise", supervise)
+    with (tmp_path / "worker.lock").open("a") as held:
+        assert cli.serve(config, tmp_path, stop_event=Stop(), poll_seconds=600, inbox_interval=0.1) == 0
+    assert waits[1] == pytest.approx(0.1)
+    assert runs == [(0, False), (2, not git)]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_pool_size_limit_is_shared_by_host_and_editor(tmp_path, strict):
+    path = tmp_path / "config.toml"
+    assert parse(BASE + "workers = 64", path, strict=strict)["workers"] == 64
+    with pytest.raises(ValueError, match="workers must be at most 64"):
+        parse(BASE + "workers = 65", path, strict=strict)

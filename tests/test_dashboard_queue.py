@@ -325,3 +325,22 @@ def test_cancel_deferred_submit_while_same_issue_is_busy(controller, browser):
     assert inbox.get_job("job-second")["status"] == "cancelled"
     assert not store.inbox.pending_files()
     active.assert_current()
+
+
+def test_one_shot_run_reselects_after_reorder_during_eligibility(controller, browser, monkeypatch, tmp_path):
+    _, inbox, store = controller
+    submit(inbox, "first")
+    ref = submit(inbox, "second")
+    checked, started = [], []
+
+    def eligible(self, job):
+        checked.append(job.mcp_id)
+        if len(checked) == 1:
+            edit(browser, ref, "up")
+        return True
+
+    monkeypatch.setattr(Workflow, "eligible", eligible)
+    monkeypatch.setattr(Workflow, "run", lambda self, job: started.append(job.mcp_id))
+    assert cli._run_pass("run", store.config, tmp_path) == 0
+    assert checked == ["job-first", "job-second"]
+    assert started == ["job-second"]

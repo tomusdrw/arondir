@@ -698,8 +698,6 @@ class Store(McpStoreMixin):
     def _apply_git_cancellations(self, git, jobs, queue):
         # A conflicting push refreshes the Git snapshot. Recompute the file
         # identities before applying any remaining decisions.
-        if not queue.order.cancelling:
-            return queue
         for job in queue.jobs:
             if job.queue_ref not in queue.order.cancelling:
                 continue
@@ -914,11 +912,17 @@ class Store(McpStoreMixin):
         )
         if inbox_only or not self.url:
             return next((job for job in mcp_retries if eligible(job)), None)
-        with self._specs_lock, self._git() as git:
+        # Each operation has an isolated Git checkout. Other workers can
+        # finish a push while eligibility waits for GitHub. A stale claim
+        # refreshes the snapshot and retries just like an external update.
+        with self._git() as git:
             for _ in range(5):
                 jobs = sorted(self._queued(git), key=self._sort)
-                queue = self._apply_git_cancellations(git, jobs, self._git_queue(jobs))
-                if queue is None:
+                queue = self._git_queue(jobs)
+                if queue.order.cancelling:
+                    with self._specs_lock:
+                        queue = self._apply_git_cancellations(git, jobs, queue)
+                if queue is None or queue.order.cancelling:
                     continue
                 for job in jobs:
                     if self._runnable(job) and not job.technical_failure and eligible(job):
@@ -926,8 +930,9 @@ class Store(McpStoreMixin):
                 for job in queue.jobs:
                     if job.queue_ref in queue.order.paused or not self._manual_can_transfer(job) or not eligible(job):
                         continue
-                    if not queue.reserve(job) or not self._claim(git, job):
-                        break
+                    with self._specs_lock:
+                        if not queue.reserve(job) or not self._claim(git, job):
+                            break
                     if self._runnable(job):
                         return job
                 else:

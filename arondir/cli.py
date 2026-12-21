@@ -15,6 +15,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from enum import Enum, auto
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -318,6 +319,12 @@ def _job_status(job, config):
     }
 
 
+class _Dispatch(Enum):
+    START = auto()
+    RESELECT = auto()
+    SKIP = auto()
+
+
 def _report_running(inbox, config, command, active, *, starting=None):
     """Reserve a slot atomically with respect to Queue edits."""
     running = []
@@ -333,16 +340,16 @@ def _report_running(inbox, config, command, active, *, starting=None):
             current = QueueOrder.read(inbox.inbox_dir)
             ref = f"mcp:{starting.mcp_id}"
             if command == "run" and current.revision != starting.store.queue.revision:
-                return False  # Eligibility may have taken a network round trip. Select again.
+                return _Dispatch.RESELECT
             if command == "monitor" and ref in current.positions and starting.store._mcp_actionable(starting):
-                return False
+                return _Dispatch.SKIP
             if ref in current.paused or inbox.has_pending_control(starting.mcp_id)["cancel"]:
-                return False
+                return _Dispatch.SKIP
         # Older dashboards link to one live run. Keep that link on the oldest active job.
         first = running[0]
         inbox.set_worker_busy(True, command=command, run_id=first["run_id"], work_type=first["work_type"],
                               repo=first["repo"], running=running)
-    return True
+    return _Dispatch.START
 
 
 def _execute_job(job, config, trace):
@@ -356,7 +363,8 @@ def _execute_job(job, config, trace):
         success = process_job(job, action, trace, alerts, config, notify=trace.command == "run")
     except Exception as exc:
         trace.emit("run.failed", **error_fields(exc))
-        alerts.issue(job.key, "failed", str(exc), repo=job.meta.get("target_repo", ""))
+        alerts.issue(job.key, "failed", f"{type(exc).__name__}. See the private run log for details.",
+                     repo=job.meta.get("target_repo", ""))
     finally:
         trace.emit("run.finished", success=success)
     return success
@@ -442,10 +450,11 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
                     inbox_only = True
                     break
                 child = _trace(root, args.command, config)
-                if not _report_running(args.inbox, config, args.command, [*active.values(), (job, child)],
-                                       starting=job):
+                decision = _report_running(args.inbox, config, args.command, [*active.values(), (job, child)],
+                                           starting=job)
+                if decision is not _Dispatch.START:
                     child.path.unlink(missing_ok=True)
-                    if monitoring is not None or store.inbox.has_pending_control(job.mcp_id)["cancel"]:
+                    if decision is _Dispatch.SKIP:
                         seen.add(job.key)
                     continue
                 seen.add(job.key)
@@ -483,8 +492,12 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
 def supervise(args, config, trace, alerts, events):
     def process(job, action, *, notify=True):
         inbox = getattr(args, "status_inbox", None) or getattr(args, "inbox", None)
-        if inbox is not None and not _report_running(inbox, config, args.command, [(job, trace)], starting=job):
-            return True
+        if inbox is not None:
+            decision = _report_running(inbox, config, args.command, [(job, trace)], starting=job)
+            if decision is _Dispatch.RESELECT:
+                return None
+            if decision is _Dispatch.SKIP:
+                return True
         try:
             return process_job(job, action, trace, alerts, config=config, notify=notify)
         finally:
@@ -523,13 +536,12 @@ def supervise(args, config, trace, alerts, events):
             result = _parallel_jobs(args, config, trace, store, worker)
             if result is not None:
                 return result
-            job = None
-        elif inbox_only:
-            job = store.next_job(args.file, eligible=worker.eligible, inbox_only=True)
         else:
-            job = store.next_job(args.file, eligible=worker.eligible)
-        if job is not None:
-            return process(job, worker.run)
+            options = {"inbox_only": True} if inbox_only else {}
+            while (job := store.next_job(args.file, eligible=worker.eligible, **options)) is not None:
+                result = process(job, worker.run)
+                if result is not None:
+                    return result
         if not args.file and not inbox_only and config["specs_url"]:
             missing_intake(config, store, trace)
         trace.emit("queue.idle")
@@ -741,12 +753,18 @@ def _runnable_mcp_snapshot(inbox: InboxWorker) -> frozenset[tuple[str, str, str,
     return frozenset(items)
 
 
+class _WorkerBusy(Exception):
+    """A competing invocation took the worker lock before the scheduled pass."""
+
+
 def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=False, inbox=None, pass_args=None,
               inbox_interval=2.0, stopping=lambda: False, git_poll=(math.inf, math.inf)):
     with (root / "worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if inbox is not None:
+                raise _WorkerBusy from None
             print("Another Arondir invocation holds the worker lock.")
             return 1 if command == "propose-config" else 0
         write_meta(root, config)
@@ -903,14 +921,13 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                     if stop.is_set():
                         break
                 did_inbox = False
-                if config.get("specs_url"):
-                    revision = QueueOrder.read(inbox.inbox_dir, git=True).revision
-                    if revision != git_revision:
-                        next_full = now
-                        git_revision = revision
-                revision = QueueOrder.read(inbox.inbox_dir).revision
-                pending_mcp = bool(inbox.due_pending_files()) or revision != queue_revision
-                queue_revision = revision
+                # Only acknowledge edits after acquiring worker.lock and running
+                # the corresponding pass. A resume may have no pending file.
+                git_request = QueueOrder.read(inbox.inbox_dir, git=True).revision if config.get("specs_url") else ""
+                if git_request != git_revision:
+                    next_full = now
+                queue_request = QueueOrder.read(inbox.inbox_dir).revision
+                pending_mcp = bool(inbox.due_pending_files()) or queue_request != queue_revision
                 ar_sig = _autoresearch_inbox_signature(root)
                 if not ar_sig:
                     ar_backoff = DEFER_BASE_SECONDS
@@ -924,6 +941,7 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                 if (pending_mcp or ar_due) and not combined:
                     did_inbox = True
                     run_pass("run", inbox_only=True)
+                    queue_revision = queue_request
                     if not stop.is_set():
                         run_pass("monitor", mcp_only=True)
                     ar_sig_after = _autoresearch_inbox_signature(root)
@@ -956,6 +974,7 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                 # Evaluate full-pass schedule independently so due/deferred pending files cannot starve it.
                 if not force_backoff and not stop.is_set() and time.monotonic() >= next_full:
                     run_pass("run")
+                    queue_revision, git_revision = queue_request, git_request
                     if not stop.is_set():
                         run_pass("monitor")
                     now_after = time.monotonic()
@@ -965,6 +984,8 @@ def serve(config, root, *, poll_seconds=600, inbox_interval=2.0, stop_event=None
                     if _has_active_mcp_jobs(inbox):
                         run_pass("monitor", mcp_only=True)
                     next_mcp = time.monotonic() + mcp_interval
+            except _WorkerBusy:
+                force_backoff = True
             except Exception as exc:
                 print(f"Serve loop iteration failed ({type(exc).__name__}): {exc}", file=sys.stderr)
                 force_backoff = True

@@ -106,7 +106,9 @@ class GitQueue:
         # A Git push can take seconds. Withdraw the selected job from the
         # editable snapshot first so a concurrent form cannot report success.
         with queue_lock(self.directory):
-            if QueueOrder.read(self.directory, git=True).revision != self.order.revision:
+            current = QueueOrder.read(self.directory, git=True)
+            if (current.revision != self.order.revision or job.queue_ref in current.cancelling
+                    or job.queue_ref in current.paused):
                 return False
             self.rows.pop(job.queue_ref)
             self._publish()

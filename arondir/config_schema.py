@@ -3,7 +3,7 @@
 import re
 
 from .autoresearch_store import _valid_branch
-from .config import DEFAULT_RULES_FILE, MCP_SCOPES, MERGE_METHODS
+from .config import DEFAULT_RULES_FILE, MAX_WORKERS, MCP_SCOPES, MERGE_METHODS
 from .sandbox import HarnessError, _endpoint
 
 
@@ -37,7 +37,7 @@ SCHEMA = _table(
     rules_file=_field("string", "Host path for OpenCode instructions. Empty disables them. Limit 16 KiB.", DEFAULT_RULES_FILE),
     timeout=_field("integer", "Time limit for a model task, in seconds.", 900),
     git_timeout=_field("integer", "Git and GitHub timeout in seconds. Defaults to 60 for the queue and 90 for targets."),
-    workers=_field("integer", "Maximum independent jobs that arondir serve can run at once.", 1),
+    workers=_field("integer", "Maximum independent jobs that arondir serve can run at once.", 1, maximum=MAX_WORKERS),
     monitor_limit=_field("integer", "Maximum assignments checked per monitoring pass.", 20),
     retention_days=_field("integer", "How long to keep logs and completed experiments, in days.", 30),
     auto_prepare=_field("boolean", "Prepare an offline environment for pnpm projects.", True),

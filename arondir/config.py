@@ -13,6 +13,7 @@ LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
+MAX_WORKERS = 64
 
 
 def _mailbox(value):
@@ -138,6 +139,8 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
                          ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    if config["workers"] > MAX_WORKERS:
+        raise ValueError(f"workers must be at most {MAX_WORKERS}")
     if type(config.setdefault("auto_prepare", True)) is not bool:
         raise ValueError("auto_prepare must be a boolean")
     checks = config.setdefault("checks", {})
