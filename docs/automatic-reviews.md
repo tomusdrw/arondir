@@ -13,7 +13,15 @@ See [setup and troubleshooting](../README.md#automatic-pr-reviews) for operator 
 
 The `pr_review` setting in the [local GitHub configuration](../README.md#choose-an-identity-per-task) selects the credentials for discovery, policy reads, checkouts, reviews and follow-up. Direct requests and withdrawals always target the `owner` user. A bot review can leave that request open. The same request, head and discussion must remain idle after a confirmed submission. Check the publishing actor when reconciling a pending review or filtering earlier comments. A change of publishing identity must never cause a pending write to be sent again under the new login.
 
-Automatic discovery skips PRs authored by `owner` or the reviewing account, even in trusted repositories. A GitHub App can review an owner-authored PR through a manual or MCP assignment with explicit publication consent.
+The reviewing account always skips its own PRs. A different GitHub App can review an owner-authored PR in an explicitly opted-in `auto_review_repos` repository or through a manual or MCP assignment with explicit publication consent. A command or a `trusted_repos` grant alone cannot grant this exception.
+
+## Repository-wide reviews and checks
+
+The local `auto_review_repos` list supplies both discovery targets and consent. The app lists open PRs using the paginated pulls endpoint per repository. Merge those candidates with direct requests, command search and webhook hints by repository and PR number. Validate the live PR even for a signed hint. Changing the list invalidates discovery and idle caches. A failed list operation leaves other sources usable and prevents caching a partial scan.
+
+Keep the trigger in the review snapshot. Removing an opt-in must end unsolicited follow-up even if that repository still trusts direct requests. Reconcile any pending receipt before discarding a superseded review. A stop command or dashboard ignore takes precedence over the repository grant.
+
+With `publish_checks`, [the check writer](../arondir/review_checks.py) saves an external ID before creating a check. On restart match the app, head, name and external ID before using the GitHub run ID. Only that exact running check can be excluded from its own approval gate. Another provider with the same check name still counts. Save the conclusion alongside the confirmed review and retry failed updates independently of later commits. Retain the review URL as the check's details link. Keep private prompts and raw errors out of GitHub output.
 
 ## Review commands
 
