@@ -92,7 +92,7 @@ default_max_minutes = 60
 max_minutes_limit = 480
 default_open_pr = true
 notify_on_complete = true
-# Resume interrupted runs from last kept/baseline commit instead of finalizing on restart.
+# Resume from the best kept or starting commit within the remaining time and attempt budgets.
 resume_on_restart = true
 
 # Optional MCP server policy settings (run stdio MCP via `arondir mcp` and worker via `arondir serve`).
