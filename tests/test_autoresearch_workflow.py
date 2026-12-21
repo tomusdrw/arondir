@@ -3,7 +3,9 @@
 from datetime import UTC, datetime, timedelta
 import inspect
 import json
+import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -1867,6 +1869,11 @@ def test_same_research_reuses_only_baseline_scripts_in_a_clean_sandbox(tmp_path)
     assert snap["status"] == "completed" and snap["stop_reason"] == "no_improvement"
     assert "METRIC size=321" not in json.dumps(snap)
 
+    def finish(checkout):
+        baseline = _git(checkout, "rev-parse", "HEAD")
+        _write_log(checkout, [{"status": "keep", "metric": 321, "commit": baseline}])
+        return PiRunResult("completed", 0, baseline, autoresearch_store.parse_experiment_log(checkout))
+
     def reused(checkout, prompt, **_):
         auto = checkout / ".auto"
         assert {file.name for file in auto.iterdir()} == {"measure.sh", "score.py", "checks.sh"}
@@ -1874,17 +1881,28 @@ def test_same_research_reuses_only_baseline_scripts_in_a_clean_sandbox(tmp_path)
         assert "size" in prompt and "baseline" in prompt
         assert subprocess.check_output([auto / "measure.sh"], cwd=checkout, text=True) == "METRIC size=321\n"
         assert not _git(checkout, "status", "--short")
-        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+        return finish(checkout)
 
     _, retry, retry_id = _enqueue_and_claim(config, {**spec, "max_minutes": 5})
     _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(reused), []).run(retry)
-    assert autoresearch_store.read_state(tmp_path / "data/autoresearch-state", retry_id)["benchmark_reused"]
+    retried = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", retry_id)
+    assert retried["benchmark_reused"] and retried["status"] == "completed"
+    assert retried["iterations_completed"] == 1 and retried["setup_count"] == 0
 
     def fresh(checkout, prompt, **_):
         assert not (checkout / ".auto/measure.sh").exists()
-        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+        return finish(checkout)
 
     for different in ({"goal": "Reduce latency"}, {"metric_name": "cpu"}, {"measure_cmd": "custom"},
                       {"repo": "example/another"}, {"checks_cmd": "pytest -q"}):
         _, changed, _ = _enqueue_and_claim(config, {**spec, **different})
         _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(fresh), []).run(changed)
+
+    # Cleanup runs after the worker finishes a job. A dormant worker can start with expired files.
+    config["retention_days"] = 1
+    cache, = (tmp_path / "data/autoresearch-benchmarks").glob("*.json")
+    old = time.time() - 2 * 86400
+    os.utime(cache, (old, old))
+    _, aged, aged_id = _enqueue_and_claim(config, spec)
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(fresh), []).run(aged)
+    assert not autoresearch_store.read_state(tmp_path / "data/autoresearch-state", aged_id)["benchmark_reused"]

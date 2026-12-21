@@ -156,7 +156,7 @@ def remember(path, work, baseline, log):
         return
 
 
-def restore(path, work) -> str | None:
+def restore(path, work, *, retention_days: int) -> str | None:
     """Stage untrusted scripts in an empty checkout. The worker never executes them."""
     auto = work / ".auto"
     if not path or path.parent.is_symlink() or auto.is_symlink() or auto.exists():
@@ -164,6 +164,8 @@ def restore(path, work) -> str | None:
     try:
         fd = _open_regular_nofollow(path, dir_fd=None, label=str(path))
         with os.fdopen(fd, "rb") as stream:
+            if os.fstat(fd).st_mtime < time.time() - retention_days * 86400:
+                return None
             raw = stream.read(8 * _MAX_BYTES + 1)
         if len(raw) > 8 * _MAX_BYTES:
             return None

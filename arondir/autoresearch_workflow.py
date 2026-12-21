@@ -614,7 +614,9 @@ class AutoresearchWorkflowMixin:
             cache = autoresearch_benchmark.cache_path(self.config["data_dir"], job, self._repo(job), base_commands)
             cached_metric = None
             if resumed_from is None:
-                cached_metric = autoresearch_benchmark.restore(cache, checkout)
+                cached_metric = autoresearch_benchmark.restore(
+                    cache, checkout, retention_days=self.config.get("retention_days", 30),
+                )
                 job.local["benchmark_reused"] = cached_metric is not None
                 if job.local["benchmark_reused"]:
                     job.save_local()

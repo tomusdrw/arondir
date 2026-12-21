@@ -52,14 +52,14 @@ def test_restore_never_writes_through_links_or_accepts_invalid_names(tmp_path):
     work.mkdir()
     scripts = {"measure.sh": "echo METRIC size=10", "../bad.py": "exit(1)"}
     cache.write_text(json.dumps({"scripts": scripts, "metric": "size"}))
-    assert not benchmark.restore(cache, work)
+    assert benchmark.restore(cache, work, retention_days=30) is None
     assert list(work.iterdir()) == []
     scripts.pop("../bad.py")
     cache.write_text(json.dumps({"scripts": scripts, "metric": "size"}))
     outside = tmp_path / "outside"
     outside.mkdir()
     (work / ".auto").symlink_to(outside, target_is_directory=True)
-    assert not benchmark.restore(cache, work)
+    assert benchmark.restore(cache, work, retention_days=30) is None
     assert list(outside.iterdir()) == []
 
 
