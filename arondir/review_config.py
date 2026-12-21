@@ -7,9 +7,9 @@ import uuid
 from pathlib import Path
 
 from .autoresearch_store import _atomic_write_json, _read_json_file, _valid_branch
+from .config import exact_repos
 from .github import GitHubError, REPO, SHA
 from .github_auth import app_for
-from .inbox import _repo_allowed
 
 _MAX_CONFIG_BYTES = 64 * 1024
 _SHARED_KEYS = {"enabled", "delay_seconds", "trusted_repos", "instructions"}
@@ -36,12 +36,9 @@ def validate_reviews(config: dict) -> dict:
     instructions = settings["instructions"]
     if not isinstance(instructions, str) or len(instructions.encode()) > 16384 or "\0" in instructions:
         raise ValueError("reviews.instructions must be text of at most 16 KiB")
-    repos = settings["trusted_repos"]
-    if not isinstance(repos, list) or not all(
-        _exact_repo(repo) and _repo_allowed(repo, config["allowed_repos"]) for repo in repos
-    ):
-        raise ValueError("reviews.trusted_repos must list exact repositories within allowed_repos")
-    settings["trusted_repos"] = list(dict.fromkeys(repo.lower() for repo in repos))
+    settings["trusted_repos"] = exact_repos(
+        settings["trusted_repos"], config["allowed_repos"], "reviews.trusted_repos",
+    )
 
     if settings["config_repo"] != "" and not _exact_repo(settings["config_repo"]):
         raise ValueError("reviews.config_repo must be an exact owner/repository")

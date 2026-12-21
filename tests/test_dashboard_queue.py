@@ -227,6 +227,7 @@ def test_paused_pr_cannot_start_via_monitor_and_can_be_cancelled(controller, bro
     edit(browser, ref, "pause")
     assert store.next_job() is None
     assert list(store.monitor_jobs()) == []
+    assert store.managed_prs == {"https://github.com/example/app/pull/42"}
     edit(browser, ref, "cancel")
     assert list(store.monitor_jobs(mcp_only=True)) == []
     assert store._find_mcp_job("job-maintain").meta["status"] == "cancelled"

@@ -408,7 +408,7 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
         targets = _job_targets(job)
         if all(targets.isdisjoint(_job_targets(other)) for other, _ in active.values()):
             return True
-        if job.path:
+        if getattr(job, "path", None):
             deferred_git = True
         return False
 
@@ -459,8 +459,8 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
                     continue
                 seen.add(job.key)
                 store.in_flight.add(job.key)
-                if job.mcp_id:
-                    store.in_flight.add(job.mcp_id)
+                if mcp_id := getattr(job, "mcp_id", None):
+                    store.in_flight.add(mcp_id)
                 trace.emit("job.dispatched", assignment=job.key, job_run_id=child.run_id)
                 active[pool.submit(_execute_job, job, config, child)] = job, child
             if not active:
@@ -473,7 +473,8 @@ def _parallel_jobs(args, config, trace, store, worker, *, monitoring=None, curso
             for future in done:
                 job, _ = active.pop(future)
                 store.in_flight.discard(job.key)
-                store.in_flight.discard(job.mcp_id)
+                if mcp_id := getattr(job, "mcp_id", None):
+                    store.in_flight.discard(mcp_id)
                 if not future.result():
                     success = False
                 finished.add(job.key)
@@ -557,7 +558,12 @@ def supervise(args, config, trace, alerts, events):
         regular = sorted((j for j in jobs if not urgent_fn(j)), key=lambda j: j.key)
         ordered = urgent + [j for j in regular if j.key > last] + [j for j in regular if j.key <= last]
     else:
-        jobs = sorted(store.monitor_jobs(), key=lambda j: j.key)
+        jobs = list(store.monitor_jobs())
+        if config.get("auto_merge_assigned_prs") and not events.unavailable:
+            from .assigned_prs import assigned_jobs
+
+            jobs.extend(assigned_jobs(worker, store.managed_prs))
+        jobs.sort(key=lambda j: j.key)
         cursor = Path(config["data_dir"]) / "monitor-cursor"
         last = cursor.read_text() if cursor.exists() else ""
         ordered = [j for j in jobs if j.key > last] + [j for j in jobs if j.key <= last]

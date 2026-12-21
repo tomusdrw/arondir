@@ -2,6 +2,9 @@
 # In user mode, the authenticated gh account must match this login.
 owner = "example-worker"
 allowed_repos = ["example-org/widget"]
+# Optional. In these exact repositories, assigning a PR to owner authorizes
+# verified fixes and automatic merging. Includes PRs already assigned.
+auto_merge_assigned_prs = []  # Example: ["example-org/widget"]
 specs_url = "https://github.com/example-org/private-assignments.git"
 specs_branch = "main"
 # Set ARONDIR_CONFIG_SYNC=1 on the worker to edit arondir/config.toml

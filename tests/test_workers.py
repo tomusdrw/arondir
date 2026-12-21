@@ -52,6 +52,36 @@ def submit(client, name, **options):
     return job_id
 
 
+def test_parallel_assigned_pr_monitors_keep_private_workflows_and_durable_snapshots(queue, tmp_path, monkeypatch):
+    config, inbox, _ = queue
+    config["auto_merge_assigned_prs"] = ["example/app"]
+    monkeypatch.setattr(GitHub, "assigned_pull_numbers", lambda *_: [12, 13])
+    overlap = threading.Barrier(2)
+    checkpoint = threading.Event()
+    workers = {}
+
+    def maintain(self, job):
+        workers[job.number] = (self, job.worker)
+        overlap.wait(timeout=3)
+        if job.number == 12:
+            job.local["checkpoint"] = {"saved": True}
+            job.save_local()
+            job.local["checkpoint"]["saved"] = False
+            checkpoint.set()
+        else:
+            assert checkpoint.wait(3)
+            job.local["checkpoint"] = {"saved": True}
+            job.save_local()
+
+    monkeypatch.setattr(Workflow, "_maintain", maintain)
+    assert cli._run_pass("monitor", config, tmp_path, inbox=inbox) == 0
+    assert workers[12][0] is not workers[13][0]
+    assert all(worker is bound for worker, bound in workers.values())
+    state = json.loads((tmp_path / "assigned-prs.json").read_text())
+    assert len(state["pulls"]) == 2
+    assert all(row["local"]["checkpoint"]["saved"] for row in state["pulls"].values())
+
+
 def test_two_jobs_overlap_and_keep_separate_run_logs(queue, monkeypatch, tmp_path):
     config, inbox, client = queue
     ids = {submit(client, name) for name in ("first", "second")}

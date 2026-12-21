@@ -4,7 +4,7 @@
 
 Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests, follow up on CI failures and review feedback, and run autonomous [`pi-autoresearch` optimization loops](#autoresearch-optimization-loops).
 
-Start with [Chat](#draft-a-task-in-chat), a [manual assignment](#feed-an-assignment) in a disposable repository, [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
+Start with [Chat](#draft-a-task-in-chat), try a [manual assignment](#feed-an-assignment) in a disposable repository, [assign a PR for fixes and merging](#maintain-and-merge-assigned-prs), [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
 
 ## Companion projects
 
@@ -98,7 +98,7 @@ Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitte
 | --- | --- |
 | `pr_review` | Manual, queued, MCP and automatic reviews, including discovery, shared policy reads and follow-up |
 | `implementation` | Issue reconciliation, implementation, PR creation and maintenance of those PRs |
-| `pr_maintenance` | Standalone maintenance jobs for an existing PR |
+| `pr_maintenance` | Standalone PR maintenance, including discovery, fixes and merging of assigned PRs |
 | `autoresearch` | Experiment checkout, publication and monitoring |
 | `specs` | Fetches and pushes to the private assignment queue. App mode supports GitHub.com HTTPS remotes. Local paths need no credentials. |
 | `propose_config` | Branch, commit and PR creation for `arondir propose-config` |
@@ -114,7 +114,11 @@ The **Config** tab at `/config` uses the worker's existing private specs reposit
 3. Edit the TOML or ask the **Configuration agent** about your draft. Review the proposed changes and choose **Apply to editor**. The agent uses the active local model, the draft, the schema and recent chat history. **Validate** checks the draft without saving and shows a numbered preview. If validation fails, **Ask agent to repair** requests a fix. **Configuration reference** lists fields, types and defaults and links to the JSON Schema.
 4. **Save & apply** validates the file, commits changes to the specs branch and writes a private copy to the state volume. The worker applies the saved settings after its current pass. The status changes from **Applying** to **Active** when the worker starts using them. **Reload file** discards your edits and fetches changes made in Git. The worker also reads Git on startup.
 
-Concurrent changes to assignments are preserved. An edit to the same TOML stops the save. Copy your draft before reloading. If the connection drops during a save, retry **Save & apply** with the same draft. The worker reuses the existing commit if the file already matches.
+You can edit in several tabs at once. Each tab keeps the version of the TOML it opened. Changes to assignments on the same branch do not invalidate that version.
+
+If another tab or an external commit changes the file, **Save & apply** stops before overwriting it. The editor keeps your draft and asks the local agent to merge your edits into the latest file. Choose **Review merge** to see what would change in Git. When the proposal already matches Git, the preview shows what adopting it would change in your draft. Check any settings edited on both sides. **Use merged draft** puts the proposal in the editor. Only **Save & apply** publishes it, after checking the version again.
+
+If the agent is unavailable, open the latest file in a new tab and copy your edits across. **Reload file** discards your draft. If the connection drops during a save, retry **Save & apply** with the same draft. The worker reuses the existing commit if the file already matches.
 
 ### Globalne reguły zadań OpenCode
 
@@ -188,9 +192,28 @@ Preserve file insertion order across a manifest save and reload.
 Verify the round trip with a fixture from the previous file format.
 ```
 
-`arondir run` resumes or claims one assignment. The claim must reach the remote branch before development begins. A missing work type means implementation. `arondir monitor` revisits owned PRs and active reviews, with a configurable batch size. Repeated invocations retain job state. Merge-ready PRs await the operator.
+`arondir run` resumes or claims one assignment. The claim must reach the remote branch before development begins. A missing work type means implementation. `arondir monitor` revisits owned PRs and active reviews, with a configurable batch size. Repeated invocations retain job state. Merge-ready PRs await the operator by default.
 
 A [queued review](examples/queued-review.md) identifies a PR, the intended head and the requested focus. The worker checks the live request and compares the reviewed head and base with GitHub immediately before submitting a verdict. If the PR was retargeted during review, Arondir discards the pending verdict and inspects the new diff on a later run. A manual review file can explicitly authorize publication with `publish_review: true`.
+
+### Maintain and merge assigned PRs
+
+1. Add this top-level setting before the first TOML table. Use exact repositories inside `allowed_repos`. The default is an empty list.
+
+   ```toml
+   auto_merge_assigned_prs = ["example-org/widget"]
+   ```
+
+2. Apply the configuration in **Config** or restart `arondir serve`. **This also covers existing assignments.** Enable it only where you trust everyone who can assign a PR to `owner` to authorize fixes and merging.
+3. Add the configured `owner` under **Assignees** on a same-repository PR. A review request alone starts no maintenance. With `github.pr_maintenance = "app"`, assign the user and grant the app access to read assignments, checks, rules and logs, rerun jobs, push fixes, reply to reviews and merge.
+
+The next full `arondir monitor` pass picks it up (`arondir serve` runs one every 10 minutes by default). PRs share the rotating `monitor_limit` batch. An active explicit maintenance or implementation job keeps its existing permissions and takes precedence. Drafts wait and forks are skipped. Remove the assignee to stop further writes. The worker checks the assignment again before each write. If you retarget a PR, remove the assignment for one scan before assigning it again.
+
+Arondir retries transient CI failures, repairs failing checks, updates branches that must catch up with their base, resolves conflicts and addresses review feedback. Only feedback from repository owners, members and collaborators can trigger edits. This applies to bots too. Arondir verifies fixes before pushing and waits for checks on the new commit.
+
+Open review threads, outstanding change requests, required reviews, failing or pending checks, and unanswered questions prevent merging. The worker merges the checked SHA directly through the GitHub API. It leaves no queued merge behind when unassigned.
+
+This setting works without an MCP session. The shared `[mcp]` settings `allow_pr_maintenance`, `default_merge_method` (default `squash`), `allowed_merge_methods`, `auto_merge_require_checks` (default `true`) and `merge_check_settle_seconds` apply. MCP clients still need their own merge permission. See **Activity** for progress. Recovery state stays in the worker's private `assigned-prs.json`.
 
 ### Review a PR opened by owner
 
@@ -355,7 +378,7 @@ A file or message can include an optional `target` hint. For a fixed single-task
 - **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `submit_autoresearch` (`pi-autoresearch` optimization loop with goal, benchmark/check commands, iteration/minute budgets, metric direction, `open_pr`, and optional `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope).
 - **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job` (including live autoresearch experiment metrics and sanitized diagnostics), `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job` (also aborts active `pi-autoresearch` loops cleanly).
 
-Auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
+MCP auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
 
 ## Automatic project preparation
 
