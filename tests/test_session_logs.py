@@ -335,7 +335,7 @@ def test_pi_learning_updates_one_existing_attempt_without_replaying_history(pi_l
     ]
 
 
-@pytest.mark.parametrize("interruption", ["truncate", "short_read", "regrow", "metadata"])
+@pytest.mark.parametrize("interruption", ["truncate", "header", "partial_row", "short_read", "regrow", "metadata"])
 def test_pi_learning_rewrite_keeps_baseline_once_during_concurrent_poll(pi_log, monkeypatch, interruption):
     pi, trace, work, log = pi_log
     header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
@@ -350,6 +350,10 @@ def test_pi_learning_rewrite_keeps_baseline_once_during_concurrent_poll(pi_log, 
     # Pi opens the mirror for writing before redrawing it with prev_learning.
     if interruption == "truncate":
         log.write_bytes(b"")
+    elif interruption == "header":
+        log.write_text(header)
+    elif interruption == "partial_row":
+        log.write_text(header + '{"run": 1, "timestamp": 101,')
     else:
         stat = log.stat()
         os.utime(log, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
@@ -374,6 +378,46 @@ def test_pi_learning_rewrite_keeps_baseline_once_during_concurrent_poll(pi_log, 
     assert [s["kept_count"] for s in progress] == [1, 2]
 
 
+@pytest.mark.parametrize("pause", ["between_attempts", "inside_learning"])
+def test_pi_rewrite_preserves_the_original_learning_row(pi_log, pause):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    baseline = '{"timestamp":101,"metric":10,"status":"keep"}\n'
+    failure = {"timestamp": 102, "status": "crash", "asi": {"rollback_reason": "build failed"}}
+    log.write_text(header + baseline + json.dumps(failure) + "\n")
+    progress = []
+    cursor, _ = pi._poll_progress(work, None, progress.append)
+    first = read_session(trace.path.parent, trace.run_id)
+
+    failure["asi"]["learning"] = "install the offline dependency"
+    annotated = json.dumps(failure) + "\n"
+    partial = "" if pause == "between_attempts" else annotated[:-6]
+    log.write_text(header + baseline + partial)
+    for _ in range(2):
+        cursor, _ = pi._poll_progress(work, cursor, progress.append)
+    with log.open("a") as out:
+        out.write(annotated[len(partial):])
+    pi._poll_progress(work, cursor, progress.append)
+
+    updated = read_session(trace.path.parent, trace.run_id)
+    assert [row["id"] for row in updated] == [row["id"] for row in first]
+    assert "install the offline dependency" in updated[0]["body"]
+    assert [len(s["experiments"]) for s in progress] == [2, 2]
+
+
+def test_complete_shorter_learning_replaces_the_original_note(pi_log):
+    pi, trace, work, log = pi_log
+    attempt = {"timestamp": 101, "status": "crash", "asi": {"learning": "build failed because a font was missing"}}
+    log.write_text(json.dumps(attempt) + "\n")
+    cursor, _ = pi._poll_progress(work, None, None)
+    original, = read_session(trace.path.parent, trace.run_id)
+    attempt["asi"]["learning"] = "missing font"
+    log.write_text(json.dumps(attempt) + "\n")
+    pi._poll_progress(work, cursor, None)
+    updated, = read_session(trace.path.parent, trace.run_id)
+    assert updated["id"] == original["id"] and updated["body"] == "missing font"
+
+
 def test_experiment_cursor_survives_temporary_disappearance(pi_log):
     pi, trace, work, log = pi_log
     cursor, _ = pi._poll_progress(work, None, None)
@@ -389,6 +433,23 @@ def test_experiment_cursor_survives_temporary_disappearance(pi_log):
     rows = read_session(trace.path.parent, trace.run_id)
     assert [r["body"] for r in rows] == ["resumed", "initial"]
     assert rows[0]["title"].startswith("Experiment #2 ")
+
+
+def test_shorter_log_prefix_does_not_restart_the_moving_window(pi_log, monkeypatch):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    attempts = [json.dumps({"timestamp": n, "metric": n, "status": "keep"}) + "\n" for n in (3, 2, 1)]
+    monkeypatch.setattr(autoresearch_store, "_MAX_LOG_BYTES", 2 * len(attempts[0]) + 1)
+    log.write_text(header + "".join(attempts))
+    cursor, snapshot = pi._poll_progress(work, None, None)
+    assert [row["metric"] for row in snapshot["experiments"]] == [2, 1]
+    original = read_session(trace.path.parent, trace.run_id)
+    log.write_text(header + "".join(attempts[:2]))
+    cursor, snapshot = pi._poll_progress(work, cursor, None)
+    assert snapshot is None
+    log.write_text(header + "".join(attempts))
+    pi._poll_progress(work, cursor, None)
+    assert read_session(trace.path.parent, trace.run_id) == original
 
 
 def test_fresh_in_place_update_keeps_a_quiet_run_live_until_it_finishes(tmp_path):

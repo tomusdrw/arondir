@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -259,6 +259,20 @@ class ExperimentLogCursor:
     count: int = 0
     # (byte offset, Pi timestamp) -> (session row ID, displayed content hash).
     session_rows: dict[tuple[int, int | float | str], tuple[int, int]] = field(default_factory=dict, repr=False)
+    # The session counter can span multiple windows. Only a full log gives an exact total.
+    total_attempts: int | None = None
+    first_attempt: tuple | None = None
+
+    def incomplete_rewrite_of(self, previous: ExperimentLogCursor) -> bool:
+        """A new first run can establish a genuinely shorter history in the same file."""
+        if (self.first_attempt is not None and previous.first_attempt is not None
+                and self.first_attempt != previous.first_attempt):
+            return False
+        if self.total_attempts is None or previous.total_attempts is None:
+            return self.size < previous.size or self.total_attempts == 0
+        # A partial learning note can already exceed the old file size, while
+        # a fully written replacement note can be shorter than its predecessor.
+        return self.total_attempts < previous.total_attempts
 
 
 @dataclass(frozen=True)
@@ -710,8 +724,7 @@ def poll_experiment_log(
         source = (st.st_dev, st.st_ino)
         if previous is not None and previous.source != source:
             previous = None
-        # Pi truncates the mirror before rewriting it with prev_learning. A poll
-        # during that gap must not erase the session row IDs or report zero runs.
+        # Pi truncates the mirror before rewriting it with prev_learning.
         if previous is not None and st.st_size == 0:
             return previous, None
         if (previous is not None and previous.size == st.st_size
@@ -725,6 +738,7 @@ def poll_experiment_log(
                 or end.st_mtime_ns != st.st_mtime_ns or end.st_ctime_ns != st.st_ctime_ns):
             return previous, None
         cursor = ExperimentLogCursor(source, st.st_mtime_ns, st.st_ctime_ns, st.st_size, window.fingerprint())
+        appended = False
         if previous is not None and previous.size <= st.st_size:
             # A truncate-and-rewrite can grow past the last size between polls.
             # Verify only the bytes visible in the previous bounded window.
@@ -734,14 +748,31 @@ def poll_experiment_log(
                 prefix = hashlib.sha256(memoryview(window.tail)[:previous.size]).digest()
             else:
                 prefix = _read_log_window(fd, previous.size).fingerprint()
-            if prefix == previous.fingerprint:
-                cursor.offset, cursor.count = previous.offset, previous.count
+            appended = prefix == previous.fingerprint
+            if appended:
                 if st.st_size == previous.size:
-                    cursor.session_rows = previous.session_rows
-                    return cursor, None
+                    return replace(previous, mtime_ns=st.st_mtime_ns, ctime_ns=st.st_ctime_ns), None
+                cursor.offset, cursor.count = previous.offset, previous.count
     finally:
         os.close(fd)
-    return cursor, _parse_log_window(window, default_direction, source_offsets)
+    # Stage offsets until we know the snapshot is complete. A verified append
+    # may shift the bounded window and legitimately show fewer experiments.
+    rewriting = previous is not None and not appended
+    offsets = [] if rewriting and source_offsets is not None else source_offsets
+    parsed = _parse_log_window(window, default_direction, offsets)
+    if window.offset > len(window.header):
+        cursor.first_attempt = previous.first_attempt if previous is not None else None
+    else:
+        cursor.total_attempts = len(parsed["experiments"])
+        if cursor.total_attempts:
+            first = parsed["experiments"][0]
+            cursor.first_attempt = (first["timestamp"], first["commit"], first["metric"], first["status"])
+    if rewriting:
+        if cursor.incomplete_rewrite_of(previous):
+            return previous, None
+        if source_offsets is not None:
+            source_offsets.extend(offsets)
+    return cursor, parsed
 
 
 def classify_experiments(experiments: list[dict]) -> dict[str, int]:
