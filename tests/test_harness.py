@@ -136,8 +136,11 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(results, [(1, command, "installed")])
             self.assertEqual((checkout / "candidate").read_text(), "candidate")
             self.assertTrue((checkout / "node_modules" / "stale").exists())
-            with self.assertRaisesRegex(HarnessError, "exited with status 7"):
-                harness.project_checks(checkout, runtime, ["exit 7"], lambda number, command, run: run())
+            failing = "printf '%0131072dtest failure' 0 >&2; exit 7"
+            with self.assertRaisesRegex(HarnessError, "exited with status 7") as error:
+                harness.project_checks(checkout, runtime, [failing], lambda number, command, run: run())
+            self.assertTrue(str(error.exception).endswith("test failure"))
+            self.assertLess(len(str(error.exception)), 4100)
 
             marker = path / "host-marker"
             marker.write_text("outside checkout")
@@ -242,6 +245,41 @@ class HarnessTests(unittest.TestCase):
                     start = time.monotonic()
                 with pending:
                     self.assertLess(time.monotonic() - start, 2)
+
+    def test_verbose_check_keeps_each_stream_tail_and_only_logs_dropped_counts(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Trace(Path(directory), "run")
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5), trace.emit)
+            checkout = Path(directory) / "work"
+            checkout.mkdir()
+            output = harness.check(checkout, "printf '%0262144dstdout-end' 0; printf '%0131072dstderr-end' 0 >&2")
+            self.assertEqual(len(output), 2 * 65536)
+            self.assertTrue(output[:65536].endswith("stdout-end"))
+            self.assertTrue(output.endswith("stderr-end"))
+            log = trace.path.read_text()
+            self.assertNotIn("stdout-end", log)
+            self.assertNotIn("stderr-end", log)
+            finished = json.loads(log.splitlines()[-1])
+            self.assertEqual(finished["status"], 0)
+            self.assertEqual(finished["stdout_dropped_bytes"], 262144 + 10 - 65536)
+            self.assertEqual(finished["stderr_dropped_bytes"], 131072 + 10 - 65536)
+
+    def test_verbose_check_still_times_out(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=1), lambda *a, **k: None)
+            with self.assertRaisesRegex(HarnessError, "exceeded its timeout"):
+                harness.check(Path(directory), "printf '%0131072d' 0; sleep 10")
+
+    def test_setup_and_model_output_limits_still_stop_the_sandbox(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5), lambda *a, **k: None)
+            for stage, on_line in (("project_setup", None), ("planning", self.fail)):
+                with self.subTest(stage=stage), self.assertRaisesRegex(HarnessError, "exceeded its output limit"):
+                    harness._run(stage, Path(directory), [], ["/bin/bash", "-c", "printf '%0100d' 0"],
+                                 limit=64, on_line=on_line)
 
     def test_verification_sandbox_excludes_host_and_git_metadata(self):
         self._require_sandbox()

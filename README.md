@@ -402,6 +402,8 @@ If the clean base has a missing or inconsistent lockfile, fix it on the target b
 
 Other project types can use operator-provided checks and toolchains. Set the top-level `auto_prepare = false` to use that path for pnpm projects too.
 
+Verification commands can produce long logs. Arondir drains stdout and stderr until the command exits or reaches its timeout, keeping the last 64 KiB of each stream in memory. When it drops earlier output, the `sandbox_finished` trace records the byte counts in `stdout_dropped_bytes` or `stderr_dropped_bytes`. The output limits for offline installation and OpenCode still stop those processes.
+
 ## Local toolchains
 
 Verification runs with distro tools and workspace files in a private network namespace. Prepare any extra dependencies or executables separately, then place them under `data_dir/toolchains/NAME`. Set `toolchains = ["NAME"]` in the top-level configuration. Arondir mounts each directory read-only at `/toolchain/NAME` and prepends its `bin` directory to the sandbox PATH in configuration order.
