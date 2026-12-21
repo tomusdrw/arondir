@@ -1434,6 +1434,73 @@ def test_failed_paused_lookup_backs_off_without_cancelling_the_check(checked_cas
     assert len(gh.submissions) == len(case.prompts) == 1
 
 
+@pytest.mark.parametrize("withdrawal", ["repo", "checks"])
+@pytest.mark.parametrize("accepted,failures", [(False, 1), (True, 1), (True, 2)])
+def test_revocation_rechecks_an_ignored_review_before_settling_its_check(checked_case, withdrawal, accepted, failures):
+    case = checked_case
+    gh = case.github
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    if not accepted:
+        gh.submissions.clear()
+    case.command("ignore")
+    reads = []
+
+    def reviews(repo, number):
+        reads.append(True)
+        if len(reads) <= failures:
+            raise GitHubError("HTTP 502")
+        return gh.submissions
+
+    gh.reviews = reviews
+    assert not case.poll(1)
+    assert gh.runs[0]["status"] == "in_progress" and not gh.updates
+    if withdrawal == "repo":
+        case.config["reviews"]["auto_review_repos"] = []
+    else:
+        case.config["reviews"]["publish_checks"] = False
+    if failures == 2:
+        assert not case.poll(2)
+        assert not gh.updates and _saved_review(case)["local"]["pending"]
+    assert case.poll(failures + 1)
+    assert len(reads) == failures + 1 and gh.updates == [71]
+    assert gh.runs[0]["conclusion"] == ("success" if accepted else "cancelled")
+    row = _saved_review(case)
+    assert row["ignored"]
+    if accepted:
+        assert not row["local"].get("pending")
+        assert gh.runs[0]["details_url"] == gh.submissions[0]["html_url"]
+    else:
+        assert row["local"]["pending"]
+    assert case.poll(4)
+    assert len(reads) == failures + 1 and len(gh.runs) == len(gh.payloads) == len(case.prompts) == 1
+
+
+@pytest.mark.parametrize("withdrawal", ["repo", "checks"])
+def test_revocation_finds_a_late_receipt_even_after_the_ignored_check_was_cancelled(checked_case, withdrawal):
+    case = checked_case
+    gh = case.github
+    gh.data["node_id"] = "PR1"
+    gh.review_activity = lambda ids, owner: {"PR1": _saved_review(case)["idle"]["signal"]}
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    receipt = gh.submissions.pop()
+    case.command("ignore")
+    assert case.poll(1)
+    assert _saved_review(case)["idle"]["until"] == 301
+    assert gh.runs[0]["conclusion"] == "cancelled"
+    gh.submissions.append(receipt)
+    if withdrawal == "repo":
+        case.config["reviews"]["auto_review_repos"] = []
+    else:
+        case.config["reviews"]["publish_checks"] = False
+    assert case.poll(2)
+    row = _saved_review(case)
+    assert row["ignored"] and not row["local"].get("pending")
+    assert row["meta"]["review_url"] == receipt["html_url"]
+    assert gh.updates == [71] and len(gh.runs) == len(gh.payloads) == len(case.prompts) == 1
+
+
 @pytest.mark.parametrize("withdrawal", ["repo", "author"])
 @pytest.mark.parametrize("accepted", [False, True])
 def test_app_pr_recovers_only_a_matching_receipt_after_opt_out(checked_case, withdrawal, accepted):

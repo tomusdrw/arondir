@@ -586,9 +586,14 @@ class ReviewWatch:
         excluded = self.excluded(repo, pull) if valid else None
         paused = valid and (excluded == "author" or bool(row and row.get("ignored")))
         if pending and paused:
-            if self.now >= pending.get("receipt_retry_at", 0):
-                # Back off even when GitHub fails to list reviews.
-                pending["receipt_retry_at"] = self.clock() + _RETRY_SECONDS
+            auto = self.auto_granted(row)
+            checks = auto and self.publish_checks
+            scope = [auto, checks]
+            # A delay applies only to the grants in force at the last lookup.
+            # A revoked check still needs a final read if that lookup failed.
+            if (pending.get("receipt_scope") != scope or self.now >= pending.get("receipt_retry_at", 0)
+                    or (row.get("check") and not checks)):
+                pending.update(receipt_scope=scope, receipt_retry_at=self.clock() + _RETRY_SECONDS)
                 self._recover_before_cleanup(row, pull)
             elif row.get("check"):
                 # The last lookup failed before cancellation. Preserve the
