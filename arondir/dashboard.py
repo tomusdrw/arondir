@@ -134,7 +134,7 @@ def _event_log(events: list[dict], *, has_session: bool, refreshing: bool, expan
     label = f'<span class="event-log-label">Latest events {ui.count_badge(len(events))}</span>'
     if has_session and refreshing:
         return (
-            f'<a class="diag-box event-log-link" href="?paused=1&amp;open=event-log#event-log">{label}'
+            f'<a data-refresh class="diag-box event-log-link" href="?paused=1&amp;open=event-log#event-log">{label}'
             '<span>Pause updates &amp; view log</span></a>'
         )
     lines = []
@@ -156,6 +156,7 @@ def _page_shell(
     body_html: str,
     *,
     refresh_seconds: int = 15,
+    fragment: bool = False,
     active_nav: str = "activity",
     show_nav: bool = False,
     nav_links=None,
@@ -171,6 +172,7 @@ def _page_shell(
         nav_links=links,
         active_href=_NAV_HREF.get(active_nav, "/"),
         refresh_seconds=refresh_seconds,
+        fragment=fragment,
         show_logout=show_logout,
         logout_csrf=logout_csrf,
     )
@@ -187,6 +189,7 @@ def render(
     paused: bool = False,
     before: int | None = None,
     open_target: str = "",
+    fragment: bool = False,
 ):
     selected = _RUN_ROUTE.fullmatch(route)
     if route != "/" and not selected:
@@ -291,7 +294,7 @@ def render(
             detail_html = f'<span class="ui-row-detail">{escape(blocker)}</span>' if blocker else ""
             chevron = icon("chevron-right", cls="ui-icon ui-row-chevron")
             rows.append(
-                f'<a class="ui-row ui-list-row ui-row-nav" href="/runs/{run_id}">'
+                f'<a class="ui-row ui-list-row ui-row-nav" href="/runs/{run_id}" id="run-{run_id}">'
                 f'<span class="{mark_cls}">{icon(row_icon)}</span>'
                 f'<span class="ui-info"><span class="ui-title">{escape(row_title)}</span>'
                 f'<span class="ui-meta">{meta_spans}</span></span>'
@@ -308,7 +311,7 @@ def render(
         )
         meta_html = f'{icon("delayed")}<span>Auto-refreshes every 15s</span><span>Showing latest {len(runs)} runs</span>'
         heading = page_heading(title, landscape="activity", meta_html=meta_html)
-        refresh_link = f'<a href="/" class="ui-refresh">{icon("refresh")}Refresh</a>'
+        refresh_link = ui.refresh_link("/")
         content = "".join(rows) or '<p class="ui-empty">No run events yet.</p>'
         body = (
             f"{heading}{summary}"
@@ -319,6 +322,7 @@ def render(
         title,
         body,
         refresh_seconds=refresh_seconds,
+        fragment=fragment,
         active_nav="activity",
         show_nav=autoresearch_nav,
         nav_links=nav_links,
@@ -356,6 +360,7 @@ class DashboardApp(AutoresearchDashboardMixin):
         body_html: str,
         *,
         refresh_seconds: int = 15,
+        fragment: bool = False,
         active_nav: str = "activity",
         show_nav: bool = False,
         logout_csrf: str = "",
@@ -364,6 +369,7 @@ class DashboardApp(AutoresearchDashboardMixin):
             title,
             body_html,
             refresh_seconds=refresh_seconds,
+            fragment=fragment,
             active_nav=active_nav,
             show_nav=show_nav,
             nav_links=self.nav_links,
@@ -378,6 +384,7 @@ class DashboardApp(AutoresearchDashboardMixin):
         *,
         logout_csrf: str = "",
         query=None,
+        fragment: bool = False,
     ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if route == "/" or _RUN_ROUTE.fullmatch(route):
             query = query or {}
@@ -392,12 +399,13 @@ class DashboardApp(AutoresearchDashboardMixin):
                 paused=query.get("paused") == "1",
                 before=int(cursor) if re.fullmatch(r"[1-9][0-9]{0,17}", cursor) else None,
                 open_target=query.get("open", ""),
+                fragment=fragment,
             )
             if page is None:
                 raise _HttpError(404, "Not found")
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), []
 
-        return self._handle_autoresearch_get(route, headers, logout_csrf=logout_csrf)
+        return self._handle_autoresearch_get(route, headers, logout_csrf=logout_csrf, fragment=fragment)
 
     def handle_post(self, route: str, headers, rfile) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         return self._handle_autoresearch_post(route, headers, rfile)

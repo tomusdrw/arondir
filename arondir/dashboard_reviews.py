@@ -168,7 +168,7 @@ def _pending(item, token):
         f'<span>Trust &amp; review</span>{icon("arrow")}</button>'
     ), f"Allow GitHub reviews for {label}")
     return (
-        f'<div class="ui-card ui-pending"><div class="ui-row">{_identity(item, pending=True)}{skip}</div>'
+        f'<div class="ui-card ui-pending" id="pending-{item["id"]}"><div class="ui-row">{_identity(item, pending=True)}{skip}</div>'
         f'{decide}</div>'
     )
 
@@ -191,7 +191,7 @@ def _active(item, token, now):
     detail = f'<span class="ui-detail">{escape(item["detail"])}</span>' if item.get("detail") else ""
     chevron = icon("down", cls="ui-icon ui-chevron")
     return (
-        f'<details class="ui-item ui-{item["status"]}"><summary class="ui-row">'
+        f'<details class="ui-item ui-{item["status"]}" id="review-{item["id"]}"><summary class="ui-row">'
         f'{_identity(item)}{status_html}{chevron}{detail}</summary>'
         f'<div class="ui-controls">{latest}{timing}{stop}</div></details>'
     )
@@ -318,7 +318,7 @@ def _ledger(public_state, data, now, webhook_enabled, refresh):
     repos = ", ".join(escape(r) for r in data["allowed_repos"] if isinstance(r, str) and REPO_NAME.fullmatch(r))
     arrow = icon("down", cls="ui-icon ui-chevron")
     return (
-        f'<section>{section_heading("Review ledger", action_html=refresh)}<div class="ui-card rv-ledger">'
+        f'<section id="ledger">{section_heading("Review ledger", action_html=refresh)}<div class="ui-card rv-ledger">'
         + (f'<div class="rv-notice">{notice}</div>' if notice else "")
         + '<div class="rv-facts">'
         + f'<div>{icon("pull")}<span>Direct requests</span><strong>@{escape(owner)}</strong><small>{webhook}</small></div>'
@@ -364,14 +364,14 @@ def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: boo
     if queued:
         heading += (
             '<div class="banner token" role="status">Decision queued. '
-            '<a href="/reviews">Refresh</a> to see the worker’s update.</div>'
+            '<a data-refresh href="/reviews">Refresh</a> to see the worker’s update.</div>'
         )
-    refresh_link = f'<a href="/reviews" class="ui-refresh">{icon("refresh")}Refresh</a>'
+    refresh_link = ui.refresh_link("/reviews")
     ledger = _ledger(public_state, state.get("ledger"), now, webhook_enabled, "" if pending else refresh_link)
     approval_heading = section_heading("Needs approval", count=len(pending),
                                        action_html=refresh_link if pending or not ledger else "")
     approvals = "".join(pending) or '<div class="ui-empty-plain">No requests waiting for approval.</div>'
-    approvals = f'<section>{approval_heading}{approvals}</section>'
+    approvals = f'<section id="approvals">{approval_heading}{approvals}</section>'
     chevron = icon("down", cls="ui-icon ui-chevron")
     return (
         heading + (approvals + ledger if pending else ledger + approvals)

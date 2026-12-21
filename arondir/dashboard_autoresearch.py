@@ -25,7 +25,7 @@ from .autoresearch_store import (
 )
 from .dashboard_session import session_panel
 from .session_log import read_session
-from .ui import PALETTE, escape, format_time, humanize_label, icon, page_heading, section_heading, status_pill
+from .ui import PALETTE, escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill
 
 _AUTORESEARCH_JOB_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})")
 _AUTORESEARCH_CANCEL_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})/cancel")
@@ -682,7 +682,7 @@ class AutoresearchDashboardMixin:
             jobs.append(self._sanitize_state_snapshot(snap, include_experiments=False))
         return jobs
 
-    def _render_autoresearch_list(self, csrf_token: str, *, logout_csrf: str = "") -> str:
+    def _render_autoresearch_list(self, csrf_token: str, *, logout_csrf: str = "", fragment: bool = False) -> str:
         jobs = self._list_jobs()
 
         active_count = sum(1 for j in jobs if j.get("status") in _ACTIVE_STATUSES)
@@ -733,7 +733,7 @@ class AutoresearchDashboardMixin:
                     f'View PR&nbsp;{icon("external")}</a>'
                 )
             rows.append(
-                f'<div class="ui-row ui-list-row ui-row-nav ui-row-link">'
+                f'<div class="ui-row ui-list-row ui-row-nav ui-row-link" id="job-{escape(jid)}">'
                 f'<span class="{mark_variant}">{icon("flask")}</span>'
                 f'<span class="ui-info"><a class="ui-title" href="/autoresearch/{escape(jid)}">{goal_line}</a>'
                 f'<span class="ui-meta">{meta_spans}</span></span>'
@@ -749,13 +749,13 @@ class AutoresearchDashboardMixin:
             f'<span>{active_count} active · {len(jobs)} total</span>'
         )
         heading = page_heading("Autoresearch", landscape="autoresearch", meta_html=heading_meta)
-        refresh_link = f'<a href="/autoresearch" class="ui-refresh">{icon("refresh")}Refresh</a>'
+        refresh_action = refresh_link("/autoresearch")
         new_btn = (
             f'<a class="btn btn-sm" href="/autoresearch/new">{icon("plus")}New job</a>'
             if self.write_enabled
             else ""
         )
-        section_actions = f'<span class="section-actions">{refresh_link}{new_btn}</span>'
+        section_actions = f'<span class="section-actions">{refresh_action}{new_btn}</span>'
         body = (
             f"{heading}{summary}"
             f'<section>{section_heading("Jobs", count=len(jobs), action_html=section_actions)}'
@@ -765,6 +765,7 @@ class AutoresearchDashboardMixin:
             "Autoresearch",
             body,
             refresh_seconds=refresh,
+            fragment=fragment,
             active_nav="autoresearch",
             show_nav=True,
             logout_csrf=logout_csrf,
@@ -852,7 +853,9 @@ class AutoresearchDashboardMixin:
             logout_csrf=logout_csrf,
         )
 
-    def _render_autoresearch_detail(self, job: dict, csrf_token: str, *, logout_csrf: str = "") -> str:
+    def _render_autoresearch_detail(
+        self, job: dict, csrf_token: str, *, logout_csrf: str = "", fragment: bool = False,
+    ) -> str:
         jid = str(job.get("job_id") or "")
         status = str(job.get("status") or "unknown")
         metric = job.get("metric") if isinstance(job.get("metric"), dict) else {}
@@ -978,7 +981,7 @@ class AutoresearchDashboardMixin:
         prompt_summary = str(job.get("prompt_summary") or "")
         if prompt_summary:
             diag_blocks.append(
-                f'<details class="diag-box"><summary>Research playbook (.auto/prompt.md)</summary>'
+                f'<details class="diag-box" id="research-playbook"><summary>Research playbook (.auto/prompt.md)</summary>'
                 f'<pre class="diag">{escape(prompt_summary)}</pre></details>'
             )
         diag_section = (
@@ -1021,7 +1024,7 @@ class AutoresearchDashboardMixin:
                 else ""
             )
             exp_rows.append(
-                f"<tr>"
+                f'<tr data-key="{escape(idx)}">'
                 f"<td>{escape(idx)}</td>"
                 f"<td>{status_pill(humanize_label(exp_status) or exp_status, _exp_pill_class(exp_status))}</td>"
                 f"<td>{escape(metric_cell)}</td>"
@@ -1052,6 +1055,7 @@ class AutoresearchDashboardMixin:
             f"Autoresearch {jid[:8]}",
             body,
             refresh_seconds=refresh,
+            fragment=fragment,
             active_nav="autoresearch",
             show_nav=True,
             logout_csrf=logout_csrf,
@@ -1108,13 +1112,14 @@ class AutoresearchDashboardMixin:
         headers,
         *,
         logout_csrf: str = "",
+        fragment: bool = False,
     ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if not self.autoresearch_enabled:
             raise _HttpError(404, "Not found")
 
         if route == "/autoresearch":
             csrf_token, cookie_hdr = self._resolve_page_csrf(headers)
-            page = self._render_autoresearch_list(csrf_token, logout_csrf=logout_csrf)
+            page = self._render_autoresearch_list(csrf_token, logout_csrf=logout_csrf, fragment=fragment)
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie_hdr)]
 
         if route == "/autoresearch/new":
@@ -1127,7 +1132,7 @@ class AutoresearchDashboardMixin:
         if m := _AUTORESEARCH_JOB_ROUTE.fullmatch(route):
             csrf_token, cookie_hdr = self._resolve_page_csrf(headers)
             job = self._load_job(m[1])
-            page = self._render_autoresearch_detail(job, csrf_token, logout_csrf=logout_csrf)
+            page = self._render_autoresearch_detail(job, csrf_token, logout_csrf=logout_csrf, fragment=fragment)
             return 200, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie_hdr)]
 
         if route == "/api/autoresearch/jobs":

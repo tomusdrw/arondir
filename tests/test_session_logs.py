@@ -320,17 +320,17 @@ def test_fresh_in_place_update_keeps_a_quiet_run_live_until_it_finishes(tmp_path
     db.close()
     path = f"/runs/{trace.run_id}"
     with TestClient(create_app(logs_dir=trace.path.parent)) as client:
-        assert 'http-equiv="refresh"' not in client.get(path).text
+        assert 'data-refresh-seconds=' not in client.get(path).text
         assert "Incomplete" in client.get("/").text
         # A streaming update can replace a row other than the one with the highest ID.
         trace.session.record("autoresearch", "message", "Assistant", "Continuing", status="running", replace=row)
         live = client.get(path).text
-        assert '<meta http-equiv="refresh" content="2">' in live
+        assert 'data-refresh-seconds="2"' in live
         assert "In progress" in live and "Pause updates" in live
         assert "Live log" in client.get("/").text
-        assert 'http-equiv="refresh"' not in client.get(path + "?paused=1").text
+        assert 'data-refresh-seconds=' not in client.get(path + "?paused=1").text
         trace.emit("run.finished", success=True)
-        assert 'http-equiv="refresh"' not in client.get(path).text
+        assert 'data-refresh-seconds=' not in client.get(path).text
         assert "Live log" not in client.get("/").text
 
 
@@ -356,7 +356,7 @@ def test_session_shows_assistant_text_inline_and_pins_selected_tools_during_live
         trace.session.record("planning", "message", "Assistant", "Newer entry")
         paused = client.get(url).text
         assert "Newer entry" not in paused and "Resume live" in paused
-        assert 'http-equiv="refresh"' not in paused
+        assert 'data-refresh-seconds=' not in paused
         assert paused.count('<details class="session-entry">') == 38
         assert f'<details class="session-entry" open><summary class="session-line" id="entry-{tool}">' in paused
         assert paused.count(html.escape(text)) == 1
@@ -379,29 +379,36 @@ def test_dashboard_live_pause_history_and_finished_session(tmp_path):
         assert live.status_code == 200 and live.headers["cache-control"] == "no-store"
         assert "OpenCode" in live.text and "pytest -q" in live.text
         assert "Live log" in client.get("/").text
-        assert "&lt;script&gt;unsafe&lt;/script&gt;" in live.text and "<script" not in live.text
-        assert '<meta http-equiv="refresh" content="2">' in live.text
+        assert "&lt;script&gt;unsafe&lt;/script&gt;" in live.text and "<script" not in live.text.split("</main>")[0]
+        assert 'http-equiv="refresh"' not in live.text
+        assert 'data-refresh-seconds="2"' in live.text
         assert "First observation" not in live.text
-        assert live.text.index("Observation #44.") < live.text.index("Observation #43.")
+        assert live.text.index("Older entries") < live.text.index("Observation #6.")
+        assert re.findall(r"Observation #(\d+)\.", live.text) == [str(i) for i in range(6, 45)]
+        assert live.text.index("Observation #44.") < live.text.index("pytest -q")
         assert f'href="{path}?paused=1"' in live.text
         assert 'href="?paused=1&amp;open=event-log#event-log"' in live.text
         paused = client.get(path + "?paused=1").text
-        assert 'http-equiv="refresh"' not in paused and "Resume" in paused
+        assert paused.index("Observation #6.") < paused.index("Observation #44.") < paused.index("pytest -q")
+        assert 'data-refresh-seconds=' not in paused and "Resume" in paused
         assert '<details class="diag-box"><summary>' in paused
         log = client.get(path + "?paused=1&open=event-log#event-log").text
-        assert 'http-equiv="refresh"' not in log and '<details class="diag-box" open>' in log
+        assert 'data-refresh-seconds=' not in log and '<details class="diag-box" open>' in log
         assert 'id="event-log"' in log and "sandbox_started" in log
         assert '<details class="session-entry" open>' not in log
         cursor = re.search(r'href="([^"]+\?before=\d+)"', live.text)[1]
         trace.session.record("planning", "message", "Assistant", "Second update")
         older = client.get(cursor).text
         assert "First observation" in older and "Second update" not in older
-        assert 'http-equiv="refresh"' not in older
+        assert "Older entries" not in older and older.index("First observation") < older.index("Observation #0.")
+        assert re.findall(r"Observation #(\d+)\.", older) == [str(i) for i in range(6)]
+        assert 'data-refresh-seconds=' not in older
         assert '<details class="session-entry"><summary' in older
         trace.emit("sandbox_finished", stage="planning", status=0)
         trace.emit("run.finished", success=True)
         finished = client.get(path).text
-        assert "Second update" in finished and 'http-equiv="refresh"' not in finished
+        assert finished.index("Observation #44.") < finished.index("pytest -q") < finished.index("Second update")
+        assert "Second update" in finished and 'data-refresh-seconds=' not in finished
         assert "Pause" not in finished
         assert finished.count('<details class="session-entry">') == 2
         assert finished.count('class="session-line session-message"') == 38
@@ -442,8 +449,15 @@ def test_autoresearch_preview_is_scoped_to_job_and_stays_out_of_api(tmp_path):
     with TestClient(create_app(logs_dir=trace.path.parent, state_dir=state)) as client:
         page = client.get(f"/autoresearch/{job_id}").text
         assert "Collecting samples" in page and "Unrelated task" not in page and "full dataset" not in page
+        assert page.index("entry-1#entry-1") < page.index("Collecting samples")
         assert "Pi" in page and f'href="/runs/{trace.run_id}"' in page
         assert f'href="/runs/{trace.run_id}?before={message + 1}&amp;open=entry-{message}#entry-{message}"' in page
+        # A focused preview link must keep its identity as the two-entry window moves.
+        with trace.scope(research_id=job_id):
+            newer = trace.session.record("autoresearch", "message", "Assistant", "Next step")
+        updated = client.get(f"/autoresearch/{job_id}", headers={"X-Arondir-Refresh": "1"}).text
+        assert re.findall(r'id="entry-(\d+)"', page) == ["1", str(message)]
+        assert re.findall(r'id="entry-(\d+)"', updated) == [str(message), str(newer)]
         pinned = client.get(f"/runs/{trace.run_id}?before={message + 1}&open=entry-{message}").text
         assert f'id="entry-{message}"' in pinned and pinned.count(text) == 1
         assert '<details class="session-entry" open>' not in pinned

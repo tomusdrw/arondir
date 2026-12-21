@@ -10,7 +10,7 @@ from starlette.responses import RedirectResponse
 from .config_editor import EditorError
 from .config_schema import SCHEMA
 from .config_socket import request_editor
-from .ui import escape, icon, page_heading, status_pill
+from .ui import escape, icon, page_heading, refresh_link, status_pill
 
 
 def _reference():
@@ -133,7 +133,7 @@ def _conversation(history, draft, merge):
         return f'<div id="config-starters"><strong>Try asking</strong>{starters}</div>'
     parts = []
     if history["latest"] > turns[-1]["id"]:
-        parts.append('<button class="ui-btn-text" name="action" value="latest">Latest messages</button>')
+        parts.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
     for turn in reversed(turns):
         if turn["error"]:
             reply = f'<p class="banner error" role="alert">{escape(turn["error"])}</p>'
@@ -142,10 +142,13 @@ def _conversation(history, draft, merge):
             if turn is not merge:
                 reply += _proposal(turn, draft)
         else:
-            reply = '<button name="action" value="latest" class="ui-btn-secondary">Check reply</button>'
-        parts.append(f'<article><p class="config-question">{escape(turn["message"])}</p>{reply}</article>')
+            reply = '<button data-refresh name="action" value="latest" class="ui-btn-secondary">Check reply</button>'
+        parts.append(
+            f'<article data-key="{escape(turn["id"])}"><p class="config-question">{escape(turn["message"])}</p>'
+            f'{reply}</article>'
+        )
     if history["has_earlier"]:
-        parts.append(f'<button name="action" value="before-{turns[0]["id"]}" class="ui-btn-text">'
+        parts.append(f'<button data-refresh name="action" value="before-{turns[0]["id"]}" class="ui-btn-text">'
                      'Earlier messages</button>')
     return "".join(parts)
 
@@ -225,13 +228,12 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
   <input type="hidden" name="_csrf" value="{escape(csrf)}">
   <input type="hidden" name="revision" value="{escape(draft["revision"])}">
   <input type="hidden" name="eol" value="{eol}">
-  <input type="hidden" name="after" value="{history.get("latest", 0)}">
   {banner}
   <div class="config-layout">
     <div class="ui-card config-panel">
       <div class="config-toolbar">
         <h2>{icon("file")}<label for="config-text">{escape(info["config_path"])}</label></h2>
-        <a class="ui-refresh" href="/config" title="Discard edits and reload from Git">{icon("refresh")}Reload file</a>
+        {refresh_link("/config", "Reload file", title="Discard edits and reload from Git")}
       </div>
       <textarea id="config-text" name="text" aria-label="Configuration TOML" wrap="off" spellcheck="false"
         autocapitalize="off" aria-describedby="config-help">
@@ -244,12 +246,13 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
         </div>
       </div>
     </div>
-    <div class="ui-card config-panel" id="config-agent">
+    <div class="ui-card config-panel" id="config-agent" data-refresh-scope>
+      <input type="hidden" name="after" value="{history.get("latest", 0)}">
       <div class="config-toolbar"><h2>{icon("chat")}Configuration agent</h2>{clear}</div>
       <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
       <div class="field">
         <label for="config-message">Ask about this draft or describe a change</label>
-        <textarea id="config-message" name="message" rows="3" maxlength="4000"
+        <textarea id="config-message" name="message" rows="3" maxlength="4000" data-preserve
           placeholder="What should change?">
 {escape(message)}</textarea>
         <div class="config-send">
@@ -280,7 +283,7 @@ def _wait_for(query):
 
 def _progress(render, title, detail, until):
     pending = 0 < until - time.time() <= 900
-    hint = "This page updates automatically." if pending else "Refresh to check again."
+    hint = "This page updates automatically." if pending else refresh_link("", "Check again")
     return render(
         page_heading(title, back=("/config", "Configuration"))
         + f'<div class="ui-card ui-card-pad" role="status">{escape(detail)}<p class="help">{hint}</p></div>',
@@ -370,7 +373,7 @@ async def page(socket, csrf, form, query, render):
         error = {"status": exc.status, "error": str(exc), "line": exc.line}
 
     if draft is None:
-        return render(page_heading("Configuration", back=("/config", "Reload file"))
+        return render(page_heading("Configuration", actions_html=refresh_link("/config", "Reload file"))
                       + f'<div class="banner error" role="alert">{escape(error["error"])}</div>',
                       status_code=error["status"])
     try:
@@ -379,7 +382,7 @@ async def page(socket, csrf, form, query, render):
             history = await call("conversation")
     except EditorError as exc:
         # Keep the draft recoverable even if the worker shuts down mid-request.
-        return render(page_heading("Configuration", back=("/config", "Reload file"))
+        return render(page_heading("Configuration", actions_html=refresh_link("/config", "Reload file"))
                       + f'<div class="banner error" role="alert">{escape(exc)}</div>'
                       + f'<pre class="diag">{escape(draft["text"])}</pre>', status_code=exc.status)
     return render(_render(csrf, draft, info, history, message=message, notice=notice, error=error, validated=validated),

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -40,6 +42,18 @@ PALETTE: dict[str, str] = {
 }
 
 STYLE: str = (_DIR / "ui.css").read_text(encoding="utf-8")
+_REFRESH_JS = (_DIR / "refresh.js").read_text(encoding="utf-8")
+_REFRESH_SCRIPT = f'<script type="module">{_REFRESH_JS}</script>'
+_REFRESH_SUFFIX = (_REFRESH_SCRIPT + "</html>").encode()
+_SCRIPT_HASH = base64.b64encode(hashlib.sha256(_REFRESH_JS.encode()).digest()).decode("ascii")
+REFRESH_CSP = f"script-src 'sha256-{_SCRIPT_HASH}'; connect-src 'self'"
+
+
+def page_csp(base: str, document: bytes) -> str:
+    if document.endswith(_REFRESH_SUFFIX):
+        return f"{base}; {REFRESH_CSP}"
+    return base
+
 
 LANDSCAPES: dict[str, str] = {
     name: (_DIR / f"landscape-{name}.svg").read_text(encoding="utf-8").strip()
@@ -187,6 +201,11 @@ def section_heading(title: str, *, count: int | None = None, action_html: str = 
     return f"<h2>{escape(title)}{badge}{action_html}</h2>"
 
 
+def refresh_link(href: str, label: str = "Refresh", *, glyph: str = "refresh", title: str = "") -> str:
+    hint = f' title="{escape(title)}"' if title else ""
+    return f'<a data-refresh class="ui-refresh" href="{escape(href)}"{hint}>{icon(glyph)}{escape(label)}</a>'
+
+
 def render_page(
     title: str,
     body_html: str,
@@ -194,10 +213,18 @@ def render_page(
     nav_links: Sequence[tuple[str, str]] | None = None,
     active_href: str | None = None,
     refresh_seconds: int = 0,
+    fragment: bool = False,
     show_logout: bool = False,
     logout_csrf: str = "",
     main_class: str = "",
 ) -> str:
+    main_attr = f' class="{escape(main_class)}"' if main_class else ""
+    if refresh_seconds:
+        main_attr += f' data-refresh-seconds="{int(refresh_seconds)}"'
+    main = f"<main{main_attr}>{body_html}</main>"
+    if fragment:
+        return main
+
     nav_html = ""
     if nav_links:
         items = []
@@ -220,8 +247,8 @@ def render_page(
         else ""
     )
 
-    refresh_meta = f'<meta http-equiv="refresh" content="{int(refresh_seconds)}">' if refresh_seconds else ""
-    main_attr = f' class="{escape(main_class)}"' if main_class else ""
+    interactive = refresh_seconds or "<a data-refresh " in body_html or "<button data-refresh " in body_html
+    script = _REFRESH_SCRIPT if interactive else ""
     brand_href = "/" if nav_links else None
     brand_inner = '<img src="/logo.png" alt=""><span class="brand">Arondir</span>'
     brand_html = (
@@ -232,9 +259,9 @@ def render_page(
 
     return (
         f'<!doctype html><html lang="en"><meta charset="utf-8">'
-        f'<meta name="viewport" content="width=device-width, initial-scale=1">{refresh_meta}'
+        f'<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{escape(title)} · Arondir</title>"
         f"<style>{STYLE}</style>"
         f'<header><div class="wrap">{brand_html}{nav_html}{tools_html}</div></header>'
-        f"<main{main_attr}>{body_html}</main></html>"
+        f"{main}{script}</html>"
     )

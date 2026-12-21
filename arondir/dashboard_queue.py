@@ -228,7 +228,8 @@ def _row(queue, item, token, index=None):
     elif item.ref.startswith("research:"):
         labels += f'<a href="/autoresearch/{escape(item.ref[9:])}">Experiment {icon("arrow")}</a>'
     return (
-        f'<div class="ui-row ui-list-row queue-row{" queue-live" if item.run else ""}">'
+        f'<div class="ui-row ui-list-row queue-row{" queue-live" if item.run else ""}" '
+        f'data-key="{escape(item.run or item.ref)}">'
         f'<span class="ui-mark ui-mark-{tone}">{mark}</span>'
         f'<div class="ui-info"><div class="ui-title">{escape(title)}</div><div class="ui-meta">{labels}</div></div>'
         f'<div class="queue-actions">{_controls(queue, item, token, index)}</div></div>'
@@ -253,7 +254,7 @@ def render(inbox: InboxClient, token: str, *, research: bool, config: bool, noti
     elif notice in notices:
         body += f'<div class="banner token" role="status">{notices[notice]}</div>'
     query = f"?after={quote(after)}" if after else f"?focus={quote(focus)}" if focus else ""
-    refresh = f'<a class="ui-refresh" href="/queue{escape(query)}">{icon("refresh")}Refresh</a>'
+    refresh = ui.refresh_link(f"/queue{query}")
     body += "<section>" + section_heading("Running", count=count, action_html=refresh)
     running = "".join(_row(queue, item, token) for item in queue.running)
     body += '<div class="ui-card">' + (running or '<div class="ui-empty">No jobs running.</div>') + '</div>'
@@ -280,13 +281,13 @@ def _waiting(queue, token, title, after, focus):
 
     def link(offset, label):
         query = f"?after={quote(rows[offset - 1].ref)}" if offset else ""
-        return f'<a class="ui-refresh" href="/queue{escape(query)}#{anchor}">{label}</a>'
+        return f'<a data-refresh data-refresh-page class="ui-refresh" href="/queue{escape(query)}#{anchor}">{label}</a>'
 
     links = link(max(0, start - _PAGE_SIZE), "Previous") if start else ""
     if end < len(rows):
         links += link(end, "Next")
     actions = f'<span class="section-actions">{links}</span>' if links else ""
-    body = f'<section id="{anchor}">' + section_heading(title, count=len(queue.refs), action_html=actions)
+    body = f'<section id="{anchor}" tabindex="-1">' + section_heading(title, count=len(queue.refs), action_html=actions)
     positions = {ref: i for i, ref in enumerate(queue.refs)}
     waiting = "".join(_row(queue, item, token, positions.get(item.ref)) for item in rows[start:end])
     body += '<div class="ui-card">' + (waiting or '<div class="ui-empty">No jobs waiting.</div>') + '</div>'

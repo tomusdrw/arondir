@@ -185,8 +185,11 @@ def test_queue_pages_follow_manual_order_and_move_across_boundaries(controller, 
     first = browser.get("/queue").text
     assert first.count('name="ref"') == 50
     assert refs[2] in first and refs[1] not in first
-    more = re.search(r'href="(/queue\?after=[^"]+)">Next', first)[1]
-    second = browser.get(more).text
+    more = re.search(r'<a data-refresh data-refresh-page [^>]*href="(/queue\?after=[^"]+)">Next', first)[1]
+    second = browser.get(more, headers={"X-Arondir-Refresh": "1"}).text
+    assert second.startswith("<main>") and second.endswith("</main>")
+    assert f'<a data-refresh class="ui-refresh" href="{more.split("#")[0]}"' in second
+    assert re.findall('data-key="([^"]+)"', second) == [refs[1], refs[0]]
     assert second.count('name="ref"') == 2
     assert refs[2] not in second and refs[1] in second and refs[0] in second
     assert 'href="/queue#waiting">Previous' in second

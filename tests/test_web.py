@@ -10,6 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from starlette.testclient import TestClient
 
+from arondir import ui
+
 
 def _write_capabilities(public_state_dir: Path, **overrides) -> None:
     public_state_dir.mkdir(parents=True, exist_ok=True)
@@ -1187,7 +1189,7 @@ def test_unified_web_serves_autoresearch_ui_api_with_mcp_and_admin_auth(tmp_path
         assert ar_page.status_code == 200
         assert 'href="/mcp/sessions"' in ar_page.text
         assert ar_page.headers["content-security-policy"] == (
-            "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
+            f"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'; {ui.REFRESH_CSP}"
         )
 
         # JSON API creates, inspects, and cancels an autoresearch job through the unified web app.

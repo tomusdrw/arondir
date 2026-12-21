@@ -17,7 +17,7 @@ from .dashboard_autoresearch import _HttpError
 from .inbox import InboxClient, _repo_from_pr_url
 from .task_plans import PlanError
 from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, TaskPolicyError
-from .ui import escape, format_time, humanize_label, icon, page_heading, section_heading, status_pill
+from .ui import escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill
 
 
 class Task(NamedTuple):
@@ -418,7 +418,7 @@ def _job_details(job_id, job, show_research):
 
 
 def _refresh(chat):
-    return f'<a class="ui-refresh" href="/chat/{escape(chat["conversation_id"])}">{icon("refresh")}Refresh</a>'
+    return refresh_link(f'/chat/{chat["conversation_id"]}')
 
 
 def _job(chats, chat, show_research):
@@ -468,7 +468,7 @@ def _task_row(task, index, *, show_research=False):
         details += f'<dl class="meta-grid">{settings}</dl>'
     stage = _stage_pill(task["job"]) if "job" in task else ""
     return (
-        '<details class="chat-task"><summary class="ui-row ui-list-row">'
+        f'<details class="chat-task" data-key="{escape(task.get("job_id", index))}"><summary class="ui-row ui-list-row">'
         f'<span class="ui-mark">{icon(display.glyph)}</span><span class="ui-info">'
         f'<span class="ui-title">{index}. {escape(task["title"])}</span>'
         '<span class="ui-meta">' + "".join(f'<span>{escape(label)}</span>' for label in info) + '</span>'
@@ -512,14 +512,16 @@ def _started(chat, show_research):
     sections = []
     for batch in reversed(chat["batches"]):
         tasks = batch["tasks"]
+        key = batch.get("plan_id", len(chat["batches"]) - len(sections))
         heading = "Started tasks" if not sections else "Earlier tasks"
         sections.append(
-            '<section>' + section_heading(heading, count=len(tasks), action_html="" if sections else _refresh(chat))
+            f'<section data-key="{escape(key)}">'
+            + section_heading(heading, count=len(tasks), action_html="" if sections else _refresh(chat))
             + '<div class="ui-card">' + "".join(
                 _task_row(t, i, show_research=show_research) for i, t in enumerate(tasks, 1)
             ) + '</div></section>'
         )
-    return '<div class="chat-history" id="started">' + "".join(sections) + '</div>' if sections else ""
+    return '<div class="chat-history" id="started" data-refresh-scope>' + "".join(sections) + '</div>' if sections else ""
 
 
 def render(inbox: InboxClient, cid: str | None, token: str, *, show_research: bool) -> tuple[str, int]:

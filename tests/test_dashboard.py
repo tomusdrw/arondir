@@ -2,6 +2,7 @@ import html
 import json
 import re
 
+from arondir import ui
 from arondir.dashboard import render
 
 
@@ -109,14 +110,14 @@ def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running
         json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": recent_ts})
         + "\n",
     )
-    assert '<meta http-equiv="refresh" content="15">' in render(tmp_path, f"/runs/{active_id}")
+    assert 'data-refresh-seconds="15"' in render(tmp_path, f"/runs/{active_id}")
 
     stale_id = "d" * 32
     (tmp_path / f"run-{stale_id}.jsonl").write_text(
         json.dumps({"event": "job.finished", "repo": "example/service", "blocker": "Needs input", "time": stale_ts})
         + "\n",
     )
-    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{stale_id}")
+    assert 'data-refresh-seconds=' not in render(tmp_path, f"/runs/{stale_id}")
 
     finished_id = "e" * 32
     (tmp_path / f"run-{finished_id}.jsonl").write_text(
@@ -125,7 +126,290 @@ def test_run_timeline_keeps_refreshing_while_recent_blocked_run_is_still_running
         + json.dumps({"event": "run.finished", "command": "run", "success": True, "time": recent_ts})
         + "\n",
     )
-    assert '<meta http-equiv="refresh"' not in render(tmp_path, f"/runs/{finished_id}")
+    assert 'data-refresh-seconds=' not in render(tmp_path, f"/runs/{finished_id}")
+
+
+def _browser_dom(tmp_path, url):
+    import os
+    import shutil
+    import subprocess
+
+    import pytest
+
+    # The Ubuntu CI runner's Chromium aborts on startup. Prefer its Chrome installation.
+    browser = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
+    if not browser or os.geteuid() == 0:
+        pytest.skip("Requires a sandboxed Chromium or Chrome installation")
+
+    return subprocess.run(
+        [
+            browser, "--headless", "--no-first-run", "--disable-background-networking",
+            f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=9000", "--dump-dom", url,
+        ],
+        stdout=subprocess.PIPE, text=True, timeout=25, check=True,
+    ).stdout
+
+
+def _exercise_refresh(tmp_path, initial, responses, actions, *, seconds=0):
+    """Run the bundled module against server-rendered fragments with deterministic fetch responses."""
+    page = ui.render_page("Test", initial, refresh_seconds=seconds)
+    fragments = [ui.render_page("Test", body, fragment=True) for body in responses]
+    driver = """
+        const fragments = FRAGMENTS;
+        window.fetch = async () => new Response(fragments.shift(), {headers: {"Content-Type": "text/html"}});
+        const find = selector => document.querySelector(selector);
+        async function click(selector) {
+          const control = find(selector);
+          // Keep the link on this temporary document, just like the dashboard's same-page links.
+          if (control.matches("a")) control.href = location.href;
+          control.click();
+          while (control.hasAttribute("aria-busy")) await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        try {
+          const result = await (async () => { ACTIONS })();
+          document.body.textContent = JSON.stringify(result);
+        } catch (error) {
+          document.body.textContent = error.stack;
+        }
+    """.replace("FRAGMENTS", json.dumps(fragments).replace("<", r"\u003c")).replace("ACTIONS", actions)
+    path = tmp_path / "dashboard.html"
+    path.write_text(page.replace("</html>", f'<script type="module">{driver}</script></html>'), encoding="utf-8")
+    dom = _browser_dom(tmp_path, path.as_uri())
+    result = html.unescape(re.search(r"<body>(.*?)</body>", dom, re.S)[1])
+    assert result.startswith("["), result[:500]
+    return json.loads(result)
+
+
+def test_browser_keeps_focus_on_the_same_entry_when_the_run_finishes(tmp_path):
+    from arondir.dashboard_session import run_session
+    from arondir.telemetry import Trace
+
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="planning")
+    tool = trace.session.tool("planning", "bash", {"command": "pytest -q"}, "Passed")
+    live = run_session(trace.path.parent, trace.run_id, active=True, paused=False, before=None)
+    trace.emit("run.finished", success=True)
+    finished = run_session(trace.path.parent, trace.run_id, active=False, paused=False, before=None)
+    result = _exercise_refresh(tmp_path, live, [finished], """
+        const entry = find("#session-log .session-line:last-child");
+        entry.focus();
+        while (find("main").hasAttribute("data-refresh-seconds")) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        return [entry.tagName, document.activeElement.tagName, document.activeElement.id];
+    """, seconds=2)
+    assert result == ["A", "SUMMARY", f"entry-{tool}"]
+
+
+def test_browser_pausing_a_live_log_supersedes_an_unfinished_poll(tmp_path):
+    from arondir.dashboard_session import run_session
+    from arondir.telemetry import Trace
+
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="planning")
+
+    def panel(paused):
+        return run_session(trace.path.parent, trace.run_id, active=True, paused=paused, before=None)
+
+    live = panel(False)
+    paused = panel(True)
+    trace.session.record("planning", "message", "Assistant", "Late response")
+    result = _exercise_refresh(tmp_path, live, [paused, panel(False)], """
+        const respond = window.fetch;
+        let release;
+        const poll = await new Promise(started => {
+          window.fetch = (url, options) => {
+            window.fetch = respond;
+            started(options.signal);
+            return new Promise(resolve => { release = resolve; });
+          };
+        });
+        await click("#session-log h2 a");
+        release(await respond());
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return [poll.aborted, find("#session-log h2 a").textContent.trim(),
+                find("main").hasAttribute("data-refresh-seconds"), !!find(".session-message")];
+    """, seconds=2)
+    assert result == [True, "Resume live", False, False]
+
+
+def test_browser_checking_config_reply_keeps_validation_and_reloading_only_resets_file(tmp_path):
+    from arondir.dashboard_config import _render
+
+    info = dict(config_repo="acme/conf", config_branch="main", config_path="config.toml",
+                github=True, pending=False, initial=True)
+    draft = {"revision": "a" * 64, "text": "version = 1"}
+    turn = dict(id=1, message="Check version", error=None, result=None)
+    pending = dict(latest=1, turns=[turn], has_earlier=False)
+    answered = dict(latest=2, turns=[dict(turn, id=2, result=dict(reply="All good", text=""))], has_earlier=True)
+    initial = _render("csrf", draft, info, pending, validated=True, message="Unsent question")
+    reply = _render("csrf", draft, info, answered, message="Unsent question")
+    saved = _render("csrf", dict(text="version = 2", revision="b" * 64), info, answered)
+    result = _exercise_refresh(tmp_path, initial, [reply, saved], """
+        await click('#config-messages button[value="latest"]');
+        const validated = !!find(".config-validation details[open]");
+        const cursor = find('[name="after"]').value;
+        const answer = find("#config-messages article p:last-child").textContent;
+        await click("#config-editor a[data-refresh]");
+        return [answer, cursor, validated, !!find(".config-validation"), find("#config-message").value,
+                find("#config-text").value, find('[name="revision"]').value];
+    """)
+    assert result == ["All good", "2", True, False, "Unsent question", "version = 2", "b" * 64]
+
+
+def test_browser_history_reads_use_the_form_url_and_discard_stale_proposals(tmp_path):
+    form = (
+        '<form id="config-editor" method="post"><textarea id="config-text" name="text">initial</textarea>'
+        '<div id="config-agent" data-refresh-scope><button data-refresh name="action" value="latest">'
+        'Check reply</button></div></form>'
+    )
+    stale = form.replace("Check reply", "Apply to editor")
+    result = _exercise_refresh(tmp_path, form, [stale, form, form], """
+        const base = document.createElement("base");
+        base.href = new URL("other/", location.href);
+        document.head.append(base);
+        const respond = window.fetch;
+        const urls = [];
+        window.fetch = url => {
+          urls.push(url.href);
+          return respond();
+        };
+        const editor = find("#config-text");
+        const pending = click("button");
+        editor.value = "changed while checking";
+        await pending;
+        const label = find("button").textContent;
+        find("form").setAttribute("action", "");
+        await click("button");
+        find("form").setAttribute("action", "config");
+        await click("button");
+        return [label, editor.value, urls[0] === location.href, urls[1] === location.href,
+                urls[2] === new URL("config", base.href).href];
+    """)
+    assert result == ["Check reply", "changed while checking", True, True, True]
+
+
+def test_browser_only_the_current_request_can_clear_the_busy_indicator(tmp_path):
+    initial = ui.refresh_link("") + ui.refresh_link("", "Another")
+    result = _exercise_refresh(tmp_path, initial, [initial] * 3, """
+        const respond = window.fetch;
+        const pending = [];
+        window.fetch = () => new Promise(resolve => pending.push(resolve));
+        const [first, second] = document.querySelectorAll("a[data-refresh]");
+        first.click();
+        first.click();
+        pending.shift()(await respond());
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const repeated = first.ariaBusy;
+        second.click();
+        const moved = [first.ariaBusy, second.ariaBusy];
+        pending.shift()(await respond());
+        pending.shift()(await respond());
+        while (second.ariaBusy) await new Promise(resolve => setTimeout(resolve, 10));
+        return [repeated, ...moved, second.ariaBusy];
+    """)
+    assert result == ["true", None, "true", None]
+
+
+def test_browser_applies_new_disclosure_defaults_unless_the_reader_toggled_them(tmp_path):
+    def body(failed):
+        state = " open" if failed else ""
+        return ui.refresh_link("") + "".join(
+            f'<details class="diag-box" id="{key}"{state}><summary>{key}</summary></details>'
+            for key in ("diagnostics", "closed", "opened")
+        )
+
+    result = _exercise_refresh(tmp_path, body(False), [body(True), body(False)], """
+        find("#closed summary").click();
+        find("#closed summary").click();
+        find("#opened summary").click();
+        const states = () => [...document.querySelectorAll("details")].map(item => item.open);
+        await click("a");
+        const failed = states();
+        await click("a");
+        return [failed, states()];
+    """)
+    assert result == [[True, False, True], [False, False, True]]
+
+
+def test_browser_backs_off_transient_refresh_errors_and_resets_after_success(tmp_path):
+    delays = _exercise_refresh(tmp_path, "Live", [], """
+        const now = Date.UTC(2026, 11, 21);
+        Date.now = () => now;
+        const delays = [];
+        return await new Promise(done => {
+          window.fetch = async () => {
+            // Advance the scheduled polls without waiting minutes for the retries.
+            window.setTimeout = (run, ms) => {
+              delays.push(ms);
+              if (delays.length === 9) done(delays);
+              else queueMicrotask(run);
+            };
+            const attempt = delays.length;
+            if (attempt === 0) throw new TypeError("Offline");
+            if (attempt < 5) return new Response("", {status: 503});
+            if (attempt < 7) {
+              const retry = attempt === 5 ? "75" : new Date(now + 90000).toUTCString();
+              return new Response("", {status: 429, headers: {"Retry-After": retry}});
+            }
+            if (attempt === 7) return new Response('<main data-refresh-seconds="2">Recovered</main>',
+                                                 {headers: {"Content-Type": "text/html"}});
+            return new Response("", {status: 503});
+          };
+        });
+    """, seconds=2)
+    assert 2000 < delays[0] < delays[1] < delays[2] < delays[3] < delays[4] <= 60000
+    assert delays[5:8] == [75000, 90000, 2000]
+    assert 2000 < delays[8] <= 4000
+
+
+def test_browser_task_refresh_keeps_the_open_batch_and_original_draft_revision(tmp_path):
+    from arondir.dashboard_chat import _conversation, _started
+
+    def batch(key):
+        task = dict(job_id=key, job_type="implementation", title=key, pr_url=None, pr_from=None,
+                    depends_on=[], options={}, target_repo="acme/app", draft="Measure latency")
+        return {"plan_id": key, "tasks": [task]}
+
+    def body(*batches):
+        chat = dict(conversation_id="c" * 32, revision=len(batches), messages=[], status="submitted",
+                    draft="", tasks=[], batches=batches)
+        return _conversation(chat, "csrf") + _started(chat, False)
+
+    first = batch("first")
+    result = _exercise_refresh(tmp_path, body(first), [body(first, batch("second"))], """
+        const original = find(".chat-task");
+        original.open = true;
+        find("#message").value = "My reply";
+        await click("#started a[data-refresh]");
+        return [find(".chat-task").dataset.key, original.isConnected && original.open,
+                find("#message").value, find('[name="revision"]').value];
+    """)
+    assert result == ["second", True, "My reply", "1"]
+
+
+def test_browser_updates_a_live_log_without_navigating_and_stops_at_completion(tmp_path, monkeypatch):
+    from arondir.dashboard import DashboardApp
+    from arondir.telemetry import Trace
+
+    requests = []
+    original = DashboardApp.handle_get
+
+    def handle_get(self, route, headers, **options):
+        requests.append(headers.get("X-Arondir-Refresh"))
+        if len(requests) == 2:
+            trace.session.record("planning", "message", "Assistant", "Reply from the first poll")
+            trace.emit("run.finished", success=True)
+        return original(self, route, headers, **options)
+
+    monkeypatch.setattr(DashboardApp, "handle_get", handle_get)
+    with _start_dashboard_harness(tmp_path, monkeypatch, logs_only=True) as (_, base_url, _, _):
+        trace = Trace(tmp_path, "run")
+        trace.emit("sandbox_started", stage="planning")
+        dom = _browser_dom(tmp_path, f"{base_url}/runs/{trace.run_id}")
+    assert requests == [None, "1"]
+    assert "Reply from the first poll" in dom
+    assert "data-refresh-seconds=" not in dom
 
 
 def _start_dashboard_harness(tmp_path, monkeypatch, *, logs_only=False, state_only=False, extra_argv=()):
@@ -362,7 +646,7 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
 
         status_list, hdrs_list, cookies_list, list_body = request("GET", "/autoresearch")
         assert status_list == 200
-        assert hdrs_list.get("Content-Security-Policy") == strict_csp
+        assert hdrs_list.get("Content-Security-Policy") == f"{strict_csp}; {ui.REFRESH_CSP}"
         assert hdrs_list.get("Cache-Control") == "no-store"
         assert hdrs_list.get("X-Content-Type-Options") == "nosniff"
         list_html = list_body.decode()
@@ -377,16 +661,16 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
         assert hdrs_new.get("Content-Security-Policy") == strict_csp
         new_html = new_body.decode()
         _extract_csrf(cookies_new, new_html)
-        assert '<meta http-equiv="refresh"' not in new_html
+        assert 'data-refresh-seconds=' not in new_html
         assert 'action="/autoresearch/new"' in new_html
 
         status_run, hdrs_run, _, run_body = request("GET", f"/autoresearch/{running_id}")
         assert status_run == 200
-        assert hdrs_run.get("Content-Security-Policy") == strict_csp
+        assert hdrs_run.get("Content-Security-Policy") == f"{strict_csp}; {ui.REFRESH_CSP}"
         assert hdrs_run.get("Cache-Control") == "no-store"
         assert hdrs_run.get("X-Content-Type-Options") == "nosniff"
         run_html = run_body.decode()
-        assert '<meta http-equiv="refresh" content="5">' in run_html
+        assert 'data-refresh-seconds="5"' in run_html
         assert "<svg" in run_html
         assert "<script>" not in run_html
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in run_html
@@ -398,7 +682,7 @@ def test_autoresearch_html_pages_and_svg_sparkline(tmp_path, monkeypatch):
         assert status_done == 200
         assert hdrs_done.get("Content-Security-Policy") == strict_csp
         done_html = done_body.decode()
-        assert '<meta http-equiv="refresh"' not in done_html
+        assert 'data-refresh-seconds=' not in done_html
         assert "<svg" in done_html
         assert 'href="javascript:' not in done_html
 
@@ -1247,7 +1531,7 @@ def test_autoresearch_diagnostics_and_playbook_rendering_and_xss_escaping(tmp_pa
         assert hdrs_fail.get("Content-Security-Policy") == strict_csp
         html_fail = body_fail.decode("utf-8")
         assert '<details class="diag-box" open><summary>Diagnostic tail</summary><pre class="diag">' in html_fail
-        assert '<details class="diag-box"><summary>Research playbook (.auto/prompt.md)</summary><pre class="diag">' in html_fail
+        assert '<details class="diag-box" id="research-playbook"><summary>Research playbook (.auto/prompt.md)</summary>' in html_fail
         assert '<details class="exp-diag"><summary>Output</summary><pre>Trace &lt;script&gt;exp()&lt;/script&gt; [redacted]</pre></details>' in html_fail
         assert "<script>" not in html_fail
         assert "<img src=x" not in html_fail

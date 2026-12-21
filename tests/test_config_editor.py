@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from arondir import cli, config_editor, coordination
+from arondir import cli, config_editor, coordination, ui
 from arondir.config import load, parse
 from arondir.config_editor import CONFIG_PATH, ConfigEditor, EditorError
 from arondir.config_socket import serve_editor
@@ -365,8 +365,8 @@ def test_web_editor_channel_access_and_save(editor, tmp_path):
         with serve_editor(tmp_path, editor):
             page = client.get("/config")
             assert 'id="config-text"' in page.text and "Configuration agent" in page.text
-            assert page.headers["Content-Security-Policy"] == FORM_CSP_HEADER
-            assert "script-src" not in client.get("/").headers["Content-Security-Policy"]
+            assert page.headers["Content-Security-Policy"] == f"{FORM_CSP_HEADER}; {ui.REFRESH_CSP}"
+            assert ui.REFRESH_CSP in client.get("/").headers["Content-Security-Policy"]
             assert client.get("/config.js").status_code == 404
             assert client.get("/config_chat.js").status_code == 404
             schema = client.get("/api/config/schema").json()
@@ -518,7 +518,7 @@ def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tm
         conflict = client.post("/config", data=two, headers=headers)
         assert conflict.status_code == 409 and "monitor_limit = 7" in conflict.text
         assert _fields(conflict)["revision"] == two["revision"]
-        assert 'value="review-1"' in conflict.text and 'http-equiv="refresh"' not in conflict.text
+        assert 'value="review-1"' in conflict.text and 'data-refresh-seconds=' not in conflict.text
         assert editor.activate()["timeout"] == 150
         turn = _finished_turn(client)
         assert requests[0]["base"] == base and requests[0]["draft"] == second and requests[0]["latest"] == first
@@ -527,6 +527,9 @@ def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tm
         review = client.post("/config", data=two | {"action": "review-1"}, headers=headers)
         assert review.status_code == 303
         result = client.get(review.headers["location"])
+        fragment = client.get(review.headers["location"], headers={"X-Arondir-Refresh": "1"})
+        assert fragment.text.startswith("<main>") and "Review merged changes" in fragment.text
+        assert _fields(fragment)["revision"] == two["revision"]
         assert _fields(result)["revision"] == two["revision"]
         assert "<ins>+monitor_limit = 7</ins>" in result.text and "<ins>+timeout" not in result.text
         accept = two | {"action": "use-1"}
@@ -685,13 +688,21 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         try:
             assert re.fullmatch(r"/config\?turn=\d+&until=\d+", url)
             progress = client.get(url)
-            assert 'http-equiv="refresh"' in progress.text and "<textarea" not in progress.text
-            assert 'http-equiv="refresh"' not in client.get(url.split("&")[0]).text
+            assert 'data-refresh-seconds="3"' in progress.text and "<textarea" not in progress.text
+            content = client.get(url, headers={"X-Arondir-Refresh": "1"})
+            assert content.text.startswith('<main data-refresh-seconds="3">') and "<textarea" not in content.text
+            assert 'data-refresh-seconds=' not in client.get(url.split("&")[0]).text
         finally:
             release.set()
         assert ready.wait(5)
         result = client.get(url)
-        assert result.status_code == 200 and 'http-equiv="refresh"' not in result.text
+        assert result.status_code == 200 and 'data-refresh-seconds=' not in result.text
+        content = client.get(url, headers={"X-Arondir-Refresh": "1"})
+        assert content.text.startswith("<main>") and content.text in result.text
+        refresh_headers = headers | {"X-Arondir-Refresh": "1"}
+        history = client.post("/config", data=data | {"action": "latest"}, headers=refresh_headers)
+        assert history.text.startswith("<main>") and "&lt;script&gt;reply&lt;/script&gt;" in history.text
+        assert client.post("/config", data=data | {"action": "latest", "_csrf": ""}, headers=refresh_headers).status_code == 403
         assert "&lt;script&gt;reply&lt;/script&gt;" in result.text and "<unsafe>" not in result.text
         assert '<ins>+timeout = 120</ins>' in result.text and '<del>-timeout = 110</del>' in result.text
         accept = _fields(result) | {"text": draft, "action": "use-1"}
@@ -714,12 +725,12 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         assert applying.status_code == 303 and editor.pending
         assert editor.read()["text"] == proposed and editor.active["timeout"] == 110
         progress = client.get(applying.headers["location"])
-        assert "Applying configuration" in progress.text and 'http-equiv="refresh"' in progress.text
+        assert "Applying configuration" in progress.text and 'data-refresh-seconds="3"' in progress.text
         assert "<textarea" not in progress.text
         assert client.post("/config", data=saving, headers=headers).status_code == 409
         editor.activate()
         active = client.get(applying.headers["location"])
-        assert 'http-equiv="refresh"' not in active.text and "Active" in active.text
+        assert 'data-refresh-seconds=' not in active.text and "Active" in active.text
         assert editor.active["timeout"] == 120
         publish(tmp_path / "writer", CONFIG_PATH, proposed + "# external\n")
         old_draft = client.get(url)

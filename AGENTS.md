@@ -16,9 +16,10 @@ Wszystkie widoki HTML i alerty e-mail w Arondir korzystają z **jednego wspólne
    - Każda zalogowana podstrona musi mieć spójny pasek nawigacji, `aria-current="page"` na aktywnej zakładce oraz przycisk `Log out` gdy włączony jest `admin_password`.
    - Strona `/login` nie wyświetla zakładek chronionych ani przycisku `Log out`.
    - Główne zakładki używają spójnych krajobrazów `arondir/landscape-*.svg` (`420×133`, zanikanie `#f6f8f5`, unikalne prefiksy ID); strony detali, formularz logowania, zgoda OAuth i błędy używają czystego nagłówka bez ilustracji.
-4. **Zero JS i ścisłe CSP:**
-   - Nie dodawaj JavaScriptu, zewnętrznych fontów ani zewnętrznych arkuszy CSS.
-   - Zachowaj `STRICT_CSP` i `FORM_CSP_HEADER` (bez `form-action 'self'` na `/oauth/consent`).
+4. **Interaktywny panel i ścisłe CSP:**
+   - Lokalny JavaScript jest dozwolony. Wspólne skrypty dołączaj przez `arondir/ui.py`. Nie dodawaj zewnętrznych fontów ani arkuszy CSS.
+   - Odświeżaj dane w tle, zachowując pozycję czytania, otwarte szczegóły i treść formularzy. Korzystaj ze wspólnego mechanizmu w `arondir/refresh.js`.
+   - Rozszerzaj `STRICT_CSP` i `FORM_CSP_HEADER` tylko tam, gdzie potrzeba, o hashe zaufanych skryptów i połączenia z tym samym serwerem. Nie dodawaj `form-action 'self'` na `/oauth/consent`.
 5. **Weryfikacja obowiązkowa po zmianach UI:**
    - Uruchom `uv run pytest -q` (w tym `tests/test_ui_consistency.py`).
    - Przy dodaniu nowej trasy HTML dopisz ją do testu spójności w `tests/test_ui_consistency.py`.

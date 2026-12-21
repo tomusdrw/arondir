@@ -1,7 +1,7 @@
 """Read-only session views for Activity and Autoresearch."""
 
 from .session_log import read_session
-from .ui import escape, format_time, humanize_label, icon, section_heading, status_pill
+from .ui import escape, format_time, humanize_label, icon, refresh_link, section_heading, status_pill
 
 _PAGE_SIZE = 40
 _MARKS = {"message": "chat", "tool": "terminal", "experiment": "flask", "stage": "activity"}
@@ -62,8 +62,12 @@ def _entry(row, *, multiple_repos, preview, page_link, open_target):
     )
     if page_link:
         href = f"{page_link}&open={target}#{target}"
-        action = "View in session log" if preview else "Pause updates and expand"
-        return f'<a class="session-line" href="{escape(href)}" title="{action} · {context}">{line}</a>'
+        refresh = "" if preview else " data-refresh"
+        hint = "View in session log" if preview else "Pause updates and expand"
+        return (
+            f'<a{refresh} class="session-line" id="{escape(target)}" href="{escape(href)}" '
+            f'title="{hint} · {context}">{line}</a>'
+        )
     output = f'<pre class="session-output mono">{escape(body)}</pre>' if body else ""
     open_attr = " open" if open_target == target else ""
     return (
@@ -83,31 +87,35 @@ def session_panel(entries, run_id, *, live=False, paused=False, before=None, pre
         action = f'<a class="ui-refresh" href="{link}">View session log {icon("arrow")}</a>'
     elif before or paused:
         label = "Resume live" if live else "Latest entries"
-        action = f'<a class="ui-refresh" href="{link}">{icon("refresh")}{label}</a>'
+        action = refresh_link(link, label)
     elif live:
-        action = f'<a class="ui-refresh" href="{link}?paused=1">{icon("pause")}Pause updates</a>'
+        action = refresh_link(f"{link}?paused=1", "Pause updates", glyph="pause")
 
     heading = "Recent activity" if preview else "Session log"
     refreshing = live and not (before or paused)
     if not preview and refreshing:
         action = status_pill("Live · 2s", icon_name="activity") + action
-    multiple = len({entry["repo"] for entry in entries}) > 1
+    # Select the newest page first, then read it in creation order, even
+    # when a streaming reply has a later update time than the next entry.
+    page = entries[:_PAGE_SIZE]
+    multiple = len({entry["repo"] for entry in page}) > 1
     rows = []
-    for row in entries[:_PAGE_SIZE]:
+    for row in reversed(page):
         page_link = ""
         if preview or refreshing:
             # Pin the page before new rows can push the selected entry out of view.
             # Job previews may skip unrelated entries in the same run.
-            newest = row["id"] if preview else entries[0]["id"]
+            newest = row["id"] if preview else page[0]["id"]
             page_link = f"{link}?before={newest + 1}"
         rows.append(_entry(row, multiple_repos=multiple, preview=preview, page_link=page_link, open_target=open_target))
     older = ""
     if len(entries) > _PAGE_SIZE:
-        cursor = entries[_PAGE_SIZE - 1]["id"]
-        older = f'<a class="session-older" href="{link}?before={cursor}">Older entries {icon("down")}</a>'
+        cursor = page[-1]["id"]
+        older = f'<a data-refresh data-refresh-page class="session-older" href="{link}?before={cursor}">{icon("up")}Older entries</a>'
+    panel_id = "" if preview else ' id="session-log"'
     return (
-        f'<section class="session-log">{section_heading(heading, action_html=action)}'
-        f'<div class="ui-card">{"".join(rows)}{older}</div></section>'
+        f'<section class="session-log"{panel_id}>{section_heading(heading, action_html=action)}'
+        f'<div class="ui-card">{older}{"".join(rows)}</div></section>'
     )
 
 
