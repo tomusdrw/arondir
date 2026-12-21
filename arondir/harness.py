@@ -217,7 +217,7 @@ class Harness:
                        "grep": "allow", "edit": "allow", "write": "allow",
                        "bash": "allow", "shell": "allow",
                        "external_directory": "deny"}
-        review = stage in {"review", "reviewing"}
+        review = stage in {"review", "reviewing", "benchmark_review", "research_review"}
         if review:
             permissions["edit"] = "deny"
             permissions["write"] = "deny"
@@ -296,13 +296,20 @@ class Harness:
     def _project_mounts(self, runtime):
         return project_runtime_mounts(runtime, self.toolchains)
 
-    def project_checks(self, checkout: Path, runtime: Path, commands, on_check):
-        mounts = self._project_mounts(runtime)
+    @contextlib.contextmanager
+    def _verification_workspace(self, checkout: Path, runtime: Path | None):
+        mounts = self._project_mounts(runtime) if runtime else []
         with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
             workspace = Path(directory) / "workspace"
             try:
                 shutil.copytree(checkout, workspace, symlinks=True,
                                 ignore=self._verification_copy_filter(checkout), copy_function=shutil.copy)
+            except OSError:
+                raise PreparationBlocked("Could not copy the verification workspace.") from None
+            if runtime is None:
+                yield workspace, mounts
+                return
+            try:
                 node_version = self._run("project_setup", workspace, mounts,
                                          [f"{_PROJECT_RUNTIME}/bin/node", "--version"], limit=65536).strip()
                 if not re.fullmatch(r"v\d+\.\d+\.\d+", node_version):
@@ -339,6 +346,20 @@ class Harness:
             except OSError:
                 raise PreparationBlocked("Could not start offline pnpm install. Check the sandbox runtime.") from None
 
+            yield workspace, mounts
+
+    def measure(self, checkout: Path, runtime: Path | None, scripts: Path) -> str:
+        """One clean run, with no model, Git metadata or writable benchmark inputs."""
+        with self._verification_workspace(checkout, runtime) as (workspace, mounts):
+            if (workspace / ".auto").is_symlink() or (workspace / ".auto").exists():
+                raise HarnessError("The measurement workspace already contains .auto.")
+            mounts.extend(("--ro-bind", str(scripts), "/workspace/.auto"))
+            # Require complete stdout. Stderr, including build diagnostics, is never a score.
+            return self._run("measurement", workspace, mounts, ["/bin/bash", ".auto/measure.sh"],
+                             limit=1024 * 1024)
+
+    def project_checks(self, checkout: Path, runtime: Path, commands, on_check):
+        with self._verification_workspace(checkout, runtime) as (workspace, mounts):
             for number, command in enumerate(commands, 1):
                 on_check(number, command, lambda command=command: self._run(
                     "verification", workspace, mounts, ["/bin/bash", "-c", command], limit=_CHECK_TAIL_BYTES,
@@ -428,7 +449,7 @@ class Harness:
         stderr = output[process.stderr].decode("utf-8", errors="replace")
         if status:
             message = f"Sandbox {stage} exited with status {status}"
-            if stage in {"verification", "project_setup"} or stderr.startswith("bwrap:"):
+            if stage in {"verification", "project_setup", "measurement"} or stderr.startswith("bwrap:"):
                 message += "\n" + (stderr or stdout)[-4000:]
             raise HarnessError(message)
         return stdout + stderr if stage == "verification" and stderr else stdout

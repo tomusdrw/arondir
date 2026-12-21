@@ -1286,3 +1286,16 @@ def test_busy_worker_reports_the_active_job_and_run_without_private_fields(tmp_p
     assert "private prompt" not in json.dumps(busy)
     idle = json.loads(status.read_text())
     assert not idle["worker_busy"] and not {"repo", "work_type", "run_id", "command"}.intersection(idle)
+
+
+def test_autoresearch_status_explains_rejection_without_exposing_credentials(tmp_path, capsys):
+    from arondir.autoresearch_store import write_state
+
+    jid = "d" * 32
+    write_state(tmp_path / "autoresearch-state", jid, {
+        "status": "failed", "stop_reason": "benchmark_setup_failed",
+        "diagnostic_tail": "No offline browser available for cold launch. token=private-key",
+    })
+    assert cli.show_autoresearch_status(tmp_path, jid) == 0
+    out = capsys.readouterr().out
+    assert "No offline browser available for cold launch." in out and "private-key" not in out

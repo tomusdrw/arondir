@@ -624,6 +624,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             verification = job.local.get("verification", [])
             count = len(verification)
             checks = f"{count} configured check{'s' if count != 1 else ''} passed."
+            if self._autoresearch_check(job):
+                checks = job.local["verification_summary"]
             source = job.meta.get("source_issue_url")
             reference = ""
             if source:

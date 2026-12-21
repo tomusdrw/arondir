@@ -636,53 +636,51 @@ def _normalize_direction(raw: object) -> str | None:
     return None
 
 
+def _metric_field(field, values, normalize=lambda s: s.strip() if isinstance(s, str) else None):
+    supplied = [normalize(value) for value in values if value is not None]
+    if not supplied:
+        return None
+    if None in supplied or len(set(supplied)) != 1:
+        raise ValueError(f"Invalid or conflicting metric {field}.")
+    return supplied[0]
+
+
 def _extract_metric_value(
     record: dict, known_name: str | None
 ) -> tuple[float | None, str | None, str | None, str | None]:
-    name = record.get("metric_name") or record.get("metricName")
-    unit = record.get("metric_unit") or record.get("metricUnit")
-    direction = _normalize_direction(
-        record.get("direction") or record.get("metric_direction") or record.get("bestDirection")
-    )
-    if direction is None and isinstance(record.get("higher_is_better"), bool):
-        direction = "higher" if record["higher_is_better"] else "lower"
+    raw = record.get("metric")
+    nested = raw if isinstance(raw, dict) else {}
+    name = _metric_field("name", [record.get("metric_name"), record.get("metricName"), nested.get("name")])
+    unit = _metric_field("unit", [
+        record.get("metric_unit"), record.get("metricUnit"), record.get("unit"), nested.get("unit"),
+    ])
+    higher = record.get("higher_is_better")
+    direction = _metric_field("direction", [
+        record.get("direction"), record.get("metric_direction"), record.get("bestDirection"),
+        nested.get("direction"), ("higher" if higher else "lower") if isinstance(higher, bool) else None,
+    ], _normalize_direction)
+    if name == "" or (name and known_name and name != known_name):
+        raise ValueError("The primary metric name changed.")
 
-    raw_metric = record.get("metric")
-    num = _finite_number(raw_metric)
-    if num is None and isinstance(raw_metric, dict):
-        name = name or raw_metric.get("name")
-        unit = unit or raw_metric.get("unit")
-        direction = direction or _normalize_direction(raw_metric.get("direction"))
-        for key in ("value", "val", "score"):
-            num = _finite_number(raw_metric.get(key))
-            if num is not None:
-                break
-
-    if num is None and isinstance(record.get("metrics"), dict) and record["metrics"]:
+    # Pi stores the primary scalar separately from its secondary metrics. A
+    # missing or malformed primary cannot be repaired using a different score.
+    if "metric" in record:
+        num = _finite_number(raw)
+        if nested:
+            num = _finite_number(next((nested[k] for k in ("value", "val", "score") if k in nested), None))
+    elif "metrics" in record:
         metrics = record["metrics"]
-        preferred_keys = [k for k in (known_name, name, "value", "primary") if k]
-        for key in preferred_keys:
-            if key in metrics:
-                num = _finite_number(metrics[key])
-                if num is not None:
-                    name = name or str(key)
-                    break
-        if num is None:
-            for key, val in metrics.items():
-                num = _finite_number(val)
-                if num is not None:
-                    name = name or str(key)
-                    break
-
-    if num is None:
-        for key in ("value", "score"):
-            num = _finite_number(record.get(key))
-            if num is not None:
-                break
-
-    norm_name = str(name).strip() if isinstance(name, str) and name.strip() else None
-    norm_unit = str(unit).strip() if isinstance(unit, str) and unit.strip() else None
-    return num, norm_name, norm_unit, direction
+        if not isinstance(metrics, dict):
+            raise ValueError("Expected a mapping of metric names to values.")
+        name = known_name or name
+        if not name and len(metrics) == 1:
+            name = next(iter(metrics))
+        num = _finite_number(metrics.get(name)) if name else None
+    else:
+        # Legacy scalar aliases are ambiguous once a different primary has
+        # been declared. Require the row itself to identify their metric.
+        num = _finite_number(record.get("value", record.get("score"))) if name or not known_name else None
+    return num, name, unit, direction
 
 
 def parse_experiment_log(
@@ -811,6 +809,9 @@ def _parse_log_window(
     metric_name: str | None = None
     metric_unit: str | None = None
     direction: str | None = None
+    metric_error = None
+    invalid_header = False
+    baseline_seen = False
     experiments: list[dict] = []
 
     if window is not None:
@@ -825,24 +826,40 @@ def _parse_log_window(
             if not isinstance(record, dict):
                 continue
 
-            val, rec_name, rec_unit, rec_dir = _extract_metric_value(record, metric_name)
-            if metric_name is None and rec_name is not None:
-                metric_name = rec_name
-            if metric_unit is None and rec_unit is not None:
-                metric_unit = rec_unit
-            if direction is None and rec_dir is not None:
-                direction = rec_dir
-
             rec_type = str(record.get("type") or "").strip().lower()
-            has_outcome = any(
-                k in record for k in ("status", "verdict", "metric", "metrics", "value", "score")
+            header = rec_type in {"config", "session", "header", "init"} and not (
+                "status" in record or "verdict" in record
             )
-            if rec_type in {"config", "session", "header", "init"} and "status" not in record and "verdict" not in record:
-                continue
-            if not has_outcome:
-                continue
+            status = _normalize_status(record.get("status", record.get("verdict")))
+            try:
+                val, rec_name, rec_unit, rec_dir = _extract_metric_value(record, metric_name)
+                if metric_unit is not None and rec_unit is not None and rec_unit != metric_unit:
+                    raise ValueError("The primary metric unit changed.")
+                if direction and rec_dir and rec_dir != direction:
+                    raise ValueError("The primary metric direction changed.")
+                if invalid_header or (baseline_seen and (
+                    (rec_name is not None and metric_name is None)
+                    or (rec_unit is not None and metric_unit is None)
+                    or (rec_dir and not direction and rec_dir != (_normalize_direction(default_direction) or "lower"))
+                )):
+                    raise ValueError("The benchmark definition changed.")
+                if not header and status == "keep" and val is None:
+                    raise ValueError("A kept run has no finite value for the primary metric.")
+                metric_name = metric_name or rec_name
+                metric_unit = rec_unit if metric_unit is None else metric_unit
+                direction = direction or rec_dir
+                baseline_seen |= status == "keep"
+            except ValueError as exc:
+                metric_error = metric_error or str(exc)
+                invalid_header |= header
+                val = None
+                if status == "keep":
+                    status = "invalid_metric"
 
-            status = _normalize_status(record.get("status") if "status" in record else record.get("verdict"))
+            if header or not any(
+                k in record for k in ("status", "verdict", "metric", "metrics", "value", "score")
+            ):
+                continue
 
             raw_commit = record.get("commit") if "commit" in record else record.get("sha")
             commit = raw_commit.strip() if isinstance(raw_commit, str) and raw_commit.strip() else None
@@ -871,7 +888,7 @@ def _parse_log_window(
                     "description": description,
                     "duration_ms": duration_ms,
                     "timestamp": _sanitize_timestamp(record.get("timestamp")),
-                    "diagnostic": _experiment_diagnostic(record, status),
+                    "diagnostic": metric_error if status == "invalid_metric" else _experiment_diagnostic(record, status),
                 }
             )
 
@@ -887,6 +904,7 @@ def _parse_log_window(
             **summary,
         },
         **counts,
+        **({"metric_error": metric_error} if metric_error else {}),
         "best_commit": best_commit,
     }
 

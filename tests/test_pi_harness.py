@@ -1001,6 +1001,10 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
         checkout, ["echo repo >> .auto/checks-ran"], "echo job >> .auto/checks-ran"
     )
 
+    scripts = {
+        "measure.sh": "#!/bin/bash\nif grep -q 'value = 2' app.py; then echo METRIC latency=6; else echo METRIC latency=10; fi\n"
+    }
+    (checkout / ".auto/measure.sh").write_text(scripts["measure.sh"])
     seen_tools: list[str] = []
     seen_models: list[str] = []
 
@@ -1033,10 +1037,8 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                             "id": "call_measure_1",
                             "type": "function",
                             "function": {
-                                "name": "write",
-                                "arguments": json.dumps(
-                                    {"path": ".auto/measure.sh", "content": "#!/bin/sh\necho METRIC latency=10.0\n"}
-                                ),
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "test ! -w .auto/measure.sh"}),
                             },
                         },
                         {
@@ -1065,7 +1067,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                             "index": 0,
                             "id": "call_chmod",
                             "type": "function",
-                            "function": {"name": "bash", "arguments": json.dumps({"command": "chmod +x .auto/measure.sh"})},
+                            "function": {"name": "bash", "arguments": json.dumps({"command": "cat .auto/measure.sh"})},
                         },
                         {
                             "index": 1,
@@ -1073,7 +1075,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                             "type": "function",
                             "function": {
                                 "name": "experiment",
-                                "arguments": json.dumps({"command": "./.auto/measure.sh", "description": "baseline"}),
+                                "arguments": json.dumps({"command": "bash .auto/measure.sh", "description": "baseline"}),
                             },
                         },
                     ]
@@ -1096,10 +1098,8 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                             "id": "call_measure_2",
                             "type": "function",
                             "function": {
-                                "name": "write",
-                                "arguments": json.dumps(
-                                    {"path": ".auto/measure.sh", "content": "#!/bin/sh\necho METRIC latency=6.0\n"}
-                                ),
+                                "name": "bash",
+                                "arguments": json.dumps({"command": "! echo METRIC latency=1 > .auto/measure.sh"}),
                             },
                         },
                         {
@@ -1109,7 +1109,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                             "function": {
                                 "name": "experiment",
                                 "arguments": json.dumps({
-                                    "command": "./.auto/measure.sh", "description": "improved",
+                                    "command": "bash .auto/measure.sh", "description": "improved",
                                     "prev_learning": "The original latency was 10ms.",
                                 }),
                             },
@@ -1169,6 +1169,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                 max_iterations=2,
                 max_minutes=1,
                 on_progress=progress_snapshots.append,
+                frozen_scripts=scripts,
             )
         finally:
             model_server.shutdown()
@@ -1178,6 +1179,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     assert result.exit_status == 0
     assert result.error_detail == ""
     assert result.best_commit is not None
+    assert (checkout / ".auto/measure.sh").read_text() == scripts["measure.sh"]
     assert result.log["kept_count"] == 2
     assert [row["phase"] for row in result.log["experiments"]] == ["baseline", "experiment"]
     assert (checkout / ".auto/checks-ran").read_text().splitlines() == ["repo", "job", "repo", "job"]

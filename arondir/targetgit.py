@@ -361,6 +361,17 @@ class TargetGit:
             skip_top=lambda name: name.lower() == ".git" or name == ".auto" or name.startswith(".pi")
         )
 
+    def export_index(self, destination: Path):
+        """Export exactly the staged files, excluding even ignored files in the controller."""
+        destination.mkdir(mode=0o700)
+        self.git("checkout-index", "--all", f"--prefix={destination.absolute()}/")
+        self._validate_copy_source(destination)
+
+    def staged_paths(self):
+        """Include both sides of renames when checking protected inputs."""
+        names = self.git("diff", "--cached", "--no-renames", "--name-only", "-z")[1]
+        return [os.fsdecode(name) for name in names.split(b"\0") if name]
+
     def changed_files(self):
         names = self.git("diff", "--cached", "--name-only", "-z", "--diff-filter=ACDMRT")[1]
         return [os.fsdecode(name) for name in names.split(b"\0") if name]

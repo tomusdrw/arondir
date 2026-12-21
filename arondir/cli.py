@@ -32,6 +32,7 @@ from .autoresearch_store import (
     prune_states,
     read_state,
     request_cancel,
+    sanitize_diagnostic_text,
     validate_submission,
     write_meta,
 )
@@ -616,6 +617,8 @@ def show_autoresearch_status(root: Path, job_id: str | None) -> int:
                 print(metric_line)
             if snap.get("verification_summary"):
                 print(f"verification: {snap['verification_summary']}")
+            if snap.get("status") in {"failed", "blocked"} and snap.get("diagnostic_tail"):
+                print(f"diagnostic: {sanitize_diagnostic_text(snap['diagnostic_tail'])}")
             for key in ("started_at", "finished_at", "updated_at"):
                 if snap.get(key):
                     print(f"{key}: {snap[key]}")

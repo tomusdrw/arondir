@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .autoresearch_benchmark import write_scripts
 from .autoresearch_store import (
     ExperimentLogCursor,
     format_metric_number,
@@ -770,6 +771,7 @@ class PiHarness:
         deadline_seconds: float | None = None,
         grace_seconds: float | None = None,
         default_direction: str | None = None,
+        frozen_scripts: dict[str, str] | None = None,
     ) -> PiRunResult:
         """Run pi --mode rpc with pi-autoresearch inside an isolated bwrap sandbox."""
         if not isinstance(prompt, str) or not prompt.strip():
@@ -838,6 +840,15 @@ class PiHarness:
             models_path.write_text(json.dumps(models_payload), encoding="utf-8")
             sock_path = private / "model.sock"
 
+            if frozen_scripts:
+                # The writable workspace also holds Pi's log and config. Overlay
+                # only the reviewed files from outside that workspace.
+                frozen = private / "benchmark"
+                write_scripts(frozen, frozen_scripts)
+                for name in frozen_scripts:
+                    resolved_inputs["ext_mounts"].extend((
+                        "--ro-bind", str(frozen / name), f"/workspace/.auto/{name}",
+                    ))
             argv = self._build_sandbox_argv(resolved_checkout, models_path, sock_path, runtime, resolved_inputs)
 
             with _model_socket(sock_path, self.harness.endpoint, self.harness.model, effective_deadline) as broker:

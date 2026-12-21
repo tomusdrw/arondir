@@ -109,7 +109,48 @@ def _valid_scripts(scripts) -> bool:
     )
 
 
-def remember(path, work, baseline, log):
+def read_scripts(work):
+    # The sandbox can still be writing. Open relative to a pinned directory and bound every read.
+    directory = os.open(work / ".auto", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    scripts = {}
+    remaining = _MAX_BYTES
+    try:
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 128:
+                    raise ValueError("Too many or oversized benchmark helpers.")
+                name = entry.name
+                if not _SCRIPT.fullmatch(name) or name == "checks.sh":
+                    continue
+                if len(scripts) >= _MAX_FILES:
+                    raise ValueError("Too many or oversized benchmark helpers.")
+                fd = _open_regular_nofollow(name, dir_fd=directory, label=name)
+                with os.fdopen(fd, "rb") as stream:
+                    raw = stream.read(remaining + 1)
+                remaining -= len(raw)
+                if remaining < 0:
+                    raise ValueError("Too many or oversized benchmark helpers.")
+                scripts[name] = raw.decode()
+    finally:
+        os.close(directory)
+    if not _valid_scripts(scripts):
+        raise ValueError("Expected a bounded, credential-free .auto/measure.sh and regular helper scripts.")
+    return scripts
+
+
+def write_scripts(directory: Path, scripts: dict[str, str]):
+    if not _valid_scripts(scripts) or directory.is_symlink():
+        raise ValueError("Unsafe benchmark script bundle.")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        for name, text in scripts.items():
+            script = Path(tmp) / name
+            script.write_text(text, encoding="utf-8")
+            script.chmod(0o700)
+            script.replace(directory / name)
+
+
+def remember(path, work, baseline, log, *, frozen=None):
     """Snapshot only the scripts present when Pi reports a passing, unchanged baseline."""
     rows = log.get("experiments") or []
     if not path or not baseline or not rows:
@@ -123,34 +164,11 @@ def remember(path, work, baseline, log):
             or type(value) not in (int, float) or not math.isfinite(value)):
         return
     try:
-        # The sandbox can still be writing. Open relative to a pinned directory and bound every read.
-        directory = os.open(work / ".auto", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        scripts = {}
-        remaining = _MAX_BYTES
-        try:
-            with os.scandir(directory) as entries:
-                for index, entry in enumerate(entries):
-                    if index >= 128:
-                        return
-                    name = entry.name
-                    if not _SCRIPT.fullmatch(name) or name == "checks.sh":
-                        continue
-                    if len(scripts) >= _MAX_FILES:
-                        return
-                    fd = _open_regular_nofollow(name, dir_fd=directory, label=name)
-                    with os.fdopen(fd, "rb") as stream:
-                        raw = stream.read(remaining + 1)
-                    remaining -= len(raw)
-                    if remaining < 0:
-                        return
-                    scripts[name] = raw.decode()
-        finally:
-            os.close(directory)
-        if _valid_scripts(scripts):
-            metric = (log.get("metric") or {}).get("name") or ""
-            if not re.fullmatch(r"[A-Za-z0-9_.-]{0,128}", metric):
-                metric = ""
-            _atomic_write_json(path.parent, path.name, {"scripts": scripts, "metric": metric})
+        scripts = frozen if frozen is not None else read_scripts(work)
+        metric = (log.get("metric") or {}).get("name") or ""
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{0,128}", metric):
+            metric = ""
+        _atomic_write_json(path.parent, path.name, {"scripts": scripts, "metric": metric})
     except (OSError, ValueError):
         # A cache miss or an unsafe helper must never invalidate a successful experiment.
         return
@@ -177,11 +195,7 @@ def restore(path, work, *, retention_days: int) -> str | None:
             return None
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             stage = Path(tmp) / "scripts"
-            stage.mkdir(mode=0o700)
-            for name, text in data["scripts"].items():
-                script = stage / name
-                script.write_text(text, encoding="utf-8")
-                script.chmod(0o700)
+            write_scripts(stage, data["scripts"])
             stage.rename(auto)
         return metric
     except (OSError, ValueError, RecursionError):

@@ -782,3 +782,44 @@ def test_pi_untrusted_metadata_is_bounded_and_optional(tmp_path):
     detail = parsed["experiments"][-1]["diagnostic"]
     assert detail.startswith("exit 1") and len(detail) <= 500
     json.dumps(parsed, allow_nan=False)
+
+
+@pytest.mark.parametrize("candidate", [
+    {"metrics": {"startup_images": 10}},
+    {"metrics": {"startup_ms": None, "value": 10}, "score": 10},
+    {"metricName": "startup_images", "metric": 10},
+    {"metric": {"name": "startup_images", "value": 10}},
+    {"metricUnit": "s", "metric": 10},
+    {"direction": "higher", "metric": 10},
+    {"metric": {"name": "startup_ms", "unit": "s", "value": 10}, "metricUnit": "ms"},
+    {"metricName": ["startup_ms"], "metric": 10},
+    {"metric": None, "score": 10},
+    {"score": 10},
+    {"value": 10},
+])
+def test_primary_metric_never_falls_back_to_another_measurement(tmp_path, candidate):
+    rows = [
+        {"type": "config", "metricName": "startup_ms", "metricUnit": "ms", "bestDirection": "lower"},
+        {"status": "keep", "metric": 1000, "commit": "aaaaaaa", "metrics": {"startup_images": 1}},
+        {"status": "keep", "commit": "bbbbbbb", **candidate},
+    ]
+    (tmp_path / "autoresearch.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    log = autoresearch_store.parse_experiment_log(tmp_path)
+    assert log["experiments"][1]["metric"] is None
+    assert log["metric"]["best"] == 1000
+    assert log["metric"]["delta_pct"] == 0
+    assert log["best_commit"] == "aaaaaaa"
+    assert log["metric_error"]
+
+
+def test_new_header_cannot_relabel_following_scalar_measurements(tmp_path):
+    rows = [
+        {"type": "config", "metricName": "startup_ms", "metricUnit": "ms"},
+        {"status": "keep", "metric": 1000, "commit": "aaaaaaa"},
+        {"type": "config", "metricName": "startup_images"},
+        {"status": "keep", "metric": 10, "commit": "bbbbbbb"},
+    ]
+    (tmp_path / "autoresearch.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    log = autoresearch_store.parse_experiment_log(tmp_path)
+    assert log["metric"]["best"] == 1000
+    assert log["metric_error"]

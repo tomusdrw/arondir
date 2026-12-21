@@ -93,3 +93,103 @@ def test_preparing_checks_rejects_non_regular_files(tmp_path, kind):
     with pytest.raises(HarnessError, match="checks.sh"):
         benchmark.prepare_checks(tmp_path, ["true"], None)
     assert target.read_text() == "unchanged"
+
+
+@pytest.mark.parametrize("output", [
+    "METRIC startup_images=10", "METRIC startup_ms=NaN", "METRIC startup_ms=1e999",
+    "METRIC startup_ms=12ms", "METRIC startup_ms=10\nMETRIC startup_ms=1",
+    "METRIC startup_ms=1\nMETRIC startup_ms=bad", "METRIC startup_ms=0x10",
+])
+def test_measurement_requires_one_finite_primary(output):
+    from arondir.autoresearch_validation import Unmeasurable, parse_output
+
+    with pytest.raises(Unmeasurable):
+        parse_output(output, "startup_ms")
+    assert parse_output("METRIC other=3\nMETRIC startup_ms=1.2e2", "startup_ms") == 120
+
+
+@pytest.fixture
+def sandbox():
+    import shutil
+
+    if not shutil.which("bwrap") or subprocess.run(
+        ["bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--ro-bind", "/", "/", "--", "true"],
+        capture_output=True,
+    ).returncode:
+        if os.getenv("ARONDIR_REQUIRE_SANDBOX_TESTS") == "1":
+            pytest.fail("No sandbox available")
+        pytest.skip("No sandbox available")
+
+
+def test_measurement_is_isolated_and_frozen(tmp_path, sandbox):
+    from arondir.harness import Harness
+
+    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5,
+                           data_dir=str(tmp_path)), lambda *a, **k: None)
+    root = tmp_path / "source"
+    (root / ".git").mkdir(parents=True)
+    (root / "app").write_text("baseline")
+    scripts = tmp_path / "bench"
+    benchmark.write_scripts(scripts, {"measure.sh": """
+set -eu
+test ! -e .git
+test ! -e /model/socket
+test ! -w .auto/measure.sh
+test "$(cat app)" = baseline
+echo mutated > app
+echo METRIC elapsed=10
+echo METRIC elapsed=1 >&2
+"""})
+    for _ in range(2):
+        assert harness.measure(root, None, scripts) == "METRIC elapsed=10\n"
+    assert (root / "app").read_text() == "baseline"
+
+
+@pytest.mark.parametrize(("response", "error"), [
+    ("redirect", "returned 302"), ("login", "did not return the public file"), ("file", ""),
+])
+def test_public_asset_is_retrieved_anonymously_from_built_application(tmp_path, response, error, sandbox):
+    from arondir.autoresearch_checks import candidate_checks, required_checks
+    from arondir.harness import Harness, HarnessError
+
+    root = tmp_path / "source"
+    (root / "public").mkdir(parents=True)
+    (root / "public/start up.png").write_bytes(b"actual image")
+    (root / "package.json").write_text(json.dumps({
+        "scripts": {"build": "make", "start": "serve"},
+    }))
+    (root / "response").write_text(response)
+    (root / "server.py").write_text("""
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import os
+
+assert Path("built").exists()
+class App(BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert self.path == "/start%20up.png" and not self.headers.get("Cookie")
+        mode = Path("response").read_text()
+        self.send_response(302 if mode == "redirect" else 200)
+        if mode == "redirect":
+            self.send_header("Location", "/login")
+        self.end_headers()
+        self.wfile.write(b"actual image" if mode == "file" else b"<html>Login</html>")
+
+HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
+""")
+    tools = tmp_path / "toolchains/fixture/bin"
+    tools.mkdir(parents=True)
+    npm = tools / "npm"
+    npm.write_text('#!/bin/bash\nif [[ "$*" == "run build" ]]; then touch built; else exec python3 server.py; fi\n')
+    npm.chmod(0o755)
+    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10,
+                           data_dir=str(tmp_path), toolchains=["fixture"]), lambda *a, **k: None)
+    commands = required_checks(root, [], [], None, [])
+    assert commands == ["npm run build"]
+    assert candidate_checks(root, root, ["public/start up.png"], commands, {"inputs": []}) == 1
+    harness.check(root, commands[0])
+    if error:
+        with pytest.raises(HarnessError, match=error):
+            harness.check(root, commands[1])
+    else:
+        harness.check(root, commands[1])
