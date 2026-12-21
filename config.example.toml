@@ -64,9 +64,12 @@ enabled = false
 poll_seconds = 30
 delay_seconds = 1800  # Wait 30 minutes after the latest push.
 trusted_repos = []  # Approve requests and commands, e.g. ["example-org/widget"].
-# Each entry below authorizes public reviews of all open, ready PRs, including
-# those by owner. Use exact names in allowed_repos and github.pr_review = "app".
+# Each entry authorizes public reviews without a request. Use exact names
+# covered by allowed_repos and set github.pr_review = "app".
 auto_review_repos = []  # E.g. ["example-org/widget"]
+auto_review_owner = true  # Include PRs opened by the configured owner.
+auto_review_bots = false  # Include other bots if enabled. The app always skips its own PRs.
+auto_review_drafts = false  # Enable feedback on drafts and review again when ready.
 publish_checks = false  # Set true for Arondir Review checks with Checks write access.
 # instructions = "Pay particular attention to migrations and backward compatibility."
 # Optional shared policy, read from a trusted GitHub branch on each poll.
