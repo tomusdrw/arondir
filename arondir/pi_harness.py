@@ -402,12 +402,22 @@ class PiHarness:
         if offsets:
             experiments = parsed["experiments"]
             metric = parsed["metric"]
+            previous = last_sig.session_rows if last_sig and last_sig.source == sig.source else {}
             for offset, entry in zip(offsets, experiments, strict=True):
-                if offset <= sig.offset:
-                    continue
-                sig.offset = offset
-                sig.count += 1
+                appended = offset > sig.offset
+                if appended:
+                    sig.offset = offset
+                    sig.count += 1
                 if entry["index"] <= len(experiments) - 500:
+                    continue
+                # Pi rewrites the last run to add prev_learning. Keep earlier session
+                # rows in place and replace just the one whose diagnostic changed.
+                stamp = entry["timestamp"]
+                key = (offset, stamp) if type(stamp) is int else None
+                prior = previous.get(key) if key else None
+                if not appended:
+                    if prior:
+                        sig.session_rows[key] = prior
                     continue
                 label = "Benchmark setup" if entry["phase"] == "setup" else "Experiment"
                 title = f"{label} #{sig.count}"
@@ -415,8 +425,15 @@ class PiHarness:
                     value = format_metric_number(entry["metric"])
                     title += f" · {metric['name'] or 'Metric'} {value}{metric['unit'] or ''}"
                 body = "\n".join(filter(None, (entry["description"], entry["diagnostic"])))
-                self.harness.session.record("autoresearch", "experiment", title, body,
-                                            status=_label(entry["status"]), duration_ms=entry["duration_ms"])
+                fingerprint = hash((title, body, entry["status"], entry["duration_ms"]))
+                row_id = prior[0] if prior else None
+                if not prior or fingerprint != prior[1]:
+                    row_id = self.harness.session.record(
+                        "autoresearch", "experiment", title, body, status=_label(entry["status"]),
+                        duration_ms=entry["duration_ms"], replace=row_id,
+                    )
+                if key and row_id is not None:
+                    sig.session_rows[key] = (row_id, fingerprint)
         return sig, parsed
 
     @staticmethod

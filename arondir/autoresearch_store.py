@@ -13,7 +13,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -238,6 +238,8 @@ class ExperimentLogCursor:
     fingerprint: bytes
     offset: int = -1
     count: int = 0
+    # (byte offset, Pi timestamp) -> (session row ID, displayed content hash).
+    session_rows: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)

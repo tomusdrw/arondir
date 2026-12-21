@@ -1108,7 +1108,10 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
                             "type": "function",
                             "function": {
                                 "name": "experiment",
-                                "arguments": json.dumps({"command": "./.auto/measure.sh", "description": "improved"}),
+                                "arguments": json.dumps({
+                                    "command": "./.auto/measure.sh", "description": "improved",
+                                    "prev_learning": "The original latency was 10ms.",
+                                }),
                             },
                         },
                     ]
@@ -1191,6 +1194,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     log = read_session(trace.path.parent, trace.run_id)
     measurements = [row for row in log if row["kind"] == "experiment"]
     assert len(measurements) == 2 and "6ms" in measurements[0]["title"]
+    assert "The original latency was 10ms." in (checkout / ".auto/log.jsonl").read_text()
     assert any("measure.sh" in row["title"] for row in log)
     assert "Optimize app.py latency" not in str(log)
     assert progress_snapshots and progress_snapshots[-1]["kept_count"] == 2
