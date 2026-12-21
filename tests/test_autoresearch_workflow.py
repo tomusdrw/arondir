@@ -1812,6 +1812,29 @@ def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):
     assert snap["iterations_completed"] == 1
 
 
+@pytest.mark.parametrize("prior", ["crash", "discard"])
+def test_unmeasured_keep_cannot_be_published(tmp_path, prior):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Reduce size"})
+    github, harness = _FakeGitHub(remote), _FakeHarness()
+
+    def run(checkout, prompt, **_):
+        sha = _work_commit(checkout, "app.py", "def run():\n    return 'unmeasured'\n", "candidate")
+        _write_log(checkout, [
+            {"status": prior, "metric": 0},
+            {"status": "keep", "metric": None, "commit": sha},
+        ])
+        # Even a harness that supplies the candidate explicitly cannot bypass the baseline check.
+        return PiRunResult("completed", 0, sha, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(config, remote, github, harness, _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
+    assert snap["iterations_completed"] == 2 and snap["metric"]["best"] is None
+    assert not harness.checked and github.create_calls == 0
+
+
 def test_pi_gets_every_verification_command_and_job_guardrail_before_baseline(tmp_path):
     remote = _setup_remote(tmp_path)
     commands = ["printf '%s' 'first step' > checks.out", "test -f pass", "echo ok >> checks.out"]

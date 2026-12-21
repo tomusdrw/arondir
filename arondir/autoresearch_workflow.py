@@ -34,8 +34,11 @@ def _wf():
 
 
 def _still_in_setup(log):
-    """Include a preflight that ended before Pi logged the first attempt."""
-    return len(log["experiments"]) == log.get("setup_count", 0)
+    """Require a measured baseline before accepting a kept result."""
+    # Older Pi logs can finish with only a measured discard and no winner.
+    if not log.get("kept_count") and (log.get("metric") or {}).get("baseline") is not None:
+        return False
+    return not any(row.get("phase") == "baseline" for row in log["experiments"])
 
 
 class AutoresearchWorkflowMixin:
@@ -696,7 +699,7 @@ class AutoresearchWorkflowMixin:
                 job, save_snapshot, stop_reason="error", blocker=blocker, log=log, diagnostic_tail=diag_text,
             )
             return None
-        return log, result.best_commit, stop_reason
+        return log, log.get("best_commit"), stop_reason
 
     def _recover_autoresearch_publication(self, job, target, repo, branch, base, state_dir, job_id):
         wf = _wf()

@@ -724,6 +724,16 @@ def test_pi_baseline_failures_have_separate_counts_diagnostics_and_real_duration
     assert exps[3]["duration_ms"] == 50 and exps[3]["diagnostic"] == "failed"
 
 
+@pytest.mark.parametrize("value", [None, False, "42", float("inf")])
+def test_unmeasured_keep_cannot_supply_a_commit_for_resume_or_publication(tmp_path, value):
+    rows = [{"status": "crash", "metric": 0}, {"status": "keep", "metric": value, "commit": "abc1234"}]
+    (tmp_path / "autoresearch.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
+    parsed = autoresearch_store.parse_experiment_log(tmp_path)
+    assert all(row["phase"] != "baseline" for row in parsed["experiments"])
+    assert parsed["metric"]["best"] is None
+    assert parsed["best_commit"] is None
+
+
 def test_pi_untrusted_metadata_is_bounded_and_optional(tmp_path):
     (tmp_path / ".auto").mkdir()
     rows = [

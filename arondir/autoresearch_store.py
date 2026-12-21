@@ -876,10 +876,6 @@ def _parse_log_window(
             if exp["status"] == "discard" and exp["metric"] is not None:
                 baseline = exp["metric"]
                 break
-        for exp in reversed(experiments):
-            if exp["status"] == "keep" and exp["commit"]:
-                best_commit = exp["commit"]
-                break
 
     return {
         "experiments": experiments,
