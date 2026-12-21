@@ -1,6 +1,10 @@
 # Run Arondir with Nori
 
-The CI workflow publishes the tested Linux/amd64 image to `ghcr.io/<owner>/<repo>:latest` after a passing push to the default branch. Every published commit also receives `sha-<full-git-sha>`. The first image becomes available after the setup PR merges and its default-branch workflow succeeds. A private GHCR package requires registry credentials in Nori with package read access.
+The CI workflow publishes the tested Linux/amd64 image to `ghcr.io/<owner>/<repo>:latest` after a passing push to the default branch. Every published commit also receives `sha-<full-git-sha>`. A private GHCR package requires registry credentials in Nori with package read access.
+
+Choose **Immediate** in Nori to deploy each new `latest` digest automatically. If the first CI run for the current default-branch push fails, [Retry failed release](../.github/workflows/retry-release.yml) reruns the failed jobs and their dependents once. Publication still requires **Required CI** to pass and checks the branch head before updating `latest`.
+
+If the dashboard stays behind, check the **CI** push run for the latest commit, including **Publish tested image to GHCR**. A second failure needs investigation. If the image was published, compare its digest with the latest Nori deployment and check the deployment logs for a failed preflight or rollback.
 
 1. Copy [config.example.toml](../config.example.toml) to a durable path on the Linux host, such as `/srv/arondir/config.toml`. Set **`data_dir = "/var/lib/arondir"`**, the GitHub worker account, repositories, model identifier, loopback endpoint and check commands. Choose [GitHub identities for each task](../README.md#choose-an-identity-per-task) and grant access to the relevant repositories.
 2. On Docker, make the file readable by container UID 10001. On [rootless Podman](#rootless-podman), keep the file owned by the account running Podman. Both engines need nested unprivileged user namespaces. [Install the worker sandbox profile](#worker-sandbox) before deploying.
