@@ -1784,3 +1784,57 @@ def test_pi_guardrails_do_not_embed_config_credentials(tmp_path):
         return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
 
     _make_workflow(cfg, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+
+
+def test_same_research_reuses_only_baseline_scripts_in_a_clean_sandbox(tmp_path):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    spec = {"repo": "example/project", "goal": "Reduce bundle", "open_pr": False}
+    _, job, jid = _enqueue_and_claim(config, spec)
+    script = "#!/bin/bash\npython3 .auto/score.py\n"
+    helper = "print('METRIC size=321')\n"
+
+    def first(checkout, prompt, on_progress, **_):
+        auto = checkout / ".auto"
+        (auto / "measure.sh").write_text(script)
+        (auto / "score.py").write_text(helper)
+        for name in ("config.json", "prompt.md", "ideas.md", "next-build.log", "checks.sh"):
+            (auto / name).write_text("private previous task")
+        base = _git(checkout, "rev-parse", "--short=7", "HEAD")
+        _write_log(checkout, [
+            {"status": "crash", "metric": 0},
+            {"status": "keep", "metric": 321, "metricName": "size", "commit": base},
+        ])
+        log = autoresearch_store.parse_experiment_log(checkout)
+        on_progress(log)
+        # Later edits have no successful measurement. Never promote them over the baseline.
+        (auto / "score.py").write_text("raise SystemExit(1)")
+        on_progress(log)
+        return PiRunResult("timeout", 0, base, log)
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(first), []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert snap["status"] == "completed" and snap["stop_reason"] == "no_improvement"
+    assert "METRIC size=321" not in json.dumps(snap)
+
+    def reused(checkout, prompt, **_):
+        auto = checkout / ".auto"
+        assert {file.name for file in auto.iterdir()} == {"measure.sh", "score.py", "checks.sh"}
+        assert "private previous task" not in (auto / "checks.sh").read_text()
+        assert "size" in prompt and "baseline" in prompt
+        assert subprocess.check_output([auto / "measure.sh"], cwd=checkout, text=True) == "METRIC size=321\n"
+        assert not _git(checkout, "status", "--short")
+        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    _, retry, retry_id = _enqueue_and_claim(config, {**spec, "max_minutes": 5})
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(reused), []).run(retry)
+    assert autoresearch_store.read_state(tmp_path / "data/autoresearch-state", retry_id)["benchmark_reused"]
+
+    def fresh(checkout, prompt, **_):
+        assert not (checkout / ".auto/measure.sh").exists()
+        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    for different in ({"goal": "Reduce latency"}, {"metric_name": "cpu"}, {"measure_cmd": "custom"},
+                      {"repo": "example/another"}, {"checks_cmd": "pytest -q"}):
+        _, changed, _ = _enqueue_and_claim(config, {**spec, **different})
+        _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(fresh), []).run(changed)

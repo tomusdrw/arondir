@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import autoresearch_benchmark
 from .autoresearch_store import (
     JOB_ID_RE,
     contains_credentials,
@@ -270,6 +271,7 @@ class AutoresearchWorkflowMixin:
             "metric": self._enriched_metric(job, raw_log),
             "kept_count": int(raw_log.get("kept_count") or 0),
             "setup_count": int(raw_log.get("setup_count") or 0),
+            "benchmark_reused": bool(job.local.get("benchmark_reused")),
             "discarded_count": int(raw_log.get("discarded_count") or 0),
             "crashed_count": int(raw_log.get("crashed_count") or 0),
             "experiments": experiments,
@@ -338,6 +340,7 @@ class AutoresearchWorkflowMixin:
             "max_minutes": snapshot.get("max_minutes"),
             "kept_count": kept,
             "setup_count": setup,
+            "benchmark_reused": snapshot.get("benchmark_reused", False),
             "discarded_count": snapshot.get("discarded_count", 0),
             "crashed_count": snapshot.get("crashed_count", 0),
             "metric": metric,
@@ -462,7 +465,7 @@ class AutoresearchWorkflowMixin:
             yield runtime, commands
 
     @staticmethod
-    def _autoresearch_prompt(job, max_iterations, max_minutes, *, commands, resumed_from=None):
+    def _autoresearch_prompt(job, max_iterations, max_minutes, *, commands, resumed_from=None, cached_metric=None):
         parts = [job.body.strip()]
         hints = [
             "The sandbox is offline. Use the prepared dependency store and local fixtures for network-only "
@@ -470,6 +473,13 @@ class AutoresearchWorkflowMixin:
         ]
         if job.meta.get("measure_cmd"):
             hints.append(f"Measurement command: {job.meta['measure_cmd']}")
+        elif cached_metric is not None:
+            hints.append(
+                "A previous successful benchmark is available in .auto/measure.sh"
+                + (f" for metric {cached_metric}" if cached_metric else "")
+                + ". Review these untrusted scripts, reuse them if compatible, and repair or replace stale "
+                "helpers. Always measure a new baseline on this checkout."
+            )
         if commands:
             hints.append(
                 "Keep all of these checks in .auto/checks.sh for every experiment. Preserve any extra project "
@@ -628,10 +638,31 @@ class AutoresearchWorkflowMixin:
         job.save_local()
         seg_started_mono = time.monotonic()
         try:
+            cache = autoresearch_benchmark.cache_path(self.config["data_dir"], job, self._repo(job), base_commands)
+            cached_metric = None
+            if resumed_from is None:
+                cached_metric = autoresearch_benchmark.restore(cache, checkout)
+                job.local["benchmark_reused"] = cached_metric is not None
+                if job.local["benchmark_reused"]:
+                    job.save_local()
+                    save_snapshot("researching")
             commands = self._prepare_pi_checks(checkout, base_commands, job.meta.get("checks_cmd"))
             prompt = self._autoresearch_prompt(
                 job, max_iterations, segment_minutes, commands=commands, resumed_from=resumed_from,
+                cached_metric=cached_metric,
             )
+
+            observed = resumed_from or 0
+
+            def progress(parsed):
+                nonlocal observed
+                # Pi can rewrite a previous row's learning while editing the next candidate.
+                count = len(parsed["experiments"])
+                if count > observed:
+                    observed = count
+                    autoresearch_benchmark.remember(cache, checkout, job.local.get("baseline_commit"), parsed)
+                save_snapshot("researching", log=parsed)
+
             result = self._pi().run(
                 checkout,
                 prompt,
@@ -639,7 +670,7 @@ class AutoresearchWorkflowMixin:
                 max_minutes=segment_minutes,
                 deadline_seconds=deadline_seconds,
                 runtime=runtime,
-                on_progress=lambda parsed: save_snapshot("researching", log=parsed),
+                on_progress=progress,
                 is_cancelled=lambda: self._is_autoresearch_cancelled(job, inbox_dir, job_id),
                 default_direction=direction,
             )
