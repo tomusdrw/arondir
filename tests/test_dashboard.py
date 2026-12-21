@@ -310,6 +310,27 @@ def test_browser_only_the_current_request_can_clear_the_busy_indicator(tmp_path)
     assert result == ["true", None, "true", None]
 
 
+def test_browser_applies_new_disclosure_defaults_unless_the_reader_toggled_them(tmp_path):
+    def body(failed):
+        state = " open" if failed else ""
+        return ui.refresh_link("") + "".join(
+            f'<details class="diag-box" id="{key}"{state}><summary>{key}</summary></details>'
+            for key in ("diagnostics", "closed", "opened")
+        )
+
+    result = _exercise_refresh(tmp_path, body(False), [body(True), body(False)], """
+        find("#closed summary").click();
+        find("#closed summary").click();
+        find("#opened summary").click();
+        const states = () => [...document.querySelectorAll("details")].map(item => item.open);
+        await click("a");
+        const failed = states();
+        await click("a");
+        return [failed, states()];
+    """)
+    assert result == [[True, False, True], [False, False, True]]
+
+
 def test_browser_task_refresh_keeps_the_open_batch_and_original_draft_revision(tmp_path):
     from arondir.dashboard_chat import _conversation, _started
 

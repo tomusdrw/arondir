@@ -1,5 +1,7 @@
 // Update the server-rendered view without recreating the document or its controls.
 const main = document.querySelector("main");
+const readerToggles = new WeakSet();
+const serverOpen = new WeakSet(main.querySelectorAll("details[open]"));
 let timer;
 let request;
 
@@ -19,13 +21,24 @@ function patch(current, incoming) {
   }
   if (current.hasAttribute("data-preserve")) return;
 
-  // Open disclosures and dirty controls belong to the reader. Hidden fields
-  // (including CSRF tokens) still need the values from the new response.
+  // Follow the server's default (e.g. failure diagnostics) until the reader
+  // changes it. Native disclosure state can also change without a click.
+  if (current instanceof HTMLDetailsElement) {
+    if (readerToggles.has(current) || current.open !== serverOpen.has(current)) {
+      incoming.open = current.open;
+    } else if (incoming.open) {
+      serverOpen.add(current);
+    } else {
+      serverOpen.delete(current);
+    }
+  }
+
+  // Dirty controls keep their value. Hidden fields still receive fresh tokens.
   for (const name of current.getAttributeNames()) {
-    if (name !== "open" && !incoming.hasAttribute(name)) current.removeAttribute(name);
+    if (!incoming.hasAttribute(name)) current.removeAttribute(name);
   }
   for (const { name, value } of incoming.attributes) {
-    if (name !== "open" && current.getAttribute(name) !== value) current.setAttribute(name, value);
+    if (current.getAttribute(name) !== value) current.setAttribute(name, value);
   }
 
   // Match repeated rows by stable server IDs, other siblings in display order.
@@ -64,6 +77,7 @@ function update(next, trigger, url) {
   const scope = trigger?.closest("[data-refresh-scope]");
   const incoming = scope ? next.ownerDocument.getElementById(scope.id) : next;
   if (!incoming) throw new Error("Missing refresh scope");
+  for (const item of incoming.querySelectorAll("details[open]")) serverOpen.add(item);
   patch(scope || main, incoming);
   const paging = trigger?.hasAttribute("data-refresh-page");
   if (paging) {
@@ -161,6 +175,8 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
 }
 
 main.addEventListener("click", event => {
+  const summary = event.target.closest("details > summary");
+  if (summary) readerToggles.add(summary.parentElement);
   const link = event.target.closest("a[data-refresh]");
   if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const url = new URL(link.href);
