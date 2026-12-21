@@ -24,6 +24,7 @@ MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_BYTES = 131072
 MAX_TOTAL_ATTACHMENT_BYTES = 524288
 MAX_COMMAND_BYTES = 1024 * 1024
+MAX_QUEUE_INDEX_BYTES = 8 * 1024 * 1024
 MAX_LOG_READ_BYTES = 256 * 1024
 MAX_LOG_FILES_SCAN = 50
 DEFER_BASE_SECONDS = 5.0
@@ -294,6 +295,12 @@ def _job_summary(entry: dict) -> dict:
     if "pending_commands" in entry:
         summary["pending_commands"] = entry["pending_commands"]
     return summary
+
+
+def _waiting_job(job: dict) -> bool:
+    return (job.get("status") in ("queued", "in_progress") and not job.get("blocker")
+            and job.get("stage") in ("waiting_for_dependency", "queued", "planning", "implementing",
+                                     "reviewing", "researching"))
 
 
 def _pending_submit_projection(cmd: dict) -> dict:
@@ -599,6 +606,24 @@ class InboxClient:
             "deduplicated": False,
         }
 
+    def queue_jobs(self, running_ids: set[str]) -> dict[str, dict]:
+        """Read only waiting rows and live monitors, plus commands awaiting ingestion."""
+        path = self.public_state_dir / "queue-jobs.json"
+        jobs = _read_json(path, max_bytes=MAX_QUEUE_INDEX_BYTES)
+        if jobs is None and not path.exists():
+            jobs = {}
+        if not isinstance(jobs, dict) or not all(
+            _is_valid_id(key) and isinstance(job, dict) and _waiting_job(job) for key, job in jobs.items()
+        ):
+            raise InboxError("Invalid queue index")
+        # A PR monitor can run after its assignment left the waiting queue.
+        for job_id in running_ids - jobs.keys():
+            if _is_valid_id(job_id):
+                row = _read_json(self.jobs_dir / f"{job_id}.json")
+                if isinstance(row, dict) and row.get("job_id") == job_id:
+                    jobs[job_id] = row
+        return self._merge_pending(jobs)
+
     def _collect_jobs(self) -> dict[str, dict]:
         jobs: dict[str, dict] = {}
         for path in _sorted_json_files(self.jobs_dir):
@@ -618,6 +643,9 @@ class InboxClient:
             if data.get("command_type") in (None, "submit") and _is_valid_id(job_id) and job_id not in jobs:
                 jobs[job_id] = dict(data)
 
+        return self._merge_pending(jobs)
+
+    def _merge_pending(self, jobs: dict[str, dict]) -> dict[str, dict]:
         for path in _pending_files(self.pending_dir):
             cmd = _read_json(path)
             if not isinstance(cmd, dict):
@@ -887,6 +915,9 @@ class InboxWorker:
             "workers": config.get("workers", 1),
             "updated_at": _now(),
         }
+        # Recover an interrupted publication or upgrade before advertising readiness.
+        with self._projection_lock:
+            self._publish_queue(self._job_summaries())
         _atomic_write_json(self.public_state_dir / "capabilities.json", caps)
         self.set_worker_busy(worker_busy)
 
@@ -1120,9 +1151,26 @@ class InboxWorker:
         return {"cancel": cancel, "disable_auto_merge": disable_auto_merge}
 
     def write_job_projection(self, projection: dict) -> None:
-        """Atomically write public-state/jobs/<job_id>.json and update public-state/index.json."""
+        """Publish the job and refresh both public indexes under a single writer lock."""
         with self._projection_lock:
             self._publish_job(projection)
+
+    def _job_summaries(self):
+        for path in _sorted_json_files(self.jobs_dir):
+            if _is_valid_id(path.stem):
+                data = _read_json(path)
+                if isinstance(data, dict) and data.get("job_id") == path.stem:
+                    yield _job_summary(data)
+
+    def _publish_queue(self, summaries) -> None:
+        fields = ("job_type", "status", "stage", "target_repo", "created_at", "pr_url")
+        jobs = {
+            job["job_id"]: {**{key: job.get(key) for key in fields}, "title": str(job.get("title") or "")[:256]}
+            for job in summaries if _waiting_job(job)
+        }
+        path = self.public_state_dir / "queue-jobs.json"
+        if _read_json(path, max_bytes=MAX_QUEUE_INDEX_BYTES) != jobs:
+            _atomic_write_json(path, jobs)
 
     def _publish_job(self, projection: dict) -> None:
         if not isinstance(projection, dict):
@@ -1134,13 +1182,8 @@ class InboxWorker:
         record.setdefault("schema_version", SCHEMA_VERSION)
         _atomic_write_json(self.jobs_dir / f"{job_id}.json", record)
 
-        summaries: list[dict] = []
-        for path in _sorted_json_files(self.jobs_dir):
-            if not _is_valid_id(path.stem):
-                continue
-            data = _read_json(path)
-            if isinstance(data, dict) and data.get("job_id") == path.stem:
-                summaries.append(_job_summary(data))
+        summaries = list(self._job_summaries())
+        self._publish_queue(summaries)
         summaries.sort(
             key=lambda item: (item.get("updated_at") or item.get("created_at") or "", item.get("job_id") or ""),
             reverse=True,

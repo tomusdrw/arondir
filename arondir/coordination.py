@@ -391,6 +391,10 @@ class Job:
         self.save_local()
 
 
+class _QueueChanged(Exception):
+    """A dashboard edit invalidated a pending research claim during eligibility checks."""
+
+
 class Store(McpStoreMixin):
     def __init__(self, config: dict, emit: Callable):
         self.config = config
@@ -809,7 +813,7 @@ class Store(McpStoreMixin):
         with queue_lock(self.inbox_dir):
             current = QueueOrder.read(self.inbox_dir)
             if revision is not None and revision != current.revision:
-                return None
+                raise _QueueChanged
             if f"research:{job_id}" in current.paused and not is_cancelled(self.inbox_dir, job_id):
                 return None
             job = self._prepare_inbox_job(normalized, claiming=True)
@@ -900,10 +904,16 @@ class Store(McpStoreMixin):
     def next_job(self, manual: Path | None = None, eligible=lambda job: True, *, inbox_only: bool = False):
         if manual is not None:
             return self._manual(Path(manual), eligible)
-        self.queue = QueueOrder.read(self.inbox_dir)
-        self.ingest_inbox()
-        mcp_jobs = [job for job in self._mcp_jobs(active_only=True) if f"mcp:{job.mcp_id}" not in self.queue.paused]
-        inbox_job = self._next_inbox_job(mcp_jobs, eligible)
+        while True:
+            self.queue = QueueOrder.read(self.inbox_dir)
+            self.ingest_inbox()
+            mcp_jobs = [job for job in self._mcp_jobs(active_only=True)
+                        if f"mcp:{job.mcp_id}" not in self.queue.paused]
+            try:
+                inbox_job = self._next_inbox_job(mcp_jobs, eligible)
+                break
+            except _QueueChanged:
+                continue
         if inbox_job is not None:
             return inbox_job
         mcp_retries = sorted(

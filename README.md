@@ -64,6 +64,8 @@ Open **Queue** at `/queue` on the [dashboard](deploy/README.md#activity-dashboar
 | **Waiting** | Chat and MCP submissions, followed by standalone Autoresearch jobs. Move jobs up or down to change this order. Chat and MCP controls require `jobs:steer` in the worker's `mcp.max_scopes`. |
 | **Git queue** | Unclaimed assignments from the latest scan of the private specs branch. These have their own order. The worker rechecks the exact file before claiming or cancelling it. Editing the spec creates a new queue entry. |
 
+Use **Previous** and **Next** to browse each list in groups of 50. The arrows move a job one position, including across page boundaries. After an edit, the dashboard returns to the page containing that job.
+
 **Pause** keeps a waiting job in place until **Resume**. Workers skip paused jobs, unmet dependencies and conflicts with a running assignment. Ordering and pauses survive restarts. A stale form shows the current queue so you can retry the change.
 
 Choose **Cancel** and confirm the request. For an unclaimed Git assignment, **Mark cancelled in Git** asks the controller to record `status: cancelled` on the specs branch. Running Chat, MCP and standalone Autoresearch jobs use their usual cancellation checkpoints. A request cannot undo a published change. Manage automatic GitHub review requests under **Reviews**.

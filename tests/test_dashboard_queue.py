@@ -1,16 +1,19 @@
 """Queue forms control real inbox assignments and cannot race job dispatch."""
 
+import fcntl
 import json
 import re
 
 import pytest
 from starlette.testclient import TestClient
 
-from arondir import cli
+from arondir import cli, dashboard_queue, inbox as inbox_module
 from arondir.autoresearch_store import enqueue_job, is_cancelled
+from arondir.cache import cache_lock
 from arondir.config import parse
 from arondir.coordination import Store
 from arondir.inbox import InboxClient, InboxWorker
+from arondir.job_queue import QueueOrder
 from arondir.web import create_app
 from arondir.workflow import Workflow
 
@@ -57,8 +60,8 @@ def submit(inbox, name, **options):
     return f"mcp:job-{name}"
 
 
-def fields(browser, ref, action):
-    page = browser.get("/queue")
+def fields(browser, ref, action, url="/queue"):
+    page = browser.get(url)
     assert page.status_code == 200
     rows = re.findall(r'<form method="post" action="/queue">(.*?)</form>', page.text, re.S)
     form = next(row for row in rows if f'value="{ref}"' in row)
@@ -113,6 +116,109 @@ def test_reorder_pause_resume_cancel_survive_ingestion_and_restart(controller, b
     edit(browser, second, "resume")
     assert store.next_job().mcp_id == "job-second"
     assert "job-third" not in browser.get("/queue").text
+
+
+def test_queue_reads_only_active_index_after_worker_restart(controller, browser, monkeypatch):
+    _, inbox, store = controller
+    ref = submit(inbox, "first")
+    store.ingest_inbox()
+    store.inbox.write_job_projection({"job_id": "job-done", "status": "completed", "stage": "completed",
+                                      "target_repo": "example/app"})
+    (inbox.submissions_dir / "rejected.json").write_text('{"job_id":"rejected","status":"rejected"}')
+    index = inbox.public_state_dir / "queue-jobs.json"
+    index.unlink(missing_ok=True)
+    store.inbox.write_capabilities(store.config, ["implementation"])
+    reads = []
+    read = inbox_module._read_json
+
+    def record(path, **kwargs):
+        if path.parent in (inbox.jobs_dir, inbox.submissions_dir):
+            reads.append(path.name)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(inbox_module, "_read_json", record)
+    edit(browser, ref, "pause")
+    assert reads == []
+    assert "job-done" not in index.read_text()
+    assert "private instructions" not in index.read_text()
+    index.write_text("invalid")
+    assert browser.get("/queue").status_code == 503
+
+
+def test_edit_does_not_hold_dispatch_lock_while_reading_and_rechecks_running(controller, browser, monkeypatch):
+    _, inbox, store = controller
+    ref = submit(inbox, "first")
+    data = fields(browser, ref, "pause")
+    observed = []
+
+    def concurrent_start(directory):
+        with cache_lock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            observed.append(ref)
+            store.inbox.set_worker_busy(True, running=[
+                {"ref": ref, "run_id": "a" * 32, "work_type": "implementation", "repo": "example/app"},
+            ])
+        return []
+
+    monkeypatch.setattr(dashboard_queue, "list_inbox_jobs", concurrent_start)
+    assert browser.post("/queue", data=data, headers=ORIGIN).status_code == 409
+    assert observed and ref not in QueueOrder.read(inbox.inbox_dir).paused
+
+
+def test_running_monitor_outside_waiting_index_can_be_cancelled(controller, browser):
+    _, inbox, store = controller
+    store.inbox.write_job_projection({"job_id": "job-monitor", "job_type": "pr_maintenance",
+                                      "target_repo": "example/app", "title": "Monitor my PR",
+                                      "status": "in_progress", "stage": "pr_open"})
+    assert "Monitor my PR" not in browser.get("/queue").text
+    store.inbox.set_worker_busy(True, running=[
+        {"ref": "mcp:job-monitor", "run_id": "a" * 32, "work_type": "pr_maintenance", "repo": "example/app"},
+    ])
+    assert "Monitor my PR" in browser.get("/queue").text
+    edit(browser, "mcp:job-monitor", "cancel")
+    assert store.inbox.has_pending_control("job-monitor")["cancel"]
+
+
+def test_queue_pages_follow_manual_order_and_move_across_boundaries(controller, browser):
+    _, inbox, _ = controller
+    refs = [submit(inbox, f"page-{n:03}") for n in range(52)]
+    QueueOrder().save(inbox.inbox_dir, list(reversed(refs)))
+    first = browser.get("/queue").text
+    assert first.count('name="ref"') == 50
+    assert refs[2] in first and refs[1] not in first
+    more = re.search(r'href="(/queue\?after=[^"]+)">Next', first)[1]
+    second = browser.get(more).text
+    assert second.count('name="ref"') == 2
+    assert refs[2] not in second and refs[1] in second and refs[0] in second
+    assert 'href="/queue#waiting">Previous' in second
+    data = fields(browser, refs[2], "down")
+    moved = browser.post("/queue", data=data, headers=ORIGIN)
+    assert moved.status_code == 303
+    page = browser.get(moved.headers["location"]).text
+    assert refs[2] in page and refs[1] not in page
+    assert refs[1] in browser.get("/queue").text
+    assert refs[51] in browser.get("/queue?after=mcp:job-missing").text
+
+
+def test_reorder_during_research_eligibility_reselects_in_same_pass(controller, browser):
+    _, inbox, store = controller
+    def enqueue(title):
+        return enqueue_job(inbox.inbox_dir, {"repo": "example/app", "goal": title},
+                           {"enabled": True, "allowed_repos": ["example/app"]})["job_id"]
+
+    first, second = enqueue("First"), enqueue("Second")
+    QueueOrder().save(inbox.inbox_dir, ["research:" + first, "research:" + second])
+    checked = []
+
+    def eligible(job):
+        checked.append(job.meta["job_id"])
+        if len(checked) == 1:
+            edit(browser, "research:" + second, "up")
+        return True
+
+    job = store.next_job(eligible=eligible)
+    assert job is not None and job.meta["job_id"] == second
+    assert checked == [first, second]
+    assert (inbox.inbox_dir / f"job-{first}.json").exists()
 
 
 def test_paused_pr_cannot_start_via_monitor_and_can_be_cancelled(controller, browser):
@@ -248,7 +354,6 @@ def test_resume_wakes_free_slot_without_new_submission(controller, browser, monk
 
 
 def test_git_queue_change_wakes_controller_before_next_full_poll(controller, monkeypatch, tmp_path):
-    from arondir.job_queue import QueueOrder
 
     _, inbox, store = controller
     store.config["specs_url"] = str(tmp_path / "example.git")

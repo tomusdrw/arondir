@@ -1054,6 +1054,8 @@ thead th:last-child { border-radius: 0 13px 0 0; }
 }
 
 /* Job queue */
+.queue-pages { display: flex; justify-content: flex-end; gap: 12px; margin-top: 6px; }
+.queue-pages .ui-refresh { margin-left: 0; }
 .queue-row .ui-mark { font-weight: 650; font-variant-numeric: tabular-nums; }
 .queue-row .ui-info { overflow-wrap: anywhere; }
 .queue-row .ui-title:hover { text-decoration: none; }
@@ -1089,6 +1091,9 @@ thead th:last-child { border-radius: 0 13px 0 0; }
   .queue-actions .btn-sm, .queue-cancel summary { min-height: 40px; }
   .queue-actions .queue-move { width: 40px; }
   .queue-actions .queue-toggle { margin-left: 0; min-width: 94px; padding: 7px 10px; }
+}
+@media (max-width: 365px) {
+  .queue-row:not(.queue-live) .queue-actions { grid-column: 1 / -1; }
 }
 
 /* Task conversations */

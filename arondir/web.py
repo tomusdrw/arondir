@@ -554,12 +554,14 @@ def create_app(
                         raise
                     status, error = exc.status, exc.message
                 else:
-                    return RedirectResponse(f"/queue?updated={action}", status_code=303,
+                    focus = quote(form["ref"][0])
+                    return RedirectResponse(f"/queue?updated={action}&focus={focus}", status_code=303,
                                             headers={"Cache-Control": "no-store"})
             token, cookie = dashboard_app._resolve_page_csrf(headers)
             body = await run_in_threadpool(
                 dashboard_queue.render, inbox, token, research=research, config=config_socket is not None,
                 notice=request.query_params.get("updated"), error=error,
+                after=request.query_params.get("after", ""), focus=request.query_params.get("focus", ""),
             )
             response = _html_page(
                 title="Queue", body_html=body, status_code=status, nav_links=nav, active_href="/queue",
