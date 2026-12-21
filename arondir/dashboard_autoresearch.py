@@ -1128,7 +1128,7 @@ class AutoresearchDashboardMixin:
 
     def _render_error_page(self, status: int, message: str, *, logout_csrf: str = "") -> str:
         back_href = "/autoresearch" if self.autoresearch_enabled else "/"
-        back_label = "Back to Autoresearch" if self.autoresearch_enabled else "Back to Activity"
+        back_label = "Back to Autoresearch" if self.autoresearch_enabled else "Back to Tasks"
         body = (
             page_heading(f"Request error ({status})", back=(back_href, back_label))
             + f'<div class="banner error" role="alert">{escape(message)}</div>'

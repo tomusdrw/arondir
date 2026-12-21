@@ -260,10 +260,9 @@ def create_app(
         allowed_hosts=allowed_hosts,
         show_logout=admin_secret is not None,
     )
-    nav = [("Activity", "/")]
+    nav = list(ui.RUN_TABS)
     if inbox_ui_enabled:
         inbox = InboxClient(Path(inbox_dir), Path(public_state_dir), logs_path)
-        nav.append(("Queue", "/queue"))
         nav.append(("Chat", "/chat"))
         nav.append(("Reviews", "/reviews"))
     if dashboard_app.autoresearch_enabled:
@@ -272,7 +271,7 @@ def create_app(
         nav.append(("MCP Sessions", "/mcp/sessions"))
     if config_socket is not None:
         nav.append(("Config", "/config"))
-    dashboard_app.nav_links = nav if len(nav) > 1 else None
+    dashboard_app.nav_links = nav
 
     if mcp_enabled:
         if public_state_dir is None or inbox_dir is None or mcp_auth_dir is None:
@@ -539,16 +538,22 @@ def create_app(
         except (ValueError, RecursionError):
             return JSONResponse({"error": "Invalid configuration request."}, 400, headers)
 
-    async def queue_endpoint(request: Request) -> Response:
-        assert inbox is not None
+    async def overview_endpoint(request: Request) -> Response:
         redirect = _require_admin(request)
         if redirect is not None:
             return redirect
         headers = _to_header_message(request)
         research = dashboard_app.autoresearch_enabled
         status, error = 200, ""
+        route = request.url.path
+        # A stale POST retains its URL. Polling that URL must keep the same tab.
+        if route == "/queue" and request.query_params.get("monitoring") == "1":
+            route = "/monitoring"
         try:
             if request.method == "POST":
+                assert inbox is not None
+                if route == "/queue":
+                    route = "/"
                 raw = await _dashboard_post_body(request, headers)
                 form = dashboard_app._parse_html_form_post(headers, io.BytesIO(raw))
                 try:
@@ -559,24 +564,31 @@ def create_app(
                     status, error = exc.status, exc.message
                 else:
                     focus = quote(form["ref"][0])
-                    return RedirectResponse(f"/queue?updated={action}&focus={focus}", status_code=303,
-                                            headers={"Cache-Control": "no-store"})
-            token, cookie = dashboard_app._resolve_page_csrf(headers)
-            body = await run_in_threadpool(
-                dashboard_queue.render, inbox, token, research=research, config=config_socket is not None,
-                notice=request.query_params.get("updated"), error=error,
-                after=request.query_params.get("after", ""), focus=request.query_params.get("focus", ""),
+                    location = f"{route}?updated={action}&focus={focus}"
+                    view = request.query_params.get("view")
+                    if view in ("running", "waiting", "attention"):
+                        location += f"&view={view}"
+                    return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+            token, cookie = dashboard_app._resolve_page_csrf(headers) if inbox else ("", "")
+            title, body = await run_in_threadpool(
+                dashboard.overview, logs_path, route, dashboard_app.run_index, request.query_params,
+                inbox=inbox, token=token, research=research, config=config_socket is not None, error=error,
             )
             response = _html_page(
-                title="Queue", body_html=body, status_code=status, nav_links=nav, active_href="/queue",
-                fragment=_is_refresh(request),
+                title=title, body_html=body, status_code=status, nav_links=nav,
+                active_href="/monitoring" if route == "/monitoring" else "/",
+                fragment=_is_refresh(request), refresh_seconds=15, form_page=inbox is not None,
                 show_logout=admin_secret is not None, logout_csrf=_logout_csrf(request),
             )
-            response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            if cookie:
+                response.headers["Set-Cookie"] = cookie + ("; Secure" if _cookie_secure(request) else "")
             return response
         except _HttpError as exc:
             return _dashboard_error("/queue", exc.status, exc.message)
         except (OSError, ValueError):
+            if inbox is None:
+                return _dashboard_error(route, 500, "Internal Server Error")
             return _dashboard_error("/queue", 503, "Queue state unavailable")
 
     async def reviews_endpoint(request: Request) -> Response:
@@ -1078,14 +1090,15 @@ def create_app(
     routes: list[BaseRoute] = [
         Route("/healthz", healthz, methods=["GET"]),
         Route("/logo.png", logo, methods=["GET"]),
-        Route("/", dashboard_endpoint, methods=["GET"]),
+        Route("/", overview_endpoint, methods=["GET"]),
+        Route("/monitoring", overview_endpoint, methods=["GET"]),
         Route("/runs/{run_id:str}", dashboard_endpoint, methods=["GET"]),
     ]
 
     if inbox_ui_enabled:
         routes.append(Route("/chat", chat_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/chat/{conversation_id:str}", chat_endpoint, methods=["GET", "POST"]))
-        routes.append(Route("/queue", queue_endpoint, methods=["GET", "POST"]))
+        routes.append(Route("/queue", overview_endpoint, methods=["GET", "POST"]))
         routes.append(Route("/reviews", reviews_endpoint, methods=["GET", "POST"]))
 
     if config_socket is not None:

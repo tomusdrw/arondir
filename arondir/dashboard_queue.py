@@ -5,18 +5,18 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from urllib.parse import quote
+from urllib.parse import urlencode
 
 from . import ui
 from .autoresearch_store import JOB_ID_RE, is_cancelled, list_inbox_jobs, request_cancel
 from .config import REPO_NAME
+from .conversations import check_access
 from .dashboard_autoresearch import _HttpError
 from .inbox import InboxClient, _is_valid_id, _read_json, _repo_allowed
 from .job_queue import GIT_REF, QueueOrder, queue_lock
 from .ui import escape, icon, section_heading, status_pill
 
 
-_ICONS = {"implementation": "terminal", "pr_review": "reviewing", "pr_maintenance": "pull", "autoresearch": "flask"}
 _ACTIONS = {"up", "down", "pause", "resume", "cancel"}
 _STALE = "The queue changed. Check the latest order and try again."
 _PAGE_SIZE = 50
@@ -37,8 +37,10 @@ class Entry:
 
 class Queue:
     def __init__(self, inbox: InboxClient, *, research: bool, git: bool = False):
+        self.inbox = inbox
         self.order = QueueOrder.read(inbox.inbox_dir, git=git)
-        caps = inbox.capabilities()
+        self.caps = caps = inbox.capabilities()
+        self.allowed = caps.get("allowed_repos", [])
         self.workers = caps["workers"]
         self.ready = caps.get("worker_ready")
         self.git_enabled = caps.get("git_queue")
@@ -46,34 +48,59 @@ class Queue:
         self.waiting = []
         if git:
             if self.git_enabled:
-                self._git_jobs(inbox, caps.get("allowed_repos", []))
+                self._git_jobs(inbox)
         else:
             self._inbox_jobs(inbox, caps, research)
         self.refs = [item.ref for item in self.waiting if not item.cancelling]
         self.revision = hashlib.sha256("\n".join([self.order.revision, *self.refs]).encode()).hexdigest()
 
-    def _git_jobs(self, inbox, allowed):
+    @property
+    def can_submit(self):
+        try:
+            check_access(self.caps, write=True)
+        except ValueError:
+            return False
+        return True
+
+    def run_title(self, run):
+        """Only use a public title when the projection confirms this exact run."""
+        if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, self.allowed):
+            return ""
+        row = _read_json(self.inbox.jobs_dir / f"{run.job_id}.json")
+        if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
+                and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
+            return str(row.get("title") or "")[:256]
+        return ""
+
+    def _git_jobs(self, inbox):
         snapshot = _read_json(inbox.public_state_dir / "git-queue.json") or {}
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("jobs", []), list):
+            raise ValueError("Invalid Git queue")
         for row in snapshot.get("jobs", []):
+            if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("kind", "title")):
+                raise ValueError("Invalid Git assignment")
             ref, repo = row.get("ref"), row.get("repo")
-            if _repo_allowed(repo, allowed) and isinstance(ref, str) and GIT_REF.fullmatch(ref):
+            if _repo_allowed(repo, self.allowed) and isinstance(ref, str) and GIT_REF.fullmatch(ref):
                 self.waiting.append(Entry(ref, repo, row["kind"], row["title"], editable=True,
                                           cancelling=ref in self.order.cancelling))
         self.waiting.sort(key=lambda item: self.order.positions.get(item.ref, len(self.order.positions)))
 
     def _inbox_jobs(self, inbox, caps, research):
-        allowed = caps.get("allowed_repos", [])
         steer = caps.get("enabled") and "jobs:steer" in caps.get("max_scopes", [])
         status = _read_json(inbox.public_state_dir / "worker-status.json") or {}
+        if not isinstance(status, dict) or not isinstance(status.get("running", []), list):
+            raise ValueError("Invalid worker status")
+        self.command = status.get("command")
         running = [row for row in status.get("running", [])
-                   if isinstance(row, dict) and re.fullmatch("[a-f0-9]{32}", str(row.get("run_id")))]
+                   if isinstance(row, dict) and isinstance(row.get("run_id"), str)
+                   and re.fullmatch("[a-f0-9]{32}", row["run_id"])]
         live = {str(row.get("ref", "")) for row in running}
         jobs = inbox.queue_jobs({ref[4:] for ref in live if ref.startswith("mcp:")})
         for row in running:
             ref = str(row.get("ref", ""))
             source, _, job_id = ref.partition(":")
             entry = Entry(ref, row.get("repo") or "", row.get("work_type") or "", run=row["run_id"])
-            if _repo_allowed(entry.repo, allowed):
+            if _repo_allowed(entry.repo, self.allowed):
                 if source == "mcp" and _is_valid_id(job_id) and job_id in jobs:
                     self._mcp_details(entry, jobs[job_id], steer)
                 elif research and source == "research" and JOB_ID_RE.fullmatch(job_id):
@@ -86,7 +113,7 @@ class Queue:
         for job_id, job in jobs.items():
             ref = f"mcp:{job_id}"
             repo = job.get("target_repo")
-            if ref in live or not _repo_allowed(repo, allowed) or not REPO_NAME.fullmatch(repo):
+            if ref in live or not _repo_allowed(repo, self.allowed) or not REPO_NAME.fullmatch(repo):
                 continue
             entry = Entry(ref, repo, str(job.get("job_type") or ""), created=job.get("created_at"),
                           dependency=job.get("stage") == "waiting_for_dependency")
@@ -96,7 +123,7 @@ class Queue:
             for job in list_inbox_jobs(inbox.inbox_dir):
                 ref = "research:" + job["job_id"]
                 repo = job.get("repo") or job.get("target_repo")
-                if ref in live or not _repo_allowed(repo, allowed) or not REPO_NAME.fullmatch(repo):
+                if ref in live or not _repo_allowed(repo, self.allowed) or not REPO_NAME.fullmatch(repo):
                     continue
                 self.waiting.append(Entry(
                     ref, repo, "autoresearch", str(job.get("public_title") or "")[:256], job.get("created_at"),
@@ -181,7 +208,7 @@ def edit(inbox: InboxClient, form: dict[str, list[str]], *, research: bool):
     return action
 
 
-def _controls(queue, item, token, index):
+def controls(queue, item, token, *, index=None, action_url="/queue"):
     if item.cancelling:
         return status_pill("Cancellation requested", "warn")
     if not item.editable:
@@ -202,7 +229,7 @@ def _controls(queue, item, token, index):
         )
     confirm = "Mark cancelled in Git" if item.ref.startswith("git:") else "Confirm cancel"
     return (
-        '<form method="post" action="/queue">'
+        f'<form method="post" action="{escape(action_url)}">'
         f'<input type="hidden" name="_csrf" value="{escape(token)}">'
         f'<input type="hidden" name="ref" value="{escape(item.ref)}">'
         f'<input type="hidden" name="revision" value="{escape(item.run or queue.revision)}">'
@@ -211,34 +238,29 @@ def _controls(queue, item, token, index):
     )
 
 
-def _row(queue, item, token, index=None):
+def _row(queue, item, token, index, action_url):
     kind = ui.humanize_label(item.kind) or "Assignment"
-    title = item.title or (f"{kind} · {item.ref.split(':')[-1][:12]}" if item.ref else kind)
-    mark = icon(_ICONS.get(item.kind, "activity")) if item.run else str(index + 1) if index is not None else icon("delayed")
+    title = item.title or f"{kind} · {item.ref.split(':')[-1][:12]}"
+    mark = str(index + 1) if index is not None else icon("delayed")
     paused = item.ref in queue.order.paused
-    tone = "info" if item.run else "warn" if paused else "muted"
+    tone = "warn" if paused else "muted"
     meta = [escape(item.repo), escape(kind) if item.title else "", ui.format_time(item.created)]
     labels = "".join(f"<span>{part}</span>" for part in meta if part)
     if paused:
         labels += status_pill("Paused", "warn")
     if item.dependency:
         labels += status_pill("Waiting for dependencies", "muted")
-    if item.run:
-        labels += f'<a href="/runs/{item.run}">View run {icon("arrow")}</a>'
-    elif item.ref.startswith("research:"):
+    if item.ref.startswith("research:"):
         labels += f'<a href="/autoresearch/{escape(item.ref[9:])}">Experiment {icon("arrow")}</a>'
     return (
-        f'<div class="ui-row ui-list-row queue-row{" queue-live" if item.run else ""}" '
-        f'data-key="{escape(item.run or item.ref)}">'
+        f'<div class="ui-row ui-list-row queue-row" data-key="{escape(item.ref)}">'
         f'<span class="ui-mark ui-mark-{tone}">{mark}</span>'
         f'<div class="ui-info"><div class="ui-title">{escape(title)}</div><div class="ui-meta">{labels}</div></div>'
-        f'<div class="queue-actions">{_controls(queue, item, token, index)}</div></div>'
+        f'<div class="queue-actions">{controls(queue, item, token, index=index, action_url=action_url)}</div></div>'
     )
 
 
-def render(inbox: InboxClient, token: str, *, research: bool, config: bool, notice: str = "", error: str = "",
-           after: str = "", focus: str = ""):
-    queue = Queue(inbox, research=research)
+def worker_status(queue, config):
     count = len(queue.running)
     capacity = f"{count} of {queue.workers} workers busy"
     if queue.workers == 1:
@@ -246,28 +268,24 @@ def render(inbox: InboxClient, token: str, *, research: bool, config: bool, noti
     meta = f'{icon("activity")}<span>{escape(capacity)}</span>' if queue.ready else "<span>Waiting for worker status</span>"
     if config:
         meta += '<span><a href="/config">Configure workers</a></span>'
-    body = ui.page_heading("Queue", landscape="queue", meta_html=meta)
+    return meta
+
+
+def notice_html(notice, error):
     notices = {"up": "Queue reordered.", "down": "Queue reordered.", "pause": "Job paused.",
                "resume": "Job resumed.", "cancel": "Cancellation requested."}
     if error:
-        body += f'<div class="banner error" role="alert">{escape(error)}</div>'
-    elif notice in notices:
-        body += f'<div class="banner token" role="status">{notices[notice]}</div>'
-    query = f"?after={quote(after)}" if after else f"?focus={quote(focus)}" if focus else ""
-    refresh = ui.refresh_link(f"/queue{query}")
-    body += "<section>" + section_heading("Running", count=count, action_html=refresh)
-    running = "".join(_row(queue, item, token) for item in queue.running)
-    body += '<div class="ui-card">' + (running or '<div class="ui-empty">No jobs running.</div>') + '</div>'
-    body += "</section>" + _waiting(queue, token, "Waiting", after, focus)
-    if queue.git_enabled:
-        body += _waiting(Queue(inbox, research=False, git=True), token, "Git queue", after, focus)
-    return body
+        return f'<div class="banner error" role="alert">{escape(error)}</div>'
+    if notice in notices:
+        return f'<div class="banner token" role="status">{notices[notice]}</div>'
+    return ""
 
 
-def _waiting(queue, token, title, after, focus):
+def waiting_section(queue, token, *, route, view, after, focus, action_url):
     # A user can move any job, so the cursor follows its position in the
     # current order. An edit returns to the page containing the moved row.
     anchor = "git-queue" if queue.order.git else "waiting"
+    title = "Git queue" if queue.order.git else "Waiting"
     rows = queue.waiting
     start = 0
     if after or focus:
@@ -280,16 +298,19 @@ def _waiting(queue, token, title, after, focus):
     end = start + _PAGE_SIZE
 
     def link(offset, label):
-        query = f"?after={quote(rows[offset - 1].ref)}" if offset else ""
-        return f'<a data-refresh data-refresh-page class="ui-refresh" href="/queue{escape(query)}#{anchor}">{label}</a>'
+        params = {"view": view} if view else {}
+        if offset:
+            params["after"] = rows[offset - 1].ref
+        query = "?" + urlencode(params) if params else ""
+        return f'<a data-refresh data-refresh-page class="ui-refresh" href="{route}{escape(query)}#{anchor}">{label}</a>'
 
     links = link(max(0, start - _PAGE_SIZE), "Previous") if start else ""
     if end < len(rows):
         links += link(end, "Next")
     actions = f'<span class="section-actions">{links}</span>' if links else ""
-    body = f'<section id="{anchor}" tabindex="-1">' + section_heading(title, count=len(queue.refs), action_html=actions)
+    body = f'<section id="{anchor}" tabindex="-1">' + section_heading(title, count=len(rows), action_html=actions)
     positions = {ref: i for i, ref in enumerate(queue.refs)}
-    waiting = "".join(_row(queue, item, token, positions.get(item.ref)) for item in rows[start:end])
+    waiting = "".join(_row(queue, item, token, positions.get(item.ref), action_url) for item in rows[start:end])
     body += '<div class="ui-card">' + (waiting or '<div class="ui-empty">No jobs waiting.</div>') + '</div>'
     if links:
         body += f'<div class="queue-pages">{links}</div>'

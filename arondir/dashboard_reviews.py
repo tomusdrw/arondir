@@ -287,7 +287,7 @@ def _worker_notice(public_state, scan, poll, now):
             f'<span>{description}<small>{timing}Scans resume after this run.</small></span>{_run_link(worker)}'
         )
     if scan["source"] in ("login_failed", "search_failed") or scan.get("errors"):
-        link = _run_link(scan) or '<a class="ui-refresh" href="/">View activity</a>'
+        link = _run_link(scan) or '<a class="ui-refresh" href="/monitoring">View monitoring</a>'
         return (status_pill("Scan failed", "attention", icon_name="blocked")
                 + f'<span>Check the worker log for details.</span>{link}')
     if now.timestamp() - _scan_time(scan) > max(60, 2 * poll):

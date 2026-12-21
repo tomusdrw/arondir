@@ -6,7 +6,7 @@
 2. **Storage** — Each run keeps a bounded SQLite history on the existing
    logs volume. Sessions expire with the private trace. The CLI and MCP
    continue to read the metadata trace.
-3. **Dashboard** — Activity opens the latest entries with a two-second
+3. **Dashboard** — Tasks and Monitoring open the latest entries with a two-second
    refresh, pause and history controls. Autoresearch previews the current
    job and keeps the original session link through subsequent PR checks.
    Read the latest 40 entries from oldest to newest, with the link to

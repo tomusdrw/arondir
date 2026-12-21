@@ -53,11 +53,11 @@ Use **Save & apply** in [Config](#editing-configuration-in-the-dashboard) or res
 
 The limit applies within each assignment or PR monitoring pass. Independent Chat, MCP, autoresearch and Git assignments can run together, including jobs in the same repository. Work on the same known issue or PR runs in sequence. Task dependencies still apply. During an assignment pass a free worker can pick up new inbox submissions. Automatic GitHub review scans run separately, one review at a time. One-shot CLI commands keep their existing behavior.
 
-Each parallel job has its own run log in **Activity**. The MCP tool `arondir_capabilities` reports the configured `workers` and the current `active_workers`. A busy controller may be scanning with zero active jobs.
+Each parallel job has its own run log in **Tasks**. PR follow-up runs appear in **Monitoring**. The MCP tool `arondir_capabilities` reports the configured `workers` and the current `active_workers`. A busy controller may be scanning with zero active jobs.
 
 #### Manage the queue
 
-Open **Queue** at `/queue` on the [dashboard](deploy/README.md#activity-dashboard-and-mcp-server). **Running** shows occupied slots and links to the live logs. **Configure workers** opens the TOML editor when enabled. Use **Refresh** to see the latest state.
+Open **Tasks** at `/` on the [dashboard](deploy/README.md#activity-dashboard-and-mcp-server). The same page shows running tasks, both waiting lists and recent run history. The old `/queue` link still works. Choose **Running** to open live logs, **Waiting** to manage the queue or **Attention** to find failed, blocked and incomplete runs. **Configure workers** opens the TOML editor when enabled.
 
 | List | What the controls affect |
 |---|---|
@@ -215,7 +215,7 @@ Arondir retries transient CI failures, repairs failing checks, updates branches 
 
 Open review threads, outstanding change requests, required reviews, failing or pending checks, and unanswered questions prevent merging. The worker merges the checked SHA directly through the GitHub API. It leaves no queued merge behind when unassigned.
 
-This setting works without an MCP session. The shared `[mcp]` settings `allow_pr_maintenance`, `default_merge_method` (default `squash`), `allowed_merge_methods`, `auto_merge_require_checks` (default `true`) and `merge_check_settle_seconds` apply. MCP clients still need their own merge permission. See **Activity** for progress. Recovery state stays in the worker's private `assigned-prs.json`.
+This setting works without an MCP session. The shared `[mcp]` settings `allow_pr_maintenance`, `default_merge_method` (default `squash`), `allowed_merge_methods`, `auto_merge_require_checks` (default `true`) and `merge_check_settle_seconds` apply. MCP clients still need their own merge permission. See **Monitoring** for progress. Recovery state stays in the worker's private `assigned-prs.json`.
 
 ### Review a PR opened by owner
 
@@ -432,7 +432,9 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-[Panel Arondira](deploy/README.md#activity-dashboard-and-mcp-server) łączy **Activity**, **Chat**, **Reviews** i **Autoresearch**. Po włączeniu MCP dochodzi **MCP Sessions**. Widok aktywności pokazuje 30 ostatnich uruchomień. Aby uruchomić panel lokalnie z przygotowanymi katalogami workera, użyj polecenia
+The [dashboard](deploy/README.md#activity-dashboard-and-mcp-server) opens on **Tasks**. **Monitoring** at `/monitoring` shows PR follow-ups, idle queue polls, dispatch summaries and review scans. A review that executes a job appears in **Tasks**. Each tab keeps its own 30 most recent history entries, so frequent checks cannot crowd out assignments. Open a row to inspect the trace at `/runs/<run_id>`.
+
+Start the local dashboard with the worker directories in place.
 
 ```sh
 python -m arondir.web --web-dir /path/to/data_dir
@@ -444,11 +446,11 @@ Do podglądu samych logów wystarczy `python -m arondir.web --logs /path/to/data
 
 Dodaj `--state /path/to/data_dir/autoresearch-state`, żeby czytać wyniki eksperymentów. Zestaw `--logs` i `--inbox` pozwala przeglądać kolejkę Autoresearch i anulować oczekujące zadania. Zlecanie nowych zadań wymaga też `--meta` z włączonym Autoresearch i listą dozwolonych repozytoriów. Jeśli używasz `--public-state` i `--inbox` do obsługi Reviews lub MCP, dodaj `--state` lub `--meta`, żeby udostępnić Autoresearch.
 
-Automatic updates and **Refresh** fetch the current view in the background. You can keep reading an open section or composing a message while the data changes. **Activity** checks every 15 seconds. **Autoresearch** checks every 5 seconds during a job and every 15 seconds on an idle job list. Job details include diagnostics, the playbook from `.auto/prompt.md` and experiment results. Use **Retry job** to run an eligible finished job again.
+Automatic updates and **Refresh** fetch the current view in the background. You can keep reading an open section or composing a message while the data changes. **Tasks** and **Monitoring** refresh every 15 seconds. **Autoresearch** checks every 5 seconds during a job and every 15 seconds on an idle job list. Job details include diagnostics, the playbook from `.auto/prompt.md` and experiment results. Use **Retry job** to run an eligible finished job again.
 
 Automatic checks pause in hidden tabs. A failed refresh leaves the last available data on screen with a warning. After temporary failures, the panel gradually increases the interval up to one minute and honors longer delays requested by the server. A successful update restores the usual interval. If your session expires, copy any unsaved text before choosing **Sign in again**.
 
-Open **Activity → Live log** to follow a running Pi or OpenCode session. **Session log** shows the latest 40 entries in reading order, with the newest at the bottom. Live sessions update every two seconds. Scroll to the bottom to follow new entries or scroll up to read earlier ones. Assistant replies appear inline. Select a one-line summary to expand it and pause updates. You can open several entries together and select a summary again to collapse it. Use **Older entries** to browse history and **Resume live** to catch up. Each **Autoresearch** job also links its two latest entries to their details in the session log.
+Open **Live log** in **Tasks** or **Monitoring** to follow a running Pi or OpenCode session. **Session log** shows the latest 40 entries in reading order, with the newest at the bottom. Live sessions update every two seconds. Scroll to the bottom to follow new entries or scroll up to read earlier ones. Assistant replies appear inline. Select a one-line summary to expand it and pause updates. You can open several entries together and select a summary again to collapse it. Use **Older entries** to browse history and **Resume live** to catch up. Each **Autoresearch** job also links its two latest entries to their details in the session log.
 
 New runs keep up to 4,000 entries with up to 4,000 characters per body in `data_dir/logs/session-<run_id>.sqlite3`. These files expire with their run traces and use the existing logs mount. The dashboard masks recognized credentials and omits oversized payloads. Messages and command output can still contain private repository data. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. The CLI, MCP job logs and Autoresearch JSON API exclude session transcripts.
 

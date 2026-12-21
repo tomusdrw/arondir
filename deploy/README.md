@@ -14,7 +14,7 @@ Arondir runs `arondir serve`, polling the local `inbox/` every 2 seconds for imm
 
 To [run independent jobs in parallel](../README.md#run-independent-jobs-in-parallel), keep one worker container and set `workers = 2` at the top level of the active TOML configuration. Allow enough memory and disk for both sandboxes. Set `workers = 1` to return to serial execution.
 
-The [Queue tab](../README.md#manage-the-queue) uses the existing `public-state` and `inbox` mounts. Upgrade the worker alongside the dashboard. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. Operators can reorder, pause, resume and cancel jobs, including unclaimed assignments on the private specs branch when configured. Queue changes persist in `inbox/queue.json` and `inbox/git-queue.json`. The worker handles all Git operations.
+The [queue in Tasks](../README.md#manage-the-queue) uses the existing `public-state` and `inbox` mounts. Upgrade the worker alongside the dashboard. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. Operators can reorder, pause, resume and cancel jobs, including unclaimed assignments on the private specs branch when configured. Queue changes persist in `inbox/queue.json` and `inbox/git-queue.json`. The worker handles all Git operations.
 
 For a local build use `docker build -t arondir:local .`. The Dockerfile selects checksum-verified OpenCode, Node.js, and `pi-autoresearch` releases for amd64 or arm64 alongside a lockfile-pinned `pi` install. The published image and CI smoke test currently target amd64.
 
@@ -101,7 +101,9 @@ Repeated deliveries for an already queued PR coalesce. Each web process admits u
 
 ### Autoresearch UI and JSON API
 
-The **Activity** tab (`/` and `/runs/<run_id>`) shows recent runs and trace timelines. The **Autoresearch** tab provides server-rendered HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. Interactive pages allow the bundled refresh script by its SHA-256 hash. Preserve the dashboard’s CSP response headers and the `X-Arondir-Refresh` request header through any reverse proxy. For automation behind Nori's authentication proxy (or authenticated admin sessions), the web container also exposes a secret-free JSON API:
+**Tasks** (`/`) shows assignments, the live queue and task history. **Monitoring** (`/monitoring`) shows background checks. Both tabs open run details at `/runs/<run_id>` and work read-only with only the logs mount. Keep `/queue` accessible for queue forms and old bookmarks when using the inbox.
+
+The **Autoresearch** tab provides server-rendered HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. Interactive pages allow the bundled refresh script by its SHA-256 hash. Preserve the dashboard’s CSP response headers and the `X-Arondir-Refresh` request header through any reverse proxy. For automation behind Nori's authentication proxy (or authenticated admin sessions), the web container also exposes a secret-free JSON API:
 
 - `GET /api/autoresearch/jobs` — list queued/active/completed jobs and operator metadata from `meta/allowed-repos.json`.
 - `POST /api/autoresearch/jobs` — enqueue `inbox/job-<job_id>.json` (`Content-Type: application/json`, 64 KiB body limit, same-origin check when `Origin` is sent, validated against `allowed_repos` and configured limits; returns `201`).

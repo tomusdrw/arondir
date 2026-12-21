@@ -47,7 +47,7 @@ def test_landscapes_share_canvas_fade_and_unique_ids():
 
 def test_render_page_shell_nav_active_logout_and_escaping():
     nav = [
-        ("Activity", "/"),
+        *ui.RUN_TABS,
         ("Reviews", "/reviews"),
         ("Autoresearch", "/autoresearch"),
         ("MCP Sessions", "/mcp/sessions"),
@@ -275,7 +275,8 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
 
         for route, label, seconds in [
             ("/", "Run history", 15),
-            ("/queue", "No jobs running.", 0),
+            ("/queue", "Run history", 15),
+            ("/monitoring", "No checks recorded yet.", 15),
             (f"/runs/{live.run_id}", "Session log", 2),
             (f"/runs/{live.run_id}?paused=1", "Resume live", 0),
             (f"/runs/{run_id}", "Finished", 0),
@@ -289,8 +290,8 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
 
         # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
         tab_specs = [
-            ("/", "activity", "Activity"),
-            ("/queue", "queue", "Queue"),
+            ("/", "queue", "Tasks"),
+            ("/monitoring", "activity", "Monitoring"),
             ("/chat", "chat", "Chat"),
             ("/reviews", "reviews", "Reviews"),
             ("/autoresearch", "autoresearch", "Autoresearch"),
@@ -312,8 +313,9 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             _assert_script_policy(resp, interactive=route != "/chat")
             if route != "/chat":
                 assert f'<a data-refresh class="ui-refresh" href="{route}"' in resp.text
-            if route in ("/queue", "/reviews", "/config", "/mcp/sessions"):
+            if route in ("/reviews", "/config", "/mcp/sessions"):
                 assert 'data-refresh-seconds=' not in resp.text
+            if route in ("/", "/monitoring", "/reviews", "/config", "/mcp/sessions"):
                 assert "form-action 'self'" in resp.headers["content-security-policy"]
             if route == "/reviews":
                 assert "PR history" in resp.text and "Scan history" in resp.text

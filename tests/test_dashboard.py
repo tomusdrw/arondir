@@ -1075,8 +1075,14 @@ def test_dashboard_logs_only_mode_remains_read_only(tmp_path, monkeypatch):
         st_root, _, _, body_root = request("GET", "/")
         assert st_root == 200
         assert "/autoresearch" not in body_root.decode()
+        assert 'href="/monitoring"' in body_root.decode()
+        status, _, cookies, checks = request("GET", "/monitoring")
+        assert status == 200 and b"No checks recorded yet" in checks
+        assert b'action="/queue"' not in checks and not cookies
 
         for method, path, headers, body in (
+            ("GET", "/queue", {}, None),
+            ("POST", "/queue", {}, None),
             ("GET", "/autoresearch", {}, None),
             ("GET", f"/autoresearch/{'a' * 32}", {}, None),
             ("POST", "/autoresearch/new", {"Content-Type": "application/x-www-form-urlencoded"}, b"repo=acme/app"),
@@ -1771,3 +1777,116 @@ def test_benchmark_setup_is_separate_on_legacy_dashboard_and_api(tmp_path, monke
         write_state(state, jid, {"status": "researching", "repo": "acme/app", "benchmark_reused": True,
                                 "setup_count": 0, "experiments": []})
         assert "Reused measurement scripts" in request("GET", f"/autoresearch/{jid}")[3].decode()
+
+
+def test_task_and_monitoring_histories_have_independent_limits_and_detail_links(tmp_path):
+    import os
+
+    def trace(n, command, *events):
+        run_id = f"{n:032x}"
+        path = tmp_path / f"run-{run_id}.jsonl"
+        path.write_text("".join(json.dumps(dict(e, command=command)) + "\n" for e in events))
+        os.utime(path, (n, n))
+        return f"/runs/{run_id}"
+
+    done = {"event": "run.finished", "success": True}
+    tasks = [trace(n, "run", {"event": "job.finished", "repo": f"team/task-{n}"}, done)
+             for n in range(1, 32)]
+    checks = [trace(n, "monitor", {"event": "job.finished", "repo": f"team/check-{n}"}, done)
+              for n in range(32, 70)]
+
+    home = render(tmp_path, "/")
+    monitoring = render(tmp_path, "/monitoring")
+    assert re.findall('href="(/runs/[^"]+)"', home) == list(reversed(tasks[-30:]))
+    assert re.findall('href="(/runs/[^"]+)"', monitoring) == list(reversed(checks[-30:]))
+    for path, tab, label in [(tasks[-1], "/", "Tasks"), (checks[-1], "/monitoring", "Monitoring")]:
+        detail = render(tmp_path, path)
+        assert f'href="{tab}" class="active" aria-current="page">{label}</a>' in detail
+        assert f'class="ui-back" href="{tab}"' in detail
+
+
+def test_monitoring_separates_scans_from_executed_jobs_even_in_logs_only_mode(tmp_path):
+    from arondir.telemetry import Trace
+
+    def run(command, event, **fields):
+        trace = Trace(tmp_path, command)
+        trace.emit(event, **fields)
+        trace.emit("run.finished", success=True)
+        return f"/runs/{trace.run_id}"
+
+    checks = [
+        run("run", "queue.idle"), run("run", "job.dispatched", job_run_id="a" * 32),
+        run("reviews", "review_discovery_failed"), run("review-events", "run.started"),
+        run("monitor", "job.finished", repo="acme/checks", pr="https://github.com/acme/checks/pull/42"),
+    ]
+    tasks = [
+        run("reviews", "job.finished", repo="acme/reviews", stage="reviewed"),
+        run("run", "job.started", work_type="pr_maintenance", repo="acme/fix"),
+        run("autoresearch", "job.finished", repo="acme/research"),
+    ]
+    home = render(tmp_path / "logs", "/")
+    monitoring = render(tmp_path / "logs", "/monitoring")
+    assert all(path in home and path not in monitoring for path in tasks)
+    assert all(path in monitoring and path not in home for path in checks)
+    assert "acme/checks #42" in monitoring and "#https" not in monitoring
+    assert 'action="/queue"' not in home + monitoring
+    assert "queue.idle" not in monitoring and "job.dispatched" not in monitoring
+
+
+def test_scan_cache_skips_unchanged_checks_but_reclassifies_new_work(tmp_path, monkeypatch):
+    from arondir import dashboard_runs
+    from arondir.telemetry import Trace
+
+    scan = Trace(tmp_path, "reviews")
+    scan.emit("run.started")
+    index = dashboard_runs.RunIndex()
+    logs = scan.path.parent
+    reads = []
+    read = dashboard_runs.recent_events
+
+    def record(path):
+        reads.append(path.name)
+        return read(path)
+
+    monkeypatch.setattr(dashboard_runs, "recent_events", record)
+    for _ in range(2):
+        assert scan.run_id not in render(logs, "/", run_index=index)
+    assert reads == [scan.path.name]
+    scan.emit("job.started", work_type="pr_review", repo="acme/service")
+    assert scan.run_id in render(logs, "/", run_index=index)
+    assert scan.run_id not in render(logs, "/monitoring", run_index=index)
+    scan.path.unlink()
+    scan.path.symlink_to(tmp_path / "outside")
+    (tmp_path / "outside").write_text('{"event":"job.finished","repo":"private/file"}\n')
+    assert "private/file" not in render(logs, "/", run_index=index)
+    assert render(logs, f"/runs/{scan.run_id}") is None
+
+
+def test_browser_overview_refresh_keeps_cancel_on_the_same_task_after_reorder(tmp_path):
+    from arondir.dashboard import overview
+    from arondir.dashboard_runs import RunIndex
+    from arondir.inbox import InboxClient, InboxWorker
+    from arondir.job_queue import QueueOrder
+
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    worker.write_capabilities({"allowed_repos": ["acme/app"], "mcp": {"enabled": True}}, ["implementation"])
+    inbox = InboxClient(worker.inbox_dir, worker.public_state_dir, worker.logs_dir)
+    for name in ("first", "second"):
+        worker.write_job_projection(dict(job_id=f"job-{name}", title=name, target_repo="acme/app", status="queued",
+                                         stage="queued", job_type="implementation"))
+
+    def body(token):
+        return overview(worker.logs_dir, "/", RunIndex(), {}, inbox=inbox, token=token)[1]
+
+    initial = body("original")
+    QueueOrder().save(worker.inbox_dir, ["mcp:job-second", "mcp:job-first"])
+    result = _exercise_refresh(tmp_path, initial, [body("fresh")], """
+        const cancel = find("#waiting details");
+        cancel.querySelector("summary").click();
+        await click(".run-refresh a");
+        const form = cancel.closest("form");
+        return [find("#waiting .queue-row").dataset.key, cancel.isConnected && cancel.open,
+                form.elements.ref.value, form.elements._csrf.value];
+    """)
+    assert result == ["mcp:job-second", True, "mcp:job-first", "fresh"]

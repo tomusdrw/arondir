@@ -270,7 +270,7 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
 
     with TestClient(app, base_url="https://arondir.example.ts.net") as client:
         # Browser routes redirect to /login.
-        for path in ("/", f"/runs/{run_id}"):
+        for path in ("/", "/monitoring", f"/runs/{run_id}"):
             for method in ("GET", "HEAD"):
                 response = client.request(method, path, follow_redirects=False)
                 assert response.status_code == 303

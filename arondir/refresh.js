@@ -225,7 +225,7 @@ main.addEventListener("submit", event => {
 
 document.addEventListener("visibilitychange", schedule);
 window.addEventListener("popstate", () => {
-  if (main.querySelector("#session-log, #waiting")) refresh();
+  if (main.querySelector("#session-log, .run-filters")) refresh();
 });
 window.addEventListener("pagehide", stopRefresh);
 window.addEventListener("pageshow", schedule);

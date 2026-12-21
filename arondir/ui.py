@@ -55,6 +55,8 @@ def page_csp(base: str, document: bytes) -> str:
     return base
 
 
+RUN_TABS = (("Tasks", "/"), ("Monitoring", "/monitoring"))
+
 LANDSCAPES: dict[str, str] = {
     name: (_DIR / f"landscape-{name}.svg").read_text(encoding="utf-8").strip()
     for name in ("activity", "queue", "chat", "reviews", "autoresearch", "mcp", "config")
@@ -95,6 +97,7 @@ _ICONS: dict[str, str] = {
 
 _HUMAN_TOKENS = {
     "pr": "PR",
+    "prs": "PRs",
     "ci": "CI",
     "mcp": "MCP",
     "oauth": "OAuth",
