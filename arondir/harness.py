@@ -160,7 +160,8 @@ class _OpenCodeAnswer:
                 if not isinstance(text, str):
                     raise TypeError
                 self.texts.append(text)
-                if self.session:
+                # Benchmark responses can echo the private goal, scripts or rejection text.
+                if self.session and self.stage not in {"benchmark_setup", "benchmark_review", "research_review"}:
                     self.session.record(self.stage, "message", "Assistant", text)
             elif kind == "step_finish":
                 self.reason = part["reason"]

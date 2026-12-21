@@ -2001,6 +2001,20 @@ def test_same_research_reuses_only_baseline_scripts_in_a_clean_sandbox(tmp_path)
     assert retried["benchmark_reused"] and retried["status"] == "completed"
     assert retried["iterations_completed"] == 1 and retried["setup_count"] == 0
 
+    class RejectCached(_FakeHarness):
+        def ask(self, stage, checkout, prompt, **_):
+            assert stage == "benchmark_setup"
+            assert (checkout / ".auto/measure.sh").read_text() == script
+            return json.dumps({"approved": False, "reason": "missing_workload", "detail": "private alice@example.org"})
+
+    _, rejected, rejected_id = _enqueue_and_claim(config, spec)
+    pi = _FakePiHarness(reused)
+    _make_workflow(config, remote, _FakeGitHub(remote), RejectCached(), pi, []).run(rejected)
+    failed = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", rejected_id)
+    assert failed["benchmark_reused"] and failed["status"] == "failed"
+    assert "representative input" in failed["diagnostic_tail"] and not pi.calls
+    assert "alice@example.org" not in json.dumps(failed) + str(rejected.local)
+
     def fresh(checkout, prompt, **_):
         assert not (checkout / ".auto/score.py").exists()
         return finish(checkout)
@@ -2031,7 +2045,9 @@ def _claim_speedup(checkout, prompt, **_):
 
 
 @pytest.mark.parametrize(("review", "output", "reason"), [
-    ({"approved": False, "reason": "No offline browser for a real launch."}, "", "offline browser"),
+    ({"approved": False, "reason": "offline_browser"}, "", "offline browser"),
+    ({"approved": False, "reason": "private alice@example.org and internal repository details"},
+     "", "could not substantiate"),
     ({"approved": True, "name": "startup_images", "unit": "images", "direction": "higher"},
      "METRIC startup_images=10", "elapsed time"),
     ({"approved": True, "name": "launch_ms", "unit": "ms", "direction": "lower"},
@@ -2064,6 +2080,7 @@ def test_unmeasurable_pwa_goal_stops_before_pi(tmp_path, review, output, reason)
     snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
     assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
     assert reason in snap["diagnostic_tail"]
+    assert "alice@example.org" not in json.dumps(snap) + str(job.local)
     assert not pi.calls and not github.create_calls and not snap["branch"]
     assert _git(remote, "branch", "--list", "arondir/*") == ""
 
@@ -2071,7 +2088,7 @@ def test_unmeasurable_pwa_goal_stops_before_pi(tmp_path, review, output, reason)
 @pytest.mark.parametrize(("goal", "assessment", "expected"), [
     ("Quiero esperar menos hasta poder usar la aplicación.",
      {"outcome": "Time until the application is usable.", "shorter_wait": True}, "elapsed time"),
-    ("Make things nicer.", {"reason": "No observable outcome specified."}, "No observable outcome"),
+    ("Make things nicer.", {"reason": "private alice@example.org"}, "No observable outcome"),
     ("Improve cold-start image coverage, keeping latency unchanged.",
      {"outcome": "Fraction of devices with splash images.", "shorter_wait": False}, None),
 ])
@@ -2100,6 +2117,7 @@ def test_goal_is_interpreted_before_seeing_the_suggested_metric(tmp_path, goal, 
     assert not github.create_calls
     if expected:
         assert expected in snap["diagnostic_tail"] and not pi.calls and not harness.measured
+        assert "alice@example.org" not in json.dumps(snap) + str(job.local)
     else:
         assert snap["stop_reason"] == "no_improvement" and pi.calls
         assert job.local["benchmark"]["outcome"] == assessment["outcome"]

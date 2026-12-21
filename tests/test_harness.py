@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from arondir.discovery import PreparationBlocked, ProjectMetadataError
-from arondir.harness import Harness, HarnessError, _answer, _model_socket, ask_structured
+from arondir.harness import Harness, HarnessError, _OpenCodeAnswer, _answer, _model_socket, ask_structured
 from arondir.session_log import read_session
 from arondir.telemetry import Trace
 
@@ -110,6 +110,17 @@ class HarnessTests(unittest.TestCase):
         self.assertFalse(ask_structured(harness, "benchmark_review", Path("."), "evidence")["approved"])
         harness.ask.assert_called_once()
         harness.reason.assert_not_called()
+
+    def test_autoresearch_model_text_stays_out_of_activity_and_session_logs(self):
+        for stage in ("benchmark_setup", "benchmark_review", "research_review"):
+            session = Mock()
+            emit = Mock()
+            answer = _OpenCodeAnswer(emit, session=session, stage=stage)
+            answer.consume(json.dumps({"type": "text", "part": {"text": "private rejection"}}))
+            answer.consume(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
+            self.assertEqual(answer.finish(), "private rejection")
+            session.record.assert_not_called()
+            self.assertNotIn("private rejection", str(emit.mock_calls))
 
     def test_read_only_retry_can_return_a_concrete_review(self):
         harness = Mock()
