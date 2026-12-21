@@ -29,7 +29,7 @@ def test_palette_matches_ui_css_tokens():
 
 
 def test_landscapes_share_canvas_fade_and_unique_ids():
-    expected = {"activity", "chat", "reviews", "autoresearch", "mcp", "config"}
+    expected = {"activity", "queue", "chat", "reviews", "autoresearch", "mcp", "config"}
     assert set(ui.LANDSCAPES) == expected
 
     seen_ids: dict[str, str] = {}
@@ -275,6 +275,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
 
         for route, label, seconds in [
             ("/", "Run history", 15),
+            ("/queue", "No jobs running.", 0),
             (f"/runs/{live.run_id}", "Session log", 2),
             (f"/runs/{live.run_id}?paused=1", "Resume live", 0),
             (f"/runs/{run_id}", "Finished", 0),
@@ -289,6 +290,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
         # Top-level tabs: each gets its own distinct landscape, active nav marker, and Logout
         tab_specs = [
             ("/", "activity", "Activity"),
+            ("/queue", "queue", "Queue"),
             ("/chat", "chat", "Chat"),
             ("/reviews", "reviews", "Reviews"),
             ("/autoresearch", "autoresearch", "Autoresearch"),
@@ -310,7 +312,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             _assert_script_policy(resp, interactive=route != "/chat")
             if route != "/chat":
                 assert f'<a data-refresh class="ui-refresh" href="{route}"' in resp.text
-            if route in ("/reviews", "/config", "/mcp/sessions"):
+            if route in ("/queue", "/reviews", "/config", "/mcp/sessions"):
                 assert 'data-refresh-seconds=' not in resp.text
                 assert "form-action 'self'" in resp.headers["content-security-policy"]
             if route == "/reviews":

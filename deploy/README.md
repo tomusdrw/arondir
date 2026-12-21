@@ -12,6 +12,10 @@ Use Nori's logs to find a run ID. On the host, run `docker exec <service> arondi
 
 Arondir runs `arondir serve`, polling the local `inbox/` every 2 seconds for immediate MCP command and autoresearch job wakeups, monitoring active MCP jobs every `mcp.monitor_interval_seconds` (default 60s), and running full assignment and PR-monitoring passes every `ARONDIR_POLL_SECONDS` (default 600s). Each active pass acquires the normal `worker.lock`. Stop other schedulers for the same worker identity at cutover. The named volume `<service>-state` persists checkouts, action intents, manual specs, inbox commands, public-state projections, autoresearch state snapshots, metadata, MCP auth sessions, logs, and alert deduplication across image updates. Back it up as private data. Verification tools and offline dependencies can be staged under its `toolchains/` directory.
 
+To [run independent jobs in parallel](../README.md#run-independent-jobs-in-parallel), keep one worker container and set `workers = 2` at the top level of the active TOML configuration. Allow enough memory and disk for both sandboxes. Set `workers = 1` to return to serial execution.
+
+The [Queue tab](../README.md#manage-the-queue) uses the existing `public-state` and `inbox` mounts. Upgrade the worker alongside the dashboard. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. Operators can reorder, pause, resume and cancel jobs, including unclaimed assignments on the private specs branch when configured. Queue changes persist in `inbox/queue.json` and `inbox/git-queue.json`. The worker handles all Git operations.
+
 For a local build use `docker build -t arondir:local .`. The Dockerfile selects checksum-verified OpenCode, Node.js, and `pi-autoresearch` releases for amd64 or arm64 alongside a lockfile-pinned `pi` install. The published image and CI smoke test currently target amd64.
 
 ## Rootless Podman
@@ -68,6 +72,8 @@ Optional configuration sync requires an existing branch in a private specs repos
 3. Enable dashboard publishing and update the [deployment script](nori-deploy.sh) in Nori, preserving local paths. After deployment open [Config](../README.md#editing-configuration-in-the-dashboard). **Save & apply** creates the file if missing and queues changes for the worker.
 
 The dashboard gets an additional read-only `config-editor/` mount with the worker's Unix socket. The worker handles Git and model requests. Chat history, drafts submitted to the assistant and the local TOML copy stay in the private `data_dir/worker-config/` directory. The file limit is 64 KiB of UTF-8. The assistant has no tool or environment access.
+
+The worker keeps up to 64 recently opened configuration versions per repository and branch in the private conversation database. This lets the agent compare a stale draft with its original version and the latest file even after a restart. Clearing the conversation removes the messages and proposals. The version cache remains available to other tabs. If a version has expired, open the latest file in a separate tab and transfer the edits manually.
 
 The repository stores the complete TOML. The `owner`, `data_dir`, `specs_url`, `specs_branch`, Pi paths and mail credential settings must match the deployment. Set `rules_file` to the host value or an empty string. Relative paths resolve from the host file.
 

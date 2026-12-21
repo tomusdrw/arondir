@@ -1,0 +1,55 @@
+<svg class="ui-landscape" viewBox="0 0 420 133" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="queue-fade">
+      <stop stop-color="#f6f8f5"/>
+      <stop offset="1" stop-color="#f6f8f5" stop-opacity="0"/>
+    </linearGradient>
+    <path id="queue-pine" d="M0 0 -3 13 -1 12 -6 22 -3 21 -10 32 -6 31 -12 40 -7 39 -14 49 -6 47 -16 60 -8 58 -19 70 -8 68 -21 81 -2 78 -2 90 2 90 2 78 19 81 10 69 17 70 8 58 15 60 7 47 13 49 6 38 11 40 5 31 9 32 3 21 6 22 1 11 3 13Z"/>
+    <g id="queue-pines">
+      <use href="#queue-pine" transform="translate(0 11) scale(.43)"/>
+      <use href="#queue-pine" transform="translate(11 22) scale(.32)"/>
+      <use href="#queue-pine" transform="translate(19 3) scale(.58)"/>
+      <use href="#queue-pine" transform="translate(31 18) scale(.39)"/>
+      <use href="#queue-pine" transform="translate(40 9) scale(.52)"/>
+    </g>
+    <g id="queue-car">
+      <path d="M0 0h28v13H0zM-1-2h30v3H-1zM2 13h24v2H2z"/>
+      <path fill="#f3d9a2" d="M3 3h4v5H3zM9 3h4v5H9zM15 3h4v5h-4zM21 3h4v5h-4z"/>
+      <circle cx="6" cy="15" r="2"/><circle cx="22" cy="15" r="2"/>
+    </g>
+  </defs>
+  <circle cx="266" cy="45" r="28" fill="#f3d9a2"/>
+  <path fill="none" stroke="#548773" stroke-width="1.6" stroke-linecap="round" d="M185 35q4-1 8 3 2-5 8-6m7-9q4 0 6 3 2-4 6-5m83 18q4-2 7 2 1-4 6-6"/>
+  <path fill="#dce8df" d="M0 118 140 53 187 68 216 50 238 59 288 39 333 55 382 33 420 59V133H0Z"/>
+  <path fill="#bdd5c8" d="M0 114 156 68 190 58 225 71 241 67 289 83 350 49 420 69V133H0Z"/>
+  <path fill="#9abfaf" d="M12 133 126 86 178 74 221 88 261 78 306 88 371 62 420 73V133Z"/>
+  <g fill="#739e8c">
+    <use href="#queue-pines" transform="translate(131 60) scale(.74)"/>
+    <use href="#queue-pines" transform="translate(164 74) scale(.55)"/>
+    <use href="#queue-pines" transform="translate(277 74) scale(.74)"/>
+    <use href="#queue-pines" transform="translate(309 61) scale(.83)"/>
+    <use href="#queue-pines" transform="translate(354 48) scale(.87)"/>
+  </g>
+  <path fill="#548773" d="M0 127Q92 61 184 96T355 89L420 74V133H0Z"/>
+  <path fill="#376e5d" d="M117 88H403v6h-48v39h-7v-14a19 19 0 0 0-38 0v14h-6v-14a19 19 0 0 0-38 0v14h-6v-14a19 19 0 0 0-38 0v14h-6v-14a19 19 0 0 0-38 0v14h-7V94h-54Z"/>
+  <g fill="#205444">
+    <path d="M123 86h271v3H123z"/>
+    <use href="#queue-car" x="195" y="69"/><use href="#queue-car" x="226" y="69"/><use href="#queue-car" x="257" y="69"/>
+    <path d="M288 65h17v6h10v-6h-1v-3h7v3h-1v6h3v8l4 4h-39zM286 63h20v3h-20z"/>
+    <path fill="#f3d9a2" d="M291 67h5v6h-5zM298 67h4v6h-4z"/>
+    <circle cx="294" cy="82" r="4.4"/><circle cx="305" cy="82" r="4.4"/><circle cx="317" cy="83" r="3"/>
+  </g>
+  <path fill="#739e8c" d="M316 59c3-10-12-5-17-7s-4-5-12-4c-9 1-17-4-14-6 7 4 14-1 22 1s4 5 17 6q14 1 7 10Z"/>
+  <path fill="#205444" d="M0 132Q92 85 169 105T263 133Q337 120 420 81V133H0Z"/>
+  <g fill="#205444">
+    <use href="#queue-pines" transform="translate(117 55) scale(1.03)"/>
+    <use href="#queue-pines" transform="translate(334 67) scale(.94)"/>
+    <use href="#queue-pine" transform="translate(389 19) scale(1.19)"/>
+  </g>
+  <g fill="#1d5143">
+    <use href="#queue-pines" transform="translate(148 83) scale(.87)"/>
+    <use href="#queue-pines" transform="translate(363 64) scale(1.25)"/>
+    <path d="M315 133Q361 103 420 107V133Z"/>
+  </g>
+  <path fill="url(#queue-fade)" d="M0 0h178v133H0Z"/>
+</svg>

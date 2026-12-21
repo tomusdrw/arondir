@@ -13,6 +13,7 @@ LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
+MAX_WORKERS = 64
 
 
 def _mailbox(value):
@@ -33,6 +34,18 @@ def _choice_list(value: object, allowed: tuple[str, ...], field: str) -> list[st
     ):
         raise ValueError(f"{field} must be a non-empty subset of {', '.join(allowed)}")
     return list(dict.fromkeys(value))
+
+
+def exact_repos(value, allowed, field):
+    from .github import REPO
+    from .inbox import _repo_allowed
+
+    if not isinstance(value, list) or not all(
+        isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}
+        and _repo_allowed(repo, allowed) for repo in value
+    ):
+        raise ValueError(f"{field} must list exact repositories within allowed_repos")
+    return list(dict.fromkeys(repo.lower() for repo in value))
 
 
 def _validate_github(settings, directory):
@@ -117,6 +130,9 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
         for scope in allowed
     ):
         raise ValueError("allowed_repos must list owner/repository or owner/* entries")
+    config["auto_merge_assigned_prs"] = exact_repos(
+        config.get("auto_merge_assigned_prs", []), allowed, "auto_merge_assigned_prs",
+    )
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())
     rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
@@ -134,10 +150,12 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
             raise ValueError("github.specs in app mode requires a github.com remote or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
-    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20),
+    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20), ("workers", 1),
                          ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    if config["workers"] > MAX_WORKERS:
+        raise ValueError(f"workers must be at most {MAX_WORKERS}")
     if type(config.setdefault("auto_prepare", True)) is not bool:
         raise ValueError("auto_prepare must be a boolean")
     checks = config.setdefault("checks", {})

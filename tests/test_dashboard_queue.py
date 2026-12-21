@@ -1,0 +1,455 @@
+"""Queue forms control real inbox assignments and cannot race job dispatch."""
+
+import fcntl
+import json
+import re
+
+import pytest
+from starlette.testclient import TestClient
+
+from arondir import cli, dashboard_queue, inbox as inbox_module
+from arondir.autoresearch_store import enqueue_job, is_cancelled
+from arondir.cache import cache_lock
+from arondir.config import parse
+from arondir.coordination import Store
+from arondir.inbox import InboxClient, InboxWorker
+from arondir.job_queue import QueueOrder
+from arondir.web import create_app
+from arondir.workflow import Workflow
+
+
+ORIGIN = {"Origin": "http://testserver"}
+
+
+@pytest.fixture
+def controller(tmp_path):
+    config = parse(f'''owner = "example-bot"
+allowed_repos = ["example/*"]
+model = "test"
+endpoint = "http://localhost:8000/v1"
+data_dir = "{tmp_path}"
+workers = 2
+[mcp]
+enabled = true
+''', tmp_path / "config.toml")
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    worker.write_capabilities(config, ["implementation", "pr_maintenance", "autoresearch"])
+    inbox = InboxClient(worker.inbox_dir, worker.public_state_dir, worker.logs_dir)
+    app = create_app(
+        logs_dir=inbox.logs_dir, public_state_dir=inbox.public_state_dir, inbox_dir=inbox.inbox_dir,
+        admin_password="secret", allowed_hosts={"testserver"}, meta_dir=tmp_path / "meta",
+        state_dir=tmp_path / "autoresearch-state",
+    )
+    return app, inbox, Store(config, lambda *args, **kwargs: None)
+
+
+@pytest.fixture
+def browser(controller):
+    with TestClient(controller[0], follow_redirects=False) as client:
+        assert client.post("/login", data={"password": "secret", "next": "/queue"}).status_code == 303
+        yield client
+
+
+def submit(inbox, name, **options):
+    inbox.enqueue_command(
+        "submit", job_id=f"job-{name}", session_id="session", granted_scopes=["jobs:submit"],
+        session_repos=None, payload={"job_type": "implementation", "target_repo": "example/app",
+                                     "title": name, "spec": "private instructions", **options},
+    )
+    return f"mcp:job-{name}"
+
+
+def fields(browser, ref, action, url="/queue"):
+    page = browser.get(url)
+    assert page.status_code == 200
+    rows = re.findall(r'<form method="post" action="/queue">(.*?)</form>', page.text, re.S)
+    form = next(row for row in rows if f'value="{ref}"' in row)
+    data = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', form))
+    return dict(data, action=action)
+
+
+def edit(browser, ref, action):
+    response = browser.post("/queue", data=fields(browser, ref, action), headers=ORIGIN)
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("/queue")
+
+
+def test_queue_requires_admin_and_valid_same_origin_forms(controller, browser):
+    app, inbox, store = controller
+    ref = submit(inbox, "alpha", title="<script>alert(1)</script>")
+    submit(inbox, "hidden", target_repo="another/repo")
+    with TestClient(app, follow_redirects=False) as anonymous:
+        assert anonymous.get("/queue").headers["location"] == "/login?next=%2Fqueue"
+        assert anonymous.post("/queue").status_code == 303
+    page = browser.get("/queue")
+    assert 'href="/queue"' in browser.get("/").text
+    assert "form-action 'self'" in page.headers["content-security-policy"]
+    assert page.headers["cache-control"] == "no-store"
+    assert "&lt;script&gt;" in page.text and "private instructions" not in page.text and "another/repo" not in page.text
+    data = fields(browser, ref, "pause")
+    assert browser.post("/queue", data=data, headers={"Origin": "https://invalid.test"}).status_code == 403
+    assert browser.post("/queue", data=dict(data, _csrf=""), headers=ORIGIN).status_code == 403
+    for changes in ({"action": "merge"}, {"action": ["pause", "cancel"]}, {"repo": "other/repo"}):
+        assert browser.post("/queue", data=dict(data, **changes), headers=ORIGIN).status_code == 400
+    assert browser.post("/queue", data=dict(data, ref="mcp:job-hidden"), headers=ORIGIN).status_code == 409
+    assert store.next_job().mcp_id == "job-alpha"
+
+
+def test_reorder_pause_resume_cancel_survive_ingestion_and_restart(controller, browser):
+    _, inbox, store = controller
+    first = submit(inbox, "first")
+    second = submit(inbox, "second")
+    third = submit(inbox, "third")
+    stale = fields(browser, second, "down")
+    edit(browser, second, "up")
+    assert browser.post("/queue", data=stale, headers=ORIGIN).status_code == 409
+    assert store.next_job().mcp_id == "job-second"
+    edit(browser, second, "pause")
+    edit(browser, first, "down")
+    store = Store(store.config, store.emit)
+    assert store.next_job().mcp_id == "job-third"
+    edit(browser, third, "cancel")
+    assert store.inbox.has_pending_control("job-third")["cancel"]
+    assert store.next_job().mcp_id == "job-first"
+    assert store._find_mcp_job("job-third").meta["status"] == "cancelled"
+    edit(browser, second, "resume")
+    assert store.next_job().mcp_id == "job-second"
+    assert "job-third" not in browser.get("/queue").text
+
+
+def test_queue_reads_only_active_index_after_worker_restart(controller, browser, monkeypatch):
+    _, inbox, store = controller
+    ref = submit(inbox, "first")
+    store.ingest_inbox()
+    store.inbox.write_job_projection({"job_id": "job-done", "status": "completed", "stage": "completed",
+                                      "target_repo": "example/app"})
+    (inbox.submissions_dir / "rejected.json").write_text('{"job_id":"rejected","status":"rejected"}')
+    index = inbox.public_state_dir / "queue-jobs.json"
+    index.unlink(missing_ok=True)
+    store.inbox.write_capabilities(store.config, ["implementation"])
+    reads = []
+    read = inbox_module._read_json
+
+    def record(path, **kwargs):
+        if path.parent in (inbox.jobs_dir, inbox.submissions_dir):
+            reads.append(path.name)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(inbox_module, "_read_json", record)
+    edit(browser, ref, "pause")
+    assert reads == []
+    assert "job-done" not in index.read_text()
+    assert "private instructions" not in index.read_text()
+    index.write_text("invalid")
+    assert browser.get("/queue").status_code == 503
+
+
+def test_edit_does_not_hold_dispatch_lock_while_reading_and_rechecks_running(controller, browser, monkeypatch):
+    _, inbox, store = controller
+    ref = submit(inbox, "first")
+    data = fields(browser, ref, "pause")
+    observed = []
+
+    def concurrent_start(directory):
+        with cache_lock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            observed.append(ref)
+            store.inbox.set_worker_busy(True, running=[
+                {"ref": ref, "run_id": "a" * 32, "work_type": "implementation", "repo": "example/app"},
+            ])
+        return []
+
+    monkeypatch.setattr(dashboard_queue, "list_inbox_jobs", concurrent_start)
+    assert browser.post("/queue", data=data, headers=ORIGIN).status_code == 409
+    assert observed and ref not in QueueOrder.read(inbox.inbox_dir).paused
+
+
+def test_running_monitor_outside_waiting_index_can_be_cancelled(controller, browser):
+    _, inbox, store = controller
+    store.inbox.write_job_projection({"job_id": "job-monitor", "job_type": "pr_maintenance",
+                                      "target_repo": "example/app", "title": "Monitor my PR",
+                                      "status": "in_progress", "stage": "pr_open"})
+    assert "Monitor my PR" not in browser.get("/queue").text
+    store.inbox.set_worker_busy(True, running=[
+        {"ref": "mcp:job-monitor", "run_id": "a" * 32, "work_type": "pr_maintenance", "repo": "example/app"},
+    ])
+    assert "Monitor my PR" in browser.get("/queue").text
+    edit(browser, "mcp:job-monitor", "cancel")
+    assert store.inbox.has_pending_control("job-monitor")["cancel"]
+
+
+def test_queue_pages_follow_manual_order_and_move_across_boundaries(controller, browser):
+    _, inbox, _ = controller
+    refs = [submit(inbox, f"page-{n:03}") for n in range(52)]
+    QueueOrder().save(inbox.inbox_dir, list(reversed(refs)))
+    first = browser.get("/queue").text
+    assert first.count('name="ref"') == 50
+    assert refs[2] in first and refs[1] not in first
+    more = re.search(r'<a data-refresh data-refresh-page [^>]*href="(/queue\?after=[^"]+)">Next', first)[1]
+    second = browser.get(more, headers={"X-Arondir-Refresh": "1"}).text
+    assert second.startswith("<main>") and second.endswith("</main>")
+    assert f'<a data-refresh class="ui-refresh" href="{more.split("#")[0]}"' in second
+    assert re.findall('data-key="([^"]+)"', second) == [refs[1], refs[0]]
+    assert second.count('name="ref"') == 2
+    assert refs[2] not in second and refs[1] in second and refs[0] in second
+    assert 'href="/queue#waiting">Previous' in second
+    data = fields(browser, refs[2], "down")
+    moved = browser.post("/queue", data=data, headers=ORIGIN)
+    assert moved.status_code == 303
+    page = browser.get(moved.headers["location"]).text
+    assert refs[2] in page and refs[1] not in page
+    assert refs[1] in browser.get("/queue").text
+    assert refs[51] in browser.get("/queue?after=mcp:job-missing").text
+
+
+def test_reorder_during_research_eligibility_reselects_in_same_pass(controller, browser):
+    _, inbox, store = controller
+    def enqueue(title):
+        return enqueue_job(inbox.inbox_dir, {"repo": "example/app", "goal": title},
+                           {"enabled": True, "allowed_repos": ["example/app"]})["job_id"]
+
+    first, second = enqueue("First"), enqueue("Second")
+    QueueOrder().save(inbox.inbox_dir, ["research:" + first, "research:" + second])
+    checked = []
+
+    def eligible(job):
+        checked.append(job.meta["job_id"])
+        if len(checked) == 1:
+            edit(browser, "research:" + second, "up")
+        return True
+
+    job = store.next_job(eligible=eligible)
+    assert job is not None and job.meta["job_id"] == second
+    assert checked == [first, second]
+    assert (inbox.inbox_dir / f"job-{first}.json").exists()
+
+
+def test_paused_pr_cannot_start_via_monitor_and_can_be_cancelled(controller, browser):
+    _, inbox, store = controller
+    ref = submit(inbox, "maintain", job_type="pr_maintenance", pr_url="https://github.com/example/app/pull/42")
+    edit(browser, ref, "pause")
+    assert store.next_job() is None
+    assert list(store.monitor_jobs()) == []
+    assert store.managed_prs == {"https://github.com/example/app/pull/42"}
+    edit(browser, ref, "cancel")
+    assert list(store.monitor_jobs(mcp_only=True)) == []
+    assert store._find_mcp_job("job-maintain").meta["status"] == "cancelled"
+
+
+def test_research_and_chat_share_order_without_exposing_research_goal(controller, browser):
+    _, inbox, store = controller
+    submit(inbox, "first")
+    job = enqueue_job(inbox.inbox_dir, {"repo": "example/app", "goal": "private goal"},
+                      {"enabled": True, "allowed_repos": ["example/app"]})
+    ref = "research:" + job["job_id"]
+    assert "private goal" not in browser.get("/queue").text
+    edit(browser, ref, "up")
+    edit(browser, ref, "pause")
+    assert store.next_job().mcp_id == "job-first"
+    edit(browser, ref, "resume")
+    assert store.next_job().meta["job_id"] == job["job_id"]
+    other = enqueue_job(inbox.inbox_dir, {"repo": "example/app", "goal": "private goal"},
+                        {"enabled": True, "allowed_repos": ["example/app"]})
+    edit(browser, "research:" + other["job_id"], "cancel")
+    assert is_cancelled(inbox.inbox_dir, other["job_id"])
+
+
+def test_running_jobs_reject_stale_pause_but_accept_cancellation(controller, browser, monkeypatch, tmp_path):
+    _, inbox, store = controller
+    first = submit(inbox, "first")
+    stale = fields(browser, first, "pause")
+    monkeypatch.setattr(Workflow, "_login", lambda *_: None)
+    checked = []
+
+    def run(self, job):
+        page = browser.get("/queue")
+        assert "1 of 2 workers busy" in page.text
+        assert f'href="/runs/{job.record["mcp"]["run_ids"][0]}"' in page.text
+        assert browser.post("/queue", data=stale, headers=ORIGIN).status_code == 409
+        edit(browser, first, "cancel")
+        with pytest.raises(RuntimeError, match="cancelled"):
+            job.assert_current()
+        checked.append(job.mcp_id)
+
+    monkeypatch.setattr(Workflow, "run", run)
+    assert cli._run_pass("run", store.config, tmp_path, inbox=store.inbox, inbox_only=True) == 0
+    assert checked == ["job-first"]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_pause_during_eligibility_wins_before_dispatch(controller, browser, monkeypatch, tmp_path, workers):
+    _, inbox, store = controller
+    store.config["workers"] = workers
+    first = submit(inbox, "first")
+    started = []
+
+    def eligible(self, job):
+        edit(browser, first, "pause")
+        return True
+
+    monkeypatch.setattr(Workflow, "eligible", eligible)
+    monkeypatch.setattr(Workflow, "run", lambda self, job: started.append(job.mcp_id))
+    assert cli._run_pass("run", store.config, tmp_path, inbox=store.inbox, inbox_only=True) == 0
+    assert not started
+    edit(browser, first, "resume")
+    assert store.next_job().mcp_id == "job-first"
+
+
+def test_read_only_policy_disables_controls(controller, browser):
+    _, inbox, store = controller
+    ref = submit(inbox, "first")
+    data = fields(browser, ref, "cancel")
+    store.config["mcp"]["max_scopes"] = ["jobs:read", "jobs:submit"]
+    store.inbox.write_capabilities(store.config, ["implementation"])
+    assert 'action="/queue"' not in browser.get("/queue").text
+    assert browser.post("/queue", data=data, headers=ORIGIN).status_code == 403
+    assert not store.inbox.has_pending_control("job-first")["cancel"]
+
+
+def test_moving_a_dependent_job_cannot_bypass_the_plan(controller, browser):
+    _, inbox, store = controller
+    payload = {"job_type": "implementation", "target_repo": "example/app", "spec": "private"}
+    inbox.enqueue_plan("d" * 32, [
+        {"job_id": "job-parent", "payload": dict(payload, title="Parent"), "dependencies": {"depends_on": []}},
+        {"job_id": "job-child", "payload": dict(payload, title="Child"),
+         "dependencies": {"depends_on": ["job-parent"]}},
+    ], "dashboard", None)
+    edit(browser, "mcp:job-child", "up")
+    assert store.next_job().mcp_id == "job-parent"
+    assert "Waiting for dependencies" in browser.get("/queue").text
+    edit(browser, "mcp:job-child", "cancel")
+    store.ingest_inbox()
+    assert inbox.get_job("job-child")["status"] == "cancelled"
+
+
+def test_resume_wakes_free_slot_without_new_submission(controller, browser, monkeypatch, tmp_path):
+    import threading
+
+    _, inbox, store = controller
+    submit(inbox, "first")
+    ref = submit(inbox, "second")
+    edit(browser, ref, "pause")
+    started = []
+    woke = threading.Event()
+    resumed = threading.Event()
+    real_wait = cli.wait
+
+    def idle(*args, **kwargs):
+        if not resumed.is_set():
+            assert not store.inbox.due_pending_files()
+            edit(browser, ref, "resume")
+            resumed.set()
+        return real_wait(*args, **kwargs)
+
+    def run(self, job):
+        started.append(job.mcp_id)
+        if job.mcp_id == "job-first":
+            assert woke.wait(3)
+        else:
+            assert "2 of 2 workers busy" in browser.get("/queue").text
+            woke.set()
+        job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(cli, "wait", idle)
+    monkeypatch.setattr(Workflow, "_login", lambda *_: None)
+    monkeypatch.setattr(Workflow, "run", run)
+    assert cli._run_pass("run", store.config, tmp_path, inbox=store.inbox, inbox_only=True, inbox_interval=0.01) == 0
+    assert started == ["job-first", "job-second"]
+
+
+def test_git_queue_change_wakes_controller_before_next_full_poll(controller, monkeypatch, tmp_path):
+
+    _, inbox, store = controller
+    store.config["specs_url"] = str(tmp_path / "example.git")
+    full_runs = []
+
+    class Stop:
+        ticks = 0
+
+        def is_set(self):
+            return self.ticks >= 2
+
+        def wait(self, timeout):
+            if self.ticks == 0:
+                QueueOrder(git=True).save(inbox.inbox_dir, [])
+            self.ticks += 1
+
+    def run_pass(command, config, root, **kwargs):
+        if command == "run" and not kwargs.get("inbox_only"):
+            full_runs.append(True)
+        return 0
+
+    monkeypatch.setattr(cli, "_run_pass", run_pass)
+    assert cli.serve(store.config, tmp_path, stop_event=Stop(), poll_seconds=600) == 0
+    assert len(full_runs) == 2
+
+
+def test_paused_experiment_does_not_trigger_idle_polls(controller, browser, tmp_path):
+    _, inbox, _ = controller
+    payload = enqueue_job(inbox.inbox_dir, {"repo": "example/app", "goal": "Reduce latency"},
+                          {"enabled": True, "allowed_repos": ["example/app"]})
+    ref = "research:" + payload["job_id"]
+    edit(browser, ref, "pause")
+    assert not cli._autoresearch_inbox_signature(tmp_path)
+    edit(browser, ref, "cancel")
+    assert cli._autoresearch_inbox_signature(tmp_path)
+
+
+def test_one_shot_run_obeys_pause_during_eligibility(controller, browser, monkeypatch, tmp_path):
+    _, inbox, store = controller
+    ref = submit(inbox, "first")
+    started = []
+
+    def eligible(self, job):
+        edit(browser, ref, "pause")
+        return True
+
+    monkeypatch.setattr(Workflow, "eligible", eligible)
+    monkeypatch.setattr(Workflow, "run", lambda self, job: started.append(job.mcp_id))
+    assert cli._run_pass("run", store.config, tmp_path) == 0
+    assert started == []
+
+
+def test_ordered_maintenance_waits_for_dispatch_instead_of_skipping_ahead_in_monitor(controller, browser):
+    _, inbox, store = controller
+    submit(inbox, "first")
+    ref = submit(inbox, "maintain", job_type="pr_maintenance", pr_url="https://github.com/example/app/pull/42")
+    edit(browser, ref, "up")
+    edit(browser, ref, "down")
+    assert store.next_job().mcp_id == "job-first"
+    assert not list(store.monitor_jobs(mcp_only=True))
+
+
+def test_cancel_deferred_submit_while_same_issue_is_busy(controller, browser):
+    _, inbox, store = controller
+    issue = "https://github.com/example/app/issues/17"
+    submit(inbox, "first", source_issue_url=issue)
+    active = store.next_job()
+    store.in_flight.update([active.key, active.mcp_id])
+    waiting = submit(inbox, "second", source_issue_url=issue)
+    store.ingest_inbox()
+    assert inbox.get_job("job-second")["status"] == "queued"
+    edit(browser, waiting, "cancel")
+    store.ingest_inbox()
+    assert inbox.get_job("job-second")["status"] == "cancelled"
+    assert not store.inbox.pending_files()
+    active.assert_current()
+
+
+def test_one_shot_run_reselects_after_reorder_during_eligibility(controller, browser, monkeypatch, tmp_path):
+    _, inbox, store = controller
+    submit(inbox, "first")
+    ref = submit(inbox, "second")
+    checked, started = [], []
+
+    def eligible(self, job):
+        checked.append(job.mcp_id)
+        if len(checked) == 1:
+            edit(browser, ref, "up")
+        return True
+
+    monkeypatch.setattr(Workflow, "eligible", eligible)
+    monkeypatch.setattr(Workflow, "run", lambda self, job: started.append(job.mcp_id))
+    assert cli._run_pass("run", store.config, tmp_path) == 0
+    assert checked == ["job-first", "job-second"]
+    assert started == ["job-second"]

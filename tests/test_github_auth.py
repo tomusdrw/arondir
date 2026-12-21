@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from arondir import cli
+from arondir.assigned_prs import assigned_jobs
 from arondir.config import load
 from arondir.coordination import Store
 from arondir.github import GitHub, GitHubError
@@ -122,6 +123,29 @@ def test_installation_token_reuse_refresh_and_separate_subprocess_env(app_config
     GitHub().api("user")
     assert run.call_args.kwargs["env"]["GH_TOKEN"] == "personal"
     assert KEY not in run.call_args.kwargs["env"]
+
+
+def test_assigned_pull_uses_maintenance_app_but_searches_for_owner(app_config, monkeypatch):
+    config, _ = app_config
+    config["github"].update(pr_maintenance="app", pr_review="user")
+    config["auto_merge_assigned_prs"] = ["acme/lib"]
+    run = Mock(side_effect=[
+        subprocess.CompletedProcess([], 0, 'HTTP/2.0 200 OK\n\n[{"number":7,"pull_request":{}}]', ""),
+        subprocess.CompletedProcess([], 0, json.dumps({
+            "id": 100, "number": 7, "html_url": "https://github.com/acme/lib/pull/7",
+            "state": "open", "draft": False, "assignees": [{"login": "green-elf[bot]"}],
+            "head": {"repo": {"full_name": "acme/lib"}}, "base": {"repo": {"full_name": "acme/lib"}},
+        }), ""),
+    ])
+    monkeypatch.setattr(subprocess, "run", run)
+    worker = Workflow(config, None, Mock())
+    job, = assigned_jobs(worker, set())
+    worker.monitor(job)
+    discovery, live_pull = run.call_args_list
+    assert "assignee=worker" in discovery.args[0][4]
+    assert live_pull.args[0][4] == "repos/acme/lib/pulls/7"
+    assert all(call.kwargs["env"]["GH_TOKEN"] == "installation-2" for call in run.call_args_list)
+    assert job.meta["status"] == "withdrawn"
 
 
 def test_worker_and_editor_share_one_token_refresh(app_config):
@@ -481,16 +505,17 @@ def test_automatic_app_review_finds_user_request_and_recovers_lost_response(app_
         elif argv[4] == "repos/acme/lib/pulls/7":
             result = pull
         elif argv[4].endswith("/reviews?per_page=100"):
-            result = [reviews]
+            result = reviews
         elif argv[4].endswith("/reviews"):
             data = json.loads(kwargs["input"])
             reviews.append({"user": {"login": "green-elf[bot]"}, "id": 77, "commit_id": data["commit_id"],
                             "body": data["body"], "state": "APPROVED", "html_url": url + "#pullrequestreview-77"})
             raise ConnectionError("review accepted but response lost")
         else:
-            assert "--paginate" in argv
-            result = [[]]
-        return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+            assert "--include" in argv
+            result = []
+        headers = "HTTP/2.0 200 OK\n\n" if "--include" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, headers + json.dumps(result), "")
 
     monkeypatch.setattr(subprocess, "run", gh)
     monkeypatch.setattr(GitHub, "required_checks", lambda *args: [])
@@ -566,7 +591,7 @@ def test_app_implementation_push_recovery_and_monitor_use_one_identity(app_confi
         if path == "repos/acme/lib":
             result = {"default_branch": "main"}
         elif path.startswith("repos/acme/lib/pulls?"):
-            result = [pulls]
+            result = pulls
         elif path == "repos/acme/lib/pulls":
             branch = json.loads(kwargs["input"])["head"]
             pulls.append({"html_url": "https://github.com/acme/lib/pull/5", "state": "open",
@@ -577,14 +602,15 @@ def test_app_implementation_push_recovery_and_monitor_use_one_identity(app_confi
         elif path == "repos/acme/lib/pulls/5":
             result = pulls[0]
         elif "/commits/" in path:
-            result = [{"check_runs": [], "statuses": []}]
+            result = {"check_runs": [], "statuses": []}
         elif path == "graphql":
             result = {"data": {"repository": {"pullRequest": {"mergeStateStatus": "CLEAN", "baseRefName": "main",
                       "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}}
         else:
-            assert "--paginate" in argv
-            result = [[]]
-        return subprocess.CompletedProcess(argv, 0, json.dumps(result), "")
+            assert "--include" in argv
+            result = []
+        headers = "HTTP/2.0 200 OK\n\n" if "--include" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, headers + json.dumps(result), "")
 
     def model(stage, checkout, prompt):
         if stage == "planning":

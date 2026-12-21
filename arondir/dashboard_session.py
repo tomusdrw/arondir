@@ -111,7 +111,7 @@ def session_panel(entries, run_id, *, live=False, paused=False, before=None, pre
     older = ""
     if len(entries) > _PAGE_SIZE:
         cursor = page[-1]["id"]
-        older = f'<a data-refresh class="session-older" href="{link}?before={cursor}">{icon("up")}Older entries</a>'
+        older = f'<a data-refresh data-refresh-page class="session-older" href="{link}?before={cursor}">{icon("up")}Older entries</a>'
     panel_id = "" if preview else ' id="session-log"'
     return (
         f'<section class="session-log"{panel_id}>{section_heading(heading, action_html=action)}'

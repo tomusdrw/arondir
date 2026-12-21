@@ -65,7 +65,8 @@ function update(next, trigger, url) {
   const incoming = scope ? next.ownerDocument.getElementById(scope.id) : next;
   if (!incoming) throw new Error("Missing refresh scope");
   patch(scope || main, incoming);
-  if (trigger?.matches(".session-older")) {
+  const paging = trigger?.hasAttribute("data-refresh-page");
+  if (paging) {
     history.pushState(null, "", url);
   } else if (trigger && url.search !== location.search) {
     history.replaceState(null, "", url);
@@ -73,7 +74,7 @@ function update(next, trigger, url) {
   const target = trigger && url.hash && document.getElementById(url.hash.slice(1));
   if (target) {
     target.focus({ preventScroll: true });
-    target.scrollIntoView({ block: "nearest" });
+    target.scrollIntoView({ block: paging ? "start" : "nearest" });
   } else if (focused.isConnected && focused !== document.activeElement) {
     focused.focus({ preventScroll: true });
   }
@@ -175,7 +176,7 @@ main.addEventListener("submit", event => {
 
 document.addEventListener("visibilitychange", schedule);
 window.addEventListener("popstate", () => {
-  if (main.querySelector("#session-log")) refresh();
+  if (main.querySelector("#session-log, #waiting")) refresh();
 });
 window.addEventListener("pagehide", () => {
   clearTimeout(timer);

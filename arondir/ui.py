@@ -57,7 +57,7 @@ def page_csp(base: str, document: bytes) -> str:
 
 LANDSCAPES: dict[str, str] = {
     name: (_DIR / f"landscape-{name}.svg").read_text(encoding="utf-8").strip()
-    for name in ("activity", "chat", "reviews", "autoresearch", "mcp", "config")
+    for name in ("activity", "queue", "chat", "reviews", "autoresearch", "mcp", "config")
 }
 
 _ICONS: dict[str, str] = {
@@ -72,6 +72,7 @@ _ICONS: dict[str, str] = {
     "back": "M20 12H4m7-7-7 7 7 7",
     "up": "m6 15 6-6 6 6",
     "down": "m6 9 6 6 6-6",
+    "resume": "M7 4v16l13-8Z",
     "chevron-right": "m9 6 6 6-6 6",
     "plus": "M12 5v14M5 12h14",
     "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
