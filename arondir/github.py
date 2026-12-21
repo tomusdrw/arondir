@@ -16,30 +16,77 @@ SOURCE = re.compile(
 SHA = re.compile(r"[a-f0-9]{40}")
 
 
+def _failure(result):
+    # stderr can include credentials, URLs and response bodies. Only expose
+    # numeric codes and fixed descriptions in both the trace and the exception.
+    match = re.search(r"\bHTTP(?:/\d(?:\.\d)?)?\s+([1-5][0-9]{2})\b", result.stderr)
+    status = int(match[1]) if match else None
+    detail = f"HTTP {status}" if status else f"gh exit {result.returncode}"
+    stderr = result.stderr.lower()
+    if status == 429 or "rate limit" in stderr:
+        detail += ", rate limit exceeded"
+    elif status == 401:
+        detail += ", authentication failed"
+    elif status == 403:
+        detail += ", access denied"
+    elif "unknown flag" in stderr:
+        detail += ", unsupported gh flag"
+    return status, detail
+
+
+def _page_items(output, key=None):
+    # gh 2.46 joins REST arrays. Other versions and object endpoints can
+    # produce adjacent JSON documents, with no delimiter between pages.
+    decoder = json.JSONDecoder()
+    output = output.strip()
+    offset = 0
+    items = []
+    while True:
+        try:
+            page, offset = decoder.raw_decode(output, offset)
+        except ValueError:
+            raise GitHubError("Invalid paginated GitHub response") from None
+        if key is not None:
+            page = page.get(key) if isinstance(page, dict) else None
+        if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
+            raise GitHubError("Unexpected paginated GitHub response shape")
+        items.extend(page)
+        while offset < len(output) and output[offset].isspace():
+            offset += 1
+        if offset == len(output):
+            return items
+
+
 class GitHub:
     def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.timeout = timeout
         self.emit = emit
         self.app = app
 
-    def _run(self, argv, operation, **kwargs):
+    def _run(self, argv, operation, *, endpoint=None, **kwargs):
         started = time.monotonic()
+        fields = {"endpoint": endpoint} if endpoint else {}
         try:
             env = github_env(self.app)
             result = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout, cwd="/",
                                     env=env, **kwargs)
         except subprocess.TimeoutExpired:
-            self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3), reason="timeout")
+            self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
+                      reason="timeout", **fields)
             raise GitHubError(f"GitHub {operation} timed out") from None
-        match = re.search(r"HTTP (\d{3})", result.stderr) if result.returncode else None
-        if self.app and match and match[1] == "401":
-            # Refresh on the next operation. Only the workflow may replay a write.
-            self.app.invalidate(env["GH_TOKEN"])
+        if result.returncode:
+            status, reason = _failure(result)
+            fields["reason"] = reason
+            if status:
+                fields["http_status"] = status
+            if self.app and status == 401:
+                # Refresh on the next operation. Only the workflow may replay a write.
+                self.app.invalidate(env["GH_TOKEN"])
         self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
-                  exit_status=result.returncode, **({"http_status": int(match[1])} if match else {}))
+                  exit_status=result.returncode, **fields)
         return result
 
-    def api(self, path, payload=None, *, pages=False, method=None, accept=None):
+    def api(self, path, payload=None, *, pages=False, method=None, accept=None, endpoint=None):
         argv = ["gh", "api", "--hostname", "github.com", path]
         if accept:
             argv += ["-H", f"Accept: {accept}"]
@@ -48,17 +95,19 @@ class GitHub:
         elif method:
             argv += ["--method", method]
         if pages:
-            argv += ["--paginate", "--slurp"]
+            argv.append("--paginate")
         operation = method or ("POST" if payload is not None else "GET")
-        result = self._run(argv, operation, input=json.dumps(payload) if payload is not None else "")
+        result = self._run(argv, operation, endpoint=endpoint, input=json.dumps(payload) if payload is not None else "")
         if result.returncode:
-            match = re.search(r"HTTP (\d{3})", result.stderr)
-            detail = f"HTTP {match[1]}" if match else "command failed"
-            raise GitHubError(f"GitHub {method or ('POST' if payload is not None else 'GET')} failed ({detail})")
+            _, detail = _failure(result)
+            if endpoint:
+                detail = f"{endpoint}, {detail}"
+            raise GitHubError(f"GitHub {operation} failed ({detail})")
         if accept:
             return result.stdout
-        value = json.loads(result.stdout) if result.stdout.strip() else None
-        return [item for page in value for item in page] if pages else value
+        if pages:
+            return _page_items(result.stdout)
+        return json.loads(result.stdout) if result.stdout.strip() else None
 
     def repository(self, repo):
         return self.api(f"repos/{repo}")
@@ -78,11 +127,7 @@ class GitHub:
         while True:
             result = self._run(command + (["--created", ">=" + since] if since else []), "assigned issues")
             if result.returncode:
-                # Only expose known diagnostics. CLI stderr can include credentials.
-                status = re.search(r"HTTP \d{3}", result.stderr)
-                detail = status[0] if status else f"gh exit {result.returncode}"
-                if "rate limit" in result.stderr.lower():
-                    detail += ", rate limit exceeded"
+                _, detail = _failure(result)
                 raise GitHubError(f"GitHub assignment reconciliation failed for {scope} ({detail})")
             issues = json.loads(result.stdout)
             urls.extend(item["url"] for item in issues)
@@ -132,7 +177,7 @@ class GitHub:
         return activity
 
     def issue(self, repo, number):
-        return self.api(f"repos/{repo}/issues/{number}")
+        return self.api(f"repos/{repo}/issues/{number}", endpoint="issue")
 
     def _assigned_items(self, repo, login):
         query = urlencode({"state": "open", "assignee": login, "per_page": 100})
@@ -145,7 +190,7 @@ class GitHub:
         return [item["number"] for item in self._assigned_items(repo, login) if "pull_request" in item]
 
     def comments(self, repo, number):
-        return self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True)
+        return self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True, endpoint="issue_comments")
 
     def comment(self, repo, number, body):
         return self.api(f"repos/{repo}/issues/{number}/comments", {"body": body})
@@ -198,11 +243,11 @@ class GitHub:
         ):
             # The paginated endpoints return objects rather than arrays.
             result = self._run(
-                ["gh", "api", "--hostname", "github.com", path, "--paginate", "--slurp"], "checks",
+                ["gh", "api", "--hostname", "github.com", path, "--paginate"], "checks", endpoint=key,
             )
             if result.returncode:
                 raise GitHubError("Unable to read pull request checks")
-            items.extend(item for page in json.loads(result.stdout) for item in page.get(key, []))
+            items.extend(_page_items(result.stdout, key))
         return items
 
     def decision(self, repo, number):

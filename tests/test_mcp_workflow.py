@@ -11,10 +11,12 @@ from unittest.mock import patch
 
 import pytest
 
+from arondir.cli import process_job
 from arondir.coordination import Store
 from arondir.github import GitHubError
 from arondir.inbox import InboxClient
 from arondir.targetgit import TargetGit, TargetGitError
+from arondir.telemetry import Alerts, Trace
 from arondir.workflow import Workflow, WorkflowError
 
 
@@ -78,6 +80,57 @@ def _make_store_and_client(tmp_path: Path, **extra_config) -> tuple[Store, Inbox
     store = Store(config, lambda *args, **kwargs: None)
     client = InboxClient(data_dir / "inbox", data_dir / "public-state", data_dir / "logs")
     return store, client, config
+
+
+@pytest.mark.parametrize(("stderr", "status", "reason"), [
+    ("gh: Bad credentials (HTTP 401)", 401, "authentication failed"),
+    ("gh: Forbidden (HTTP 403)", 403, "access denied"),
+    ("HTTP/2 403 API rate limit exceeded", 403, "rate limit exceeded"),
+    ("unknown flag: --slurp", None, "unsupported gh flag"),
+    ("unexpected CLI failure", None, "gh exit 1"),
+])
+def test_source_issue_comment_failure_is_diagnostic_and_retryable(tmp_path, monkeypatch, capsys,
+                                                                 stderr, status, reason):
+    store, client, config = _make_store_and_client(tmp_path)
+    job_id = "mcp-comments-111122223333"
+    client.enqueue_command(
+        "submit", job_id=job_id, session_id="sess-1", granted_scopes=["jobs:submit"], session_repos=None,
+        payload={"job_type": "implementation", "target_repo": "example/project", "base_branch": "main",
+                 "source_issue_url": "https://github.com/example/project/issues/42", "spec": "Fix the issue."},
+    )
+    trace = Trace(Path(config["data_dir"]), "run")
+    worker = Workflow(config, None, trace.emit)
+
+    def gh(argv, **kwargs):
+        if argv[4] == "user":
+            return subprocess.CompletedProcess(argv, 0, '{"login":"worker"}', "")
+        if argv[4] == "repos/example/project/issues/42":
+            return subprocess.CompletedProcess(argv, 0, '{"state":"open","comments":0}', "")
+        assert argv[4] == "repos/example/project/issues/42/comments?per_page=100"
+        # A failed read can leave partial output, even for an apparently empty issue.
+        return subprocess.CompletedProcess(argv, 1, "[]", f"{stderr}\nprivate-detail Bearer ghp_1234567890")
+
+    monkeypatch.setattr(subprocess, "run", gh)
+    monkeypatch.setattr("arondir.coordination.time", lambda: 1000)
+    job = store.next_job(inbox_only=True, eligible=worker.eligible)
+    assert not process_job(job, worker.run, trace, Alerts(tmp_path, {}, trace))
+    logs = client.get_job_logs(job_id, run_id=trace.run_id)
+    failed = next(entry for entry in logs if entry["event"] == "job.failed")
+    assert failed["error_type"] == "GitHubError" and reason in failed["error"]
+    event = next(entry for entry in logs if entry["event"] == "github" and entry["exit_status"] == 1)
+    assert event["operation"] == "GET" and event["endpoint"] == "issue_comments"
+    assert event.get("http_status") == status and reason in event["reason"]
+    if status:
+        assert f"HTTP {status}" in failed["error"]
+    diagnostic = json.dumps(logs) + capsys.readouterr().err
+    assert "private-detail" not in diagnostic and "ghp_1234567890" not in diagnostic
+
+    projection = client.get_job(job_id)
+    assert (projection["status"], projection["stage"]) == ("in_progress", "blocked")
+    monkeypatch.setattr("arondir.coordination.time", lambda: 1899)
+    assert store.next_job(inbox_only=True, eligible=worker.eligible) is None
+    monkeypatch.setattr("arondir.coordination.time", lambda: 1900)
+    assert store.next_job(inbox_only=True, eligible=worker.eligible).mcp_id == job_id
 
 
 class _FakeImplGitHub:

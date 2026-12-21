@@ -58,7 +58,7 @@ class Polls:
             result = self.prs[number]
         else:
             assert "--paginate" in args, args
-            result = [self.comments if "/issues/" in args[4] and "/comments?" in args[4] else []]
+            result = self.comments if "/issues/" in args[4] and "/comments?" in args[4] else []
         return SimpleNamespace(returncode=0, stdout=json.dumps(result))
 
     def poll(self, now, **kwargs):
