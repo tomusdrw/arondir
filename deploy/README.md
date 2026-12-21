@@ -1,6 +1,12 @@
 # Run Arondir with Nori
 
-The CI workflow publishes the tested Linux/amd64 image to `ghcr.io/<owner>/<repo>:latest` after a passing push to the default branch. Every published commit also receives `sha-<full-git-sha>`. The first image becomes available after the setup PR merges and its default-branch workflow succeeds. A private GHCR package requires registry credentials in Nori with package read access.
+The CI workflow publishes the tested Linux/amd64 image to `ghcr.io/<owner>/<repo>:latest` after a passing push to the default branch. Every published commit also receives `sha-<full-git-sha>`. A private GHCR package requires registry credentials in Nori with package read access.
+
+Choose **Immediate** in Nori to deploy each new `latest` digest automatically. [Retry failed release](../.github/workflows/retry-release.yml) requests a retry of the failed jobs and their dependents only for a first-attempt failure on a default-branch push. Later attempts do not trigger recovery.
+
+The retry check is best effort. GitHub's [rerun endpoint](https://docs.github.com/en/rest/actions/workflow-runs#re-run-failed-jobs-from-a-workflow-run) accepts a run ID without an expected attempt or commit. A simultaneous push or manual retry can cause extra work. Publication still requires **Required CI** to pass. The publish job reads the branch head again and skips `latest` if the commit has been superseded.
+
+If the dashboard stays behind, check the **CI** push run for the latest commit, including **Publish tested image to GHCR**. A second failure needs investigation. If the image was published, compare its digest with the latest Nori deployment and check the deployment logs for a failed preflight or rollback.
 
 1. Copy [config.example.toml](../config.example.toml) to a durable path on the Linux host, such as `/srv/arondir/config.toml`. Set **`data_dir = "/var/lib/arondir"`**, the GitHub worker account, repositories, model identifier, loopback endpoint and check commands. Choose [GitHub identities for each task](../README.md#choose-an-identity-per-task) and grant access to the relevant repositories.
 2. On Docker, make the file readable by container UID 10001. On [rootless Podman](#rootless-podman), keep the file owned by the account running Podman. Both engines need nested unprivileged user namespaces. [Install the worker sandbox profile](#worker-sandbox) before deploying.
