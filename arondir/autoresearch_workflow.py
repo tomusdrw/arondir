@@ -27,6 +27,14 @@ from .pi_harness import PiHarness
 from .targetgit import TargetGitError
 
 
+class _MaintenanceCancelled(Exception):
+    pass
+
+
+class _MaintenanceRevoked(Exception):
+    pass
+
+
 def _wf():
     from . import workflow
 
@@ -421,7 +429,7 @@ class AutoresearchWorkflowMixin:
                 snapshot["head"] = head
             if branch is not None:
                 snapshot["branch"] = branch
-            if stop_reason_default is not None and not snapshot.get("stop_reason"):
+            if stop_reason_default is not None and (status == "cancelled" or not snapshot.get("stop_reason")):
                 snapshot["stop_reason"] = stop_reason_default
             if finished_at is not None and not snapshot.get("finished_at"):
                 snapshot["finished_at"] = finished_at
@@ -1195,121 +1203,53 @@ class AutoresearchWorkflowMixin:
             job, target, repo, branch, base, job_id, log, diff, stop_reason, save_snapshot,
         )
 
+    def _assert_autoresearch_maintenance(self, job):
+        _, inbox = self._autoresearch_state_dirs()
+        if self._is_autoresearch_cancelled(job, inbox, self._autoresearch_job_id(job)):
+            raise _MaintenanceCancelled
+        if self._is_mcp(job) and not self._mcp_authorized(job):
+            raise _MaintenanceRevoked
+
+    def _check_autoresearch_pull(self, job, pull):
+        """Only maintain the published experiment, including an interrupted push of its next revision."""
+        pending = job.local.get("pending") or {}
+        branch = job.local.get("branch")
+        known = {job.local.get("head")}
+        if pending.get("kind") == "push":
+            if pending.get("branch") != branch or pending.get("previous") not in known:
+                raise _wf().WorkflowError("Pending maintenance push differs from the owned experiment branch")
+            known.add(pending.get("head"))
+        head = pull.get("head") or {}
+        base = pull.get("base") or {}
+        repo = self._repo(job).casefold()
+        if (pull.get("state") != "open" or pull.get("html_url") != job.meta["implementation_pr"]
+                or not branch or head.get("ref") != branch or base.get("ref") != job.local.get("base")
+                or (head.get("repo") or {}).get("full_name", "").casefold() != repo
+                or (pull.get("user") or {}).get("login", "").casefold() != self.actor.casefold()
+                or self._pull_head(pull) not in known):
+            raise _wf().WorkflowError("Maintenance target is not the owned autoresearch branch")
+
     def _monitor_autoresearch_pr(self, job):
-        wf = _wf()
-        target_repo = self._repo(job)
-        self._login()
-        repo, number, _ = wf.public_source(job.meta["implementation_pr"], "pull")
-        if repo.casefold() != target_repo.casefold():
-            raise wf.WorkflowError("Implementation pull request is outside the target repository")
-        pull = self.github.pull(repo, number)
-        url = self._public(job, pull["html_url"])
-        job_id = self._autoresearch_job_id(job)
+        repo = self._repo(job)
         state_dir, _ = self._autoresearch_state_dirs()
-        if job.local.get("pending", {}).get("kind") == "merge":
-            if self._recover_merge(job, repo, number, pull):
-                merged_at = pull.get("merged_at") or job.meta.get("merged_at") or self._utc_now()
-                self._sync_autoresearch_pr_state(
-                    state_dir,
-                    job,
-                    job_id,
-                    repo,
-                    status="completed",
-                    pr_url=url,
-                    stop_reason_default="merged",
-                    finished_at=merged_at,
-                    merged_at=merged_at,
-                )
-                return
-        if pull.get("merged_at"):
-            job.local.pop("auto_merge_newly_enabled", None)
-            job.update(status="completed", implementation_status="merged", merged_at=pull["merged_at"], blocker=None)
-            self._sync_autoresearch_pr_state(
-                state_dir,
-                job,
-                job_id,
-                repo,
-                status="completed",
-                pr_url=url,
-                stop_reason_default="merged",
-                finished_at=pull["merged_at"],
-                merged_at=pull["merged_at"],
-            )
-            self._event(job, "merged", pull_request=url, merged_at=pull["merged_at"])
+        job_id = self._autoresearch_job_id(job)
+        try:
+            self._assert_current(job)
+            self._maintain(job)
+        except _MaintenanceCancelled:
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled")
+        except _MaintenanceRevoked:
+            self._event(job, "waiting", reason="MCP session is no longer authorized")
             return
-        if pull["state"] != "open":
-            job.update(status="blocked", implementation_status="blocked", blocker="implementation PR closed without merge")
-            self._sync_autoresearch_pr_state(
-                state_dir,
-                job,
-                job_id,
-                repo,
-                status="blocked",
-                pr_url=url,
-                stop_reason_default="pr_closed",
-                finished_at=self._utc_now(),
-            )
-            self._event(job, "blocked", pull_request=url, reason="closed without merge")
-            return
-        head = self._pull_head(pull)
-        branch = (pull.get("head") or {}).get("ref") or job.local.get("branch")
-        if self._is_mcp(job) and self._wants_auto_merge(job):
-            observed = job.local.get("head_observed")
-            if not isinstance(observed, dict) or observed.get("sha") != head:
-                job.local["head_observed"] = {"sha": head, "at": self._now_ts()}
-            checks = self.github.checks(repo, head)
-            decision = self.github.decision(repo, number)
-            job.local["checks"] = [
-                {
-                    "name": item.get("name") or item.get("context"),
-                    "status": item.get("status"),
-                    "conclusion": item.get("conclusion") or item.get("state"),
-                }
-                for item in checks
-                if isinstance(item, dict)
-            ]
-            job.local["review_decision"] = decision.get("reviewDecision")
-            job.save_local()
-            merge_result = self._try_auto_merge(job, repo, number, pull, head, checks, decision)
-            if merge_result == "merged":
-                merged_at = job.meta.get("merged_at") or self._utc_now()
-                self._sync_autoresearch_pr_state(
-                    state_dir,
-                    job,
-                    job_id,
-                    repo,
-                    status="completed",
-                    pr_url=url,
-                    head=head,
-                    branch=branch,
-                    stop_reason_default="merged",
-                    finished_at=merged_at,
-                    merged_at=merged_at,
-                )
-                return
-            if merge_result == "blocked":
-                self._sync_autoresearch_pr_state(
-                    state_dir,
-                    job,
-                    job_id,
-                    repo,
-                    status="blocked",
-                    pr_url=url,
-                    head=head,
-                    branch=branch,
-                    stop_reason_default="merge_blocked",
-                    finished_at=self._utc_now(),
-                )
-                return
-        job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+
+        stage = job.meta.get("implementation_status")
+        status = {"merged": "completed", "cancelled": "cancelled", "blocked": "blocked"}.get(stage, "pr_open")
+        reason = "pr_closed" if job.meta.get("blocker") == "implementation PR closed without merge" else stage
         self._sync_autoresearch_pr_state(
-            state_dir,
-            job,
-            job_id,
-            repo,
-            status="pr_open",
-            pr_url=url,
-            head=head,
-            branch=branch,
+            state_dir, job, job_id, repo, status=status, pr_url=job.meta["implementation_pr"],
+            head=job.local.get("head"), branch=job.local.get("branch"),
+            stop_reason_default=reason if status != "pr_open" else None,
+            finished_at=(job.meta.get("merged_at") or self._utc_now()) if status != "pr_open" else None,
+            merged_at=job.meta.get("merged_at"),
         )
-        self._event(job, "pr_open", pull_request=url, branch=branch, head=head, next_condition="operator merge")

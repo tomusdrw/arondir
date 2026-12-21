@@ -123,9 +123,21 @@ class _FakeGitHub:
     def reviews(self, repo, number):
         return list(self.reviews_list)
 
+    def review_threads(self, repo, number):
+        return []
+
+    def checks(self, repo, sha):
+        return []
+
+    def decision(self, repo, number):
+        return {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
+
+    def required_checks(self, repo, number):
+        return []
+
     def reply(self, *args, **kwargs):
         self.reply_calls += 1
-        raise AssertionError("autoresearch monitor must never reply to review comments")
+        raise AssertionError("unexpected review reply")
 
 
 class _FakeHarness:
@@ -786,7 +798,7 @@ def test_autoresearch_finalize_on_restart_and_pr_recovery(tmp_path):
     assert state_crash["pr_url"] == "https://github.com/example/project/pull/1"
 
 
-def test_autoresearch_monitor_tracks_merge_and_close_only(tmp_path):
+def test_autoresearch_monitor_ignores_untrusted_feedback_and_tracks_merge_and_close(tmp_path):
     remote = _setup_remote(tmp_path)
     data_dir = tmp_path / "data"
     config = _make_config(data_dir, checks={"*": ["grep -q 'optimized' app.py"]})
@@ -809,7 +821,7 @@ def test_autoresearch_monitor_tracks_merge_and_close_only(tmp_path):
     research_run = wf.emit.run_id
     wf.emit.run_id = "b" * 32
 
-    # Simulate review comments and CHANGES_REQUESTED on open PRs: monitor keeps pr_open with zero edits/replies.
+    # Feedback without a trusted association never reaches the coding agent.
     github.review_comments_list = [{"id": 10, "body": "Please rename variable", "user": {"login": "reviewer"}}]
     github.reviews_list = [{"id": 20, "state": "CHANGES_REQUESTED", "user": {"login": "reviewer"}}]
     wf.monitor(job_merge)
@@ -1689,7 +1701,19 @@ def test_mcp_autoresearch_end_to_end_live_projection_cancel_and_auto_merge(tmp_p
     ar_job_id = pr_proj["progress"]["autoresearch_job_id"]
     assert autoresearch_store.read_state(data_dir / "autoresearch-state", ar_job_id)["status"] == "pr_open"
 
-    # Monitor pass evaluates guarded auto_merge and merges cleanly
+    # Neither a revoked assignment nor a disabled merge policy authorizes a merge.
+    revocation_check = wf._revocation_check
+    wf._revocation_check = lambda session: True
+    wf.monitor(job)
+    wf._revocation_check = revocation_check
+    assert not github.merge_calls
+    config["mcp"]["allow_auto_merge"] = False
+    wf.monitor(job)
+    assert not github.merge_calls
+    assert call_tool(mcp, "get_job", {"job_id": mcp_job_id})["progress"]["metric"]["best"] == 60.0
+    config["mcp"]["allow_auto_merge"] = True
+
+    # Monitor pass evaluates guarded auto_merge and merges cleanly.
     wf.monitor(job)
     assert len(github.merge_calls) == 1
     merged_proj = call_tool(mcp, "get_job", {"job_id": mcp_job_id})
@@ -2065,6 +2089,130 @@ def _pi_winner(checkout, prompt, **_):
                        log=autoresearch_store.parse_experiment_log(checkout))
 
 
+def test_autoresearch_ci_and_review_fix_survives_restart_without_overwriting_pi(tmp_path):
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir, checks={"*": ["grep -q optimized app.py"]})
+    _, job, job_id = _enqueue_and_claim(config, {
+        "repo": "example/project", "goal": "Optimize without changing the result",
+        "checks_cmd": "grep -q 'def run' app.py",
+    })
+
+    class FeedbackGitHub(_FakeGitHub):
+        resolved = False
+
+        def checks(self, repo, sha):
+            result = "failure" if sha == self.pulls[0]["head"]["sha"] else "success"
+            return [{"name": "lint", "status": "completed", "conclusion": result}]
+
+        def retry_failed(self, repo, failed):
+            return []
+
+        def failed_logs(self, repo, failed):
+            return "Docstring missing"
+
+        def review_threads(self, repo, number):
+            return [{"id": "T", "isResolved": self.resolved, "comments": {"nodes": [{"databaseId": 10}]}}]
+
+        def reply(self, repo, number, root, body):
+            assert root == 10 and "documented" in body
+            self.reply_calls += 1
+            self.review_comments_list.append({"id": 11, "user": {"login": "worker"}, "body": body})
+            raise ConnectionError("response lost after publishing the reply")
+
+        def resolve_thread(self, thread_id):
+            assert thread_id == "T"
+            self.resolved = True
+
+    class Maintainer(_FakeHarness):
+        def ask(self, stage, checkout, prompt, **kwargs):
+            self.ask_calls += 1
+            assert stage == "maintaining" and "Docstring missing" in prompt
+            assert "Please document the result" in prompt and "Check documentation" in prompt
+            assert "untrusted discussion" not in prompt
+            assert not (checkout / ".auto").exists() and not (checkout / ".git").exists()
+            (checkout / "app.py").write_text("def run():\n    '''Return the optimized result.'''\n    return 'optimized'\n")
+            return json.dumps({"changed": True, "addressed": [10, 20],
+                               "replies": [{"id": 10, "body": "The result is documented."}]})
+
+    github = FeedbackGitHub(remote)
+    trusted = {"user": {"login": "reviewer"}, "author_association": "COLLABORATOR"}
+    github.review_comments_list = [{"id": 10, "body": "Please document the result", **trusted}]
+    github.reviews_list = [{"id": 20, "state": "CHANGES_REQUESTED", "body": "Check documentation", **trusted}]
+    github.comments_list = [{"id": 30, "body": "untrusted discussion", "user": {"login": "random"}}]
+    harness, pi = Maintainer(), _FakePiHarness(_pi_winner)
+    wf = _make_workflow(config, remote, github, harness, pi, [])
+    wf.run(job)
+    initial = autoresearch_store.read_state(data_dir / "autoresearch-state", job_id)
+    pi_work = pi.calls[0]["checkout"]
+    log = (pi_work / ".auto/log.jsonl").read_bytes()
+    original_head = _git(pi_work, "rev-parse", "HEAD")
+
+    with pytest.raises(ConnectionError, match="response lost"):
+        wf.monitor(job)
+    assert job.local["maintenance_actions"]["head"] == job.local["head"] != initial["head"]
+    assert "optimized result" in _git(remote, "show", f"{job.local['head']}:app.py")
+    assert [cmd for _, cmd in harness.checked] == ["grep -q optimized app.py", "grep -q 'def run' app.py"] * 2
+    assert not github.resolved
+
+    restarted = _make_workflow(config, remote, github, harness, pi, [])
+    restarted.emit.run_id = "b" * 32
+    restarted.run(job)
+    restarted.monitor(job)
+    assert github.reply_calls == harness.ask_calls == len(pi.calls) == 1
+    assert github.resolved and "maintenance_actions" not in job.local
+    assert job.local["addressed"] == [10, 20]
+    assert (pi_work / ".auto/log.jsonl").read_bytes() == log
+    assert _git(pi_work, "rev-parse", "HEAD") == original_head
+    assert "optimized result" not in (pi_work / "app.py").read_text()
+    updated = autoresearch_store.read_state(data_dir / "autoresearch-state", job_id)
+    assert updated["head"] == job.local["head"] and updated["status"] == "pr_open"
+    for field in ("experiments", "metric", "run_id", "finished_at", "verification_summary", "stop_reason"):
+        assert updated[field] == initial[field]
+
+
+@pytest.mark.parametrize("event", ["cancelled", "cancel_during_edit", "wrong_owner", "wrong_base", "wrong_branch"])
+def test_autoresearch_monitor_rechecks_ownership_and_cancellation(tmp_path, event):
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir, checks={"*": ["true"]})
+    _, job, job_id = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Optimize"})
+
+    class CancellingHarness(_FakeHarness):
+        def ask(self, stage, checkout, prompt, **kwargs):
+            self.ask_calls += 1
+            assert event == "cancel_during_edit"
+            (checkout / "app.py").write_text("updated")
+            autoresearch_store.request_cancel(data_dir / "inbox", job_id)
+            return '{"changed":true,"addressed":[4]}'
+
+    github = _FakeGitHub(remote)
+    harness, pi = CancellingHarness(), _FakePiHarness(_pi_winner)
+    wf = _make_workflow(config, remote, github, harness, pi, [])
+    wf.run(job)
+    head, branch = job.local["head"], job.local["branch"]
+    github.comments_list = [{"id": 4, "body": "More tests", "user": {"login": "alice"}, "author_association": "MEMBER"}]
+    if event.startswith("cancel"):
+        if event == "cancelled":
+            autoresearch_store.request_cancel(data_dir / "inbox", job_id)
+        wf.monitor(job)
+        assert job.meta["status"] == "cancelled"
+        snapshot = autoresearch_store.read_state(data_dir / "autoresearch-state", job_id)
+        assert snapshot["status"] == "cancelled" and snapshot["kept_count"] == 1
+    else:
+        if event == "wrong_owner":
+            github.pulls[0]["user"]["login"] = "stranger"
+        elif event == "wrong_branch":
+            github.pulls[0]["head"]["ref"] = "main"
+        else:
+            github.pulls[0]["base"]["ref"] = "other"
+        with pytest.raises(WorkflowError, match="owned"):
+            wf.monitor(job)
+    assert _git(remote, "rev-parse", branch) == head
+    assert harness.ask_calls == int(event == "cancel_during_edit")
+    assert github.reply_calls == 0 and len(pi.calls) == 1
+
+
 @pytest.mark.parametrize("outcome", ["setup_only", "winner", "restart"])
 def test_autoresearch_repaired_base_is_checked_but_never_published_alone(tmp_path, monkeypatch, outcome):
     from arondir.discovery import PreparationBlocked
@@ -2131,3 +2279,31 @@ def test_autoresearch_repaired_base_is_checked_but_never_published_alone(tmp_pat
             assert snapshot["stop_reason"] == "no_improvement"
     assert github.create_calls == int(outcome == "winner")
     assert harness.ask_calls == len(pi.calls) == 1
+
+
+def test_autoresearch_does_not_save_private_task_prose_as_a_maintenance_blocker(tmp_path):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    private = "Keep the original production behavior while optimizing the widget for our internal benchmark."
+    _, job, _ = _enqueue_and_claim(config, {"repo": "example/project", "goal": private})
+
+    class FailedGitHub(_FakeGitHub):
+        def checks(self, repo, sha):
+            return [{"name": "lint", "status": "completed", "conclusion": "failure"}]
+
+        def retry_failed(self, repo, failed):
+            return []
+
+        def failed_logs(self, repo, failed):
+            return "Cannot attribute CI failure"
+
+    class Maintainer(_FakeHarness):
+        def ask(self, stage, checkout, prompt, **kwargs):
+            return json.dumps({"changed": False, "reason": private, "addressed": []})
+
+    events = []
+    wf = _make_workflow(config, remote, FailedGitHub(remote), Maintainer(), _FakePiHarness(_pi_winner), events)
+    wf.run(job)
+    with pytest.raises(WorkflowError, match="private assignment prose"):
+        wf.monitor(job)
+    assert private not in str(events) and not job.meta.get("blocker")

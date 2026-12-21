@@ -493,6 +493,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
     def _assert_current(self, job, *, head=None):
         if isinstance(job, AssignedPull):
             return job.assert_current(head=head)
+        if self._autoresearch_check(job) and job.meta.get("implementation_pr"):
+            self._assert_autoresearch_maintenance(job)
         check = getattr(job, "assert_current", None)
         if check:
             check()

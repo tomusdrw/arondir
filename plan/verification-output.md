@@ -42,3 +42,23 @@
 - Run `uv run pytest -q tests/test_delivery.py tests/test_autoresearch_workflow.py tests/test_workflow.py tests/test_harness.py tests/test_workers.py`
   to cover multi-round publication, environment recovery, sandbox isolation,
   cancellation and automatic assessment in serial and parallel workers.
+
+## Verification across the task lifecycle
+
+- Read operator overrides before discovery. On the clean base, combine
+  conventional pnpm checks with local commands selected by a read-only agent.
+  Keep the original requirements through repairs. An unavailable model can
+  retry discovery on an unchanged base if no checks were found.
+- Include the job's `checks_cmd` in Pi's checks, independent verification and
+  subsequent PR updates. A missing offline store or integrity failure still
+  requires intervention. For project errors, retry the frozen install on the
+  repaired tree. The setup patch alone cannot qualify as an optimization.
+- Maintain the original Autoresearch PR through the regular CI and feedback
+  workflow in a separate directory. Keep the experiment metrics and history.
+  Check the author, branch, expected commit, cancellation and authorization
+  before acting. Reconcile interrupted pushes or replies on restart.
+- Use private planning notes unless the repository needs a plan file. A plan
+  alone cannot be published. Correct invalid responses in a tool-free session.
+  A missing review verdict requires a new read-only assessment of the diff.
+- Exercise the boundaries with
+  `uv run pytest -q tests/test_agent_responses.py tests/test_verification_discovery.py tests/test_project_commands.py tests/test_autoresearch_workflow.py tests/test_dashboard_run.py`.

@@ -109,7 +109,7 @@ Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitte
 | `pr_review` | Manual, queued, MCP and automatic reviews, including discovery, shared policy reads and follow-up |
 | `implementation` | Issue reconciliation, implementation, PR creation and maintenance of those PRs |
 | `pr_maintenance` | Standalone PR maintenance, including discovery, fixes and merging of assigned PRs |
-| `autoresearch` | Experiment checkout, publication and monitoring |
+| `autoresearch` | Experiment checkout, publication and maintenance of the resulting PRs |
 | `specs` | Fetches and pushes to the private assignment queue. App mode supports GitHub.com HTTPS remotes. Local paths need no credentials. |
 | `propose_config` | Branch, commit and PR creation for `arondir propose-config` |
 
@@ -404,6 +404,8 @@ The private cache under `data_dir/autoresearch-benchmarks/` stores up to 16 scri
 The JSON API retains the original attempt numbers and exposes `setup_count`, `kept_count`, `benchmark_reused` and each attempt's `phase`. Older complete histories are classified on read. Only newly observed baselines can populate the cache.
 
 By default, the next `arondir run` resumes an interrupted search from its best kept commit or the starting commit within the remaining time and attempt budgets. Set `resume_on_restart = false` to finalize existing results immediately on restart. Failed publication checks can trigger [agent repair rounds](#verification-repairs) on a copy of the winning change. The original measurements stay with the experiment. If a repair changes the patch, the PR explicitly reports that the measurements predate the repair. Unresolved verification and harness failures remain terminal. You can retry finished inbox jobs from the dashboard or JSON API.
+
+After publication, `arondir monitor` follows CI and trusted review feedback on the same PR. It works in a separate checkout and leaves the original experiment and measurements intact. Opening a research PR grants no permission to merge it. Existing MCP authorization and merge conditions still apply.
 
 ### Autoresearch settings
 

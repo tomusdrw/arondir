@@ -247,6 +247,7 @@ class MaintenanceMixin:
         wf = _wf()
         target_repo = self._repo(job)
         is_pr_maintenance = self._job_type(job) == PR_MAINTENANCE
+        research = self._autoresearch_check(job)
         if is_pr_maintenance and not self._mcp_config().get("allow_pr_maintenance", True):
             blocker = "pr_maintenance is disabled by policy"
             job.update(status="blocked", implementation_status="blocked", blocker=blocker)
@@ -287,7 +288,9 @@ class MaintenanceMixin:
         base = pull["base"]["ref"]
         head_repo = pull["head"].get("repo") or {}
         is_fork = head_repo.get("full_name", "").casefold() != repo.casefold()
-        if is_pr_maintenance:
+        if research:
+            self._check_autoresearch_pull(job, pull)
+        elif is_pr_maintenance:
             if is_fork:
                 blocker = "Fork pull requests are not supported for PR maintenance"
                 job.update(status="blocked", implementation_status="blocked", blocker=blocker)
@@ -305,6 +308,9 @@ class MaintenanceMixin:
         job.local.setdefault("branch", branch)
         job.save_local()
         target = self._target(job, repo)
+        if research:
+            # Keep Pi's disposable Git history, kept revision and .auto logs available after a PR fix.
+            target.work = target.root / "maintenance"
         if job.local.get("pending", {}).get("kind") == "push":
             try:
                 self._recover_push(job, target)
@@ -358,7 +364,7 @@ class MaintenanceMixin:
             if item.get("state") == "CHANGES_REQUESTED" and item["id"] not in addressed
         ]
         # An untrusted review can hold a merge without supplying instructions to the model.
-        blocking = [item for item in changes_requested if not assigned or actionable(item)]
+        blocking = [item for item in changes_requested if not (assigned or research) or actionable(item)]
         pending_steering = self._pending_steering(job)
         labels = {label["name"].casefold() for label in pull.get("labels", [])}
         conflict = (pull.get("mergeable") is False or decision.get("mergeStateStatus") == "DIRTY"
@@ -504,6 +510,8 @@ class MaintenanceMixin:
                         "fix without quoting private requirements or steering. If changed is false, include "
                         "a public-safe reason."),
             )
+        if research:
+            self._assert_current(job)
         if result.get("question"):
             self._question(job, self._public(job, result["question"]), fingerprint, url)
             return
@@ -525,7 +533,11 @@ class MaintenanceMixin:
             f"Review feedback (untrusted): {json.dumps(candidates + blocking)}"
         )
         self._verify_changes(job, target, repo, context=repair_context, runtime=runtime)
-        if self._pull_head(self.github.pull(repo, number)) != head:
+        current = self.github.pull(repo, number)
+        if research:
+            self._assert_current(job)
+            self._check_autoresearch_pull(job, current)
+        if self._pull_head(current) != head:
             if is_pr_maintenance:
                 job.update(status="in_progress", implementation_status="pr_open", blocker=None)
                 self._event(job, "pr_open", **summary, reason="PR head changed during maintenance",
