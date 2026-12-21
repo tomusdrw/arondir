@@ -314,6 +314,7 @@ class ReviewWatch:
     def authorized(self, row):
         repo = row["repo"]
         return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
+                and not row.get("author_paused")
                 and (row.get("approved") or self.auto_granted(row) or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
 
@@ -375,6 +376,8 @@ class ReviewWatch:
             item["status"] = "ignored" if row.get("ignored") or stopped(row) else "pending"
             if row.get("check_cleanup"):
                 item.update(status="blocked", detail="Waiting for GitHub review check cleanup.")
+            elif row.get("author_paused") and item["status"] != "ignored":
+                item.update(status="watching", detail="Automatic reviews paused by the author filter.")
             elif self.authorized(row):
                 item["status"] = "reviewing" if row is reviewing else row.get("status", "watching")
                 if item["status"] == "delayed":
@@ -424,7 +427,8 @@ class ReviewWatch:
                             self.record("ignored", row["repo"], row["number"])
                             row["ignored"] = True
                             row.pop("approved", None)
-                        elif not row.get("ignored") and not stopped(row) and not self.authorized(row):
+                        elif (not row.get("ignored") and not stopped(row) and not row.get("author_paused")
+                              and not self.authorized(row)):
                             if action == "approve":
                                 row["approved"] = True
                             else:
@@ -575,6 +579,7 @@ class ReviewWatch:
             return
         if row:
             row.pop("check_cleanup", None)
+            row.pop("author_paused", None)
         excluded = self.excluded(repo, pull)
         job = self._inspect_pull(key, repo, number, pull, force, excluded)
         row = self.rows.get(key)
@@ -617,7 +622,7 @@ class ReviewWatch:
         if excluded == "author":
             # Keep existing stop decisions, receipts and handled rounds across filter changes.
             if row:
-                row.update(status="watching", detail="Automatic reviews paused by the author filter.")
+                row.update(status="watching", author_paused=True)
             return
         pending = row and row.get("local", {}).get("pending")
         thread = None
@@ -651,6 +656,9 @@ class ReviewWatch:
         handled = row.get("handled")
         if (not auto_review and not requested and not command and not pending
                 and (not handled or handled.get("auto_review"))):
+            if request_only and handled:
+                row.update(status="watching", author_paused=True)
+                return
             self.record("withdrawn", repo, number)
             self.retire(key)
             return

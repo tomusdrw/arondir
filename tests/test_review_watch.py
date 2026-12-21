@@ -1165,6 +1165,20 @@ def test_excluded_bot_can_receive_an_independently_authorized_request(checked_ca
     assert "Repository auto-review" not in case.prompts[0]
 
 
+def test_toggling_bot_feedback_preserves_the_last_unsolicited_review(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.data["user"] = {"login": "automation", "type": "Bot"}
+    case.config["reviews"]["auto_review_bots"] = True
+    case.poll()
+    case.config["reviews"]["auto_review_bots"] = False
+    case.poll(1)
+    assert case.state()["requests"][0]["detail"].startswith("Automatic reviews paused")
+    case.config["reviews"]["auto_review_bots"] = True
+    case.poll(2)
+    assert len(gh.submissions) == len(gh.runs) == 1
+
+
 def test_excluded_bot_request_never_inherits_draft_access_or_automatic_consent(checked_case):
     case = checked_case
     gh = case.github
