@@ -30,6 +30,7 @@ from .sandbox import (
 )
 
 _MAX_RULES_BYTES = 16 * 1024
+_CHECK_TAIL_BYTES = 64 * 1024
 
 
 def _open_rules(path: str, flags: int) -> int:
@@ -275,7 +276,7 @@ class Harness:
         return answer.finish()
 
     def check(self, checkout, command):
-        return self._run("verification", checkout, [], ["/bin/bash", "-c", command], limit=65536)
+        return self._run("verification", checkout, [], ["/bin/bash", "-c", command], limit=_CHECK_TAIL_BYTES)
 
     def _attachment_mounts(self, attachments: Path) -> list[str]:
         attachments = Path(attachments)
@@ -340,7 +341,7 @@ class Harness:
 
             for number, command in enumerate(commands, 1):
                 on_check(number, command, lambda command=command: self._run(
-                    "verification", workspace, mounts, ["/bin/bash", "-c", command], limit=65536,
+                    "verification", workspace, mounts, ["/bin/bash", "-c", command], limit=_CHECK_TAIL_BYTES,
                 ))
 
     @staticmethod
@@ -378,6 +379,7 @@ class Harness:
             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
         ) as process:
             output = {process.stdout: bytearray(), process.stderr: bytearray()}
+            dropped = {}
             offset = 0
             status = "error"
             try:
@@ -397,8 +399,14 @@ class Harness:
                             start_at = len(buffer)
                             buffer.extend(chunk)
                             if len(buffer) > limit:
-                                status = "output_limit"
-                                raise HarnessError(f"Sandbox {stage} exceeded its output limit")
+                                if stage != "verification" or on_line is not None:
+                                    status = "output_limit"
+                                    raise HarnessError(f"Sandbox {stage} exceeded its output limit")
+                                # Drain both pipes until exit, keeping only the latest check diagnostics.
+                                excess = len(buffer) - limit
+                                del buffer[:excess]
+                                field = "stdout_dropped_bytes" if key.fileobj is process.stdout else "stderr_dropped_bytes"
+                                dropped[field] = dropped.get(field, 0) + excess
                             if on_line and key.fileobj is process.stdout:
                                 # Frame bytes on LF so a split UTF-8 character stays intact.
                                 while (end := buffer.find(b"\n", start_at)) >= 0:
@@ -415,7 +423,7 @@ class Harness:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                 self.emit("sandbox_finished", stage=stage, status=status,
-                          duration_ms=int((time.monotonic() - start) * 1000))
+                          duration_ms=int((time.monotonic() - start) * 1000), **dropped)
         stdout = "" if on_line else output[process.stdout].decode("utf-8", errors="replace")
         stderr = output[process.stderr].decode("utf-8", errors="replace")
         if status:
