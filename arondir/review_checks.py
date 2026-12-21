@@ -63,6 +63,7 @@ def start(job, head):
         app = watch.worker.github_app
         check = row["check"] = {
             "head": head, "app_id": app.app_id, "installation": app.installation_id,
+            "draft": bool(job.local["review_event"].get("draft")),
             "external_id": f"arondir-review:{uuid4().hex}",
         }
         watch.save()
@@ -150,7 +151,7 @@ def _sync(watch, row, check, *, first=False, create=False):
                 check["id"] = run["id"]
                 watch.save()
         if not check.get("id"):
-            if not create or (not first and not watch.can_recreate_check(row, check["head"])):
+            if not create or (not first and not watch.can_recreate_check(row, check)):
                 # A superseded or withdrawn attempt has no remote run to settle.
                 return True
             run = github.api(path, {

@@ -31,6 +31,10 @@ def _request_event(github, repo, number, owner):
                  and (event.get("requested_reviewer") or {}).get("login", "").lower() == owner), {})
 
 
+def _bot(user):
+    return user.get("type") == "Bot" or (user.get("login") or "").lower().endswith("[bot]")
+
+
 def _discussion(owner, author, thread, inline, reviews, slug):
     """Only new or edited human messages can start a round. Deletions and bot activity cannot."""
     result = {}
@@ -41,7 +45,7 @@ def _discussion(owner, author, thread, inline, reviews, slug):
                 continue
             user = item.get("user") or {}
             login = user.get("login", "").lower()
-            if (not login or login == owner or login.endswith("[bot]") or user.get("type") == "Bot"
+            if (not login or login == owner or _bot(user)
                     or not (item.get("body") or "").strip()):
                 continue
             if login == author.lower() or item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}:
@@ -158,10 +162,7 @@ class ReviewJob:
         repo, number = row["repo"], row["number"]
         if self.local["review_policy"] != digest(watch.policy):
             return "review policy changed since inspection"
-        if (not _valid_pull(pull, repo, number, watch.owner, watch.worker.actor, auto_review=self.auto_review)
-                or pull.get("id") != row["pull_id"]
-                or pull["base"]["repo"]["id"] != row["repo_id"]
-                or pull.get("draft") or pull["head"]["sha"] != self.local["review_event"]["head"]):
+        if not watch.matches_review(row, pull, self.local["review_event"]):
             return "pull request is no longer ready for this review"
         watch.decisions()
         if not watch.authorized(row):
@@ -211,6 +212,9 @@ class ReviewWatch:
         self.auto_repos = list(dict.fromkeys(
             repo.lower() for repo in local.get("auto_review_repos", []) if self.allowed(repo)
         )) if app else []
+        self.auto_owner = local.get("auto_review_owner", True) is True
+        self.auto_bots = local.get("auto_review_bots") is True
+        self.auto_drafts = local.get("auto_review_drafts") is True
         self.publish_checks = local.get("publish_checks") is True
         scope = digest([config["allowed_repos"], [app.app_id, app.installation_id] if app else None])
         if self.state.get("scope") != scope:
@@ -222,8 +226,11 @@ class ReviewWatch:
                 row.pop("idle", None)
                 row.pop("change", None)
                 row.pop("last_event", None)
-        if self.state.get("auto_review_repos", []) != self.auto_repos:
+        filters = [self.auto_owner, self.auto_bots, self.auto_drafts, self.publish_checks]
+        if (self.state.get("auto_review_repos", []) != self.auto_repos
+                or self.auto_repos and self.state.get("auto_filters") != filters):
             self.state["auto_review_repos"] = self.auto_repos
+            self.state["auto_filters"] = filters
             self.state.pop("discovery", None)
             self.state.pop("auto_scan", None)
             for row in self.rows.values():
@@ -293,15 +300,30 @@ class ReviewWatch:
                 and (row.get("approved") or repo in self.auto_repos or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
 
-    def can_recreate_check(self, row, head):
+    def excluded(self, repo, pull):
+        """Only a local repository grant can change the normal draft and owner rules."""
+        if repo in self.auto_repos:
+            user = pull["user"]
+            if (not self.auto_owner and user["login"].lower() == self.owner) or (not self.auto_bots and _bot(user)):
+                return "author"
+            if self.auto_drafts:
+                return None
+        return "draft" if pull.get("draft") else None
+
+    def matches_review(self, row, pull, snapshot):
+        repo = row["repo"]
+        return (_valid_pull(pull, repo, row["number"], self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
+                and pull["id"] == row["pull_id"] and pull["base"]["repo"]["id"] == row["repo_id"]
+                and not self.excluded(repo, pull) and pull["head"]["sha"] == snapshot["head"]
+                and bool(pull.get("draft")) == bool(snapshot.get("draft")))
+
+    def can_recreate_check(self, row, check):
         """A missing receipt is not a grant. Recheck after the potentially paginated lookup."""
         repo, number = row["repo"], row["number"]
         if not self.publish_checks or repo not in self.auto_repos:
             return False
         pull = self.github.pull(repo, number)
-        if (not _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=True)
-                or pull.get("draft") or pull["id"] != row["pull_id"] or pull["base"]["repo"]["id"] != row["repo_id"]
-                or pull["head"]["sha"] != head):
+        if not self.matches_review(row, pull, check):
             return False
         command = self.read_command(repo, row, self.github.comments(repo, number))
         self.decisions()
@@ -421,8 +443,9 @@ class ReviewWatch:
                 # The next GraphQL window can replace this page before monitor_limit
                 # lets the worker inspect every PR. Keep only uninspected hints.
                 backlog = self.state.setdefault("auto_scan", {}).setdefault("backlog", {})
+                targets = set(self.auto_repos)
                 backlog.update((key, pair) for key, pair in found.items()
-                               if pair[0] in self.auto_repos and key not in self.rows)
+                               if pair[0] in targets and key not in self.rows)
                 found.update(backlog)
             if self.scan["errors"]:
                 self.scan.update(source="search_failed", found=len(found), excluded=excluded)
@@ -499,20 +522,21 @@ class ReviewWatch:
             return
         if row:
             row.pop("check_cleanup", None)
-        job = self._inspect_pull(key, repo, number, pull, force)
+        excluded = self.excluded(repo, pull)
+        job = self._inspect_pull(key, repo, number, pull, force, excluded)
         row = self.rows.get(key)
         if row and row.get("check_cleanup"):
             return
         if row and (row.get("check") or row.get("check_updates")):
             head = pull["head"]["sha"]
-            review_checks.reconcile(self, row, head=head, cancel=(
-                pull.get("draft") or not self.authorized(row)
-                or row.get("check", {}).get("head", head) != head
-            ))
+            check = row.get("check")
+            cancel = (bool(excluded) or not self.authorized(row)
+                      or (check is not None and not self.matches_review(row, pull, check)))
+            review_checks.reconcile(self, row, head=head, cancel=cancel)
         if not job and row and pull.get("node_id") and not row.get("local", {}).get("pending"):
             # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
             until = self.now + _REFRESH_SECONDS
-            if self.authorized(row) and not pull.get("draft"):
+            if self.authorized(row) and not excluded:
                 until = min(until, row.get("refresh_at", until), row.get("retry_at", until),
                             row.get("ci_retry_at", until))
             row["idle"] = {
@@ -526,7 +550,7 @@ class ReviewWatch:
     def read_command(self, repo, row, thread):
         return latest_command(self.github, repo, self.slug, thread, row.get("command"))
 
-    def _inspect_pull(self, key, repo, number, pull, force):
+    def _inspect_pull(self, key, repo, number, pull, force, excluded):
         row = self.rows.get(key)
         auto_review = repo in self.auto_repos
         requested = _requested(pull, self.owner)
@@ -535,6 +559,11 @@ class ReviewWatch:
             self.remove(key)
             row = None
         if row and row.get("ignored"):
+            return
+        if excluded == "author":
+            # Keep existing stop decisions, receipts and handled rounds across filter changes.
+            if row:
+                row.update(status="watching", detail="Automatic reviews paused by the author filter.")
             return
         pending = row and row.get("local", {}).get("pending")
         thread = None
@@ -575,7 +604,7 @@ class ReviewWatch:
             self.record("pending", repo, number)
             return
         row.update(status="watching", detail="")
-        if pull.get("draft"):
+        if excluded == "draft":
             self.record("draft", repo, number)
             row["detail"] = "Waiting for the draft to be ready"
             return
@@ -588,7 +617,7 @@ class ReviewWatch:
                 return
             return job
         head = pull["head"]["sha"]
-        change = [pull.get("updated_at"), head, pull["base"]["ref"], requested]
+        change = [pull.get("updated_at"), head, pull["base"]["ref"], requested, bool(pull.get("draft"))]
         if force or row.get("change") != change or self.now >= row.get("refresh_at", 0):
             event = {} if auto_review and not requested else _request_event(self.github, repo, number, self.owner)
             if not auto_review and not requested and not command and event.get("event") == "review_request_removed":
@@ -609,6 +638,8 @@ class ReviewWatch:
 
         snapshot = {"head": head, "ref": pull["base"]["ref"],
                     "request": row.get("request", 0), "discussion": row["discussion"]}
+        if pull.get("draft"):
+            snapshot["draft"] = True
         if command:
             snapshot["command"] = command
         elif auto_review and not requested:
@@ -625,6 +656,8 @@ class ReviewWatch:
             reason = "Repository auto-review"
         elif not previous or (row["requested"] and previous["request"] != snapshot["request"]):
             reason = "Direct GitHub review request"
+        elif bool(previous.get("draft")) != bool(snapshot.get("draft")):
+            reason = "Converted to draft" if snapshot.get("draft") else "Marked ready for review"
         elif new := [key for key, value in snapshot["discussion"].items()
                      if previous["discussion"].get(key) != value]:
             reason = "Address new or edited messages in the review body: " + ", ".join(new[-20:])

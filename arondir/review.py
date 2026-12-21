@@ -252,6 +252,7 @@ class ReviewMixin:
 
         sha = self._pull_head(pull)
         automatic = _automatic(job)
+        draft_feedback = automatic and pull.get("draft")
         if automatic:
             review_checks.start(job, sha)
         checks = self.github.checks(repo, sha)
@@ -318,6 +319,8 @@ class ReviewMixin:
             "path, line (right-hand diff line), and body. Request changes only for verified blocking findings. "
             "Avoid private spec prose, secrets, and local paths in every public field."
         )
+        if draft_feedback:
+            prompt += "\nThis PR is a draft. Give preliminary feedback with verdict COMMENT and inline findings."
         result = wf.structured(self._ask(job, "reviewing", checkout, prompt))
         if automatic and result.get("verdict") == "REQUEST_CHANGES" and not result.get("question"):
             if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
@@ -344,6 +347,9 @@ class ReviewMixin:
         verdict = result.get("verdict")
         if verdict not in outcomes:
             raise wf.WorkflowError("Review verdict is invalid")
+        if draft_feedback:
+            # Only a fresh round on the ready PR may approve or request changes.
+            verdict = "COMMENT"
         if self._is_private_mcp_review(job):
             summary, comments = self._review_content(job, target, base, sha, result)
             reviewed_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")

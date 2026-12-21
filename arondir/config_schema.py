@@ -73,8 +73,13 @@ SCHEMA = _table(
         delay_seconds=_field("integer", "Wait after the latest push, in seconds.", 1800, minimum=0, maximum=86400),
         trusted_repos=_field("array", "Approve requested reviews in these exact allowed repositories.", []),
         auto_review_repos=_field(
-            "array", "Review all open, ready PRs in these exact allowed repositories, including PRs by owner. "
-            "Publishes without a request. Requires github.pr_review set to app.", [],
+            "array", "Publish reviews of open PRs without a request in these exact allowed repositories. "
+            "Requires github.pr_review set to app.", [],
+        ),
+        auto_review_owner=_field("boolean", "Include PRs by the configured owner in auto_review_repos.", True),
+        auto_review_bots=_field("boolean", "Include PRs by other bots in auto_review_repos.", False),
+        auto_review_drafts=_field(
+            "boolean", "Comment on drafts in auto_review_repos and review again when ready.", False,
         ),
         publish_checks=_field(
             "boolean", "Publish Arondir Review checks in auto_review_repos. Requires Checks write access.", False,

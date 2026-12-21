@@ -27,6 +27,9 @@ def test_reviews_disabled_without_configuration(tmp_path):
     assert cfg["reviews"]["enabled"] is False
     assert cfg["reviews"]["trusted_repos"] == []
     assert cfg["reviews"]["auto_review_repos"] == []
+    assert cfg["reviews"]["auto_review_owner"] is True
+    assert cfg["reviews"]["auto_review_bots"] is False
+    assert cfg["reviews"]["auto_review_drafts"] is False
     assert cfg["reviews"]["publish_checks"] is False
     assert cfg["reviews"]["config_repo"] == ""
 
@@ -49,6 +52,17 @@ def test_auto_review_is_an_explicit_app_only_repository_grant(tmp_path):
     assert cfg["reviews"]["publish_checks"] is True
     assert cfg["reviews"]["auto_review_repos"] == ["org/app", "team/app"]
     assert cfg["reviews"]["trusted_repos"] == []
+
+
+@pytest.mark.parametrize("key", ["auto_review_owner", "auto_review_bots", "auto_review_drafts"])
+def test_auto_review_filters_are_local_booleans(tmp_path, key):
+    settings = APP + '[reviews]\nauto_review_repos = ["Org/App"]\n'
+    config = config_for(tmp_path, settings + f"{key} = true")
+    assert config["reviews"][key] is True
+    with pytest.raises(ValueError, match=key):
+        config_for(tmp_path, settings + f"{key} = 1")
+    with pytest.raises(ValueError, match="Shared policy"):
+        review_config._apply_shared(config, config["reviews"], f"[reviews]\n{key} = false")
 
 
 @pytest.mark.parametrize("target", ["org/*", "team/other", "org/.."])
