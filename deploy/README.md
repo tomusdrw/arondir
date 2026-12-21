@@ -69,6 +69,8 @@ Optional configuration sync requires an existing branch in a private specs repos
 
 The dashboard gets an additional read-only `config-editor/` mount with the worker's Unix socket. The worker handles Git and model requests. Chat history, drafts submitted to the assistant and the local TOML copy stay in the private `data_dir/worker-config/` directory. The file limit is 64 KiB of UTF-8. The assistant has no tool or environment access.
 
+The worker keeps up to 64 recently opened configuration versions per repository and branch in the private conversation database. This lets the agent compare a stale draft with its original version and the latest file even after a restart. Clearing the conversation removes the messages and proposals. The version cache remains available to other tabs. If a version has expired, open the latest file in a separate tab and transfer the edits manually.
+
 The repository stores the complete TOML. The `owner`, `data_dir`, `specs_url`, `specs_branch`, Pi paths and mail credential settings must match the deployment. Set `rules_file` to the host value or an empty string. Relative paths resolve from the host file.
 
 The editor uses the host's `github.specs` identity to verify and sync the private repository. You can edit per-task modes under `[github]`. If you use `[github.app]`, its IDs and optional key path must match the host configuration. Keep the PEM itself out of Git.
