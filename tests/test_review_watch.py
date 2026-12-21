@@ -1326,3 +1326,52 @@ def test_command_replacement_during_retry_checks_the_receipt_first(app_case, mon
     assert len(case.prompts) == 2 and "Prioritize security" in case.prompts[-1]
     assert len(case.github.submissions) == (2 if accepted else 1)
     assert case.state()["requests"][0]["review_round"] == len(case.github.submissions)
+
+
+@pytest.mark.parametrize(("command", "lookup_fails"), [
+    ("stop", False), ("review security", False), ("stop", True),
+])
+def test_late_receipt_belongs_to_original_round(app_case, monkeypatch, command, lookup_fails):
+    case = app_case
+    original = _comment(case, "@green-elf review")
+    case.github.lose_response = True
+    assert not case.poll(supervised=True)
+    assert len(case.github.submissions) == 1
+
+    reviews = case.github.reviews
+    reads = 0
+
+    def stale_snapshot(repo, number):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            # The prior POST only becomes visible after the retry's first read.
+            _comment(case, f"@green-elf {command}")
+            return []
+        if lookup_fails:
+            raise GitHubError("receipt lookup failed")
+        return reviews(repo, number)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(case.github, "reviews", stale_snapshot)
+        assert case.poll(301, supervised=True) is not lookup_fails
+
+    if lookup_fails:
+        saved = json.loads((case.root / "review-watch.json").read_text())["requests"]["acme/lib#7"]
+        assert saved["local"]["pending"]["marker"] in case.github.submissions[0]["body"]
+        assert case.poll(302)
+
+    row = json.loads((case.root / "review-watch.json").read_text())["requests"]["acme/lib#7"]
+    assert row["command"]["action"] == command and "pending" not in row["local"]
+    assert row["handled"]["command"]["id"] == original["id"]
+    assert row["meta"]["review_url"] == case.github.submissions[0]["html_url"]
+    assert len(case.github.submissions) == len(case.prompts) == 1
+    if command == "stop":
+        case.poll(303)
+        assert len(case.github.submissions) == 1
+        _comment(case, "@green-elf review security")
+    case.poll(304)
+    case.poll(305)
+    assert len(case.github.submissions) == len(case.prompts) == 2
+    assert "Prioritize security" in case.prompts[-1]
+    assert case.state()["requests"][0]["review_round"] == 2

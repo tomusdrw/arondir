@@ -159,9 +159,7 @@ class ReviewJob:
             # Re-read even for a direct request: a stop may have arrived during model execution.
             live = watch.read_command(repo, row, watch.github.comments(repo, number))
             if live != expected:
-                # The submission path already looked for an accepted marker.
-                # Save the newer command and discard the obsolete intent together.
-                self.local.pop("pending", None)
+                # The submission path still needs the old marker to check for a late receipt.
                 remember_command(row, live)
                 return "review command changed or was withdrawn"
             if live:
