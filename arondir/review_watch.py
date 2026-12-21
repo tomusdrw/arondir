@@ -5,10 +5,11 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from . import review_checks
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .github import GitHubError, REPO, SOURCE
 from .inbox import _read_json, _repo_allowed
-from .review_commands import command_text, latest_command, remember_command, stopped
+from .review_commands import acknowledge, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
 from .review_hook import queue_review_refresh
 from .workflow import digest
@@ -16,6 +17,7 @@ from .workflow import digest
 _RETRY_SECONDS = 300
 _DISCOVERY_SECONDS = 120
 _REFRESH_SECONDS = 300
+_AUTO_BACKLOG_LIMIT = 2000  # Uninspected PRs per repository
 _SCAN_HISTORY = 30
 _PR_HISTORY = 100
 
@@ -30,6 +32,10 @@ def _request_event(github, repo, number, owner):
                  and (event.get("requested_reviewer") or {}).get("login", "").lower() == owner), {})
 
 
+def _bot(user):
+    return user.get("type") == "Bot" or (user.get("login") or "").lower().endswith("[bot]")
+
+
 def _discussion(owner, author, thread, inline, reviews, slug):
     """Only new or edited human messages can start a round. Deletions and bot activity cannot."""
     result = {}
@@ -40,7 +46,7 @@ def _discussion(owner, author, thread, inline, reviews, slug):
                 continue
             user = item.get("user") or {}
             login = user.get("login", "").lower()
-            if (not login or login == owner or login.endswith("[bot]") or user.get("type") == "Bot"
+            if (not login or login == owner or _bot(user)
                     or not (item.get("body") or "").strip()):
                 continue
             if login == author.lower() or item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}:
@@ -48,11 +54,16 @@ def _discussion(owner, author, thread, inline, reviews, slug):
     return result
 
 
-def _valid_pull(pull, repo, number, owner, actor):
+def _open_pull(pull, repo, number):
     return (pull.get("state") == "open" and not pull.get("merged") and pull.get("number") == number
             and ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").lower() == repo
             and type(pull.get("id")) is int and type(pull["base"]["repo"].get("id")) is int
-            and (pull.get("user") or {}).get("login", "").lower() not in {"", owner, actor.lower()})
+            and bool((pull.get("user") or {}).get("login")))
+
+
+def _valid_pull(pull, repo, number, owner, actor, *, auto_review):
+    return (_open_pull(pull, repo, number)
+            and (auto_review or pull["user"]["login"].lower() not in {owner, actor.lower()}))
 
 
 def _job_key(row):
@@ -67,6 +78,7 @@ class ReviewJob:
     def __init__(self, watch, row):
         self.watch = watch
         self.row = row
+        self.auto_review = watch.auto_granted(row)
         self.outcome = None
         self.key = _job_key(row)
         self.body = watch.policy["instructions"] or "Review this pull request and follow up on fixes and questions."
@@ -81,6 +93,14 @@ class ReviewJob:
 
     def save_local(self):
         self.watch.save()
+
+    @property
+    def own_pr(self):
+        return bool(self.local["review_event"].get("own_pr"))
+
+    @property
+    def comment_only(self):
+        return self.own_pr or bool(self.local["review_event"].get("draft"))
 
     def capture_discussion(self, thread, inline, reviews):
         # A message can arrive between deciding to run and collecting the model input.
@@ -101,6 +121,7 @@ class ReviewJob:
             self.outcome = "stopped"
         if self.outcome:
             self.watch.record(self.outcome, self.row["repo"], self.row["number"])
+            review_checks.finish(self.row, self.outcome, fields.get("review_url"))
         self.save_local()
 
     def retry_detail(self):
@@ -122,7 +143,9 @@ class ReviewJob:
             # A log or alert can fail after GitHub has already confirmed the verdict.
             if not self.outcome:
                 watch.record("interrupted", repo, number)
+            self._settle_check(False)
             raise
+        self._settle_check(success)
         if not success:
             if not self.outcome:
                 watch.record("unconfirmed" if self.local.get("pending") else "failed", repo, number)
@@ -134,6 +157,11 @@ class ReviewJob:
             row.update(ci_delay=delay, ci_retry_at=watch.now + delay, detail="Waiting for required checks")
         else:
             row.pop("retry_at", None)
+
+    def _settle_check(self, success):
+        if not self.outcome and not self.local.get("pending") and not self.local.get("ci_waiting"):
+            review_checks.finish(self.row, "stopped" if success else "failed")
+        review_checks.reconcile(self.watch, self.row, fresh_only=True)
 
     def assert_current(self):
         # Called immediately before a GitHub write, including recovery of a saved intent.
@@ -147,10 +175,12 @@ class ReviewJob:
         repo, number = row["repo"], row["number"]
         if self.local["review_policy"] != digest(watch.policy):
             return "review policy changed since inspection"
-        if (not _valid_pull(pull, repo, number, watch.owner, watch.worker.actor) or pull.get("id") != row["pull_id"]
-                or pull["base"]["repo"]["id"] != row["repo_id"]
-                or pull.get("draft") or pull["head"]["sha"] != self.local["review_event"]["head"]):
+        if not watch.matches_review(row, pull, self.local["review_event"]):
             return "pull request is no longer ready for this review"
+        if self.comment_only and (pending := self.local.get("pending")):
+            # A saved intent bypasses the model and verdict selection on restart.
+            if pending.get("outcome") != "commented" or pending.get("payload", {}).get("event") != "COMMENT":
+                return "only review comments are allowed on this pull request"
         watch.decisions()
         if not watch.authorized(row):
             return "automatic review stopped by operator"
@@ -160,15 +190,11 @@ class ReviewJob:
             live = watch.read_command(repo, row, watch.github.comments(repo, number))
             if live != expected:
                 # The submission path still needs the old marker to check for a late receipt.
-                remember_command(row, live)
+                remember_command(watch, row, live)
                 return "review command changed or was withdrawn"
             if live:
                 return None
-        if _requested(pull, watch.owner):
-            return None
-        if not self.meta.get("review_url") or _request_event(
-            watch.github, repo, number, watch.owner
-        ).get("event") == "review_request_removed":
+        if not self.auto_review and not watch.request_active(row, pull):
             return "review request was withdrawn"
         return None
 
@@ -193,18 +219,42 @@ class ReviewWatch:
         self.trusted = self.state["trusted_repos"]
         # New credentials can see different PRs, even for the same owner and allowlist.
         app = worker.github_app
+        # Discovery and unsolicited publication are local grants, even when a
+        # separate repository controls the effective review instructions.
+        local = config.get("reviews", {})
+        self.auto_repos = list(dict.fromkeys(
+            repo.lower() for repo in local.get("auto_review_repos", []) if self.allowed(repo)
+        )) if app else []
+        self.auto_owner = local.get("auto_review_owner", True) is True
+        self.auto_self = local.get("auto_review_self", True) is True
+        self.auto_bots = local.get("auto_review_bots") is True
+        self.auto_drafts = local.get("auto_review_drafts") is True
+        self.publish_checks = bool(app) and local.get("publish_checks") is True
         scope = digest([config["allowed_repos"], [app.app_id, app.installation_id] if app else None])
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
             self.state.pop("discovery", None)
+            self.state.pop("auto_scan", None)
             self.state.pop("ledger", None)
             for row in self.rows.values():
                 row.pop("idle", None)
                 row.pop("change", None)
                 row.pop("last_event", None)
+        filters = [self.auto_owner, self.auto_self, self.auto_bots, self.auto_drafts, self.publish_checks]
+        if (self.state.get("auto_review_repos", []) != self.auto_repos
+                or self.state.get("auto_filters") != filters):
+            self.state["auto_review_repos"] = self.auto_repos
+            self.state["auto_filters"] = filters
+            self.state.pop("discovery", None)
+            self.state.pop("auto_scan", None)
+            for row in self.rows.values():
+                row.pop("idle", None)
+                row.pop("change", None)
         for key, row in list(self.rows.items()):
             if not self.allowed(row["repo"]):
                 self.remove(key)
+            else:
+                review_checks.bound_updates(row)
         for repo in list(self.trusted):
             if not self.allowed(repo):
                 del self.trusted[repo]
@@ -245,15 +295,93 @@ class ReviewWatch:
             if directory.is_dir():
                 shutil.rmtree(directory)
 
+    def retire(self, key):
+        """A PR leaving the watch can still have an unfinished remote check."""
+        if row := self.rows.get(key):
+            review_checks.reconcile(self, row, cancel=True)
+            if row.get("check_updates"):
+                row["check_cleanup"] = True
+                return
+        self.remove(key)
+
     def allowed(self, repo):
         return (isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}
                 and _repo_allowed(repo, self.config["allowed_repos"]))
 
+    def auto_granted(self, row):
+        return row["repo"] in self.auto_repos and not row.get("request_only")
+
+    def request_active(self, row, pull):
+        # GitHub can clear the reviewer on submission. A later explicit
+        # withdrawal still ends the grant for follow-up and check retries.
+        if _requested(pull, self.owner):
+            return True
+        if not row.get("meta", {}).get("review_url"):
+            return False
+        event = _request_event(self.github, row["repo"], row["number"], self.owner)
+        return event.get("event") != "review_request_removed"
+
+    def checks_enabled(self, row, check):
+        # Older checks could only be created under a repository opt-in.
+        return self.publish_checks and (
+            not check or not check.get("auto_review", True) or self.auto_granted(row)
+        )
+
     def authorized(self, row):
         repo = row["repo"]
         return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
-                and (row.get("approved") or repo in self.policy["trusted_repos"]
+                and not row.get("author_paused")
+                and (row.get("approved") or self.auto_granted(row) or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
+
+    def own_pr(self, pull):
+        return pull["user"]["login"].casefold() == self.worker.actor.casefold()
+
+    def request_only(self, repo, pull):
+        # A filtered bot still supports the normal request and operator-consent flow.
+        return (repo in self.auto_repos and not self.auto_bots and _bot(pull["user"])
+                and not self.own_pr(pull))
+
+    def excluded(self, repo, pull):
+        """Only a local repository grant can change the normal draft and author rules."""
+        if repo in self.auto_repos:
+            user = pull["user"]
+            if self.own_pr(pull):
+                if not self.auto_self:
+                    return "author"
+            elif not self.auto_owner and user["login"].lower() == self.owner:
+                return "author"
+            if self.auto_drafts and not self.request_only(repo, pull):
+                return None
+        return "draft" if pull.get("draft") else None
+
+    def matches_review(self, row, pull, snapshot):
+        repo = row["repo"]
+        return (_valid_pull(pull, repo, row["number"], self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
+                and pull["id"] == row["pull_id"] and pull["base"]["repo"]["id"] == row["repo_id"]
+                and self.request_only(repo, pull) == bool(row.get("request_only"))
+                and not self.excluded(repo, pull) and pull["head"]["sha"] == snapshot["head"]
+                and self.own_pr(pull) == bool(snapshot.get("own_pr"))
+                and bool(pull.get("draft")) == bool(snapshot.get("draft")))
+
+    def can_recreate_check(self, row, check):
+        """A missing receipt is not a grant. Recheck after the potentially paginated lookup."""
+        repo, number = row["repo"], row["number"]
+        if not self.checks_enabled(row, check):
+            return False
+        pull = self.github.pull(repo, number)
+        if not self.matches_review(row, pull, check):
+            return False
+        command = self.read_command(repo, row, self.github.comments(repo, number))
+        self.decisions()
+        if command != row.get("command"):
+            remember_command(self, row, command)
+            return False
+        if "command" in check and check["command"] != command:
+            return False
+        if not command and not check.get("auto_review", True) and not self.request_active(row, pull):
+            return False
+        return self.authorized(row) and effective_reviews(self.config, self.github) == self.policy
 
     def save(self):
         _atomic_write_json(self.root, "review-watch.json", self.state)
@@ -266,12 +394,21 @@ class ReviewWatch:
         for row in self.rows.values():
             item = {key: row[key] for key in ("id", "repo", "number", "title", "author")}
             item["status"] = "ignored" if row.get("ignored") or stopped(row) else "pending"
-            if self.authorized(row):
+            if row.get("check_cleanup"):
+                item.update(status="blocked", detail="Waiting for GitHub review check cleanup.")
+            elif row.get("author_paused") and item["status"] != "ignored":
+                item.update(status="watching", detail="Automatic reviews paused by the author filter.")
+            elif self.authorized(row):
                 item["status"] = "reviewing" if row is reviewing else row.get("status", "watching")
                 if item["status"] == "delayed":
                     item["review_after"] = self._review_after(row)
                 if row.get("detail"):
                     item["detail"] = row["detail"]
+                if row.get("check_warning"):
+                    item["detail"] = " ".join(filter(None, (item.get("detail"), row["check_warning"])))
+                if dropped := row.get("check_dropped"):
+                    warning = f'{dropped["count"]} older check updates exceeded the retry queue limit.'
+                    item["detail"] = " ".join(filter(None, (item.get("detail"), warning)))
                 meta = row.get("meta", {})
                 if url := meta.get("review_url"):
                     item["review_url"] = url
@@ -289,7 +426,8 @@ class ReviewWatch:
                 "last_search_at": self.state.get("discovery", {}).get("at"),
             },
             "paused_by_policy": not self.policy["enabled"] and self.config.get("reviews", {}).get("enabled", False),
-            "trusted_repos": sorted(self.trusted), "configured_repos": self.policy["trusted_repos"],
+            "trusted_repos": sorted(self.trusted),
+            "configured_repos": list(dict.fromkeys(self.policy["trusted_repos"] + self.auto_repos)),
         })
 
     def decisions(self):
@@ -309,7 +447,8 @@ class ReviewWatch:
                             self.record("ignored", row["repo"], row["number"])
                             row["ignored"] = True
                             row.pop("approved", None)
-                        elif not row.get("ignored") and not stopped(row) and not self.authorized(row):
+                        elif (not row.get("ignored") and not stopped(row) and not row.get("author_paused")
+                              and not self.authorized(row)):
                             if action == "approve":
                                 row["approved"] = True
                             else:
@@ -321,6 +460,43 @@ class ReviewWatch:
             self.save()
             path.unlink(missing_ok=True)
 
+    def _discover_auto(self, found):
+        """Resume a repository only when there is room for the next page of hints."""
+        progress = self.state.setdefault("auto_scan", {})
+        capacity = dict.fromkeys(self.auto_repos, _AUTO_BACKLOG_LIMIT)
+        backlog, overflow = {}, set()
+
+        def remember(repo, number):
+            key = f"{repo}#{number}"
+            if repo not in capacity or key in backlog:
+                return
+            if key in self.rows:
+                found[key] = [repo, number]
+            elif capacity[repo]:
+                backlog[key] = [repo, number]
+                capacity[repo] -= 1
+            else:
+                overflow.add(repo)
+
+        for repo, number in progress.get("backlog", {}).values():
+            remember(repo, number)
+        pulls, failed = self.github.open_review_pulls(self.auto_repos, progress=progress, capacity=capacity)
+        for url in pulls:
+            match = SOURCE.fullmatch(url)
+            if match and match["kind"] == "pull":
+                remember(match["repo"].lower(), int(match["number"]))
+        progress["backlog"] = backlog
+        found.update(backlog)
+        if overflow:
+            # Only legacy state or an oversized response can exceed the reservation.
+            for repo in overflow:
+                progress.get("cursors", {}).pop(repo, None)
+            self.scan["errors"] += len(overflow)
+            self.worker.emit("review_discovery_failed", reason="Review backlog limit exceeded", count=len(overflow))
+        if failed:
+            self.scan["errors"] += len(failed)
+            self.worker.emit("review_discovery_failed", reason="Cannot list open PRs", count=len(failed))
+
     def discover(self, *, force):
         """Keep the entire allowed search page so later rotations can reach the remaining PRs."""
         cache = self.state.get("discovery")
@@ -329,11 +505,11 @@ class ReviewWatch:
             if self.slug:
                 searches.append((self.github.review_command_pulls, self.slug))
             urls = []
-            for search, login in searches:
+            for search, target in searches:
                 try:
-                    urls.extend(search(login))
+                    urls.extend(search(target))
                 except GitHubError as exc:
-                    # Either search can still return valid candidates when the other fails.
+                    # Preserve results from independent sources when one is unavailable.
                     self.scan["errors"] += 1
                     self.worker.emit("review_discovery_failed", reason=str(exc))
             found = {}
@@ -347,6 +523,8 @@ class ReviewWatch:
                     continue
                 repo, number = match["repo"].lower(), int(match["number"])
                 found[f"{repo}#{number}"] = [repo, number]
+            if self.slug and self.auto_repos:
+                self._discover_auto(found)
             if self.scan["errors"]:
                 self.scan.update(source="search_failed", found=len(found), excluded=excluded)
                 return found
@@ -358,6 +536,10 @@ class ReviewWatch:
     def idle(self, key):
         row = self.rows.get(key)
         if not row or not (idle := row.get("idle")):
+            return None
+        check = row.get("check")
+        if (check and (not self.publish_checks or "retry_at" in check and self.now >= check["retry_at"])
+                or any(self.now >= item.get("retry_at", 0) for item in row.get("check_updates", []))):
             return None
         if not 0 < idle["until"] - self.now <= _REFRESH_SECONDS or idle["authorized"] != bool(self.authorized(row)):
             return None
@@ -379,6 +561,24 @@ class ReviewWatch:
             return set()
         return {key for key, entry in probes.items() if activity.get(entry["id"]) == entry["signal"]}
 
+    def _recover_before_cleanup(self, row, pull, *, command=None):
+        """Return whether a matching receipt settled the original submission."""
+        repo, number = row["repo"], row["number"]
+        pending = row["local"]["pending"]
+        if (pending.get("kind") != "review" or not _open_pull(pull, repo, number)
+                or pull["id"] != row["pull_id"] or pull["base"]["repo"]["id"] != row["repo_id"]):
+            return False
+        accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
+        if not accepted:
+            return False
+        # Save a newly observed stop with the receipt, without replacing the
+        # original review_event. Its verdict must settle the original check.
+        remember_command(self, row, command)
+        self.worker._record_review_submission(ReviewJob(self, row), accepted)
+        row.update(status="watching", detail="")
+        row.pop("retry_at", None)
+        return True
+
     def inspect(self, repo, number, *, force):
         key = f"{repo}#{number}"
         if key in self.rows:
@@ -395,17 +595,37 @@ class ReviewWatch:
             if "HTTP 410" not in str(exc):
                 raise
             self.record("gone", repo, number)
-            self.remove(key)
+            self.retire(key)
             return
         # Switching to the PR author must not erase a different account's pending review.
         row = self.rows.get(key)
         pending = row and row.get("local", {}).get("pending")
+        had_pending = bool(pending)
         if (pending and pull.get("state") == "open" and pull.get("id") == row["pull_id"]
                 and not self.worker._owns_intent(pending)):
             self.record("identity_changed", repo, number)
             row.update(status="blocked", detail="Restore the previous GitHub identity to reconcile the pending review.")
             return
-        if not _valid_pull(pull, repo, number, self.owner, self.worker.actor):
+        valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
+        excluded = self.excluded(repo, pull) if valid else None
+        paused = valid and (excluded == "author" or bool(row and row.get("ignored")))
+        if pending and paused:
+            check = row.get("check")
+            revoked = check and not self.checks_enabled(row, check)
+            scope = [self.auto_granted(row), self.publish_checks]
+            # A delay applies only to the grants in force at the last lookup.
+            # A revoked check still needs a final read if that lookup failed.
+            if revoked or pending.get("receipt_scope") != scope or self.now >= pending.get("receipt_retry_at", 0):
+                pending.update(receipt_scope=scope, receipt_retry_at=self.clock() + _RETRY_SECONDS)
+                self._recover_before_cleanup(row, pull)
+            elif check:
+                # The last lookup failed before cancellation. Preserve the
+                # active check until we can confirm the review's outcome.
+                return
+        if not valid:
+            if pending:
+                # Retirement still needs a final lookup after a recent pause.
+                self._recover_before_cleanup(row, pull)
             if pull.get("state") == "closed" or pull.get("merged"):
                 kind = "closed"
             elif (pull.get("user") or {}).get("login", "").lower() in {self.owner, self.worker.actor.lower()}:
@@ -413,16 +633,39 @@ class ReviewWatch:
             else:
                 kind = "invalid"
             self.record(kind, repo, number)
-            self.remove(key)
+            self.retire(key)
             return
-        job = self._inspect_pull(key, repo, number, pull, force)
+        if row:
+            row.pop("check_cleanup", None)
+            row.pop("author_paused", None)
+        job = self._inspect_pull(key, repo, number, pull, force, excluded)
         row = self.rows.get(key)
-        if not job and row and pull.get("node_id") and not row.get("local", {}).get("pending"):
+        if row and row.get("check_cleanup"):
+            return
+        pending = row and row.get("local", {}).get("pending")
+        if row and (row.get("check") or row.get("check_updates")):
+            head = pull["head"]["sha"]
+            check = row.get("check")
+            # A fresh command can supersede a CI wait on the same commit.
+            # Reconcile a lost review response against its original check first.
+            replaced = check and not pending and check.get("command") != row.get("command")
+            cancel = (bool(excluded) or not self.authorized(row) or replaced
+                      or (check is not None and not self.matches_review(row, pull, check)))
+            if check and job and not pending and not cancel:
+                # Opt-out and a direct request can arrive in the same inspection.
+                review_checks.bind_trigger(job, check, requested=_requested(pull, self.owner))
+            review_checks.reconcile(self, row, head=head, cancel=cancel)
+        recovery_at = pending.get("receipt_retry_at", 0) if paused and pending else 0
+        # A recovered receipt may have deferred a new command or head until
+        # the next inspection. Do not cache that new activity as handled.
+        if not job and row and pull.get("node_id") and (not had_pending or recovery_at > self.now):
             # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
             until = self.now + _REFRESH_SECONDS
-            if self.authorized(row) and not pull.get("draft"):
+            if recovery_at:
+                until = min(until, recovery_at)
+            if self.authorized(row) and not excluded:
                 until = min(until, row.get("refresh_at", until), row.get("retry_at", until),
-                            row.get("ci_retry_at", until))
+                            row.get("ci_retry_at", until), row.get("reaction", {}).get("retry_at", until))
             row["idle"] = {
                 "id": pull["node_id"], "until": until, "authorized": bool(self.authorized(row)),
                 "signal": [f"https://github.com/{repo}/pull/{number}", pull.get("updated_at"),
@@ -434,8 +677,10 @@ class ReviewWatch:
     def read_command(self, repo, row, thread):
         return latest_command(self.github, repo, self.slug, thread, row.get("command"))
 
-    def _inspect_pull(self, key, repo, number, pull, force):
+    def _inspect_pull(self, key, repo, number, pull, force, excluded):
         row = self.rows.get(key)
+        request_only = self.request_only(repo, pull)
+        auto_review = repo in self.auto_repos and not request_only
         requested = _requested(pull, self.owner)
         repo_id = pull["base"]["repo"]["id"]
         if row and (row["pull_id"] != pull["id"] or row["repo_id"] != repo_id):
@@ -443,44 +688,63 @@ class ReviewWatch:
             row = None
         if row and row.get("ignored"):
             return
+        if excluded == "author":
+            # Keep existing stop decisions, receipts and handled rounds across filter changes.
+            if row:
+                row.update(status="watching", author_paused=True)
+            return
         pending = row and row.get("local", {}).get("pending")
         thread = None
         command = None
         if self.slug or (row and row.get("command")):
             thread = self.github.comments(repo, number) if self.slug else []
             command = self.read_command(repo, row or {}, thread)
-            if pending and command != row["local"]["review_event"].get("command"):
-                # An accepted review still needs its original receipt, even
-                # when a stop arrived while the response was missing.
-                accepted = self.worker._own_review(self.github.reviews(repo, number), pending)
-                if accepted:
-                    remember_command(row, command)
-                    return ReviewJob(self, row)
-                row["local"].pop("pending")
-                pending = None
+        if pending:
+            previous = row["local"]["review_event"]
+            superseded = command != previous.get("command") or (previous.get("auto_review") and not auto_review)
+            check = row.get("check")
+            cancelling = check and (not self.checks_enabled(row, check) or not self.authorized(row)
+                                    or not self.matches_review(row, pull, check))
+            if superseded or excluded or cancelling:
+                # Finish the old round before processing a replacement command
+                # or cancelling its check. A read failure preserves both.
+                if self._recover_before_cleanup(row, pull, command=command):
+                    return
+                if superseded:
+                    row["local"].pop("pending")
+                    pending = None
         if not row:
-            if not requested and not command:
+            if not requested and not command and not auto_review:
                 self.record("not_requested", repo, number)
                 return
             row = self.rows[key] = {"id": uuid4().hex, "pull_id": pull["id"], "repo_id": repo_id,
                                     "repo": repo, "number": number}
-        row.update(title=pull.get("title", "")[:300], author=pull["user"]["login"])
-        remember_command(row, command)
+        row.update(title=pull.get("title", "")[:300], author=pull["user"]["login"], request_only=request_only)
+        remember_command(self, row, command)
         if stopped(row):
             self.record("ignored", repo, number)
             return
-        if not requested and not command and not row.get("handled") and not pending:
+        # A previous unsolicited review cannot authorize follow-up after the operator
+        # removes this repository, even if requested reviews are still trusted.
+        handled = row.get("handled")
+        if (not auto_review and not requested and not command and not pending
+                and (not handled or handled.get("auto_review"))):
+            if request_only and handled:
+                row.update(status="watching", author_paused=True)
+                return
             self.record("withdrawn", repo, number)
-            self.remove(key)
+            self.retire(key)
             return
         if not self.authorized(row):
             self.record("pending", repo, number)
             return
         row.update(status="watching", detail="")
-        if pull.get("draft"):
+        if excluded == "draft":
             self.record("draft", repo, number)
             row["detail"] = "Waiting for the draft to be ready"
             return
+        if "retry_at" in row.get("reaction", {}):
+            acknowledge(self, row, command)
         job = ReviewJob(self, row)
         if pending := job.local.get("pending"):
             # Reconcile a lost response immediately, but do not keep resending an unconfirmed POST.
@@ -490,12 +754,12 @@ class ReviewWatch:
                 return
             return job
         head = pull["head"]["sha"]
-        change = [pull.get("updated_at"), head, pull["base"]["ref"], requested]
+        change = [pull.get("updated_at"), head, pull["base"]["ref"], requested, bool(pull.get("draft"))]
         if force or row.get("change") != change or self.now >= row.get("refresh_at", 0):
-            event = _request_event(self.github, repo, number, self.owner)
-            if not requested and not command and event.get("event") == "review_request_removed":
+            event = {} if auto_review and not requested else _request_event(self.github, repo, number, self.owner)
+            if not auto_review and not requested and not command and event.get("event") == "review_request_removed":
                 self.record("withdrawn", repo, number)
-                self.remove(key)
+                self.retire(key)
                 return
             row["discussion"] = _discussion(
                 self.owner, row["author"], thread if thread is not None else self.github.comments(repo, number),
@@ -511,8 +775,14 @@ class ReviewWatch:
 
         snapshot = {"head": head, "ref": pull["base"]["ref"],
                     "request": row.get("request", 0), "discussion": row["discussion"]}
+        if pull.get("draft"):
+            snapshot["draft"] = True
+        if self.own_pr(pull):
+            snapshot["own_pr"] = True
         if command:
             snapshot["command"] = command
+        elif auto_review and not requested:
+            snapshot["auto_review"] = True
         return self._schedule(job, snapshot)
 
     def _schedule(self, job, snapshot):
@@ -521,8 +791,14 @@ class ReviewWatch:
         previous = job.local.get("review_event")
         if snapshot.get("command") and (not previous or previous.get("command") != snapshot["command"]):
             reason = "GitHub App command: " + snapshot["command"]["action"]
+        elif not previous and snapshot.get("auto_review"):
+            reason = "Repository auto-review"
         elif not previous or (row["requested"] and previous["request"] != snapshot["request"]):
             reason = "Direct GitHub review request"
+        elif bool(previous.get("own_pr")) != bool(snapshot.get("own_pr")):
+            reason = "Reviewing account changed relative to the PR author"
+        elif bool(previous.get("draft")) != bool(snapshot.get("draft")):
+            reason = "Converted to draft" if snapshot.get("draft") else "Marked ready for review"
         elif new := [key for key, value in snapshot["discussion"].items()
                      if previous["discussion"].get(key) != value]:
             reason = "Address new or edited messages in the review body: " + ", ".join(new[-20:])
@@ -650,6 +926,9 @@ def _scan_reviews(watch, process, wake_only, force_scan):
             watch.record("read_failed", *candidates[key])
             worker.emit("review_scan_failed", pull=key, reason=str(exc))
             continue
+        # A transient read failure must leave this candidate available even
+        # after discovery moves to a later page. Handled 404/410 reads finish here too.
+        watch.state.get("auto_scan", {}).get("backlog", {}).pop(key, None)
         if job:
             job.run(process)
             if key != keys[-1]:

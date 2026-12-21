@@ -3,7 +3,9 @@ import json
 import re
 from datetime import UTC, datetime
 
+from . import review_checks
 from .github import SHA, GitHubError
+from .review_commands import acknowledge
 from .review_rules import hide_head_instructions, project_rules
 
 
@@ -33,15 +35,17 @@ class ReviewMixin:
         if self._is_private_mcp_review(job):
             # A private analysis may start, but cannot authorize a saved public write.
             return None if allow_private else "public review permission was not granted"
-        # A distinct app may review the owner's PR only with explicit publication consent.
         author = (pull.get("user") or {}).get("login", "").casefold()
-        if author == self.actor.casefold():
+        app_auto = _automatic(job) and self.github_app and getattr(job, "auto_review", False)
+        # A local repository grant allows the app to comment on its own PRs.
+        # ReviewJob.permission also checks the live author and any saved payload.
+        if author == self.actor.casefold() and not (app_auto and job.own_pr):
             return "self-review is blocked"
         source = getattr(job, "source", None)
         manual = source == "manual" or (source is None and getattr(job, "is_manual", False))
         if (manual or self._is_mcp(job)) and job.meta.get("publish_review") is True:
             return None
-        if author == self.owner.casefold():
+        if author == self.owner.casefold() and not app_auto:
             return "self-review is blocked"
         if _automatic(job):
             return job.permission(pull)
@@ -152,7 +156,9 @@ class ReviewMixin:
             current = self._authorized_review_snapshot(job, repo, number, pending["sha"], pending.get("base"))
             if current is None:
                 return
-            if pending["outcome"] == "approved" and not self._reviewable_checks(repo, number, pending["sha"], current):
+            if pending["outcome"] == "approved" and not self._reviewable_checks(
+                repo, number, pending["sha"], current, review_job=job if _automatic(job) else None,
+            ):
                 self._clear(job)
                 self._event(job, "review_waiting", head=pending["sha"], next_condition="passing required checks")
                 return
@@ -198,7 +204,7 @@ class ReviewMixin:
             job.update(status="completed", implementation_status="review_not_needed", blocker=problem)
         self._event(job, job.meta["implementation_status"], reason=problem)
 
-    def _reviewable_checks(self, repo, number, sha, pull, checks=None, required=None):
+    def _reviewable_checks(self, repo, number, sha, pull, checks=None, required=None, *, review_job=None):
         if pull.get("draft"):
             return False
         if checks is None:
@@ -206,9 +212,9 @@ class ReviewMixin:
         if required is None:
             required = self.github.required_checks(repo, number)
         for name in required:
-            matching = [self._check_shape(item) for item in checks
-                        if (item.get("name") or item.get("context")) == name]
-            if not matching or any(shape[2] not in {"success", "neutral", "skipped"} for shape in matching):
+            matching = [item for item in checks if (item.get("name") or item.get("context")) == name]
+            if not matching or any(self._check_shape(item)[2] not in {"success", "neutral", "skipped"}
+                                   and not review_checks.is_running_check(review_job, item) for item in matching):
                 return False
         return True
 
@@ -246,10 +252,16 @@ class ReviewMixin:
             return
 
         sha = self._pull_head(pull)
+        automatic = _automatic(job)
+        comment_only = automatic and job.comment_only
+        if automatic:
+            review_checks.start(job, sha)
+            acknowledge(job.watch, job.row, job.local["review_event"].get("command"))
         checks = self.github.checks(repo, sha)
+        if automatic:
+            review_checks.observe(job, checks)
         thread = self.github.comments(repo, number)
         inline = self.github.review_comments(repo, number)
-        automatic = _automatic(job)
         if automatic:
             job.capture_discussion(thread, inline, reviews)
         required = self.github.required_checks(repo, number)
@@ -283,6 +295,12 @@ class ReviewMixin:
         if not patch:
             raise wf.WorkflowError("Pull request has no complete review diff")
         hide_head_instructions(target, checkout)
+        verdicts = "APPROVE, REQUEST_CHANGES, or COMMENT"
+        guidance = "Request changes only for verified blocking findings."
+        if comment_only:
+            verdicts = "COMMENT"
+            reason = "The reviewing app opened this PR." if job.own_pr else "This PR is a draft."
+            guidance = f"{reason} Give non-blocking feedback. Do not approve or request changes."
         prompt = (
             f"Review this private assignment:\n{job.body}"
             f"{self._clarifications_prompt(job)}{self._attachments_prompt(job)}\n\n"
@@ -304,9 +322,9 @@ class ReviewMixin:
             "introduced by this PR. Explain the triggering scenario, impact and a focused fix or regression "
             "test for each finding. Mention coverage gaps and uncertainty. Never claim unperformed checks. "
             "If a material change in scope requires clarification, return one public question in JSON. "
-            "Otherwise return JSON with verdict APPROVE, REQUEST_CHANGES, or COMMENT, "
+            f"Otherwise return JSON with verdict {verdicts}, "
             "a public body, terminal boolean for a comment to fulfill the scope, and findings with "
-            "path, line (right-hand diff line), and body. Request changes only for verified blocking findings. "
+            f"path, line (right-hand diff line), and body. {guidance} "
             "Avoid private spec prose, secrets, and local paths in every public field."
         )
         result = self._ask_json(job, "reviewing", checkout, prompt)
@@ -319,9 +337,13 @@ class ReviewMixin:
                 "Independently verify the draft against the checkout. For each blocker trace a concrete "
                 "input to the failure and look for existing guards, tests and counterexamples. Remove "
                 "speculation, pre-existing problems and duplicate findings. Return the final review in "
-                "the same JSON format with REQUEST_CHANGES only for confirmed blockers, or COMMENT if "
-                "none remain. Do not approve on the strength of this verification pass alone."
+                "the same JSON format. "
             )
+            if comment_only:
+                confirmation += "Use COMMENT and keep only verified findings."
+            else:
+                confirmation += ("Use REQUEST_CHANGES only for confirmed blockers, or COMMENT if none remain. "
+                                 "Do not approve on the strength of this verification pass alone.")
             result = self._ask_json(job, "reviewing", checkout, prompt + confirmation)
             if result.get("verdict") not in {"REQUEST_CHANGES", "COMMENT"}:
                 raise wf.WorkflowError("Blocking finding verification requires a review or comment")
@@ -335,6 +357,10 @@ class ReviewMixin:
         verdict = result.get("verdict")
         if verdict not in outcomes:
             raise wf.WorkflowError("Review verdict is invalid")
+        if comment_only:
+            # A draft or a PR by this app can only receive non-blocking feedback.
+            verdict = "COMMENT"
+            result = {**result, "verdict": verdict}
         if self._is_private_mcp_review(job):
             summary, comments = self._review_content(job, target, base, sha, result)
             reviewed_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -357,7 +383,9 @@ class ReviewMixin:
             )
             self._event(job, "reviewed", head=sha, outcome=outcomes[verdict], next_condition="complete")
             return
-        if verdict == "APPROVE" and not self._reviewable_checks(repo, number, sha, pull, checks, required):
+        if verdict == "APPROVE" and not self._reviewable_checks(
+            repo, number, sha, pull, checks, required, review_job=job if automatic else None,
+        ):
             job.local["ci_waiting"] = fingerprint
             job.save_local()
             job.update(implementation_status="review_followup")
@@ -414,7 +442,20 @@ class ReviewMixin:
         if _automatic(job):
             # A re-request or a push back to a previously reviewed SHA is a distinct round.
             # A retry reuses the saved intent, including its original marker.
-            payload.extend([job.local["review_event"]["request"], job.meta.get("review_round", 0)])
+            event = job.local["review_event"]
+            payload.extend([event["request"], job.meta.get("review_round", 0)])
+            # Older workers stopped here. Reuse an exact match only for the
+            # same authorship and command. A new snapshot clears ci_waiting.
+            handled = job.row.get("handled") or {}
+            previous = job.local.get("review_evidence")
+            if bool(handled.get("own_pr")) != job.own_pr or handled.get("command") != event.get("command"):
+                previous = None
+            waiting = job.local.get("ci_waiting")
+            if previous or waiting:
+                legacy = _wf().digest(payload)
+                if legacy in (previous, waiting):
+                    return legacy
+            payload.append(job.own_pr)
         if self._is_mcp(job):
             record = getattr(job, "record", None)
             mcp = record.get("mcp") if isinstance(record, dict) else None
