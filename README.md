@@ -41,6 +41,33 @@ gh api --hostname github.com user --jq .login  # must match owner
 
 Edit the [example configuration](config.example.toml) for your login, repository allowlist, private specs remote, model endpoint and verification commands. The default config path is `~/.config/arondir/config.toml`. Override it with `ARONDIR_CONFIG` or `arondir --config FILE …`. Use a dedicated private data directory and one active controller per worker identity. Stop earlier schedules that implement or maintain assignments for that identity before enabling Arondir. An external spec writer can keep running.
 
+#### Run independent jobs in parallel
+
+Set `workers` at the top level of the TOML file, before the first table. Start with two if the host and model server can handle two concurrent tasks.
+
+```toml
+workers = 2
+```
+
+Use **Save & apply** in [Config](#editing-configuration-in-the-dashboard) or restart `arondir serve` after editing the host file. The default is `1`. Keep one service and one state directory. A second process using that directory yields to the controller holding `worker.lock`.
+
+The limit applies within each assignment or PR monitoring pass. Independent Chat, MCP, autoresearch and Git assignments can run together, including jobs in the same repository. Work on the same known issue or PR runs in sequence. Task dependencies still apply. During an assignment pass a free worker can pick up new inbox submissions. Automatic GitHub review scans run separately, one review at a time. One-shot CLI commands keep their existing behavior.
+
+Each parallel job has its own run log in **Activity**. The MCP tool `arondir_capabilities` reports the configured `workers` and the current `active_workers`. A busy controller may be scanning with zero active jobs.
+
+#### Manage the queue
+
+Open **Queue** at `/queue` on the [dashboard](deploy/README.md#activity-dashboard-and-mcp-server). **Running** shows occupied slots and links to the live logs. **Configure workers** opens the TOML editor when enabled. Use **Refresh** to see the latest state.
+
+| List | What the controls affect |
+|---|---|
+| **Waiting** | Chat and MCP submissions, followed by standalone Autoresearch jobs. Move jobs up or down to change this order. Chat and MCP controls require `jobs:steer` in the worker's `mcp.max_scopes`. |
+| **Git queue** | Unclaimed assignments from the latest scan of the private specs branch. These have their own order. The worker rechecks the exact file before claiming or cancelling it. Editing the spec creates a new queue entry. |
+
+**Pause** keeps a waiting job in place until **Resume**. Workers skip paused jobs, unmet dependencies and conflicts with a running assignment. Ordering and pauses survive restarts. A stale form shows the current queue so you can retry the change.
+
+Choose **Cancel** and **Confirm cancel** to request cancellation. For an unclaimed Git assignment the controller records `status: cancelled` on the specs branch. Running Chat, MCP and standalone Autoresearch jobs use their usual cancellation checkpoints. A request cannot undo a published change. Manage automatic GitHub review requests under **Reviews**.
+
 #### Choose an identity per task
 
 To publish reviews as a GitHub App and implement changes as `owner`, add these tables to the local worker configuration. Replace both example IDs and restart the worker.

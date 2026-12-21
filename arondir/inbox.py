@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -402,6 +403,8 @@ class InboxClient:
             caps["worker_busy"] = status["worker_busy"]
         else:
             caps["worker_busy"] = bool(caps.get("worker_busy", False))
+        caps.setdefault("workers", 1)
+        caps["active_workers"] = status.get("active_workers", 0) if isinstance(status, dict) else 0
         return caps
 
     def _pending_command_repo(self, cmd: dict) -> str | None:
@@ -571,12 +574,13 @@ class InboxClient:
         attachments_manifest: list[dict], *, plan: dict | None = None,
     ) -> dict:
         command_id = f"cmd-{uuid.uuid4().hex[:24]}"
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        created = datetime.now(UTC)
+        stamp = created.strftime("%Y%m%dT%H%M%S%fZ")
         envelope = {
             "schema_version": SCHEMA_VERSION,
             "command_id": command_id,
             "command_type": command_type,
-            "created_at": _now(),
+            "created_at": created.isoformat(timespec="microseconds").replace("+00:00", "Z"),
             "job_id": job_id,
             "session_id": session_id,
             "granted_scopes": list(granted_scopes),
@@ -828,6 +832,7 @@ class InboxWorker:
         self.submissions_dir = self.public_state_dir / "submissions"
         self.mcp_auth_dir = self.data_dir / "mcp-auth"
         self.logs_dir = self.data_dir / "logs"
+        self._projection_lock = Lock()
 
     def ensure_dirs(self) -> None:
         """Create shared inbox, public-state, mcp-auth, and logs directories with mode 0o700."""
@@ -860,6 +865,7 @@ class InboxWorker:
         caps = {
             "schema_version": SCHEMA_VERSION,
             "enabled": bool(mcp_cfg.get("enabled", False)),
+            "git_queue": bool(config.get("specs_url")),
             "allowed_repos": list(config.get("allowed_repos", [])),
             "supported_job_types": list(supported_job_types),
             "allow_auto_merge": bool(mcp_cfg.get("allow_auto_merge", False)),
@@ -878,12 +884,14 @@ class InboxWorker:
                 "default_open_pr": bool(ar_cfg.get("default_open_pr", True)),
             },
             "worker_busy": bool(worker_busy),
+            "workers": config.get("workers", 1),
             "updated_at": _now(),
         }
         _atomic_write_json(self.public_state_dir / "capabilities.json", caps)
         self.set_worker_busy(worker_busy)
 
-    def set_worker_busy(self, busy: bool, *, command=None, run_id=None, work_type=None, repo=None) -> None:
+    def set_worker_busy(self, busy: bool, *, command=None, run_id=None, work_type=None, repo=None,
+                        running=None) -> None:
         """Atomically update public-state/worker-status.json."""
         _mkdir_private(self.public_state_dir)
         details = {"command": command, "run_id": run_id, "work_type": work_type, "repo": repo}
@@ -892,6 +900,8 @@ class InboxWorker:
             {
                 "schema_version": SCHEMA_VERSION,
                 "worker_busy": bool(busy),
+                "active_workers": len(running) if running is not None else int(bool(work_type)),
+                "running": running or [],
                 "updated_at": _now(),
                 **{k: v for k, v in details.items() if busy and v},
             },
@@ -911,14 +921,17 @@ class InboxWorker:
             and now_ts < retry_after
         )
 
-    def due_pending_files(self, now_ts: float | None = None) -> list[Path]:
+    def due_pending_files(self, now_ts: float | None = None, *, busy_ids=()) -> list[Path]:
         """Return pending command files that are ready to process (excluding backed-off deferrals)."""
         current = time.time() if now_ts is None else float(now_ts)
         due: list[Path] = []
         for path in self.pending_files():
             data = _read_json(path)
-            if isinstance(data, dict) and self._is_deferred(data, current):
-                continue
+            if isinstance(data, dict):
+                if self._is_deferred(data, current) or (
+                    isinstance(data.get("job_id"), str) and data["job_id"] in busy_ids
+                ):
+                    continue
             due.append(path)
         return due
 
@@ -947,7 +960,7 @@ class InboxWorker:
             return True
         return False
 
-    def drain_pending(self, handler: Callable[[dict], tuple[bool | None, str | None]]) -> int:
+    def drain_pending(self, handler: Callable[[dict], tuple[bool | None, str | None]], *, busy_ids=()) -> int:
         """Drain pending commands, quarantining malformed JSON or rejected commands."""
         _mkdir_private(self.processed_dir)
         _mkdir_private(self.rejected_dir)
@@ -1008,6 +1021,10 @@ class InboxWorker:
                 )
                 continue
 
+            # Keep controls visible to the running job's pre-write checks. An
+            # in-memory checkpoint must never overwrite a consumed cancellation.
+            if isinstance(cmd.get("job_id"), str) and cmd["job_id"] in busy_ids:
+                continue
             now_ts = time.time()
             if self._is_deferred(cmd, now_ts):
                 continue
@@ -1102,6 +1119,10 @@ class InboxWorker:
 
     def write_job_projection(self, projection: dict) -> None:
         """Atomically write public-state/jobs/<job_id>.json and update public-state/index.json."""
+        with self._projection_lock:
+            self._publish_job(projection)
+
+    def _publish_job(self, projection: dict) -> None:
         if not isinstance(projection, dict):
             raise InboxError("projection must be an object")
         job_id = _validate_id(projection.get("job_id"), "job_id")

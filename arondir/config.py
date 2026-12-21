@@ -134,7 +134,7 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
             raise ValueError("github.specs in app mode requires a github.com remote or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
-    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20),
+    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20), ("workers", 1),
                          ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")

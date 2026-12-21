@@ -1,0 +1,231 @@
+"""Multiple job workers share the supervisor's lock and durable inbox."""
+
+import fcntl
+import json
+import threading
+
+import pytest
+
+from arondir import cli
+from arondir.config import parse
+from arondir.github import GitHub, GitHubError
+from arondir.inbox import InboxClient, InboxWorker
+from arondir.workflow import Workflow
+
+
+BASE = """owner = "example-bot"
+allowed_repos = ["example/*"]
+model = "test"
+endpoint = "http://localhost:8000/v1"
+"""
+
+
+def test_workers_default_and_editor_override(tmp_path):
+    path = tmp_path / "config.toml"
+    assert parse(BASE, path).get("workers") == 1
+    assert parse(BASE + "workers = 2", path, strict=True)["workers"] == 2
+
+
+@pytest.mark.parametrize("value", ["false", "0", "-1", "1.5", '"2"'])
+def test_invalid_worker_count_rejected(tmp_path, value):
+    with pytest.raises(ValueError, match="workers"):
+        parse(BASE + f"workers = {value}", tmp_path / "config.toml")
+
+
+@pytest.fixture
+def queue(tmp_path, monkeypatch):
+    config = parse(BASE + f'data_dir = "{tmp_path}"\nworkers = 2\n[mcp]\nenabled = true', tmp_path / "config.toml")
+    inbox = InboxWorker(tmp_path)
+    inbox.ensure_dirs()
+    client = InboxClient(inbox.inbox_dir, inbox.public_state_dir, inbox.logs_dir)
+    monkeypatch.setattr(Workflow, "_login", lambda self: None)
+    return config, inbox, client
+
+
+def submit(client, name, **options):
+    job_id = f"mcp-example-{name}"
+    client.enqueue_command(
+        "submit", job_id=job_id, session_id="session", granted_scopes=["jobs:submit"],
+        session_repos=None, payload={"job_type": "implementation", "target_repo": "example/app",
+                                     "spec": name, **options},
+    )
+    return job_id
+
+
+def test_two_jobs_overlap_and_keep_separate_run_logs(queue, monkeypatch, tmp_path):
+    config, inbox, client = queue
+    ids = {submit(client, name) for name in ("first", "second")}
+    ready = threading.Barrier(2, timeout=3)
+
+    def run(self, job):
+        ready.wait()
+        self._event(job, "implementing")
+        job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(Workflow, "run", run)
+    assert cli._run_pass("run", config, tmp_path, inbox=inbox, inbox_only=True) == 0
+    index = json.loads((inbox.public_state_dir / "index.json").read_text())
+    assert {row["job_id"] for row in index["jobs"] if row["status"] == "completed"} == ids
+    for job_id in ids:
+        job = json.loads((inbox.jobs_dir / f"{job_id}.json").read_text())
+        run_id, = job["run_ids"]
+        log = (inbox.logs_dir / f"run-{run_id}.jsonl").read_text().splitlines()
+        assert [event["job_id"] for event in map(json.loads, log) if event["event"] == "job.started"] == [job_id]
+        assert json.loads(log[-1])["success"] is True
+    assert not client.capabilities()["worker_busy"]
+
+
+def test_serve_picks_up_late_job_without_consuming_active_controls(queue, monkeypatch, tmp_path):
+    config, inbox, client = queue
+    first = submit(client, "first")
+    stop = threading.Event()
+    second_started = threading.Event()
+    seen = []
+    vetoed = []
+
+    def run(self, job):
+        seen.append(job.mcp_id)
+        if job.mcp_id == first:
+            client.enqueue_command("cancel", job_id=first, session_id="session", granted_scopes=["jobs:steer"],
+                                   session_repos=None, payload={})
+            submit(client, "late")
+            if not second_started.wait(3):
+                stop.set()
+                raise RuntimeError("The free worker did not pick up a new submission")
+            with pytest.raises(RuntimeError, match="cancelled"):
+                job.assert_current()
+            vetoed.append(job.mcp_id)
+        else:
+            with (tmp_path / "worker.lock").open("a") as probe, pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            job.update(status="completed", implementation_status="completed")
+            stop.set()
+            second_started.set()
+
+    monkeypatch.setattr(Workflow, "run", run)
+    assert cli.serve(config, tmp_path, stop_event=stop, inbox_interval=0.01) == 0
+    assert seen == [first, "mcp-example-late"]
+    assert vetoed == [first]
+    assert inbox.has_pending_control(first)["cancel"]
+    assert cli._run_pass("run", config, tmp_path, inbox=inbox, inbox_only=True) == 0
+    assert json.loads((inbox.jobs_dir / f"{first}.json").read_text())["status"] == "cancelled"
+
+
+def test_conflicting_prs_wait_while_a_free_worker_takes_other_work(queue, monkeypatch, tmp_path):
+    config, inbox, client = queue
+    for name in ("one", "two"):
+        submit(client, name, job_type="pr_review", pr_url="https://github.com/example/app/pull/42",
+               review_request_id=name)
+    other = submit(client, "independent")
+    monkeypatch.setattr(Workflow, "_eligible_review", lambda *_: True)
+    started = []
+    ready = threading.Barrier(2, timeout=3)
+
+    def run(self, job):
+        started.append(job.mcp_id)
+        if len(started) <= 2:
+            ready.wait()
+        job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(Workflow, "run", run)
+    assert cli._run_pass("run", config, tmp_path, inbox=inbox, inbox_only=True) == 0
+    assert other in started[:2]
+    assert sorted(started) == ["mcp-example-independent", "mcp-example-one", "mcp-example-two"]
+
+
+def test_parallel_monitor_advances_cursor_in_queue_order_after_one_failure(queue, monkeypatch, tmp_path):
+    config, inbox, client = queue
+    for number in (1, 2, 3):
+        submit(client, f"pr{number}", job_type="pr_maintenance", pr_url=f"https://github.com/example/app/pull/{number}")
+    config["monitor_limit"] = 2
+    ready = threading.Barrier(2, timeout=3)
+    finished = []
+
+    def monitor(self, job):
+        index = ready.wait()
+        finished.append(job.key)
+        if index == 0:
+            raise RuntimeError("One PR failed")
+        job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(Workflow, "monitor", monitor)
+    assert cli._run_pass("monitor", config, tmp_path, inbox=inbox, mcp_only=True) == 1
+    keys = sorted(p.stem for p in (tmp_path / "assignments").glob("*.json"))
+    assert sorted(finished) == keys[:2]
+    assert (tmp_path / "monitor-cursor-mcp").read_text() == keys[1]
+    assert not client.capabilities()["worker_busy"]
+
+
+def test_stopping_does_not_skip_unstarted_monitor_jobs(queue, monkeypatch, tmp_path):
+    config, inbox, client = queue
+    for number in (1, 2, 3):
+        submit(client, f"pr{number}", job_type="pr_maintenance", pr_url=f"https://github.com/example/app/pull/{number}")
+    stop = threading.Event()
+    started = []
+    ready = threading.Barrier(2, timeout=3)
+
+    def monitor(self, job):
+        started.append(job.key)
+        ready.wait()
+        stop.set()
+
+    monkeypatch.setattr(Workflow, "monitor", monitor)
+    assert cli._run_pass("monitor", config, tmp_path, inbox=inbox, stopping=stop.is_set) == 0
+    keys = sorted(p.stem for p in (tmp_path / "assignments").glob("*.json"))
+    assert sorted(started) == keys[:2]
+    assert (tmp_path / "monitor-cursor").read_text() == keys[1]
+
+
+def test_busy_count_tracks_active_jobs_until_the_last_worker_finishes(queue, monkeypatch, tmp_path):
+    config, inbox, client = queue
+    inbox.write_capabilities(config, ["implementation"])
+    ids = {submit(client, name) for name in ("left", "right", "next")}
+    ready = threading.Barrier(2, timeout=3)
+    started = []
+    counts = []
+
+    def run(self, job):
+        started.append(job.mcp_id)
+        if len(started) <= 2:
+            ready.wait()
+            counts.append(client.capabilities().get("active_workers"))
+            ready.wait()
+        job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(Workflow, "run", run)
+    assert cli._run_pass("run", config, tmp_path, inbox=inbox) == 0
+    assert counts == [2, 2]
+    assert sorted(started) == sorted(ids)
+    caps = client.capabilities()
+    assert caps["workers"] == 2 and caps["active_workers"] == 0 and not caps["worker_busy"]
+
+
+def test_idle_slot_does_not_recheck_unavailable_pr_on_each_inbox_poll(queue, monkeypatch, tmp_path):
+    config, inbox, client = queue
+    submit(client, "running")
+    submit(client, "unavailable", job_type="pr_review", pr_url="https://github.com/example/app/pull/42")
+    polls = []
+    requests = []
+    stop = threading.Event()
+    wait = cli.wait
+
+    def unavailable(self, repo, number):
+        requests.append(number)
+        raise GitHubError("HTTP 404")
+
+    def tick(*args, **kwargs):
+        polls.append(len(requests))
+        if len(polls) >= 3:
+            stop.set()
+        return wait(*args, **kwargs)
+
+    def run(self, job):
+        assert stop.wait(3)
+        job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(Workflow, "run", run)
+    monkeypatch.setattr(GitHub, "pull", unavailable)
+    monkeypatch.setattr(cli, "wait", tick)
+    assert cli._run_pass("run", config, tmp_path, inbox=inbox, inbox_interval=0.01, stopping=stop.is_set) == 0
+    assert requests and len(polls) >= 3
+    assert len(requests) == polls[0]

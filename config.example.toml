@@ -20,6 +20,8 @@ model = "local-coder"
 # Arondir zapisze ostrzeżenie i przekaże zadanie bez reguł.
 rules_file = "~/.config/agents/AGENTS.md"
 timeout = 900
+# Set to 2 to let one arondir serve process work on two independent jobs at once.
+workers = 1
 monitor_limit = 20
 retention_days = 30
 # Discover and prepare a frozen offline environment for pnpm projects.

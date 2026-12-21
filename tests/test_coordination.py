@@ -83,6 +83,38 @@ def test_concurrent_writer_content_survives_state_update(tmp_path):
     assert "implementation_status: implementing" in queue.spec()
 
 
+def test_workers_can_finish_more_assignments_than_the_git_retry_budget(tmp_path, monkeypatch):
+    import threading
+
+    from arondir import cli
+    from arondir.config import parse
+    from arondir.workflow import Workflow
+
+    queue = Queue(tmp_path)
+    for i in range(1, 8):
+        queue.write(f"project/requirements/{i}.md", SPEC.replace("issues/12", f"issues/{12+i}"))
+    root = tmp_path / "state"
+    inbox = cli.InboxWorker(root)
+    inbox.ensure_dirs()
+    config = parse(
+        f'data_dir = "{root}"\nspecs_url = "{queue.remote}"\nworkers = 8\n'
+        'owner = "controller"\nallowed_repos = ["example/*"]\nmodel = "test"\nendpoint = "http://localhost:8000/v1"',
+        tmp_path / "config.toml",
+    )
+    ready = threading.Barrier(8, timeout=30)
+
+    def finish(self, job):
+        ready.wait()
+        job.update(implementation_status="implementing")
+        job.update(implementation_status="completed", status="completed")
+
+    monkeypatch.setattr(Workflow, "eligible", lambda self, job: True)
+    monkeypatch.setattr(Workflow, "run", finish)
+    assert cli._run_pass("run", config, root, inbox=inbox) == 0
+    completed = git(queue.remote, "grep", "-l", "implementation_status: completed", "main")
+    assert len(completed.splitlines()) == 8
+
+
 def test_material_legacy_update_normalizes_owner(tmp_path):
     queue = Queue(tmp_path)
     queue.write(REL, SPEC.replace("ready_for_implementation", "in_progress\nclaimed_by: old-controller"))
@@ -1005,3 +1037,75 @@ def test_inbox_claim_exclusive_prevents_competing_claimer_overwrite(tmp_path):
     persisted = winner_store._record(key)
     assert persisted["inbox"]["meta"]["claimed_by"] == "winner"
     assert not (inbox_dir / f"job-{job_id}.json").exists()
+
+
+def test_dashboard_orders_and_cancels_only_unchanged_unclaimed_git_specs(tmp_path):
+    import re
+    from starlette.testclient import TestClient
+    from arondir.web import create_app
+
+    queue = Queue(tmp_path)
+    queue.write("project/requirements/second.md", SPEC.replace("issues/12", "issues/13"))
+    store = queue.store()
+    inbox = store.inbox
+    inbox.ensure_dirs()
+    inbox.write_capabilities(store.config, ["implementation"])
+    app = create_app(logs_dir=inbox.logs_dir, public_state_dir=inbox.public_state_dir, inbox_dir=inbox.inbox_dir,
+                     allowed_hosts={"testserver"})
+    assert store.next_job(eligible=lambda job: False) is None
+    with TestClient(app, follow_redirects=False) as browser:
+        def edit(index, action):
+            page = browser.get("/queue").text
+            assert "Git queue" in page and "Add a greeting" not in page and REL not in page
+            forms = re.findall(r'<form method="post" action="/queue">(.*?)</form>', page, re.S)
+            form = dict(re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', forms[index]))
+            assert form["ref"].startswith("git:")
+            response = browser.post("/queue", data=dict(form, action=action), headers={"Origin": "http://testserver"})
+            assert response.status_code == 303, response.text
+
+        page = browser.get("/queue").text
+        assert "Issue #12" in page and "Issue #13" in page
+        edit(1, "up")
+        edit(0, "pause")
+        assert store.next_job(eligible=lambda job: bool(job.meta["source_issue_url"].endswith("/13"))) is None
+        edit(0, "resume")
+        job = store.next_job()
+        assert job.meta["source_issue_url"].endswith("/13")
+        assert "Issue #13" not in browser.get("/queue").text
+        edit(0, "cancel")
+        queue.write(REL, SPEC.replace("Add a greeting.", "Changed requirements."))
+        assert store.next_job(eligible=lambda job: False) is None
+        assert "ready_for_implementation" in queue.spec()
+        assert "Cancellation requested" not in browser.get("/queue").text
+        edit(0, "cancel")
+        assert queue.store().next_job(eligible=lambda job: False) is None
+        assert "status: cancelled" in queue.spec() and "Changed requirements." in queue.spec()
+        assert "claimed_by" not in queue.spec()
+        assert "Issue #12" not in browser.get("/queue").text
+
+
+def test_deferred_git_request_runs_when_conflicting_worker_finishes(tmp_path, monkeypatch):
+    from arondir import cli
+    from arondir.config import parse
+    from arondir.workflow import Workflow
+
+    queue = Queue(tmp_path)
+    review = SPEC.replace("source_issue_url: https://github.com/example/project/issues/12",
+                          "work_type: pr_review\nsource_pr_url: https://github.com/example/project/pull/42")
+    queue.write(REL, review)
+    queue.write("project/requirements/second.md", review.replace("custom:", "review_request_id: another\ncustom:"))
+    config = parse(
+        f'data_dir = "{tmp_path}"\nspecs_url = "{queue.remote}"\nworkers = 2\n'
+        'owner = "controller"\nallowed_repos = ["example/*"]\nmodel = "test"\nendpoint = "http://localhost:8000/v1"',
+        tmp_path / "config.toml",
+    )
+    started = []
+
+    def finish(self, job):
+        started.append(job.path)
+        job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(Workflow, "eligible", lambda self, job: True)
+    monkeypatch.setattr(Workflow, "run", finish)
+    assert cli._run_pass("run", config, tmp_path, inbox=cli.InboxWorker(tmp_path)) == 0
+    assert started == [REL, "project/requirements/second.md"]
