@@ -213,9 +213,9 @@ def _notify_autoresearch_complete_if_needed(job, repo, stage, outcome, url, obse
                 snapshot = read_state(state_dir, state_job_id)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 trace.emit("autoresearch.state_read_failed", error=str(exc))
-    pr_url = url or (snapshot.get("pr_url") if snapshot else "") or ""
+    item_url = url or (snapshot.get("pr_url") if snapshot else "") or job.meta.get("source_issue_url", "")
     summary = _autoresearch_completion_summary(stage, outcome, snapshot, observed)
-    alerts.notify_autoresearch_complete(notif_job_id, repo, summary, url=pr_url)
+    alerts.notify_autoresearch_complete(notif_job_id, repo, summary, url=item_url, state_job_id=state_job_id)
 
 
 def process_job(job, action, trace, alerts, config=None, *, notify=True):
@@ -223,6 +223,12 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
     scope_fields = {"job": job.key, "repo": repo}
     if job.meta.get("work_type") == "autoresearch":
         scope_fields["research_id"] = _autoresearch_job_id(job)[1]
+
+    def report_fault(kind, detail, *, cause=None):
+        url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url")
+        alerts.issue(job.key, kind, detail, repo=repo, url=url, cause=cause,
+                     research_id=scope_fields.get("research_id", ""))
+
     mcp_id = getattr(job, "mcp_id", None)
     if mcp_id:
         scope_fields["job_id"] = mcp_id
@@ -258,9 +264,9 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
             failed_stage = trace.last_stage.get("stage") or job.meta.get("implementation_status") or "assignment"
             summary = f"{type(exc).__name__} during {failed_stage}. See the private run log for details."
             if environment_request and job.meta.get("implementation_status") != "failed":
-                alerts.issue(job.key, "blocked", detail, repo=repo)
+                report_fault("blocked", detail)
             else:
-                alerts.issue(job.key, "failed", summary, repo=repo, cause=getattr(exc, "alert_cause", detail))
+                report_fault("failed", summary, cause=getattr(exc, "alert_cause", detail))
             print(f"{job.key}: {detail} (run {trace.run_id})", file=sys.stderr)
             return False
         stage = job.meta.get("implementation_status", "inspected")
@@ -275,9 +281,9 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
                   "verified_checks": len(local.get("verification", []))}
         trace.emit("job.finished", **report)
         if stage == "blocked":
-            alerts.issue(job.key, "blocked", reason or "Assignment requires attention", repo=repo, url=url)
+            report_fault("blocked", reason or "Assignment requires attention")
         elif stage == "failed":
-            alerts.issue(job.key, "failed", reason or "Assignment failed", repo=repo, url=url)
+            report_fault("failed", reason or "Assignment failed")
         else:
             alerts.clear(job.key)
             if notify and job.meta.get("work_type") == "autoresearch" and stage in {"completed", "pr_open"}:

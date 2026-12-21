@@ -8,7 +8,7 @@ from starlette.testclient import TestClient
 
 from arondir import ui
 from arondir.autoresearch_store import write_state
-from arondir.email_template import render_alert
+from arondir.email_template import AlertLinks, render_alert
 from arondir.telemetry import Trace
 from arondir.web import create_app
 
@@ -296,7 +296,8 @@ def test_email_alert_uses_unified_palette_and_no_legacy_parchment():
             "Sample detail line",
             "acme/app#12",
             "acme/app",
-            "https://github.com/acme/app/pull/12",
+            AlertLinks(repo="acme/app", url="https://github.com/acme/app/pull/12",
+                       origin="https://example.org", run_id="a" * 32),
             "a" * 32,
             "run.jsonl",
         )
