@@ -194,6 +194,26 @@ def test_discovery_uses_direct_review_requests_and_returns_canonical_urls(monkey
     assert gh_client.review_requests("worker") == ["https://github.com/acme/lib/pull/7"]
 
 
+def test_auto_review_lists_open_prs_across_pages_of_one_repository(monkeypatch):
+    client = GitHub()
+    paths = []
+
+    def api(path, **kwargs):
+        paths.append(path)
+        link = 'Link: <https://api.github.com/repositories/123/pulls?page=2>; rel="next"'
+        headers = link + "\n" if len(paths) == 1 else ""
+        return "HTTP/2 200 OK\n" + headers + "\n" + json.dumps([{"number": len(paths)}])
+
+    monkeypatch.setattr(client, "api", api)
+    assert client.open_review_pulls("acme/lib") == [
+        "https://github.com/acme/lib/pull/1", "https://github.com/acme/lib/pull/2",
+    ]
+    assert paths == [
+        "repos/acme/lib/pulls?state=open&per_page=100",
+        "repos/acme/lib/pulls?state=open&per_page=100&page=2",
+    ]
+
+
 def test_cli_runs_manual_review_scan_and_proposal_with_worker_lock(tmp_path, monkeypatch, capsys):
     import fcntl
     import arondir.review_config as config

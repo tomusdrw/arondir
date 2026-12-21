@@ -196,6 +196,11 @@ class GitHub:
     def review_requests(self, login):
         return self._review_search("--review-requested", login)
 
+    def open_review_pulls(self, repo):
+        """List candidates within the configured target. The watcher verifies each live PR."""
+        pulls = self._items(f"repos/{repo}/pulls", endpoint="pulls", state="open")
+        return [f"https://github.com/{repo}/pull/{pull['number']}" for pull in pulls]
+
     def review_command_pulls(self, slug):
         # A text search also finds app slugs that GitHub doesn't resolve as user mentions.
         return self._review_search("--match", "comments", f'"{slug}"')

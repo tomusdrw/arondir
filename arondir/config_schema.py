@@ -68,10 +68,14 @@ SCHEMA = _table(
         },
     ),
     reviews=_table(
-        enabled=_field("boolean", "Watch direct GitHub review requests.", False),
+        enabled=_field("boolean", "Watch GitHub review requests, commands and opted-in repositories.", False),
         poll_seconds=_field("integer", "Seconds between review scans.", 30, maximum=86400),
         delay_seconds=_field("integer", "Wait after the latest push, in seconds.", 1800, minimum=0, maximum=86400),
-        trusted_repos=_field("array", "Exact allowed repositories with automatic review consent.", []),
+        trusted_repos=_field("array", "Approve requested reviews in these exact allowed repositories.", []),
+        auto_review_repos=_field(
+            "array", "Discover and publicly review open PRs without a request in these exact allowed repositories. "
+            "Requires github.pr_review set to app.", [],
+        ),
         instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
         config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
         config_branch=_field("string", "Trusted branch for the review policy.", "main"),

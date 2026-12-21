@@ -48,11 +48,12 @@ def _discussion(owner, author, thread, inline, reviews, slug):
     return result
 
 
-def _valid_pull(pull, repo, number, owner, actor):
+def _valid_pull(pull, repo, number, owner, actor, *, auto_review):
+    author = (pull.get("user") or {}).get("login", "").lower()
     return (pull.get("state") == "open" and not pull.get("merged") and pull.get("number") == number
             and ((pull.get("base") or {}).get("repo") or {}).get("full_name", "").lower() == repo
             and type(pull.get("id")) is int and type(pull["base"]["repo"].get("id")) is int
-            and (pull.get("user") or {}).get("login", "").lower() not in {"", owner, actor.lower()})
+            and author not in {"", actor.lower()} and (auto_review or author != owner))
 
 
 def _job_key(row):
@@ -67,6 +68,7 @@ class ReviewJob:
     def __init__(self, watch, row):
         self.watch = watch
         self.row = row
+        self.auto_review = row["repo"] in watch.auto_repos
         self.outcome = None
         self.key = _job_key(row)
         self.body = watch.policy["instructions"] or "Review this pull request and follow up on fixes and questions."
@@ -147,7 +149,8 @@ class ReviewJob:
         repo, number = row["repo"], row["number"]
         if self.local["review_policy"] != digest(watch.policy):
             return "review policy changed since inspection"
-        if (not _valid_pull(pull, repo, number, watch.owner, watch.worker.actor) or pull.get("id") != row["pull_id"]
+        if (not _valid_pull(pull, repo, number, watch.owner, watch.worker.actor, auto_review=self.auto_review)
+                or pull.get("id") != row["pull_id"]
                 or pull["base"]["repo"]["id"] != row["repo_id"]
                 or pull.get("draft") or pull["head"]["sha"] != self.local["review_event"]["head"]):
             return "pull request is no longer ready for this review"
@@ -164,7 +167,7 @@ class ReviewJob:
                 return "review command changed or was withdrawn"
             if live:
                 return None
-        if _requested(pull, watch.owner):
+        if self.auto_review or _requested(pull, watch.owner):
             return None
         if not self.meta.get("review_url") or _request_event(
             watch.github, repo, number, watch.owner
@@ -193,6 +196,7 @@ class ReviewWatch:
         self.trusted = self.state["trusted_repos"]
         # New credentials can see different PRs, even for the same owner and allowlist.
         app = worker.github_app
+        self.auto_repos = policy["auto_review_repos"] if app else []
         scope = digest([config["allowed_repos"], [app.app_id, app.installation_id] if app else None])
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
@@ -202,6 +206,12 @@ class ReviewWatch:
                 row.pop("idle", None)
                 row.pop("change", None)
                 row.pop("last_event", None)
+        if self.state.get("auto_review_repos", []) != self.auto_repos:
+            self.state["auto_review_repos"] = self.auto_repos
+            self.state.pop("discovery", None)
+            for row in self.rows.values():
+                row.pop("idle", None)
+                row.pop("change", None)
         for key, row in list(self.rows.items()):
             if not self.allowed(row["repo"]):
                 self.remove(key)
@@ -252,7 +262,7 @@ class ReviewWatch:
     def authorized(self, row):
         repo = row["repo"]
         return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
-                and (row.get("approved") or repo in self.policy["trusted_repos"]
+                and (row.get("approved") or repo in self.auto_repos or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
 
     def save(self):
@@ -289,7 +299,8 @@ class ReviewWatch:
                 "last_search_at": self.state.get("discovery", {}).get("at"),
             },
             "paused_by_policy": not self.policy["enabled"] and self.config.get("reviews", {}).get("enabled", False),
-            "trusted_repos": sorted(self.trusted), "configured_repos": self.policy["trusted_repos"],
+            "trusted_repos": sorted(self.trusted),
+            "configured_repos": list(dict.fromkeys(self.policy["trusted_repos"] + self.auto_repos)),
         })
 
     def decisions(self):
@@ -328,12 +339,13 @@ class ReviewWatch:
             searches = [(self.github.review_requests, self.config["owner"])]
             if self.slug:
                 searches.append((self.github.review_command_pulls, self.slug))
+                searches.extend((self.github.open_review_pulls, repo) for repo in self.auto_repos)
             urls = []
-            for search, login in searches:
+            for search, target in searches:
                 try:
-                    urls.extend(search(login))
+                    urls.extend(search(target))
                 except GitHubError as exc:
-                    # Either search can still return valid candidates when the other fails.
+                    # Preserve results from independent sources when one is unavailable.
                     self.scan["errors"] += 1
                     self.worker.emit("review_discovery_failed", reason=str(exc))
             found = {}
@@ -405,7 +417,7 @@ class ReviewWatch:
             self.record("identity_changed", repo, number)
             row.update(status="blocked", detail="Restore the previous GitHub identity to reconcile the pending review.")
             return
-        if not _valid_pull(pull, repo, number, self.owner, self.worker.actor):
+        if not _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos):
             if pull.get("state") == "closed" or pull.get("merged"):
                 kind = "closed"
             elif (pull.get("user") or {}).get("login", "").lower() in {self.owner, self.worker.actor.lower()}:
@@ -436,6 +448,7 @@ class ReviewWatch:
 
     def _inspect_pull(self, key, repo, number, pull, force):
         row = self.rows.get(key)
+        auto_review = repo in self.auto_repos
         requested = _requested(pull, self.owner)
         repo_id = pull["base"]["repo"]["id"]
         if row and (row["pull_id"] != pull["id"] or row["repo_id"] != repo_id):
@@ -459,7 +472,7 @@ class ReviewWatch:
                 row["local"].pop("pending")
                 pending = None
         if not row:
-            if not requested and not command:
+            if not requested and not command and not auto_review:
                 self.record("not_requested", repo, number)
                 return
             row = self.rows[key] = {"id": uuid4().hex, "pull_id": pull["id"], "repo_id": repo_id,
@@ -469,7 +482,11 @@ class ReviewWatch:
         if stopped(row):
             self.record("ignored", repo, number)
             return
-        if not requested and not command and not row.get("handled") and not pending:
+        # A previous unsolicited review cannot authorize follow-up after the operator
+        # removes this repository, even if requested reviews are still trusted.
+        handled = row.get("handled")
+        if (not auto_review and not requested and not command and not pending
+                and (not handled or handled.get("auto_review"))):
             self.record("withdrawn", repo, number)
             self.remove(key)
             return
@@ -493,7 +510,7 @@ class ReviewWatch:
         change = [pull.get("updated_at"), head, pull["base"]["ref"], requested]
         if force or row.get("change") != change or self.now >= row.get("refresh_at", 0):
             event = _request_event(self.github, repo, number, self.owner)
-            if not requested and not command and event.get("event") == "review_request_removed":
+            if not auto_review and not requested and not command and event.get("event") == "review_request_removed":
                 self.record("withdrawn", repo, number)
                 self.remove(key)
                 return
@@ -513,6 +530,8 @@ class ReviewWatch:
                     "request": row.get("request", 0), "discussion": row["discussion"]}
         if command:
             snapshot["command"] = command
+        elif auto_review and not requested:
+            snapshot["auto_review"] = True
         return self._schedule(job, snapshot)
 
     def _schedule(self, job, snapshot):
@@ -521,6 +540,8 @@ class ReviewWatch:
         previous = job.local.get("review_event")
         if snapshot.get("command") and (not previous or previous.get("command") != snapshot["command"]):
             reason = "GitHub App command: " + snapshot["command"]["action"]
+        elif not previous and snapshot.get("auto_review"):
+            reason = "Repository auto-review"
         elif not previous or (row["requested"] and previous["request"] != snapshot["request"]):
             reason = "Direct GitHub review request"
         elif new := [key for key, value in snapshot["discussion"].items()

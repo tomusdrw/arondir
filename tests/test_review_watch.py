@@ -1078,6 +1078,111 @@ def _comment(case, body, *, login="dev", author_id=12, kind="User"):
     return comment
 
 
+@pytest.fixture
+def auto_case(app_case):
+    app_case.config["reviews"].update(auto_review_repos=["Acme/Lib"], trusted_repos=[])
+    gh = app_case.github
+    gh.review_command_pulls = lambda slug: []
+    gh.open_review_pulls = lambda repo: [f"https://github.com/{repo}/pull/7"]
+    return app_case
+
+
+@pytest.mark.parametrize("author", ["dev", "Worker"])
+def test_auto_review_discovers_open_pr_without_request_and_posts_as_app(auto_case, author):
+    case = auto_case
+    gh = case.github
+    gh.data["user"]["login"] = author
+    gh.data["node_id"] = "PR1"
+    gh.review_activity = lambda ids, owner: {}
+    case.poll()
+    case.poll(1)
+    case.poll(121)
+    assert len(case.prompts) == len(gh.submissions) == 1
+    assert "Repository auto-review" in case.prompts[0]
+    assert gh.submissions[0]["user"]["login"] == "green-elf[bot]"
+    assert gh.submissions[0]["body"].startswith("Looks good.")
+    assert case.state()["configured_repos"] == ["acme/lib"]
+    gh.data["head"]["sha"] = "c" * 40
+    case.poll(122)
+    assert case.state()["requests"][0]["status"] == "delayed"
+    case.poll(212)
+    assert len(gh.submissions) == 2 and gh.submissions[-1]["commit_id"] == "c" * 40
+
+
+def test_auto_review_draft_self_stop_and_operator_ignore(auto_case):
+    case = auto_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    case.poll()
+    assert not case.state()["requests"]
+    gh.data["user"]["login"] = "dev"
+    gh.data["draft"] = True
+    case.poll(1)
+    assert case.state()["requests"][0]["detail"].startswith("Waiting for the draft")
+    gh.data["draft"] = False
+    _comment(case, "@green-elf stop")
+    case.poll(2)
+    assert not case.prompts
+    _comment(case, "@green-elf review")
+    case.poll(3)
+    case.command("ignore")
+    _comment(case, "@green-elf rereview")
+    case.poll(4)
+    assert len(gh.submissions) == 1
+    assert case.state()["requests"][0]["status"] == "ignored"
+
+
+def test_auto_review_opt_in_invalidates_cache_and_revocation_ends_unrequested_followup(auto_case):
+    case = auto_case
+    gh = case.github
+    policy = case.config["reviews"]
+    policy.update(auto_review_repos=[], trusted_repos=["acme/lib"])
+    case.poll()
+    assert not case.state()["requests"]
+    policy["auto_review_repos"] = ["acme/lib"]
+    case.poll(1)
+    assert len(gh.submissions) == 1
+    policy["auto_review_repos"] = []
+    gh.events.clear()
+    _comment(case, "Please check this path")
+    case.poll(2)
+    assert not case.state()["requests"]
+    assert len(gh.submissions) == 1
+    gh.request()
+    gh.review_requests = lambda login: ["https://github.com/acme/lib/pull/7"]
+    case.poll(123)
+    assert len(gh.submissions) == 2
+
+
+def test_auto_review_wakeup_rechecks_live_consent_before_writing(auto_case):
+    from arondir.review_hook import queue_review_refresh
+    case = auto_case
+    queue_review_refresh(case.root / "inbox", "acme/lib", 7)
+    case.during_review = lambda: _comment(case, "@green-elf stop")
+    case.poll(wake_only=True)
+    assert len(case.prompts) == 1 and not case.github.submissions
+    case.poll(1)
+    assert case.state()["requests"][0]["status"] == "ignored"
+
+
+def test_auto_review_handles_partial_discovery_and_overlapping_sources(auto_case):
+    case = auto_case
+    gh = case.github
+    case.config["reviews"]["auto_review_repos"].append("acme/other")
+    gh.review_command_pulls = lambda slug: ["https://github.com/acme/lib/pull/7"]
+    def search(repo):
+        if repo == "acme/other":
+            raise GitHubError("Not installed")
+        return ["https://github.com/acme/lib/pull/7"]
+    gh.open_review_pulls = search
+    assert not case.poll()
+    assert len(gh.submissions) == 1
+    assert case.state()["ledger"]["scans"][0]["source"] == "search_failed"
+    gh.open_review_pulls = lambda repo: []
+    assert case.poll(1)
+    assert len(gh.submissions) == 1
+
+
 def test_app_command_requires_consent_and_repeats_once_per_new_comment(app_case):
     case = app_case
     case.config["reviews"]["trusted_repos"] = []

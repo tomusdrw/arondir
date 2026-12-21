@@ -41,7 +41,9 @@ class ReviewMixin:
         manual = source == "manual" or (source is None and getattr(job, "is_manual", False))
         if (manual or self._is_mcp(job)) and job.meta.get("publish_review") is True:
             return None
-        if author == self.owner.casefold():
+        if author == self.owner.casefold() and not (
+            _automatic(job) and self.github_app and getattr(job, "auto_review", False)
+        ):
             return "self-review is blocked"
         if _automatic(job):
             return job.permission(pull)

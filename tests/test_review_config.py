@@ -26,6 +26,7 @@ def test_reviews_disabled_without_configuration(tmp_path):
     cfg = config_for(tmp_path)
     assert cfg["reviews"]["enabled"] is False
     assert cfg["reviews"]["trusted_repos"] == []
+    assert cfg["reviews"]["auto_review_repos"] == []
     assert cfg["reviews"]["config_repo"] == ""
 
 
@@ -34,6 +35,24 @@ def test_specific_trust_within_an_allowed_organization(tmp_path):
     assert cfg["reviews"]["trusted_repos"] == ["org/app", "team/app"]
     assert cfg["reviews"]["poll_seconds"] == 30
     assert cfg["reviews"]["delay_seconds"] == 30 * 60
+
+
+APP = '[github]\npr_review = "app"\n[github.app]\nid = 42\ninstallation_id = 88\n'
+
+
+def test_auto_review_is_an_explicit_app_only_repository_grant(tmp_path):
+    settings = '[reviews]\nenabled = true\nauto_review_repos = ["Org/App", "org/app", "TEAM/App"]'
+    with pytest.raises(ValueError, match="github.pr_review"):
+        config_for(tmp_path, settings)
+    cfg = config_for(tmp_path, APP + settings)
+    assert cfg["reviews"]["auto_review_repos"] == ["org/app", "team/app"]
+    assert cfg["reviews"]["trusted_repos"] == []
+
+
+@pytest.mark.parametrize("target", ["org/*", "team/other", "org/.."])
+def test_auto_review_requires_exact_allowed_targets(tmp_path, target):
+    with pytest.raises(ValueError, match="reviews.auto_review_repos"):
+        config_for(tmp_path, APP + f'[reviews]\nauto_review_repos = ["{target}"]')
 
 
 @pytest.mark.parametrize("snippet", [
@@ -93,6 +112,7 @@ def test_load_live_policy_each_poll_without_mutating_local_policy(tmp_path):
 
 
 @pytest.mark.parametrize("text", [
+    '[reviews]\nauto_review_repos = ["org/new"]',
     "allowed_repos = ['extra/*']\n[reviews]", "[other]", "",
     '[reviews]\nconfig_repo = "other/elevated"', "[reviews]\nconfig_path = 'new.toml'",
     '[reviews]\ntrusted_repos = ["another/project"]', "[reviews]\npoll_seconds = 1",
