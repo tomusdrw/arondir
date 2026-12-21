@@ -76,8 +76,6 @@ def _steps(events, active):
     failed_checks = set()
     for event in events:
         name, stage = event.get("event"), event.get("stage")
-        if name == "job.started":
-            failed_checks.clear()
         if not isinstance(stage, str) or not stage:
             continue
         stamp = event.get("time") if isinstance(event.get("time"), str) else None
@@ -191,17 +189,17 @@ def _facts(run, events, report):
         facts += fact("calendar", "Ended" if run.terminal else "Last update", format_time(run.updated, clock=True))
     if run.status == "Finished" and (passed := _number(report.get("verified_checks"))):
         facts += fact("check", "Checks passed", passed)
-    alert = next((e["event"] for e in reversed(events) if e.get("event") in ("alert.delivered", "alert.failed")), "")
+    alert = next((e["event"] for e in reversed(run.job_events) if e.get("event") in ("alert.delivered", "alert.failed")), "")
     if alert:
         facts += fact("send", "Email alert", "Sent" if alert == "alert.delivered" else "Delivery failed")
     facts += fact("hash", "Run ID", f'<span class="mono" title="{run.id}">{run.id[:8]}</span>')
     return f'<dl class="run-facts">{facts}</dl>'
 
 
-def _github_link(run, events):
+def _github_link(run):
     if not REPO.fullmatch(run.repo) or run.repo.split("/")[1] in (".", ".."):
         return ""
-    for event in reversed(events):
+    for event in reversed(run.job_events):
         for key in ("pr", "issue"):
             value = event.get(key)
             target = SOURCE.fullmatch(value) if isinstance(value, str) else None
@@ -229,11 +227,11 @@ def run_overview(run, events, *, title, experiment, has_session):
     if not events:
         return body
 
-    steps = _steps(events, run.active)
-    report = next((e for e in reversed(events) if e.get("event") in ("job.finished", "job.failed")), {})
+    steps = _steps(run.job_events, run.active)
+    report = next((e for e in reversed(run.job_events) if e.get("event") in ("job.finished", "job.failed")), {})
     headline, detail = _result(run, report, steps)
     glyph = {"Attention": "blocked", "In progress": "activity", "Incomplete": "delayed"}.get(run.status, "check")
-    links = _github_link(run, events)
+    links = _github_link(run)
     if experiment:
         links += f'<a href="/autoresearch/{run.research}">{icon("flask")} View experiments</a>'
     if has_session:

@@ -55,7 +55,10 @@ def run_title(inbox, allowed, run):
     """Only use a public title when the projection confirms this exact run."""
     if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, allowed):
         return ""
-    row = _read_json(inbox.jobs_dir / f"{run.job_id}.json")
+    try:
+        row = _read_json(inbox.jobs_dir / f"{run.job_id}.json")
+    except (OSError, ValueError):
+        return ""  # A missing public title must not hide a private run.
     if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
             and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
         return str(row.get("title") or "")[:256]

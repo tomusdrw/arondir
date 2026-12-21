@@ -124,3 +124,20 @@ def test_incomplete_run_never_claims_an_unfinished_step_passed(tmp_path):
     ])
     assert "No final result recorded" in page and "Code review" in page
     assert ">Running<" not in page and ">Done<" not in page and ">Duration<" not in page
+
+
+def test_supervisor_does_not_link_or_explain_the_previous_job(tmp_path):
+    events = [
+        {"event": "job.started", "repo": "team/app"},
+        {"event": "workflow", "stage": "verification", "check_number": 2, "exit_status": 1},
+        {"event": "job.finished", "repo": "team/app", "pr": "https://github.com/team/app/pull/42",
+         "issue": "https://github.com/team/app/issues/99", "blocker": "First job failed"},
+        {"event": "alert.delivered"},
+        {"event": "job.started", "repo": "team/app"},
+        {"event": "job.finished", "repo": "team/app", "stage": "completed"},
+        {"event": "run.finished", "success": True},
+    ]
+    summary = _page(tmp_path, events).split("<details")[0]
+    assert 'href="https://github.com/team/app"' in summary
+    assert "First job" not in summary and "Verification" not in summary and "Email alert" not in summary
+    assert "pull/42" not in summary and "issues/99" not in summary and "#42" not in summary

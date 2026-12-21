@@ -23,6 +23,7 @@ from .autoresearch_store import (
     request_cancel,
     sanitize_diagnostic_text,
 )
+from .dashboard_runs import experiment_state
 from .dashboard_session import session_panel
 from .session_log import read_session
 from .ui import (
@@ -109,16 +110,8 @@ def _format_metric_summary(metric: dict) -> str:
 
 
 def run_summary(state_dir, run):
-    """Only point to results published for this run, even across a restart."""
-    if not state_dir or run.check or not JOB_ID_RE.fullmatch(run.research):
-        return None
-    try:
-        state = read_state(state_dir, run.research)
-    except (OSError, ValueError):
-        return None
-    # Older session logs can lack the repository. Never use a mismatched snapshot.
-    if (not state or state.get("job_id") != run.research or state.get("run_id") != run.id
-            or (run.repo and state.get("repo") != run.repo)):
+    state = experiment_state(state_dir, run)
+    if not state:
         return None
     title = str(state.get("public_title") or state.get("goal_summary") or "")[:240]
     done, limit = state.get("iterations_completed"), state.get("max_iterations")

@@ -317,12 +317,7 @@ def render(
         elif session:
             refresh_seconds = 2 if active else 0
         title = "Run timeline"
-        task_title = ""
-        if inbox_client:
-            try:
-                task_title = dashboard_queue.run_title(inbox_client, allowed, run)
-            except (OSError, ValueError):
-                pass  # The trace remains readable while a projection is unavailable.
+        task_title = dashboard_queue.run_title(inbox_client, allowed, run) if inbox_client else ""
         heading = run_overview(
             run, run_events, title=task_title, experiment=run_summary(state_dir, run) if autoresearch_nav else None,
             has_session=bool(session),

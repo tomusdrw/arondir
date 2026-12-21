@@ -584,7 +584,7 @@ def test_experiment_row_links_results_to_the_right_run_and_retains_log_and_contr
         assert f'href="/autoresearch/{jid}"' not in browser.get(f"/runs/{run}").text
 
 
-def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_queue(controller, browser):
+def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_queue(controller, browser, monkeypatch):
     _, inbox, store = controller
     run_id = "1" * 32
     job = dict(job_id="job-finished", target_repo="example/app", status="completed", stage="completed",
@@ -597,6 +597,19 @@ def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_
     assert "Fix &lt;upload&gt;" in page and "private instructions" not in page
     detail = browser.get(f"/runs/{run_id}").text
     assert "<h1>Fix &lt;upload&gt;</h1>" in detail and "private instructions" not in detail
+    read_json = dashboard_queue._read_json
+
+    def missing_title(path, **kwargs):
+        if path.name == "job-finished.json":
+            raise PermissionError
+        return read_json(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_queue, "_read_json", missing_title)
+        for route in ("/", f"/runs/{run_id}"):
+            response = browser.get(route)
+            assert response.status_code == 200 and "example/app" in response.text
+            assert "Fix &lt;upload&gt;" not in response.text
     store.inbox.write_job_projection(dict(job, run_ids=["2" * 32]))
     assert "Fix &lt;upload&gt;" not in browser.get(f"/runs/{run_id}").text
     assert "Fix &lt;upload&gt;" not in browser.get("/").text
