@@ -44,6 +44,7 @@ ADMIN_COOKIE_NAME = "arondir_admin_session"
 # OAuth and session management use a different token format and SameSite policy from dashboard forms.
 CSRF_COOKIE_NAME = "arondir_mcp_csrf"
 ADMIN_SESSION_TTL_SECONDS = 12 * 3600
+ADMIN_REMEMBER_DAYS = 30
 
 FORM_CSP_HEADER = (
     "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; "
@@ -289,10 +290,10 @@ def create_app(
 
     # ---- Admin session helpers ----
 
-    def _issue_admin_cookie() -> str:
+    def _issue_admin_cookie(ttl_seconds: int) -> str:
         assert admin_key is not None
         payload = json.dumps(
-            {"exp": int(time.time()) + ADMIN_SESSION_TTL_SECONDS, "sid": secrets.token_urlsafe(16)},
+            {"exp": int(time.time()) + ttl_seconds, "sid": secrets.token_urlsafe(16)},
             separators=(",", ":"),
         ).encode("utf-8")
         encoded = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
@@ -609,8 +610,11 @@ def create_app(
 
     # ---- Admin login / logout ----
 
-    def _render_login(next_url: str, *, error: str | None = None, status_code: int = 200) -> HTMLResponse:
+    def _render_login(
+        next_url: str, *, remember: bool = False, error: str | None = None, status_code: int = 200,
+    ) -> HTMLResponse:
         err_html = f'<div class="banner error" role="alert">{escape(error)}</div>' if error else ""
+        checked = " checked" if remember else ""
         body = (
             page_heading("Sign in", meta_html=f'{icon("lock")}<span>Operator access required</span>')
             + err_html
@@ -619,6 +623,9 @@ def create_app(
             f'<input type="hidden" name="next" value="{escape(next_url)}">'
             '<div class="field"><label for="password">Admin password</label>'
             '<input type="password" id="password" name="password" autocomplete="current-password" required autofocus></div>'
+            f'<label class="ui-choice"><input type="checkbox" name="remember" value="1"{checked}>'
+            f'<span class="choice-meta"><span class="choice-name">Remember me for {ADMIN_REMEMBER_DAYS} days</span>'
+            '<span class="choice-desc">Use only on a device you trust.</span></span></label>'
             '<div class="actions"><button type="submit">Sign in</button></div>'
             '</form></div>'
         )
@@ -641,17 +648,19 @@ def create_app(
 
         form = await request.form()
         next_url = _safe_next_url(str(form.get("next") or "/"))
+        remember = form.get("remember") == "1"
         submitted = str(form.get("password") or "")
         if not hmac.compare_digest(submitted.encode("utf-8"), admin_secret.encode("utf-8")):
-            return _render_login(next_url, error="Invalid password.", status_code=401)
+            return _render_login(next_url, remember=remember, error="Invalid password.", status_code=401)
+        ttl_seconds = ADMIN_REMEMBER_DAYS * 24 * 3600 if remember else ADMIN_SESSION_TTL_SECONDS
         resp = RedirectResponse(next_url, status_code=303, headers={"Cache-Control": "no-store"})
         resp.set_cookie(
             ADMIN_COOKIE_NAME,
-            _issue_admin_cookie(),
+            _issue_admin_cookie(ttl_seconds),
             httponly=True,
             samesite="lax",
             path="/",
-            max_age=ADMIN_SESSION_TTL_SECONDS,
+            max_age=ttl_seconds,
             secure=_cookie_secure(request),
         )
         return resp

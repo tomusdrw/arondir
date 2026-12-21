@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -215,6 +216,34 @@ def test_dashboard_links_to_mcp_connection_guide_with_public_endpoint(tmp_path):
         assert "Authorization: Bearer" in sessions.text
 
 
+@pytest.mark.parametrize(
+    ("fields", "ttl"),
+    [
+        ({}, 12 * 3600),
+        ({"remember": "0"}, 12 * 3600),
+        ({"remember": "1"}, 30 * 24 * 3600),
+    ],
+)
+def test_admin_session_lifetime(tmp_path, monkeypatch, fields, ttl):
+    from arondir import web
+
+    # Advance only the server clock so the client still presents the expired cookie.
+    now = 1_800_000_000
+    monkeypatch.setattr(web, "time", SimpleNamespace(time=lambda: now))
+    app = web.create_app(logs_dir=tmp_path, admin_password="secret")
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        login = client.post("/login", data={"password": "secret", **fields})
+        assert login.status_code == 303
+        assert f"Max-Age={ttl};" in login.headers["set-cookie"]
+
+        now += ttl - 1
+        assert client.get("/").status_code == 200
+        now += 1
+        expired = client.get("/")
+        assert expired.status_code == 303
+        assert expired.headers["location"] == "/login?next=%2F"
+
+
 def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_path):
     from arondir.web import create_app
 
@@ -280,9 +309,13 @@ def test_admin_password_gates_browser_routes_not_healthz_or_mcp_metadata(tmp_pat
         assert mcp_unauth.status_code == 401
         assert "www-authenticate" in {k.lower() for k in mcp_unauth.headers}
 
-        # Wrong password fails with 401.
-        bad_login = client.post("/login", data={"password": "wrong", "next": "/mcp/sessions"}, follow_redirects=False)
+        # A failed login preserves the choice without issuing a session.
+        bad_login = client.post(
+            "/login", data={"password": "wrong", "next": "/mcp/sessions", "remember": "1"}, follow_redirects=False,
+        )
         assert bad_login.status_code == 401
+        assert "set-cookie" not in bad_login.headers
+        assert 'name="remember" value="1" checked' in bad_login.text
 
         # Open redirect in next is rejected (falls back to "/").
         good_open = client.post(
