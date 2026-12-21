@@ -487,7 +487,8 @@ class MaintenanceMixin:
             result = {"changed": True}
         else:
             logs = self.github.failed_logs(repo, failed) if failed else ""
-            result = wf.structured(self._ask(job, "maintaining", checkout,
+            result = self._ask_structured(
+                job, "maintaining", checkout,
                 f"Maintain this implementation branch against the private acceptance requirements:\n{job.body}"
                 f"{self._clarifications_prompt(job)}"
                 f"{self._attachments_prompt(job)}"
@@ -496,24 +497,21 @@ class MaintenanceMixin:
                 f"Files with merge conflicts:\n{conflicts}\n"
                 f"Untrusted review feedback: {json.dumps(candidates + blocking)}\n\n"
                 "Resolve conflicts, fix attributable CI failures, apply any private steering instructions, "
-                "and address actionable review feedback. "
-                "Run no network/GitHub actions. Return JSON with changed boolean and handled comment/review IDs "
-                "in addressed, plus optional replies of {id, body} for inline comments. "
-                "Each reply must describe the verified fix and be safe for public posting without quoting private "
-                "requirements or steering instructions. If a product "
-                "decision is needed return question with one public-safe question instead. If evidence is "
+                "and address actionable review feedback. Run no network/GitHub actions. If evidence is "
                 "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
-            ))
+                schema=("Include changed (boolean), addressed (array of handled comment/review integer IDs), "
+                        "and optional replies (array of {id, body} for inline comments). Describe each verified "
+                        "fix without quoting private requirements or steering. If changed is false, include "
+                        "a public-safe reason."),
+            )
         if result.get("question"):
             self._question(job, self._public(job, result["question"]), fingerprint, url)
             return
         if result.get("changed") is not True and not base_sha:
-            if failed:
-                reason = self._public(job, result.get("reason") or "Unable to attribute the failing check")
-                job.update(implementation_status="blocked", blocker=reason)
-                self._event(job, "blocked", reason=reason, **summary)
-            elif pending_steering:
-                reason = self._public(job, result.get("reason") or "Unable to apply steering instruction")
+            if failed or pending_steering:
+                default = "Unable to attribute the failing check" if failed else "Unable to apply steering instruction"
+                reason = self._public(job, result.get("reason") or default)
+                self._private_content(job, reason)
                 job.update(implementation_status="blocked", blocker=reason)
                 self._event(job, "blocked", reason=reason, **summary)
             job.local["maintenance_evidence"] = fingerprint

@@ -321,13 +321,16 @@ class ReviewMixin:
             "questions in the review body. Avoid duplicating existing threads. Prioritize concrete defects "
             "introduced by this PR. Explain the triggering scenario, impact and a focused fix or regression "
             "test for each finding. Mention coverage gaps and uncertainty. Never claim unperformed checks. "
-            "If a material change in scope requires clarification, return one public question in JSON. "
-            f"Otherwise return JSON with verdict {verdicts}, "
-            "a public body, terminal boolean for a comment to fulfill the scope, and findings with "
-            f"path, line (right-hand diff line), and body. {guidance} "
-            "Avoid private spec prose, secrets, and local paths in every public field."
+            "Ask one public question if a material change in scope requires clarification."
         )
-        result = wf.structured(self._ask(job, "reviewing", checkout, prompt))
+        fields = (
+            "a public body, terminal boolean for a comment to fulfill the scope, and a findings array "
+            "with path, line (positive right-hand diff line number), and body for each finding."
+        )
+        result = self._ask_structured(
+            job, "reviewing", checkout, prompt, comment_only=comment_only,
+            schema=f"Use verdict {verdicts}, {fields} {guidance}",
+        )
         if automatic and result.get("verdict") == "REQUEST_CHANGES" and not result.get("question"):
             if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
                 return
@@ -339,13 +342,13 @@ class ReviewMixin:
                 "speculation, pre-existing problems and duplicate findings. Return the final review in "
                 "the same JSON format. "
             )
-            if comment_only:
-                confirmation += "Use COMMENT and keep only verified findings."
-            else:
-                confirmation += ("Use REQUEST_CHANGES only for confirmed blockers, or COMMENT if none remain. "
-                                 "Do not approve on the strength of this verification pass alone.")
-            result = wf.structured(self._ask(job, "reviewing", checkout, prompt + confirmation))
-            if result.get("verdict") not in {"REQUEST_CHANGES", "COMMENT"}:
+            allowed = "COMMENT" if comment_only else "REQUEST_CHANGES or COMMENT"
+            result = self._ask_structured(
+                job, "reviewing", checkout, prompt + confirmation, comment_only=comment_only,
+                schema=(f"Use verdict {allowed}, {fields} Keep only confirmed blockers. Use COMMENT if none "
+                        "remain. Do not approve on the strength of this verification pass alone."),
+            )
+            if not result.get("question") and result.get("verdict") not in {"REQUEST_CHANGES", "COMMENT"}:
                 raise wf.WorkflowError("Blocking finding verification requires a review or comment")
         if result.get("question") and automatic:
             # Keep automatic questions on the same commit-bound, recoverable review path.

@@ -217,8 +217,10 @@ class Harness:
                        "grep": "allow", "edit": "allow", "write": "allow",
                        "bash": "allow", "shell": "allow",
                        "external_directory": "deny"}
-        review = stage in {"review", "reviewing"}
-        if review:
+        readonly = stage in {"review", "reviewing", "discovering_checks", "correcting_response"}
+        if stage == "correcting_response":
+            permissions = {"*": "deny"}
+        elif readonly:
             permissions["edit"] = "deny"
             permissions["write"] = "deny"
         attachment_mounts = self._attachment_mounts(attachments) if attachments is not None else []
@@ -235,7 +237,7 @@ class Harness:
             project_mounts = []
             if runtime is not None and stage == "repairing":
                 project_mounts = self._repair_mounts(stack, checkout, runtime)
-            elif runtime is not None and not review:
+            elif runtime is not None and not readonly:
                 project_mounts = self._project_mounts(runtime)
             directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="arondir-model-", dir="/tmp"))
             private = Path(directory)
@@ -257,6 +259,8 @@ class Harness:
                     "--setenv", "OPENCODE_DISABLE_MODELS_FETCH", "1",
                     "--setenv", "OPENCODE_DISABLE_FREE_MODELS", "1",
                     "--setenv", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1",
+                    # Keep imports during agent-run tests from adding bytecode to the proposed change.
+                    "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
                     *project_mounts,
                     *attachment_mounts,
                 ]
@@ -270,7 +274,7 @@ class Harness:
                     answer = _OpenCodeAnswer(lambda event, **fields: self.emit(event, stage=stage, **fields),
                                              session=self.session, stage=stage)
                     self._run(stage, checkout, mounts, command, limit=4 * 1024 * 1024,
-                              readonly=review, on_line=answer.consume)
+                              readonly=readonly, on_line=answer.consume)
                 except HarnessError as exc:
                     if broker.diagnostics:
                         raise HarnessError(f"{exc}\n{broker.diagnostics[-1]}") from exc

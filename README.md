@@ -187,6 +187,10 @@ arondir monitor
 
 These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and Arondir uses the configured or discovered verification commands. Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
 
+Arondir keeps planning notes private by default. A small change can proceed with just a title. If the assignment or repository calls for a written plan, the agent can put it in the project's chosen location. A plan alone cannot satisfy an implementation task.
+
+When a model response has a formatting error, the worker can request up to two corrections without repeating edits. The formatter gets the validation error and a sanitized response, with no tools or access to the project. If a review verdict is ambiguous, the read-only reviewer inspects the evidence again. The usual permission, privacy and verification checks still apply.
+
 If an unlinked manual implementation asks for clarification, answer in the Markdown body and run the same file again. Keep the YAML frontmatter exactly as it was. Arondir accepts the revision while the assignment is waiting for clarification and before publication, and retains both versions in the private assignment record.
 
 For queue mode, publish Markdown files under `<project>/requirements/*.md` on the configured branch of a private Git repository. Here is a minimal queued implementation:

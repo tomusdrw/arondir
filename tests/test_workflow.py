@@ -275,14 +275,21 @@ class ReviewLifecycleTests(unittest.TestCase):
         class ReviewHarness:
             def __init__(self):
                 self.calls = 0
+                self.corrections = 0
 
             def ask(self, stage, checkout, prompt):
+                draft = (
+                    '{"verdict":"REQUEST_CHANGES","body":"The greeting is incomplete.",'
+                    '"findings":[{"path":"hello.txt","line":1,"body":"Add a salutation."}]}'
+                )
+                if stage == "correcting_response":
+                    self.corrections += 1
+                    assert "positive integer line" in prompt and "Complete pull request diff" not in prompt
+                    return draft
+                assert stage == "reviewing"
                 self.calls += 1
                 if self.calls == 1:
-                    return (
-                        '{"verdict":"REQUEST_CHANGES","body":"The greeting is incomplete.",'
-                        '"findings":[{"path":"hello.txt","line":1,"body":"Add a salutation."}]}'
-                    )
+                    return draft.replace('"line":1', '"line":"1"')
                 return '{"verdict":"APPROVE","body":"The greeting is complete."}'
 
         with tempfile.TemporaryDirectory() as root:
@@ -305,6 +312,7 @@ class ReviewLifecycleTests(unittest.TestCase):
                 workflow.monitor(job)
             workflow.monitor(job)
             self.assertEqual(harness.calls, 2)
+            self.assertEqual(harness.corrections, 1)
             self.assertEqual([item["commit_id"] for item in github.submissions], ["1" * 40, "2" * 40])
             self.assertEqual(job.meta["status"], "completed")
             self.assertEqual(len(job.meta["review_history"]), 2)

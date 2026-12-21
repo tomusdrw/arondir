@@ -52,6 +52,7 @@ endpoint = "http://127.0.0.1:8000/v1"
     stages = []
     runtime = tmp_path / "prepared-runtime"
     setup_attempts = []
+    private_plan = "Check greeting.txt for a newline after the greeting."
     monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: runtime)
     class Model:
         def project_checks(self, checkout, selected, commands, on_check):
@@ -67,10 +68,11 @@ endpoint = "http://127.0.0.1:8000/v1"
             assert (runtime is not None) == prepared
             stages.append(stage)
             if stage == "planning":
-                plan = checkout / "docs/plans/greeting.md"
-                plan.parent.mkdir(parents=True)
-                plan.write_text("Add greeting.txt and check its contents.\n")
-                return json.dumps({"plan_path": "docs/plans/greeting.md", "public_title": "Add greeting"})
+                assert "docs/plans" not in prompt
+                plan = {"public_title": "Add greeting"}
+                if prepared:
+                    plan["plan"] = private_plan
+                return f"```json\n{json.dumps(plan)}\n```"
             if stage == "repairing" and repair:
                 greeting = checkout / "greeting.txt"
                 expected = "Good morning" if "maintaining" in stages else "Hello"
@@ -84,6 +86,8 @@ endpoint = "http://127.0.0.1:8000/v1"
                 greeting.write_text(expected + "!\n")
                 return "Added punctuation."
             if stage in ("implementing", "repairing"):
+                if stage == "implementing":
+                    assert (private_plan in prompt) == prepared
                 if repair:
                     (checkout / "greeting.txt").write_text("Hi")
                     return json.dumps({"public_summary": "Includes a plain text greeting."})
@@ -150,6 +154,7 @@ endpoint = "http://127.0.0.1:8000/v1"
         def open_pull(self, repo, branch, base):
             return self.published[0] if self.published else None
         def create_pull(self, repo, payload):
+            assert private_plan not in json.dumps(payload)
             self.published.append({"html_url": "https://github.com/example/project/pull/3",
                                    "user": {"login": "example-bot"},
                                    "number": 3, "head": {"ref": payload["head"], "repo": {"full_name": repo},
@@ -174,8 +179,10 @@ endpoint = "http://127.0.0.1:8000/v1"
     assert len(forge.published) == 1
     branch = forge.published[0]["head"]["ref"]
     assert git(remote, "show", branch + ":greeting.txt") == "Hello!"
+    assert git(remote, "diff", "--name-only", "main", branch) == "greeting.txt"
     assert cli.main(args) == 0
     assert len(forge.published) == 1
+    assert stages.count("planning") == 1
     assert stages.count("implementing") == 1
     assert stages.count("repairing") == (2 if repair else int(prepared))
     (record,) = (data / "assignments").glob("*.json")
