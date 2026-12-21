@@ -46,6 +46,13 @@ _SECRET_ASSIGN_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])((?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|token|secret)\s*[:=]\s*)"
     r"(?:[^\s,;\"']+|\"[^\"]*\"|'[^']*')"
 )
+# Tool output can contain shell assignments, quoted JSON fields and incomplete
+# credentials while streaming. Scrub before clipping to a display-sized tail.
+_SENSITIVE_NAME = r"(?:password|passwd|secret|token|api[_-]?key|authorization|cookie)"
+COMMAND_CREDENTIAL_RE = re.compile(
+    rf"""(?i)(?:(?<![\w-])[\w-]*{_SENSITIVE_NAME}["']?[ \t]*[:=]|--[\w-]{{0,64}}{_SENSITIVE_NAME}[ \t]+"""
+    r"""|\b(?:bearer|basic)[ \t]+|\b(?:gh[pousr]_|github_pat_|sk-))[^\n]*"""
+)
 _LOCAL_PATH_RE = re.compile(r"(?i)(?:/home/|/Users/|/tmp/arondir-|/run/user/)[^\s:\"'<>|;,()\[\]{}]*")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -56,6 +63,11 @@ def contains_credentials(text: str) -> bool:
         _PRIVATE_KEY_HEADER_RE, _CREDENTIAL_URL_RE, _BEARER_RE, _TOKEN_PREFIX_RE,
         _SK_TOKEN_RE, _AWS_KEY_RE, _SECRET_ASSIGN_RE,
     ))
+
+
+def command_contains_credentials(text: str) -> bool:
+    """Apply the session log's stricter shell and quoted-field rules to scripts sent to Pi."""
+    return contains_credentials(text) or COMMAND_CREDENTIAL_RE.search(text) is not None
 
 
 def sanitize_diagnostic_text(text: str | None, *, max_chars: int = 2000, keep_tail: bool = True) -> str:

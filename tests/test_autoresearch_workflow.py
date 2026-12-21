@@ -1818,7 +1818,10 @@ def test_pi_gets_every_verification_command_and_job_guardrail_before_baseline(tm
 
 def test_pi_guardrails_do_not_embed_config_credentials(tmp_path):
     remote = _setup_remote(tmp_path)
-    cfg = _make_config(tmp_path / "data", checks={"*": ["echo safe", "TOKEN=do-not-disclose check"]})
+    cfg = _make_config(tmp_path / "data", checks={"*": [
+        "echo safe", "TOKEN=do-not-disclose check", "run --api-key do-not-disclose",
+        """check '{"password": "do-not-disclose"}'""",
+    ]})
     _, job, _ = _enqueue_and_claim(cfg, {"repo": "example/project", "goal": "Reduce size"})
 
     def run(checkout, prompt, **_):

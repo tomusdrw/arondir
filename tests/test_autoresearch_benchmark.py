@@ -17,7 +17,7 @@ def test_cache_key_isolates_mcp_clients_branches_and_checks(tmp_path):
     assert len({key(), key("s2"), key(branch="other"), key(command="test")}) == 4
 
 
-@pytest.mark.parametrize("kind", ["crash", "other_commit", "link", "fifo", "large", "secret", "unsafe_dir"])
+@pytest.mark.parametrize("kind", ["crash", "other_commit", "link", "fifo", "large", "secret", "cli_token", "unsafe_dir"])
 def test_cache_rejects_unproven_or_unsafe_scripts(tmp_path, kind):
     work = tmp_path / "work"
     auto = work / ".auto"
@@ -33,6 +33,8 @@ def test_cache_rejects_unproven_or_unsafe_scripts(tmp_path, kind):
         helper.write_text("x" * 512_000)
     if kind == "secret":
         helper.write_text("password=never-persist-this")
+    if kind == "cli_token":
+        helper.write_text("bench --token never-persist-this")
     if kind == "unsafe_dir":
         auto.rename(tmp_path / "elsewhere")
         auto.symlink_to(tmp_path / "elsewhere", target_is_directory=True)

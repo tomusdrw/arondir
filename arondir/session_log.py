@@ -7,18 +7,11 @@ import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
 
-from .autoresearch_store import JOB_ID_RE, sanitize_diagnostic_text
+from .autoresearch_store import COMMAND_CREDENTIAL_RE, JOB_ID_RE, sanitize_diagnostic_text
 
 MAX_ENTRIES = 4000
 MAX_BODY = 4000
 MAX_SOURCE = 128 * 1024
-# Tool output can contain shell assignments, quoted JSON fields and incomplete
-# credentials while streaming. Scrub before clipping to a display-sized tail.
-_SENSITIVE_NAME = r"(?:password|passwd|secret|token|api[_-]?key|authorization|cookie)"
-_CREDENTIAL = re.compile(
-    rf"""(?i)(?:(?<![\w-])[\w-]*{_SENSITIVE_NAME}["']?[ \t]*[:=]|--[\w-]{{0,64}}{_SENSITIVE_NAME}[ \t]+"""
-    r"""|\b(?:bearer|basic)[ \t]+|\b(?:gh[pousr]_|github_pat_|sk-))[^\n]*"""
-)
 _TOKEN = re.compile(r"[\w./+-]+={0,2}")
 _COMMAND_TOOLS = {"bash", "shell", "experiment", "experiment_set"}
 
@@ -52,7 +45,7 @@ class SessionLog:
             return "[key material omitted]"
         text = sanitize_diagnostic_text(text, max_chars=len(text) * 2 + 100)
         # Remove whole credentials before matching fragments across punctuation.
-        text = self.trace.clean(_CREDENTIAL.sub("[redacted]", text))
+        text = self.trace.clean(COMMAND_CREDENTIAL_RE.sub("[redacted]", text))
         if redact_partial and self.trace.secrets:
             def scrub_prefix(match):
                 token = match[0]

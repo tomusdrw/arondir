@@ -12,7 +12,7 @@ from pathlib import Path
 from . import autoresearch_benchmark
 from .autoresearch_store import (
     JOB_ID_RE,
-    contains_credentials,
+    command_contains_credentials,
     format_delta_pct,
     format_metric_number,
     is_cancelled,
@@ -514,8 +514,8 @@ class AutoresearchWorkflowMixin:
     @staticmethod
     def _prepare_pi_checks(checkout, base_commands, extra):
         # Leave credential-bearing operator commands to the independent verification sandbox.
-        commands = [cmd for cmd in base_commands if not contains_credentials(cmd)]
-        if extra and extra not in commands and not contains_credentials(extra):
+        commands = [cmd for cmd in base_commands if not command_contains_credentials(cmd)]
+        if extra and extra not in commands and not command_contains_credentials(extra):
             commands.append(extra)
         if not commands:
             return commands

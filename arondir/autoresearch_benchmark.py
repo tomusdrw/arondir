@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .autoresearch_store import _atomic_write_json, _open_regular_nofollow, contains_credentials
+from .autoresearch_store import _atomic_write_json, _open_regular_nofollow, command_contains_credentials
 
 _MAX_BYTES = 128 * 1024
 _MAX_FILES = 16
@@ -56,7 +56,7 @@ def _valid_scripts(scripts) -> bool:
         and bool(scripts.get("measure.sh"))
         and all(
             _SCRIPT.fullmatch(name) and name != "checks.sh"
-            and isinstance(text, str) and "\x00" not in text and not contains_credentials(text)
+            and isinstance(text, str) and "\x00" not in text and not command_contains_credentials(text)
             for name, text in scripts.items()
         )
         and sum(len(text.encode()) for text in scripts.values()) <= _MAX_BYTES
