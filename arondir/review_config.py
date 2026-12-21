@@ -23,22 +23,27 @@ def validate_reviews(config: dict) -> dict:
     settings = config.get("reviews", {})
     defaults = {
         "enabled": False, "poll_seconds": 30, "delay_seconds": 1800, "instructions": "",
-        "trusted_repos": [], "config_repo": "", "config_branch": "main", "config_path": "arondir.toml",
+        "trusted_repos": [], "auto_review_repos": [], "publish_checks": False,
+        "auto_review_owner": True, "auto_review_self": True, "auto_review_bots": False, "auto_review_drafts": False,
+        "config_repo": "", "config_branch": "main", "config_path": "arondir.toml",
     }
     if not isinstance(settings, dict) or settings.keys() - defaults.keys():
         raise ValueError("reviews must be a table of recognized settings")
     settings = defaults | settings
-    if type(settings["enabled"]) is not bool:
-        raise ValueError("reviews.enabled must be a boolean")
+    for key, default in defaults.items():
+        if type(default) is bool and type(settings[key]) is not bool:
+            raise ValueError(f"reviews.{key} must be a boolean")
     for key, minimum in (("poll_seconds", 1), ("delay_seconds", 0)):
         if type(settings[key]) is not int or not minimum <= settings[key] <= 86400:
             raise ValueError(f"reviews.{key} must be an integer between {minimum} and 86400")
     instructions = settings["instructions"]
     if not isinstance(instructions, str) or len(instructions.encode()) > 16384 or "\0" in instructions:
         raise ValueError("reviews.instructions must be text of at most 16 KiB")
-    settings["trusted_repos"] = exact_repos(
-        settings["trusted_repos"], config["allowed_repos"], "reviews.trusted_repos",
-    )
+    for key in ("trusted_repos", "auto_review_repos"):
+        settings[key] = exact_repos(settings[key], config["allowed_repos"], f"reviews.{key}")
+    github = config.get("github", {})
+    if settings["auto_review_repos"] and github.get("pr_review", github.get("default")) != "app":
+        raise ValueError('reviews.auto_review_repos requires github.pr_review = "app"')
 
     if settings["config_repo"] != "" and not _exact_repo(settings["config_repo"]):
         raise ValueError("reviews.config_repo must be an exact owner/repository")

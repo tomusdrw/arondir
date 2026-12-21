@@ -16,6 +16,9 @@ SOURCE = re.compile(
 SHA = re.compile(r"[a-f0-9]{40}")
 REST_PAGE_SIZE = 100
 MAX_REST_PAGES = 20
+_REVIEW_REPO_BATCH = 20
+_REVIEW_PAGE_SIZE = 100
+_REVIEW_PAGE_LIMIT = 20
 
 
 def _failure(result):
@@ -106,7 +109,8 @@ class GitHub:
                   exit_status=result.returncode, **fields)
         return result
 
-    def api(self, path, payload=None, *, method=None, accept=None, endpoint=None, include=False, timeout=None):
+    def api(self, path, payload=None, *, method=None, accept=None, endpoint=None, include=False, timeout=None,
+            partial_graphql=False):
         argv = ["gh", "api", "--hostname", "github.com", path]
         if accept:
             argv += ["-H", f"Accept: {accept}"]
@@ -120,6 +124,15 @@ class GitHub:
         result = self._run(argv, operation, endpoint=endpoint, timeout=timeout,
                            input=json.dumps(payload) if payload is not None else "")
         if result.returncode:
+            if partial_graphql and path == "graphql":
+                # gh reports a nonzero exit even for per-field errors. Only
+                # discovery can consume partial data, after inspecting each alias.
+                try:
+                    partial = json.loads(result.stdout)
+                except ValueError:
+                    partial = None
+                if isinstance(partial, dict) and partial.get("errors") and isinstance(partial.get("data"), dict):
+                    return partial
             _, detail = _failure(result)
             if endpoint:
                 detail = f"{endpoint}, {detail}"
@@ -196,6 +209,105 @@ class GitHub:
     def review_requests(self, login):
         return self._review_search("--review-requested", login)
 
+    def open_review_pulls(self, repos, *, progress=None, capacity=None):
+        """Resume bounded discovery windows. URLs are only hints for a live PR read."""
+        urls, failed = {}, set()
+        deadline = time.monotonic() + self.timeout
+        # Reserve a complete page before advancing any repository's cursor.
+        budgets = dict.fromkeys(repos, _REVIEW_PAGE_LIMIT)
+        if capacity is not None:
+            for repo in repos:
+                budgets[repo] = min(_REVIEW_PAGE_LIMIT, capacity[repo] // _REVIEW_PAGE_SIZE)
+            repos = [repo for repo in repos if budgets[repo] > 0]
+        cursors = progress.setdefault("cursors", {}) if progress is not None else {}
+        if progress is not None and (resume := progress.pop("next_repo", None)) in repos:
+            index = repos.index(resume)
+            repos = repos[index:] + repos[:index]
+        for offset in range(0, len(repos), _REVIEW_REPO_BATCH):
+            batch = repos[offset:offset + _REVIEW_REPO_BATCH]
+            pending = {repo: cursors.get(repo) for repo in batch}
+            seen = {repo: {cursor} for repo, cursor in pending.items()}
+            for page_index in range(_REVIEW_PAGE_LIMIT):
+                if not pending:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    failed.update(pending)
+                    failed.update(repos[offset + len(batch):])
+                    # Give untouched batches first use of the next scan's budget.
+                    if progress is not None:
+                        index = offset + len(batch) if page_index else offset
+                        progress["next_repo"] = repos[index % len(repos)]
+                    return list(urls), failed
+                try:
+                    data, rejected = self._review_pull_page(pending, timeout=remaining)
+                except (GitHubError, ValueError):
+                    failed.update(pending)
+                    break
+                following = {}
+                for i, repo in enumerate(pending):
+                    # Invalid or rejected cursors restart at the newest page next time.
+                    cursors.pop(repo, None)
+                    alias = f"r{i}"
+                    result = data.get(alias)
+                    if (alias in rejected or not isinstance(result, dict)
+                            or str(result.get("nameWithOwner")).lower() != repo
+                            or not isinstance(result.get("pullRequests"), dict)):
+                        failed.add(repo)
+                        continue
+                    pulls = result["pullRequests"]
+                    nodes, page = pulls.get("nodes"), pulls.get("pageInfo")
+                    if (not isinstance(nodes, list) or len(nodes) > _REVIEW_PAGE_SIZE or not isinstance(page, dict)
+                            or type(page.get("hasNextPage")) is not bool
+                            or any(not isinstance(node, dict) or type(node.get("number")) is not int
+                                   or node["number"] < 1 for node in nodes)):
+                        failed.add(repo)
+                        continue
+                    for node in nodes:
+                        urls[f"https://github.com/{repo}/pull/{node['number']}"] = None
+                    if page["hasNextPage"]:
+                        # The connection cursor identifies an edge even when
+                        # multiple PRs have the same creation timestamp.
+                        cursor = page.get("endCursor")
+                        if not nodes or not isinstance(cursor, str) or not cursor or cursor in seen[repo]:
+                            failed.add(repo)
+                            continue
+                        seen[repo].add(cursor)
+                        cursors[repo] = cursor
+                        if page_index + 1 < budgets[repo]:
+                            following[repo] = cursor
+                        elif progress is None:
+                            failed.add(repo)
+                pending = following
+        return list(urls), failed
+
+    def _review_pull_page(self, pending, *, timeout):
+        fields, params, variables = [], [], {}
+        for i, (repo, after) in enumerate(pending.items()):
+            owner, name = repo.split("/")
+            params.append(f"$owner{i}:String!,$name{i}:String!,$after{i}:String")
+            variables.update({f"owner{i}": owner, f"name{i}": name, f"after{i}": after})
+            fields.append(f"""r{i}: repository(owner:$owner{i}, name:$name{i}) {{
+              nameWithOwner
+              pullRequests(states: [OPEN], first:{_REVIEW_PAGE_SIZE}, after:$after{i},
+                           orderBy:{{field:CREATED_AT,direction:DESC}}) {{
+                nodes {{ number }} pageInfo {{ hasNextPage endCursor }}
+              }}
+            }}""")
+        query = "query(" + ",".join(params) + ") { " + " ".join(fields) + " }"
+        response = self.api("graphql", {"query": query, "variables": variables}, partial_graphql=True, timeout=timeout)
+        if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+            raise GitHubError("Invalid open PR discovery response")
+        errors = response.get("errors", [])
+        aliases = {f"r{i}" for i in range(len(pending))}
+        if not isinstance(errors, list) or any(
+            not isinstance(error, dict) or not isinstance(error.get("path"), list)
+            or not error["path"] or not isinstance(error["path"][0], str) or error["path"][0] not in aliases
+            for error in errors
+        ):
+            raise GitHubError("Cannot attribute open PR discovery error to a repository")
+        return response["data"], {error["path"][0] for error in errors}
+
     def review_command_pulls(self, slug):
         # A text search also finds app slugs that GitHub doesn't resolve as user mentions.
         return self._review_search("--match", "comments", f'"{slug}"')
@@ -270,6 +382,12 @@ class GitHub:
     def comment(self, repo, number, body):
         return self.api(f"repos/{repo}/issues/{number}/comments", {"body": body})
 
+    def react_to_comment(self, repo, comment_id, content):
+        # PR conversation comments use the issue comment API. GitHub returns
+        # the same reaction if the previous POST succeeded but its reply was lost.
+        return self.api(f"repos/{repo}/issues/comments/{comment_id}/reactions", {"content": content},
+                        endpoint="review_command_reaction", timeout=min(10, self.timeout))
+
     def pull(self, repo, number):
         return self.api(f"repos/{repo}/pulls/{number}")
 
@@ -315,6 +433,11 @@ class GitHub:
         items = self._items(f"{base}/check-runs", endpoint="check_runs", key="check_runs", filter="latest")
         items.extend(self._items(f"{base}/status", endpoint="statuses", key="statuses"))
         return items
+
+    def review_check_runs(self, repo, sha, name, app_id):
+        # A newer run with the same name can hide a receipt from the latest-only rollup.
+        return self._items(f"repos/{repo}/commits/{sha}/check-runs", endpoint="check_runs",
+                           key="check_runs", filter="all", check_name=name, app_id=app_id)
 
     def decision(self, repo, number):
         owner, name = repo.split("/")

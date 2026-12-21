@@ -194,6 +194,147 @@ def test_discovery_uses_direct_review_requests_and_returns_canonical_urls(monkey
     assert gh_client.review_requests("worker") == ["https://github.com/acme/lib/pull/7"]
 
 
+def test_auto_review_batches_repositories_and_paginates_only_incomplete_results(monkeypatch):
+    client = GitHub()
+    calls = []
+
+    def page(name, numbers, cursor=None):
+        return {"nameWithOwner": f"Acme/{name}", "pullRequests": {
+            "nodes": [{"number": number} for number in numbers],
+            "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor},
+        }}
+
+    def gh(args, op, **kwargs):
+        assert "graphql" in args
+        payload = json.loads(kwargs["input"])
+        calls.append(payload["variables"])
+        assert "states: [OPEN]" in payload["query"] and "CREATED_AT" in payload["query"]
+        if len(calls) == 1:
+            data = {"r0": page("app", [5]), "r1": page("lib", [1], "after-1"), "r2": None}
+            response = {"data": data, "errors": [{"path": ["r2"], "message": "no access"}]}
+            # gh exits nonzero even when other aliases succeeded.
+            return SimpleNamespace(returncode=1, stderr="gh: no access", stdout=json.dumps(response))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"data": {"r0": page("lib", [1, 2])}}))
+
+    monkeypatch.setattr(client, "_run", gh)
+    urls, failed = client.open_review_pulls(["acme/app", "acme/lib", "acme/other"])
+    assert failed == {"acme/other"}
+    assert urls == ["https://github.com/acme/app/pull/5", "https://github.com/acme/lib/pull/1",
+                    "https://github.com/acme/lib/pull/2"]
+    assert len(calls) == 2
+    assert calls[0]["name0"] == "app" and calls[0]["name2"] == "other"
+    assert calls[1] == {"owner0": "acme", "name0": "lib", "after0": "after-1"}
+
+
+@pytest.mark.parametrize("alias", ["global", "r1", "r00"])
+def test_auto_review_rejects_errors_outside_the_requested_aliases(monkeypatch, alias):
+    client = GitHub()
+    repo = {"nameWithOwner": "acme/lib", "pullRequests": {
+        "nodes": [{"number": 7}], "pageInfo": {"hasNextPage": False},
+    }}
+    monkeypatch.setattr(client, "api", lambda *a, **kw: {
+        "data": {"r0": repo}, "errors": [{"path": [alias, "pullRequests"]}],
+    })
+    assert client.open_review_pulls(["acme/lib"]) == ([], {"acme/lib"})
+
+
+def test_auto_review_uses_the_server_cursor_across_tied_creation_times(monkeypatch):
+    client = GitHub()
+    progress = {}
+    monkeypatch.setattr("arondir.github._REVIEW_PAGE_LIMIT", 1)
+
+    def api(path, payload, **kwargs):
+        cursor = payload["variables"]["after0"]
+        numbers = {None: [12, 11], "opaque-edge-11": [10, 9]}[cursor]
+        return {"data": {"r0": {"nameWithOwner": "acme/lib", "pullRequests": {
+            "nodes": [{"number": n, "createdAt": "2026-01-02T03:04:05Z"} for n in numbers],
+            "pageInfo": {"hasNextPage": cursor is None, "endCursor": "opaque-edge-11"},
+        }}}}
+
+    monkeypatch.setattr(client, "api", api)
+    first, failed = client.open_review_pulls(["acme/lib"], progress=progress)
+    assert not failed and progress["cursors"] == {"acme/lib": "opaque-edge-11"}
+    second, failed = client.open_review_pulls(["acme/lib"], progress=json.loads(json.dumps(progress)))
+    assert not failed and [url.split("/")[-1] for url in first + second] == ["12", "11", "10", "9"]
+
+
+def test_auto_review_bounds_batch_size_and_rejects_nonadvancing_cursors(monkeypatch):
+    client = GitHub()
+    calls = []
+    def api(path, payload, **kwargs):
+        variables = payload["variables"]
+        names = [name for key, name in variables.items() if key.startswith("name")]
+        calls.append(len(names))
+        return {"data": {f"r{i}": {"nameWithOwner": f"acme/{name}", "pullRequests": {
+            "nodes": [{"number": 7}], "pageInfo": {"hasNextPage": True, "endCursor": "stuck"},
+        }} for i, name in enumerate(names)}}
+    monkeypatch.setattr(client, "api", api)
+    repos = [f"acme/r{i}" for i in range(23)]
+    _, failed = client.open_review_pulls(repos)
+    assert failed == set(repos)
+    assert sorted(calls) == [3, 3, 20, 20]
+
+
+def test_auto_review_resumes_large_repositories_and_restarts_at_newest(monkeypatch):
+    client = GitHub()
+    progress = {}
+    seen = []
+
+    def api(path, payload, **kwargs):
+        assert "direction:DESC" in payload["query"]
+        after = int(payload["variables"]["after0"] or 0)
+        seen.append(after)
+        return {"data": {"r0": {"nameWithOwner": "acme/lib", "pullRequests": {
+            "nodes": [{"number": i} for i in range(2100 - after, 2000 - after, -1)],
+            "pageInfo": {"hasNextPage": after < 2000, "endCursor": str(after + 100)},
+        }}}}
+
+    monkeypatch.setattr(client, "api", api)
+    urls, failed = client.open_review_pulls(["acme/lib"], progress=progress)
+    assert not failed and len(urls) == 2000 and urls[0].endswith("/2100")
+    progress = json.loads(json.dumps(progress))
+    rest, failed = client.open_review_pulls(["acme/lib"], progress=progress)
+    assert not failed and len(rest) == 100 and rest[-1].endswith("/1")
+    assert len(set(urls + rest)) == 2100
+    client.open_review_pulls(["acme/lib"], progress=progress)
+    assert seen[21] == 0
+
+
+def test_auto_review_shares_one_deadline_across_pages_and_batches(monkeypatch):
+    clock = [10]
+    monkeypatch.setattr("arondir.github.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    client = GitHub(timeout=5)
+    repos = [f"acme/r{i}" for i in range(21)]
+    calls = []
+
+    def api(path, payload, **kwargs):
+        variables = payload["variables"]
+        calls.append((variables["name0"], variables["after0"], kwargs["timeout"]))
+        clock[0] += 3
+        return {"data": {f"r{i}": {"nameWithOwner": f"acme/{name}", "pullRequests": {
+            "nodes": [{"number": len(calls)}],
+            "pageInfo": {"hasNextPage": name == "r0", "endCursor": str(len(calls))},
+        }} for i, name in enumerate(v for k, v in variables.items() if k.startswith("name"))}}
+
+    monkeypatch.setattr(client, "api", api)
+    progress = {}
+    urls, failed = client.open_review_pulls(repos, progress=progress)
+    assert calls == [("r0", None, 5), ("r0", "1", 2)]
+    assert len(urls) == 21 and failed == {"acme/r0", "acme/r20"}
+    client.open_review_pulls(repos, progress=progress)
+    assert calls[2][0] == "r20"
+
+
+def test_review_check_recovery_searches_all_matching_runs_for_the_app(monkeypatch):
+    client = GitHub()
+    def api(path, **kwargs):
+        assert path == ("repos/acme/lib/commits/" + "a" * 40 + "/check-runs?"
+                        "filter=all&check_name=Arondir+Review&app_id=42&per_page=100")
+        return 'HTTP/2 200 OK\n\n{"check_runs":[{"id":91}]}'
+    monkeypatch.setattr(client, "api", api)
+    assert client.review_check_runs("acme/lib", "a" * 40, "Arondir Review", 42) == [{"id": 91}]
+
+
 def test_cli_runs_manual_review_scan_and_proposal_with_worker_lock(tmp_path, monkeypatch, capsys):
     import fcntl
     import arondir.review_config as config
@@ -287,3 +428,16 @@ def test_review_command_checks_current_write_permission_and_identity(monkeypatch
     client = GitHub()
     monkeypatch.setattr(client, "api", api)
     assert client.can_command_review("acme/lib", {"login": "dev", "id": 12}) is allowed
+
+
+@pytest.mark.parametrize("reaction", ["eyes", "+1"])
+def test_review_command_reacts_to_the_conversation_comment(monkeypatch, reaction):
+    def api(path, payload, **kwargs):
+        assert path == "repos/acme/lib/issues/comments/123/reactions"
+        assert payload == {"content": reaction}
+        assert kwargs["timeout"] <= 10
+        return {"id": 1, "content": reaction}
+
+    client = GitHub()
+    monkeypatch.setattr(client, "api", api)
+    client.react_to_comment("acme/lib", 123, reaction)
