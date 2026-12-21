@@ -255,6 +255,8 @@ class ReviewMixin:
         if automatic:
             review_checks.start(job, sha)
         checks = self.github.checks(repo, sha)
+        if automatic:
+            review_checks.observe(job, checks)
         thread = self.github.comments(repo, number)
         inline = self.github.review_comments(repo, number)
         if automatic:

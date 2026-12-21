@@ -1396,6 +1396,24 @@ def test_auto_review_check_only_exempts_itself_from_approval_gate(checked_case):
     assert len(gh.submissions) == len(gh.runs) == 1 and gh.runs[0]["conclusion"] == "success"
 
 
+def test_required_review_check_lost_creation_response_does_not_deadlock_approval(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def lose_creation(path, *args, **kwargs):
+        response = original(path, *args, **kwargs)
+        if path.endswith("/check-runs"):
+            raise GitHubError("connection closed")
+        return response
+
+    gh.api = lose_creation
+    gh.required_checks = lambda repo, number: ["Arondir Review"]
+    case.poll()
+    case.poll(31)
+    assert len(gh.submissions) == len(gh.runs) == 1 and gh.runs[0]["conclusion"] == "success"
+
+
 def test_auto_review_cancels_stale_check_then_reviews_new_head(checked_case):
     case = checked_case
     gh = case.github

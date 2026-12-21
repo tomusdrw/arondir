@@ -17,8 +17,20 @@ _RESULTS = {
 def _matches(check, run):
     return (isinstance(run, dict) and type(run.get("id")) is int and run["id"] > 0
             and run.get("name") == NAME and run.get("head_sha") == check["head"]
-            and (run.get("app") or {}).get("id") == check["app_id"]
+            and isinstance(run.get("app"), dict) and run["app"].get("id") == check["app_id"]
             and run.get("external_id") == check["external_id"])
+
+
+def observe(job, checks):
+    """Recover a lost create response before testing the required checks for this same snapshot."""
+    check = job.row.get("check")
+    if check and not check.get("id"):
+        for run in checks:
+            if _matches(check, run):
+                check["id"] = run["id"]
+                job.row.pop("check_warning", None)
+                job.save_local()
+                break
 
 
 def is_running_check(job, run):
@@ -36,7 +48,7 @@ def start(job, head):
     app = watch.worker.github_app
     row["check"] = {
         "head": head, "app_id": app.app_id, "installation": app.installation_id,
-        "external_id": f"arondir-review:{row['id']}:{uuid4().hex}",
+        "external_id": f"arondir-review:{uuid4().hex}",
     }
     watch.save()
     _sync(watch, row, row["check"], creating=True)
@@ -59,6 +71,7 @@ def reconcile(watch, row, *, cancel=False):
     if cancel:
         finish(row, "stopped")
     watch.save()
+
     # A replacement identity must never recover the previous app's writes.
     def owned(check):
         return (row["repo"] in watch.auto_repos and watch.policy["publish_checks"] and app
