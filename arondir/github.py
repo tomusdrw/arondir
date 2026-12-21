@@ -208,29 +208,39 @@ class GitHub:
     def review_requests(self, login):
         return self._review_search("--review-requested", login)
 
-    def open_review_pulls(self, repos):
-        """Page each repository independently. URLs are only hints for a live PR read."""
+    def open_review_pulls(self, repos, *, progress=None):
+        """Resume bounded discovery windows. URLs are only hints for a live PR read."""
         urls, failed = {}, set()
+        deadline = time.monotonic() + self.timeout
+        cursors = progress.setdefault("cursors", {}) if progress is not None else {}
+        if progress is not None and (resume := progress.pop("next_repo", None)) in repos:
+            index = repos.index(resume)
+            repos = repos[index:] + repos[:index]
         for offset in range(0, len(repos), _REVIEW_REPO_BATCH):
             batch = repos[offset:offset + _REVIEW_REPO_BATCH]
-            pending = dict.fromkeys(batch)
-            seen = {repo: set() for repo in batch}
-            for _ in range(_REVIEW_PAGE_LIMIT):
+            pending = {repo: cursors.get(repo) for repo in batch}
+            seen = {repo: {cursor} for repo, cursor in pending.items()}
+            for page_index in range(_REVIEW_PAGE_LIMIT):
                 if not pending:
                     break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    failed.update(pending)
+                    failed.update(repos[offset + len(batch):])
+                    # Give untouched batches first use of the next scan's budget.
+                    if progress is not None:
+                        index = offset + len(batch) if page_index else offset
+                        progress["next_repo"] = repos[index % len(repos)]
+                    return list(urls), failed
                 try:
-                    response = self._review_pull_page(pending)
+                    data, rejected = self._review_pull_page(pending, timeout=remaining)
                 except (GitHubError, ValueError):
+                    failed.update(pending)
                     break
-                if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
-                    break
-                data = response["data"]
-                errors = response.get("errors") or []
-                if any(not isinstance(error, dict) or not error.get("path") for error in errors):
-                    break
-                rejected = {error["path"][0] for error in errors}
                 following = {}
                 for i, repo in enumerate(pending):
+                    # Invalid or rejected cursors restart at the newest page next time.
+                    cursors.pop(repo, None)
                     alias = f"r{i}"
                     result = data.get(alias)
                     if (alias in rejected or not isinstance(result, dict)
@@ -255,11 +265,14 @@ class GitHub:
                             continue
                         seen[repo].add(cursor)
                         following[repo] = cursor
+                        cursors[repo] = cursor
                 pending = following
-            failed.update(pending)
+            else:
+                if progress is None:
+                    failed.update(pending)
         return list(urls), failed
 
-    def _review_pull_page(self, pending):
+    def _review_pull_page(self, pending, *, timeout):
         fields, params, variables = [], [], {}
         for i, (repo, after) in enumerate(pending.items()):
             owner, name = repo.split("/")
@@ -267,12 +280,21 @@ class GitHub:
             variables.update({f"owner{i}": owner, f"name{i}": name, f"after{i}": after})
             fields.append(f"""r{i}: repository(owner:$owner{i}, name:$name{i}) {{
               nameWithOwner
-              pullRequests(states: [OPEN], first:100, after:$after{i}, orderBy:{{field:CREATED_AT,direction:ASC}}) {{
+              pullRequests(states: [OPEN], first:100, after:$after{i}, orderBy:{{field:CREATED_AT,direction:DESC}}) {{
                 nodes {{ number }} pageInfo {{ hasNextPage endCursor }}
               }}
             }}""")
         query = "query(" + ",".join(params) + ") { " + " ".join(fields) + " }"
-        return self.api("graphql", {"query": query, "variables": variables}, partial_graphql=True)
+        response = self.api("graphql", {"query": query, "variables": variables}, partial_graphql=True, timeout=timeout)
+        if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
+            raise GitHubError("Invalid open PR discovery response")
+        errors = response.get("errors") or []
+        if not isinstance(errors, list) or any(
+            not isinstance(error, dict) or not isinstance(error.get("path"), list)
+            or not error["path"] or not isinstance(error["path"][0], str) for error in errors
+        ):
+            raise GitHubError("Cannot attribute open PR discovery error to a repository")
+        return response["data"], {error["path"][0] for error in errors}
 
     def review_command_pulls(self, slug):
         # A text search also finds app slugs that GitHub doesn't resolve as user mentions.

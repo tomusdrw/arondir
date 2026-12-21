@@ -216,6 +216,7 @@ class ReviewWatch:
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
             self.state.pop("discovery", None)
+            self.state.pop("auto_scan", None)
             self.state.pop("ledger", None)
             for row in self.rows.values():
                 row.pop("idle", None)
@@ -224,6 +225,7 @@ class ReviewWatch:
         if self.state.get("auto_review_repos", []) != self.auto_repos:
             self.state["auto_review_repos"] = self.auto_repos
             self.state.pop("discovery", None)
+            self.state.pop("auto_scan", None)
             for row in self.rows.values():
                 row.pop("idle", None)
                 row.pop("change", None)
@@ -398,7 +400,8 @@ class ReviewWatch:
                     self.scan["errors"] += 1
                     self.worker.emit("review_discovery_failed", reason=str(exc))
             if self.slug and self.auto_repos:
-                pulls, failed = self.github.open_review_pulls(self.auto_repos)
+                progress = self.state.setdefault("auto_scan", {})
+                pulls, failed = self.github.open_review_pulls(self.auto_repos, progress=progress)
                 urls.extend(pulls)
                 if failed:
                     self.scan["errors"] += len(failed)
@@ -414,6 +417,13 @@ class ReviewWatch:
                     continue
                 repo, number = match["repo"].lower(), int(match["number"])
                 found[f"{repo}#{number}"] = [repo, number]
+            if self.auto_repos:
+                # The next GraphQL window can replace this page before monitor_limit
+                # lets the worker inspect every PR. Keep only uninspected hints.
+                backlog = self.state.setdefault("auto_scan", {}).setdefault("backlog", {})
+                backlog.update((key, pair) for key, pair in found.items()
+                               if pair[0] in self.auto_repos and key not in self.rows)
+                found.update(backlog)
             if self.scan["errors"]:
                 self.scan.update(source="search_failed", found=len(found), excluded=excluded)
                 return found
@@ -426,7 +436,8 @@ class ReviewWatch:
         row = self.rows.get(key)
         if not row or not (idle := row.get("idle")):
             return None
-        if (row.get("check") and not self.publish_checks
+        check = row.get("check")
+        if (check and (not self.publish_checks or "retry_at" in check and self.now >= check["retry_at"])
                 or any(self.now >= item.get("retry_at", 0) for item in row.get("check_updates", []))):
             return None
         if not 0 < idle["until"] - self.now <= _REFRESH_SECONDS or idle["authorized"] != bool(self.authorized(row)):
@@ -451,6 +462,7 @@ class ReviewWatch:
 
     def inspect(self, repo, number, *, force):
         key = f"{repo}#{number}"
+        self.state.get("auto_scan", {}).get("backlog", {}).pop(key, None)
         if key in self.rows:
             self.rows[key].pop("idle", None)
         try:

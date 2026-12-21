@@ -243,6 +243,56 @@ def test_auto_review_bounds_batch_size_and_rejects_nonadvancing_cursors(monkeypa
     assert sorted(calls) == [3, 3, 20, 20]
 
 
+def test_auto_review_resumes_large_repositories_and_restarts_at_newest(monkeypatch):
+    client = GitHub()
+    progress = {}
+    seen = []
+
+    def api(path, payload, **kwargs):
+        assert "direction:DESC" in payload["query"]
+        after = int(payload["variables"]["after0"] or 0)
+        seen.append(after)
+        return {"data": {"r0": {"nameWithOwner": "acme/lib", "pullRequests": {
+            "nodes": [{"number": i} for i in range(2100 - after, 2000 - after, -1)],
+            "pageInfo": {"hasNextPage": after < 2000, "endCursor": str(after + 100)},
+        }}}}
+
+    monkeypatch.setattr(client, "api", api)
+    urls, failed = client.open_review_pulls(["acme/lib"], progress=progress)
+    assert not failed and len(urls) == 2000 and urls[0].endswith("/2100")
+    progress = json.loads(json.dumps(progress))
+    rest, failed = client.open_review_pulls(["acme/lib"], progress=progress)
+    assert not failed and len(rest) == 100 and rest[-1].endswith("/1")
+    assert len(set(urls + rest)) == 2100
+    client.open_review_pulls(["acme/lib"], progress=progress)
+    assert seen[21] == 0
+
+
+def test_auto_review_shares_one_deadline_across_pages_and_batches(monkeypatch):
+    clock = [10]
+    monkeypatch.setattr("arondir.github.time", SimpleNamespace(monotonic=lambda: clock[0]))
+    client = GitHub(timeout=5)
+    repos = [f"acme/r{i}" for i in range(21)]
+    calls = []
+
+    def api(path, payload, **kwargs):
+        variables = payload["variables"]
+        calls.append((variables["name0"], variables["after0"], kwargs["timeout"]))
+        clock[0] += 3
+        return {"data": {f"r{i}": {"nameWithOwner": f"acme/{name}", "pullRequests": {
+            "nodes": [{"number": len(calls)}],
+            "pageInfo": {"hasNextPage": name == "r0", "endCursor": str(len(calls))},
+        }} for i, name in enumerate(v for k, v in variables.items() if k.startswith("name"))}}
+
+    monkeypatch.setattr(client, "api", api)
+    progress = {}
+    urls, failed = client.open_review_pulls(repos, progress=progress)
+    assert calls == [("r0", None, 5), ("r0", "1", 2)]
+    assert len(urls) == 21 and failed == {"acme/r0", "acme/r20"}
+    client.open_review_pulls(repos, progress=progress)
+    assert calls[2][0] == "r20"
+
+
 def test_review_check_recovery_searches_all_matching_runs_for_the_app(monkeypatch):
     client = GitHub()
     def api(path, **kwargs):

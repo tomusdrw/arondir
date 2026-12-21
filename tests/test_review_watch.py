@@ -1083,7 +1083,7 @@ def auto_case(app_case):
     app_case.config["reviews"].update(auto_review_repos=["Acme/Lib"], trusted_repos=[])
     gh = app_case.github
     gh.review_command_pulls = lambda slug: []
-    gh.open_review_pulls = lambda repos: ([f"https://github.com/{repo}/pull/7" for repo in repos], set())
+    gh.open_review_pulls = lambda repos, **kw: ([f"https://github.com/{repo}/pull/7" for repo in repos], set())
     return app_case
 
 
@@ -1170,14 +1170,14 @@ def test_auto_review_handles_partial_discovery_and_overlapping_sources(auto_case
     gh = case.github
     case.config["reviews"]["auto_review_repos"].append("acme/other")
     gh.review_command_pulls = lambda slug: ["https://github.com/acme/lib/pull/7"]
-    def search(repos):
+    def search(repos, **kwargs):
         assert repos == ["acme/lib", "acme/other"]
         return ["https://github.com/acme/lib/pull/7"], {"acme/other"}
     gh.open_review_pulls = search
     assert not case.poll()
     assert len(gh.submissions) == 1
     assert case.state()["ledger"]["scans"][0]["source"] == "search_failed"
-    gh.open_review_pulls = lambda repos: ([], set())
+    gh.open_review_pulls = lambda repos, **kwargs: ([], set())
     assert case.poll(1)
     assert len(gh.submissions) == 1
 
@@ -1193,10 +1193,40 @@ def test_auto_review_never_uses_effective_policy_to_expand_local_authority(app_c
     # Even if the caller bypasses local validation, never query an unallowed name.
     case.config["reviews"]["auto_review_repos"].append("outside/denied")
     searched = []
-    case.github.open_review_pulls = lambda repos: (searched.extend(repos) or [], set())
+    case.github.open_review_pulls = lambda repos, **kw: (searched.extend(repos) or [], set())
     case.poll()
     assert searched == ["acme/other"]
     assert not case.prompts and not case.state()["requests"]
+
+
+def test_auto_review_keeps_uninspected_prs_across_discovery_windows_and_restarts(auto_case):
+    case = auto_case
+    case.config["monitor_limit"] = 1
+    gh = case.github
+    pages = []
+    inspected = []
+
+    def search(repos, *, progress):
+        pages.append(progress.get("cursors", {}).get("acme/lib"))
+        progress["cursors"] = {"acme/lib": "next"}
+        numbers = [6, 7] if len(pages) == 1 else [8]
+        return [f"https://github.com/acme/lib/pull/{n}" for n in numbers], set()
+
+    def pull(repo, number):
+        inspected.append(number)
+        return dict(gh.data, state="closed", number=number)
+
+    gh.open_review_pulls = search
+    gh.pull = pull
+    case.poll(0)
+    case.poll(121)
+    assert inspected == [6, 7] and pages == [None, "next"]
+    case.config["reviews"]["auto_review_repos"] = []
+    case.poll(122)
+    assert inspected == [6, 7]
+    case.config["reviews"]["auto_review_repos"] = ["acme/lib"]
+    case.poll(123)
+    assert pages[-1] is None
 
 
 @pytest.fixture
@@ -1336,6 +1366,34 @@ def test_auto_review_check_completion_retries_without_reposting(checked_case):
 def _saved_review(case):
     state = json.loads((case.root / "review-watch.json").read_text())
     return state["requests"].get("acme/lib#7")
+
+
+def test_active_check_retry_wakes_idle_pr_before_next_ci_poll(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+    gh.data["node_id"] = "PR1"
+    gh.review_activity = lambda ids, owner: {"PR1": _saved_review(case)["idle"]["signal"]}
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    gh.api = unavailable
+    case.poll(0)
+    case.poll(30)
+    case.poll(31)
+    row = _saved_review(case)
+    assert row["check"]["retry_at"] == 60 and row["idle"]["until"] == 90
+    gh.api = original
+    case.poll(59)
+    assert not gh.runs
+    case.poll(60)
+    assert len(gh.runs) == 1 and gh.runs[0]["external_id"] == row["check"]["external_id"]
+    assert not gh.submissions and len(case.prompts) == 1
+    gh.fail_ci = False
+    case.poll(90)
+    assert len(gh.runs) == 1 and gh.runs[0]["conclusion"] == "success"
 
 
 def test_failed_creation_retries_same_intent_after_review_is_published(checked_case):
