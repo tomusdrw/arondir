@@ -136,7 +136,8 @@ def _browser_dom(tmp_path, url):
 
     import pytest
 
-    browser = shutil.which("chromium") or shutil.which("google-chrome")
+    # The Ubuntu CI runner's Chromium aborts on startup. Prefer its Chrome installation.
+    browser = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
     if not browser or os.geteuid() == 0:
         pytest.skip("Requires a sandboxed Chromium or Chrome installation")
 
@@ -145,7 +146,7 @@ def _browser_dom(tmp_path, url):
             browser, "--headless", "--no-first-run", "--disable-background-networking",
             f"--user-data-dir={tmp_path / 'profile'}", "--virtual-time-budget=9000", "--dump-dom", url,
         ],
-        capture_output=True, text=True, timeout=25, check=True,
+        stdout=subprocess.PIPE, text=True, timeout=25, check=True,
     ).stdout
 
 
