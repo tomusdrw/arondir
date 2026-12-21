@@ -180,6 +180,27 @@ def _exercise_refresh(tmp_path, initial, responses, actions, *, seconds=0):
     return json.loads(result)
 
 
+def test_browser_copies_only_the_prompt_after_the_agent_reply_arrives(tmp_path):
+    result = _exercise_refresh(
+        tmp_path, '<div id="diagnosis">Waiting</div>',
+        ['<div id="diagnosis"><button data-copy-prompt><span>Copy prompt</span></button>'
+         '<p id="fix-prompt">Fix &lt;input&gt; and verify.</p></div>'],
+        """
+        const copied = [];
+        Object.defineProperty(navigator, "clipboard", {configurable: true,
+          value: {writeText: async text => copied.push(text)}});
+        while (!find("button")) await new Promise(resolve => setTimeout(resolve, 10));
+        await click("button span");
+        const label = find("button").textContent;
+        Object.defineProperty(navigator, "clipboard", {value: undefined});
+        document.execCommand = action => action === "copy" && copied.push(window.getSelection().toString());
+        await click("button");
+        return [label, ...copied, document.querySelector("main").dataset.refreshSeconds];
+        """, seconds=1,
+    )
+    assert result == ["Copied", "Fix <input> and verify.", "Fix <input> and verify.", None]
+
+
 def test_browser_keeps_focus_on_the_same_entry_when_the_run_finishes(tmp_path):
     from arondir.dashboard_session import run_session
     from arondir.telemetry import Trace

@@ -4,7 +4,7 @@ from .session_log import read_session
 from .ui import escape, format_time, humanize_label, icon, refresh_link, section_heading, status_pill
 
 _PAGE_SIZE = 40
-_MARKS = {"message": "chat", "tool": "terminal", "experiment": "flask", "stage": "activity"}
+_MARKS = {"message": "chat", "tool": "terminal", "check": "terminal", "experiment": "flask", "stage": "activity"}
 _STATUS = {
     "running": ("Running", "open"),
     "error": ("Failed", "attention"),

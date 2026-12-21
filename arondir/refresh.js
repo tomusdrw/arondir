@@ -69,7 +69,7 @@ function patch(current, incoming) {
 
 function update(next, trigger, url) {
   const focused = document.activeElement;
-  const follow = !trigger && main.querySelector("#session-log") &&
+  const follow = !trigger && main.querySelector("#session-log") && !main.querySelector("#diagnosis") &&
     window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
   // Only the original POST response contains a newly created MCP token.
   const token = main.querySelector("#created-token");
@@ -198,7 +198,27 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
   }
 }
 
-main.addEventListener("click", event => {
+main.addEventListener("click", async event => {
+  const copy = event.target.closest("button[data-copy-prompt]");
+  if (copy) {
+    const prompt = document.getElementById("fix-prompt");
+    const label = copy.querySelector("span");
+    try {
+      await navigator.clipboard.writeText(prompt.textContent);
+    } catch {
+      // The local HTTP dashboard may not have the secure Clipboard API.
+      const selection = window.getSelection();
+      selection.selectAllChildren(prompt);
+      if (!document.execCommand?.("copy")) {
+        label.textContent = "Select and copy";
+        return;
+      }
+      selection.removeAllRanges();
+    }
+    label.textContent = "Copied";
+    setTimeout(() => { label.textContent = "Copy prompt"; }, 2500);
+    return;
+  }
   const summary = event.target.closest("details > summary");
   if (summary) readerToggles.add(summary.parentElement);
   const link = event.target.closest("a[data-refresh]");

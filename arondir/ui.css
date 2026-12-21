@@ -947,6 +947,37 @@ button.ui-btn-text:hover {
 }
 .run-result h2 { margin: 0; }
 .run-result p { margin: 4px 0 0; color: var(--quiet); }
+.check-output, #diagnosis {
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.check-output .diag { margin-top: 6px; max-height: 200px; }
+#diagnosis {
+  border-top: 1px solid var(--rule);
+  padding-top: 14px;
+  scroll-margin-top: 18px;
+}
+#diagnosis h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  color: var(--pine);
+}
+#diagnosis p { color: var(--ink); white-space: pre-wrap; line-height: 1.55; }
+.diagnosis-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+}
+form.diagnosis-action > span { color: var(--quiet); }
+.diagnosis-action button { flex-shrink: 0; font-weight: 600; }
+.fix-prompt { margin-top: 14px; padding: 10px 16px 14px; border-radius: 10px; background: var(--mint); }
+#fix-prompt { user-select: all; }
 .run-links {
   display: flex;
   align-items: center;
@@ -1056,6 +1087,10 @@ button.ui-btn-text:hover {
   .run-result { grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding: 16px; }
   .run-result h2 { font-size: 16px; }
   .run-links { grid-column: 2; }
+  form.diagnosis-action { flex-direction: column; align-items: stretch; }
+  .fix-prompt { padding-inline: 12px; }
+  .fix-prompt .diagnosis-action { flex-wrap: wrap; gap: 6px; }
+  .fix-prompt button { padding-inline: 10px; }
   .run-overview { grid-template-columns: minmax(0, 1fr); gap: 18px; margin: 18px 0; }
   .run-steps, .run-facts { padding-inline: 14px; }
   .run-step { padding: 9px 0; gap: 10px; }

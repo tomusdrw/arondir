@@ -10,3 +10,18 @@
   to check both streams, a failed project command, and timeout handling.
   To reproduce a reported failure, run the command in a disposable checkout
   with the matching offline store and compare its exit status and trace.
+
+## Run details and local diagnosis
+
+- The worker writes a failed check to its private session. The verification
+  event carries only the entry ID and status metadata. Match the attempt
+  before reading its output. For legacy experiments, require a matching
+  repository, run ID and failed verification snapshot.
+- The run form queues a fingerprint in `inbox/diagnoses` after a same-origin
+  CSRF check. The draft worker checks the active policy and reconstructs the
+  evidence from its own files. The model has no tools. The private answer
+  expires with the trace. Keep the web container's logs mount read-only.
+- Exercise the form, worker, redaction, retries and retention with
+  `uv run pytest -q tests/test_run_diagnostics.py tests/test_dashboard_run.py`.
+  Run `uv run pytest -q tests/test_dashboard.py -k browser` to check the
+  clipboard and refresh behavior.

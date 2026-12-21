@@ -727,8 +727,13 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 detail = str(error) or type(error).__name__
                 status = re.match(r"Sandbox verification exited with status (-?\d+)\b", detail)
                 code = int(status[1]) if status else None
+                session = getattr(self.harness, "session", None)
+                entry = None
+                if session:
+                    entry = session.record("verification", "check", f"Verification check {number}",
+                                           detail, status="error")
                 self._event(job, "verification", check_number=number, exit_status=code,
-                            error_type=type(error).__name__)
+                            error_type=type(error).__name__, verification_entry=entry)
                 message = f"Verification check {number} failed"
                 if code is not None:
                     message += f" with status {code}"

@@ -75,6 +75,7 @@ _ICONS: dict[str, str] = {
     "book": "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14",
     "send": "m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3",
     "chat": "M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2m3 6h8m-8 4h5",
+    "copy": "M8 8h13v13H8zM16 5V3H3v13h2",
     "file": "M6 3h8l5 5v13H5V3h1m8 0v6h5M9 13h6m-6 4h4",
     "pull": "M6 8v8m-3-11a3 3 0 1 0 6 0 3 3 0 0 0-6 0m0 14a3 3 0 1 0 6 0 3 3 0 0 0-6 0M18 16V9a4 4 0 0 0-4-4h-1m3-3-3 3 3 3m-1 11a3 3 0 1 0 6 0 3 3 0 0 0-6 0",
     "external": "M6 18 18 6M7 6h11v11",
@@ -350,7 +351,9 @@ def render_page(
         else ""
     )
 
-    interactive = refresh_seconds or "<a data-refresh " in body_html or "<button data-refresh " in body_html
+    interactive = refresh_seconds or any(tag in body_html for tag in (
+        "<a data-refresh ", "<button data-refresh ", "<button data-copy-prompt ",
+    ))
     script = _REFRESH_SCRIPT if interactive else ""
     brand_href = "/" if nav_links else None
     brand_inner = '<img src="/logo.png" alt=""><span class="brand">Arondir</span>'

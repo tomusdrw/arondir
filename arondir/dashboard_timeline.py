@@ -1,6 +1,5 @@
 """Readable run details from the same bounded trace as the worker event log."""
 
-import re
 from dataclasses import dataclass
 
 from . import ui
@@ -27,7 +26,6 @@ _OUTCOMES = {
     "awaiting_input": "Waiting for input",
     "cancelled": "Task cancelled",
 }
-_CHECK_FAILURE = re.compile(r"Verification check ([1-9][0-9]*) failed(?: with status (-?[0-9]+))?")
 _STEP_LIMIT = 6
 
 
@@ -114,34 +112,33 @@ def _steps(events, active):
     return steps
 
 
-def _attention(run, report, last):
+def _attention(run, report, last, failure):
     blocker = str(run.blocker or "")
-    if failure := _CHECK_FAILURE.fullmatch(blocker):
-        number, code = failure.groups()
+    if failure and failure.check:
+        number, code = failure.check, failure.exit_code
     elif blocker:
         title = "Input needed" if report.get("outcome") == "awaiting_input" else "Task blocked"
         return title if run.stage != "failed" else "Task failed", blocker
-    elif report.get("error_type") == "VerificationFailure" and last and last.check and last.failed:
-        number = last.check
-        code = last.status if type(last.status) is int else None
     else:
         title = "Run failed"
         if last and last.failed:
             title = f"{last.title} timed out" if last.status == "timeout" else f"{last.title} failed"
         return title, "Check the private worker log for the full error."
 
-    retry = last and last.retry and str(last.check) == str(number)
+    retry = last and last.retry and last.check == number
     headline = f"Verification failed on check {number}"
     if retry:
         headline = f"Verification check {number} failed again"
     detail = f"The check returned exit code {code}. " if code is not None else ""
-    return headline, detail + "Run the same check locally to see what went wrong."
+    if not failure.output:
+        detail += "No check output was saved. Run the same check locally to see what went wrong."
+    return headline, detail.strip()
 
 
-def _result(run, report, steps):
+def _result(run, report, steps, failure):
     """Keep the final job outcome separate from individual failed attempts."""
     if run.status == "Attention":
-        return _attention(run, report, steps[-1] if steps else None)
+        return _attention(run, report, steps[-1] if steps else None, failure)
     if run.status == "Incomplete":
         return "No final result recorded", "The worker stopped reporting before the run finished."
     if run.active:
@@ -209,7 +206,40 @@ def _github_link(run):
     return f'<a href="https://github.com/{escape(run.repo)}">Repository {icon("external")}</a>'
 
 
-def run_overview(run, events, *, title, experiment, has_session):
+def _diagnosis(run, failure, advice, token):
+    output = ""
+    if failure and failure.output:
+        output = (
+            '<div class="check-output"><strong>Check output</strong>'
+            f'<pre class="diag" tabindex="0">{escape(failure.output)}</pre></div>'
+        )
+    status = advice.get("status")
+    if not status:
+        return output
+    if status == "ready":
+        body = (
+            f'<h3>{icon("chat")} Agent assessment</h3><p>{escape(advice["assessment"])}</p>'
+            '<div class="fix-prompt"><div class="diagnosis-action"><strong>Suggested prompt</strong>'
+            f'<button data-copy-prompt type="button" class="ui-btn-secondary">{icon("copy")}<span aria-live="polite">Copy prompt</span></button>'
+            f'</div><p id="fix-prompt">{escape(advice["prompt"])}</p></div>'
+        )
+    elif status == "pending":
+        body = f'<h3>{icon("activity")} The local agent is reviewing the failure…</h3>'
+    elif token:
+        label = "Try again" if status == "failed" else "Ask agent"
+        hint = ("The agent couldn’t finish the analysis. Try again."
+                if status == "failed" else "Get a diagnosis and a fix prompt from the local agent. No changes will be made.")
+        body = (
+            f'<form class="diagnosis-action" method="post" action="/runs/{run.id}"><span>{hint}</span>'
+            f'<input type="hidden" name="_csrf" value="{escape(token)}">'
+            f'<button type="submit" name="action" value="diagnose">{icon("chat")}{label}</button></form>'
+        )
+    else:
+        return output
+    return output + f'<div id="diagnosis" aria-live="polite">{body}</div>'
+
+
+def run_overview(run, events, *, title, experiment, has_session, failure, advice, token):
     kind = run.check or ui.humanize_label(run.kind)
     repo = f"{run.repo} {run.ref}".strip() if run.repo else ""
     heading = title or (experiment and experiment[0]) or repo or kind or "Run timeline"
@@ -229,7 +259,7 @@ def run_overview(run, events, *, title, experiment, has_session):
 
     steps = _steps(run.job_events, run.active)
     report = next((e for e in reversed(run.job_events) if e.get("event") in ("job.finished", "job.failed")), {})
-    headline, detail = _result(run, report, steps)
+    headline, detail = _result(run, report, steps, failure)
     glyph = {"Attention": "blocked", "In progress": "activity", "Incomplete": "delayed"}.get(run.status, "check")
     links = _github_link(run)
     if experiment:
@@ -240,7 +270,8 @@ def run_overview(run, events, *, title, experiment, has_session):
     text = f"<p>{escape(detail)}</p>" if detail else ""
     body += (
         f'<div class="ui-card run-result"><span class="{run.mark}">{icon(glyph)}</span>'
-        f'<div role="status">{section_heading(headline)}{text}</div>{actions}</div>'
+        f'<div role="status">{section_heading(headline)}{text}</div>{actions}'
+        f'{_diagnosis(run, failure, advice, token)}</div>'
     )
     timeline = ""
     if steps:
