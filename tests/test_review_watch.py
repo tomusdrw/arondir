@@ -1512,7 +1512,7 @@ def test_auto_review_keeps_uninspected_prs_across_discovery_windows_and_restarts
     pages = []
     inspected = []
 
-    def search(repos, *, progress):
+    def search(repos, *, progress, **kwargs):
         pages.append(progress.get("cursors", {}).get("acme/lib"))
         progress["cursors"] = {"acme/lib": "next"}
         numbers = [6, 7] if len(pages) == 1 else [8]
@@ -1533,6 +1533,92 @@ def test_auto_review_keeps_uninspected_prs_across_discovery_windows_and_restarts
     case.config["reviews"]["auto_review_repos"] = ["acme/lib"]
     case.poll(123)
     assert pages[-1] is None
+
+
+@pytest.mark.parametrize("operation", ["pull", "comments"])
+def test_auto_review_keeps_the_hint_until_live_inspection_succeeds(auto_case, operation):
+    case = auto_case
+    gh = case.github
+    original = getattr(gh, operation)
+
+    def unavailable(*args):
+        raise GitHubError("HTTP 502")
+
+    setattr(gh, operation, unavailable)
+    assert not case.poll()
+    path = case.root / "review-watch.json"
+    assert "acme/lib#7" in json.loads(path.read_text())["auto_scan"]["backlog"]
+    setattr(gh, operation, original)
+    gh.open_review_pulls = lambda *a, **kw: ([], set())
+    assert case.poll(121)
+    assert not json.loads(path.read_text())["auto_scan"]["backlog"]
+    assert len(gh.submissions) == 1
+
+
+@pytest.mark.parametrize("code", [404, 410])
+def test_auto_review_consumes_inaccessible_hints(auto_case, code):
+    def gone(*args):
+        raise GitHubError(f"HTTP {code}")
+
+    auto_case.github.pull = gone
+    assert auto_case.poll()
+    state = json.loads((auto_case.root / "review-watch.json").read_text())
+    assert not state["auto_scan"]["backlog"] and not auto_case.prompts
+
+
+def test_auto_review_pauses_full_backlog_and_resumes_without_losing_a_page(auto_case, monkeypatch):
+    from arondir.github import GitHub as Client
+
+    case = auto_case
+    gh = case.github
+    client = Client()
+    case.config["monitor_limit"] = 1
+    monkeypatch.setattr("arondir.review_watch._AUTO_BACKLOG_LIMIT", 100)
+    pages, inspected = [], []
+
+    def api(path, payload, **kwargs):
+        cursor = payload["variables"]["after0"]
+        pages.append(cursor)
+        first = 101 if cursor is None else 1
+        return {"data": {"r0": {"nameWithOwner": "acme/lib", "pullRequests": {
+            "nodes": [{"number": first + i} for i in range(100)],
+            "pageInfo": {"hasNextPage": cursor is None, "endCursor": "next"},
+        }}}}
+
+    def closed(repo, number):
+        inspected.append(number)
+        return dict(gh.data, state="closed", number=number)
+
+    client.api = api
+    gh.open_review_pulls = client.open_review_pulls
+    gh.pull = closed
+    path = case.root / "review-watch.json"
+    assert case.poll()
+    assert pages == [None] and len(json.loads(path.read_text())["auto_scan"]["backlog"]) == 99
+    case.config["monitor_limit"] = 100
+    assert case.poll(121)
+    assert pages == [None] and not json.loads(path.read_text())["auto_scan"]["backlog"]
+    assert case.poll(242)
+    assert pages == [None, "next"] and sorted(inspected) == list(range(1, 201))
+
+
+def test_auto_review_bounds_legacy_backlogs_and_restarts_the_affected_cursor(auto_case, monkeypatch):
+    case = auto_case
+    case.poll()
+    path = case.root / "review-watch.json"
+    state = json.loads(path.read_text())
+    state["auto_scan"] = {"cursors": {"acme/lib": "next"}, "backlog": {
+        f"acme/lib#{n}": ["acme/lib", n] for n in range(10, 15)
+    }}
+    path.write_text(json.dumps(state))
+    monkeypatch.setattr("arondir.review_watch._AUTO_BACKLOG_LIMIT", 2)
+    case.config["monitor_limit"] = 1
+    case.github.open_review_pulls = lambda *a, **kw: ([], set())
+    case.github.pull = lambda repo, n: dict(case.github.data, number=n, state="closed")
+    assert not case.poll(121)
+    progress = json.loads(path.read_text())["auto_scan"]
+    assert not progress["cursors"] and 0 < len(progress["backlog"]) <= 2
+    assert case.state()["ledger"]["scans"][0]["errors"] == 1
 
 
 @pytest.fixture

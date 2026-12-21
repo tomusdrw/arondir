@@ -226,6 +226,38 @@ def test_auto_review_batches_repositories_and_paginates_only_incomplete_results(
     assert calls[1] == {"owner0": "acme", "name0": "lib", "after0": "after-1"}
 
 
+@pytest.mark.parametrize("alias", ["global", "r1", "r00"])
+def test_auto_review_rejects_errors_outside_the_requested_aliases(monkeypatch, alias):
+    client = GitHub()
+    repo = {"nameWithOwner": "acme/lib", "pullRequests": {
+        "nodes": [{"number": 7}], "pageInfo": {"hasNextPage": False},
+    }}
+    monkeypatch.setattr(client, "api", lambda *a, **kw: {
+        "data": {"r0": repo}, "errors": [{"path": [alias, "pullRequests"]}],
+    })
+    assert client.open_review_pulls(["acme/lib"]) == ([], {"acme/lib"})
+
+
+def test_auto_review_uses_the_server_cursor_across_tied_creation_times(monkeypatch):
+    client = GitHub()
+    progress = {}
+    monkeypatch.setattr("arondir.github._REVIEW_PAGE_LIMIT", 1)
+
+    def api(path, payload, **kwargs):
+        cursor = payload["variables"]["after0"]
+        numbers = {None: [12, 11], "opaque-edge-11": [10, 9]}[cursor]
+        return {"data": {"r0": {"nameWithOwner": "acme/lib", "pullRequests": {
+            "nodes": [{"number": n, "createdAt": "2026-01-02T03:04:05Z"} for n in numbers],
+            "pageInfo": {"hasNextPage": cursor is None, "endCursor": "opaque-edge-11"},
+        }}}}
+
+    monkeypatch.setattr(client, "api", api)
+    first, failed = client.open_review_pulls(["acme/lib"], progress=progress)
+    assert not failed and progress["cursors"] == {"acme/lib": "opaque-edge-11"}
+    second, failed = client.open_review_pulls(["acme/lib"], progress=json.loads(json.dumps(progress)))
+    assert not failed and [url.split("/")[-1] for url in first + second] == ["12", "11", "10", "9"]
+
+
 def test_auto_review_bounds_batch_size_and_rejects_nonadvancing_cursors(monkeypatch):
     client = GitHub()
     calls = []

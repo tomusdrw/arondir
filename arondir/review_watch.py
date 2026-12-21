@@ -17,6 +17,7 @@ from .workflow import digest
 _RETRY_SECONDS = 300
 _DISCOVERY_SECONDS = 120
 _REFRESH_SECONDS = 300
+_AUTO_BACKLOG_LIMIT = 2000  # Uninspected PRs per repository
 _SCAN_HISTORY = 30
 _PR_HISTORY = 100
 
@@ -435,6 +436,43 @@ class ReviewWatch:
             self.save()
             path.unlink(missing_ok=True)
 
+    def _discover_auto(self, found):
+        """Resume a repository only when there is room for the next page of hints."""
+        progress = self.state.setdefault("auto_scan", {})
+        capacity = dict.fromkeys(self.auto_repos, _AUTO_BACKLOG_LIMIT)
+        backlog, overflow = {}, set()
+
+        def remember(repo, number):
+            key = f"{repo}#{number}"
+            if repo not in capacity or key in backlog:
+                return
+            if key in self.rows:
+                found[key] = [repo, number]
+            elif capacity[repo]:
+                backlog[key] = [repo, number]
+                capacity[repo] -= 1
+            else:
+                overflow.add(repo)
+
+        for repo, number in progress.get("backlog", {}).values():
+            remember(repo, number)
+        pulls, failed = self.github.open_review_pulls(self.auto_repos, progress=progress, capacity=capacity)
+        for url in pulls:
+            match = SOURCE.fullmatch(url)
+            if match and match["kind"] == "pull":
+                remember(match["repo"].lower(), int(match["number"]))
+        progress["backlog"] = backlog
+        found.update(backlog)
+        if overflow:
+            # Only legacy state or an oversized response can exceed the reservation.
+            for repo in overflow:
+                progress.get("cursors", {}).pop(repo, None)
+            self.scan["errors"] += len(overflow)
+            self.worker.emit("review_discovery_failed", reason="Review backlog limit exceeded", count=len(overflow))
+        if failed:
+            self.scan["errors"] += len(failed)
+            self.worker.emit("review_discovery_failed", reason="Cannot list open PRs", count=len(failed))
+
     def discover(self, *, force):
         """Keep the entire allowed search page so later rotations can reach the remaining PRs."""
         cache = self.state.get("discovery")
@@ -450,13 +488,6 @@ class ReviewWatch:
                     # Preserve results from independent sources when one is unavailable.
                     self.scan["errors"] += 1
                     self.worker.emit("review_discovery_failed", reason=str(exc))
-            if self.slug and self.auto_repos:
-                progress = self.state.setdefault("auto_scan", {})
-                pulls, failed = self.github.open_review_pulls(self.auto_repos, progress=progress)
-                urls.extend(pulls)
-                if failed:
-                    self.scan["errors"] += len(failed)
-                    self.worker.emit("review_discovery_failed", reason="Cannot list open PRs", count=len(failed))
             found = {}
             excluded = 0
             for url in dict.fromkeys(urls):
@@ -468,14 +499,8 @@ class ReviewWatch:
                     continue
                 repo, number = match["repo"].lower(), int(match["number"])
                 found[f"{repo}#{number}"] = [repo, number]
-            if self.auto_repos:
-                # The next GraphQL window can replace this page before monitor_limit
-                # lets the worker inspect every PR. Keep only uninspected hints.
-                backlog = self.state.setdefault("auto_scan", {}).setdefault("backlog", {})
-                targets = set(self.auto_repos)
-                backlog.update((key, pair) for key, pair in found.items()
-                               if pair[0] in targets and key not in self.rows)
-                found.update(backlog)
+            if self.slug and self.auto_repos:
+                self._discover_auto(found)
             if self.scan["errors"]:
                 self.scan.update(source="search_failed", found=len(found), excluded=excluded)
                 return found
@@ -514,7 +539,6 @@ class ReviewWatch:
 
     def inspect(self, repo, number, *, force):
         key = f"{repo}#{number}"
-        self.state.get("auto_scan", {}).get("backlog", {}).pop(key, None)
         if key in self.rows:
             self.rows[key].pop("idle", None)
         try:
@@ -819,6 +843,9 @@ def _scan_reviews(watch, process, wake_only, force_scan):
             watch.record("read_failed", *candidates[key])
             worker.emit("review_scan_failed", pull=key, reason=str(exc))
             continue
+        # A transient read failure must leave this candidate available even
+        # after discovery moves to a later page. Handled 404/410 reads finish here too.
+        watch.state.get("auto_scan", {}).get("backlog", {}).pop(key, None)
         if job:
             job.run(process)
             if key != keys[-1]:
