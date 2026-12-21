@@ -77,8 +77,9 @@ def _proposal(turn, draft):
     proposed = turn["result"]["text"]
     if not proposed:
         return ""
-    # For a merge, show exactly what the operator would change in the winning file.
-    before = turn["result"].get("latest", turn["draft"])
+    # If Git already contains the merged result, show what adopting it changes in the draft.
+    latest = turn["result"].get("latest")
+    before = latest if latest is not None and latest != proposed else turn["draft"]
     lines = unified_diff(before.splitlines(), proposed.splitlines(), n=1, lineterm="")
     diff = []
     for index, line in enumerate(lines):
@@ -107,13 +108,17 @@ def _proposal(turn, draft):
 
 def _merge_review(turn, draft):
     fields = ", ".join(f'<code>{escape(key)}</code>' for key in turn["result"]["overlap"])
+    if turn["result"]["text"] == turn["result"]["latest"]:
+        detail = "The proposal matches the latest file in Git. These changes are relative to your draft."
+    else:
+        detail = "These changes are relative to the latest file in Git. You can edit the result before saving."
     warning = ""
     if fields:
         warning = f'<div class="banner notice">Both versions changed {fields}. Check the proposed values.</div>'
     return (
         '<section class="ui-card ui-card-pad config-merge">'
         '<h2>Review merged changes</h2>'
-        '<p>These changes are relative to the latest file in Git. You can edit the result before saving.</p>'
+        f'<p>{detail}</p>'
         + warning + _proposal(turn, draft) + '</section>'
     )
 

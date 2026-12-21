@@ -390,8 +390,8 @@ class ConfigEditor:
         def finish():
             reply, proposal = _complete(active, messages)
             self._check_text(reply)
-            if not proposal or proposal == latest["text"]:
-                raise EditorError(422, "The agent proposed no changes. Your draft is unchanged.")
+            if not proposal:
+                raise EditorError(422, "The agent returned no merged file. Your draft is unchanged.")
             self.validate(proposal)
             overlap = _check_merge(base, draft, latest["text"], proposal)
             return {"reply": reply, "text": proposal, "latest": latest["text"],

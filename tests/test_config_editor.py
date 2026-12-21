@@ -574,6 +574,32 @@ def test_merge_uses_the_original_revision_after_restart_and_rechecks_before_save
         assert editor.read()["text"] == third and not editor.pending
 
 
+def test_merge_can_adopt_latest_when_it_already_includes_the_local_edit(editor, tmp_path, monkeypatch):
+    draft = editor.active_text.replace("timeout = 110", "timeout = 150")
+    latest = draft + "monitor_limit = 7\n"
+    monkeypatch.setattr(config_editor, "_complete", lambda *_: ("Your timeout is already in Git.", latest))
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        form = _fields(client.get("/config")) | {"text": draft}
+        publish(tmp_path / "writer", CONFIG_PATH, latest)
+        winner = editor.read()
+        assert client.post("/config", data=form | {"action": "save_apply"}, headers=headers).status_code == 409
+        turn = _finished_turn(client)
+        assert not turn["error"] and turn["result"]["text"] == latest
+        review = client.get(f'/config?merge={turn["id"]}')
+        assert "matches the latest file in Git" in review.text
+        assert "<ins>+monitor_limit = 7</ins>" in review.text
+        assert _fields(review)["revision"] == form["revision"]
+        accepted = client.post("/config", data=form | {"action": f'use-{turn["id"]}'}, headers=headers)
+        assert _fields(accepted)["revision"] == winner["revision"]
+        assert "monitor_limit = 7" in accepted.text and not editor.pending
+        saving = _fields(accepted) | {"text": latest, "action": "save_apply"}
+        assert client.post("/config", data=saving, headers=headers).status_code == 303
+        assert head(editor) == winner["head"] and editor.chat.read()["latest"] == turn["id"]
+        assert editor.activate()["monitor_limit"] == 7
+
+
 def test_overlapping_edit_shows_both_values_even_when_proposal_matches_draft(editor, tmp_path, monkeypatch):
     draft = editor.active_text.replace("timeout = 110", "timeout = 125")
     latest = editor.active_text.replace("timeout = 110", "timeout = 150")
