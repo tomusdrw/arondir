@@ -5,6 +5,9 @@ from .github import GitHubError
 
 
 NAME = "Arondir Review"
+_MAX_UPDATES = 8
+_RETRIES_PER_SCAN = 2
+_RETRY_SECONDS = 60
 _RESULTS = {
     "approved": ("success", "Approved"),
     "commented": ("neutral", "Review comments published"),
@@ -28,6 +31,7 @@ def observe(job, checks):
         for run in checks:
             if _matches(check, run):
                 check["id"] = run["id"]
+                check.pop("retry_at", None)
                 job.row.pop("check_warning", None)
                 job.save_local()
                 break
@@ -40,97 +44,125 @@ def is_running_check(job, run):
             and _matches(check, run))
 
 
+def _owned(watch, check):
+    app = watch.worker.github_app
+    return app and (app.app_id, app.installation_id) == (check["app_id"], check["installation"])
+
+
 def start(job, head):
     watch, row = job.watch, job.row
-    if not job.auto_review or not watch.policy["publish_checks"] or row.get("check"):
+    if not job.auto_review or not watch.publish_checks:
+        return
+    check = row.get("check")
+    first = check is None
+    if check and (check.get("id") or not _owned(watch, check) or check["head"] != head
+                  or watch.now < check.get("retry_at", 0)):
         return
     job.assert_current()
-    app = watch.worker.github_app
-    row["check"] = {
-        "head": head, "app_id": app.app_id, "installation": app.installation_id,
-        "external_id": f"arondir-review:{uuid4().hex}",
-    }
-    watch.save()
-    _sync(watch, row, row["check"], creating=True)
+    if first:
+        app = watch.worker.github_app
+        check = row["check"] = {
+            "head": head, "app_id": app.app_id, "installation": app.installation_id,
+            "external_id": f"arondir-review:{uuid4().hex}",
+        }
+        watch.save()
+    if _sync(watch, row, check, first=first, create=True) and not check.get("id"):
+        row.pop("check")
     watch.save()
 
 
 def finish(row, result, url=None):
-    # Persist the desired conclusion with the confirmed review before the PATCH.
+    """Keep the original creation intent until the corresponding run is settled."""
     if check := row.pop("check", None):
-        # A failed PATCH on one head must not block a new check on the next head.
-        check.pop("retry_at", None)
         row.setdefault("check_updates", []).append(dict(check, result=result, url=url))
+        bound_updates(row)
 
 
-def reconcile(watch, row, *, cancel=False):
-    """Repair interrupted writes without running the model or submitting the review again."""
-    if not row.get("check") and not row.get("check_updates"):
-        return
-    app = watch.worker.github_app
-    if cancel:
+def bound_updates(row):
+    """Keep one private diagnostic and a count, including for queues loaded from disk."""
+    updates = row.get("check_updates", [])
+    if len(updates) > _MAX_UPDATES:
+        dropped = updates[-_MAX_UPDATES - 1]
+        row["check_dropped"] = {
+            "count": row.get("check_dropped", {}).get("count", 0) + len(updates) - _MAX_UPDATES,
+            "head": dropped["head"], "id": dropped.get("id"),
+        }
+        del updates[:-_MAX_UPDATES]
+
+
+def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
+    """Settle existing runs even after opt-out. Only a live grant permits a new run."""
+    enabled = watch.publish_checks and row["repo"] in watch.auto_repos
+    if cancel or not enabled or (row.get("check") and not _owned(watch, row["check"])):
         finish(row, "stopped")
+    updates = row.get("check_updates", [])
+    if not updates:
+        return
+    if fresh_only:
+        # The post-job pass handles the new verdict only. Historical retries
+        # run once per inspection, after checking the live PR and commands.
+        due = [updates[-1]] if "retry_at" not in updates[-1] else []
+    else:
+        due = sorted((u for u in updates if watch.now >= u.get("retry_at", 0)),
+                     key=lambda u: u.get("retry_at", 0))[:_RETRIES_PER_SCAN]
+    if not due:
+        return
+    watch.save()
+    for update in due:
+        if not _owned(watch, update):
+            row["check_warning"] = "Restore the original GitHub App to finish the review check."
+            update["retry_at"] = watch.clock() + _RETRY_SECONDS
+            continue
+        create = (enabled and not cancel and head == update["head"] and watch.authorized(row)
+                  and update.get("url") and update["url"] == row.get("meta", {}).get("review_url"))
+        if _sync(watch, row, update, create=create):
+            updates.remove(update)
     watch.save()
 
-    # A replacement identity must never recover the previous app's writes.
-    def owned(check):
-        return (row["repo"] in watch.auto_repos and watch.policy["publish_checks"] and app
-                and (app.app_id, app.installation_id) == (check["app_id"], check["installation"]))
 
-    if check := row.get("check"):
-        if not owned(check):
-            row.pop("check")
-        elif not check.get("id"):
-            _sync(watch, row, check)
-    for update in list(row.get("check_updates", [])):
-        if not owned(update) or _sync(watch, row, update):
-            row["check_updates"].remove(update)
-    watch.save()
+def _completion(row, check):
+    conclusion, title = _RESULTS[check["result"]]
+    payload = {"status": "completed", "conclusion": conclusion,
+               "output": {"title": title, "summary": f"{title} for PR #{row['number']}."}}
+    if check.get("url"):
+        payload["details_url"] = check["url"]
+    return payload
 
 
-def _sync(watch, row, check, *, creating=False):
-    """Return whether a completed update can leave the retry queue."""
-    if watch.now < check.get("retry_at", 0):
-        return False
+def _sync(watch, row, check, *, first=False, create=False):
+    """Return False to retry the same external ID or confirmed check ID later."""
     repo = row["repo"]
     path = f"repos/{repo}/check-runs"
     github = watch.github
+    completion = _completion(row, check) if check.get("result") else None
     try:
+        if not first and not check.get("id"):
+            runs = github.review_check_runs(repo, check["head"], NAME, check["app_id"])
+            run = next((item for item in runs if _matches(check, item)), None)
+            if run:
+                check["id"] = run["id"]
+                watch.save()
         if not check.get("id"):
-            if creating:
-                run = github.api(path, {
-                    "name": NAME, "head_sha": check["head"], "external_id": check["external_id"],
-                    "status": "in_progress",
-                })
-            else:
-                runs = github.review_check_runs(repo, check["head"], NAME, check["app_id"])
-                run = next((item for item in runs if _matches(check, item)), None)
-            if not _matches(check, run):
-                row["check_warning"] = "Could not verify the GitHub review check."
-                if not creating and not check.get("result"):
-                    # The worker may have exited after saving the intent but before POST.
-                    # A new attempt must pass live review authorization again.
-                    row.pop("check")
+            if not create or (not first and not watch.can_recreate_check(row, check["head"])):
+                # A superseded or withdrawn attempt has no remote run to settle.
                 return True
+            run = github.api(path, {
+                "name": NAME, "head_sha": check["head"], "external_id": check["external_id"],
+                **(completion or {"status": "in_progress"}),
+            })
+            if not _matches(check, run):
+                raise GitHubError("Could not verify the GitHub review check")
             check["id"] = run["id"]
-            watch.save()
-        if result := check.get("result"):
-            conclusion, title = _RESULTS[result]
-            payload = {"status": "completed", "conclusion": conclusion,
-                       "output": {"title": title, "summary": f"{title} for PR #{row['number']}."}}
-            if check.get("url"):
-                payload["details_url"] = check["url"]
-            github.api(f"{path}/{check['id']}", payload, method="PATCH")
+        elif completion:
+            github.api(f"{path}/{check['id']}", completion, method="PATCH")
         row.pop("check_warning", None)
+        check.pop("retry_at", None)
         return True
     except (GitHubError, ValueError, OSError) as exc:
         # Check permissions and service availability must not block a public review.
         row["check_warning"] = "Could not publish the review check. Verify GitHub App Checks write access."
         watch.worker.emit("review_check_failed", repo=repo, number=row["number"])
-        if any(code in str(exc) for code in ("HTTP 403", "HTTP 404", "HTTP 422")):
-            if creating:
-                row.pop("check")
+        if first and any(code in str(exc) for code in ("HTTP 403", "HTTP 404", "HTTP 422")):
             return True
-        if not creating:
-            check["retry_at"] = watch.clock() + 60
+        check["retry_at"] = watch.clock() + _RETRY_SECONDS
         return False

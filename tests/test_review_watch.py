@@ -1333,6 +1333,163 @@ def test_auto_review_check_completion_retries_without_reposting(checked_case):
     assert gh.updates == [71] and len(gh.submissions) == 1
 
 
+def _saved_review(case):
+    state = json.loads((case.root / "review-watch.json").read_text())
+    return state["requests"].get("acme/lib#7")
+
+
+def test_failed_creation_retries_same_intent_after_review_is_published(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+    attempts = []
+
+    def unavailable(path, payload, **kwargs):
+        attempts.append(payload["external_id"])
+        if len(attempts) < 3:
+            raise GitHubError("HTTP 502")
+        return original(path, payload, **kwargs)
+
+    gh.api = unavailable
+    case.poll()
+    assert len(gh.submissions) == 1 and not gh.runs
+    assert _saved_review(case)["check_updates"][0]["external_id"] == attempts[0]
+    case.poll(1)
+    assert len(attempts) == 1
+    case.poll(61)
+    case.poll(122)
+    case.poll(300)
+    assert attempts == [attempts[0]] * 3
+    assert len(case.prompts) == len(gh.submissions) == len(gh.runs) == 1
+    assert gh.runs[0]["conclusion"] == "success"
+    assert gh.runs[0]["details_url"] == gh.submissions[0]["html_url"]
+    assert not _saved_review(case).get("check_updates")
+
+
+def test_recovery_rechecks_stop_after_looking_up_a_missing_check(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    def stopped_during_lookup(*args):
+        _comment(case, "@green-elf stop")
+        return []
+
+    gh.api = unavailable
+    case.poll()
+    gh.api = original
+    gh.review_check_runs = stopped_during_lookup
+    case.poll(61)
+    assert not gh.runs and len(gh.submissions) == 1
+    gh.thread.clear()
+    case.poll(62)
+    assert case.state()["requests"][0]["status"] == "ignored"
+
+
+def test_replacement_installation_cannot_adopt_an_in_progress_check(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+    case.poll()
+    case.config["github"]["app"]["installation_id"] = 99
+    case.poll(1)
+    assert not gh.updates and not _saved_review(case).get("check")
+    assert _saved_review(case)["check_updates"][0]["installation"] == 88
+    case.config["github"]["app"]["installation_id"] = 88
+    case.poll(61)
+    assert gh.runs[0]["conclusion"] == "cancelled"
+
+
+@pytest.mark.parametrize("change", ["disable", "opt_out", "close", "merge", "stop", "push"])
+def test_unconfirmed_creation_is_never_replayed_after_withdrawal_or_new_head(checked_case, change):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+    gh.api = unavailable
+    case.poll()
+    gh.api = original
+    if change == "disable":
+        case.config["reviews"]["publish_checks"] = False
+    elif change == "opt_out":
+        case.config["reviews"]["auto_review_repos"] = []
+    elif change == "stop":
+        _comment(case, "@green-elf stop")
+    elif change == "push":
+        gh.data["head"]["sha"] = "c" * 40
+    else:
+        gh.data.update(state="closed", merged=change == "merge")
+    case.poll(62)
+    assert not gh.runs
+
+
+@pytest.mark.parametrize("change", ["disable", "opt_out", "close", "merge"])
+def test_existing_check_is_settled_after_opt_out_or_close_even_if_patch_fails(checked_case, change):
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+    case.poll()
+    check, = gh.runs
+    assert check["status"] == "in_progress"
+    if change == "disable":
+        case.config["reviews"]["publish_checks"] = False
+    elif change == "opt_out":
+        case.config["reviews"]["auto_review_repos"] = []
+    else:
+        gh.data.update(state="closed", merged=change == "merge")
+    original = gh.api
+    attempts = []
+    def unavailable(path, payload, *, method):
+        attempts.append((path, method, payload["conclusion"]))
+        raise GitHubError("HTTP 502")
+    gh.api = unavailable
+    case.poll(1)
+    assert attempts == [("repos/acme/lib/check-runs/71", "PATCH", "cancelled")]
+    assert _saved_review(case)["check_updates"][0]["id"] == check["id"]
+    assert "check" in case.state()["requests"][0]["detail"].lower()
+    case.poll(2)
+    assert len(attempts) == 1
+    gh.api = original
+    case.poll(62)
+    assert check["conclusion"] == "cancelled"
+    assert gh.updates == [71] and len(gh.runs) == 1
+    if change != "disable":
+        assert _saved_review(case) is None
+
+
+def test_check_update_backlog_and_retry_work_are_bounded(checked_case):
+    case = checked_case
+    case.config["reviews"]["delay_seconds"] = 0
+    gh = case.github
+    original = gh.api
+    requests = []
+    def unavailable(path, *args, **kwargs):
+        if kwargs.get("method") == "PATCH":
+            requests.append(path)
+            raise GitHubError("HTTP 502")
+        return original(path, *args, **kwargs)
+    gh.api = unavailable
+    for i in range(14):
+        gh.data["head"]["sha"] = f"{i + 1:040x}"
+        case.poll(i)
+    assert len(gh.runs) == 14 and len(requests) == 14
+    assert len(_saved_review(case)["check_updates"]) == 8
+    assert "6" in case.state()["requests"][0]["detail"]
+    requests.clear()
+    case.poll(120)
+    assert 0 < len(requests) <= 2
+    gh.api = original
+    for i in range(4):
+        case.poll(250 + i)
+    assert len(gh.updates) == 8 and not _saved_review(case).get("check_updates")
+    assert "6" in case.state()["requests"][0]["detail"]
+    assert len(gh.submissions) == 14
+
+
 def test_unavailable_previous_check_does_not_consume_the_next_heads_result(checked_case):
     case = checked_case
     gh = case.github

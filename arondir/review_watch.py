@@ -144,7 +144,7 @@ class ReviewJob:
     def _settle_check(self, success):
         if not self.outcome and not self.local.get("pending") and not self.local.get("ci_waiting"):
             review_checks.finish(self.row, "stopped" if success else "failed")
-        review_checks.reconcile(self.watch, self.row)
+        review_checks.reconcile(self.watch, self.row, fresh_only=True)
 
     def assert_current(self):
         # Called immediately before a GitHub write, including recovery of a saved intent.
@@ -230,6 +230,8 @@ class ReviewWatch:
         for key, row in list(self.rows.items()):
             if not self.allowed(row["repo"]):
                 self.remove(key)
+            else:
+                review_checks.bound_updates(row)
         for repo in list(self.trusted):
             if not self.allowed(repo):
                 del self.trusted[repo]
@@ -270,6 +272,15 @@ class ReviewWatch:
             if directory.is_dir():
                 shutil.rmtree(directory)
 
+    def retire(self, key):
+        """A PR leaving the watch can still have an unfinished remote check."""
+        if row := self.rows.get(key):
+            review_checks.reconcile(self, row, cancel=True)
+            if row.get("check_updates"):
+                row["check_cleanup"] = True
+                return
+        self.remove(key)
+
     def allowed(self, repo):
         return (isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}
                 and _repo_allowed(repo, self.config["allowed_repos"]))
@@ -279,6 +290,23 @@ class ReviewWatch:
         return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
                 and (row.get("approved") or repo in self.auto_repos or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
+
+    def can_recreate_check(self, row, head):
+        """A missing receipt is not a grant. Recheck after the potentially paginated lookup."""
+        repo, number = row["repo"], row["number"]
+        if not self.publish_checks or repo not in self.auto_repos:
+            return False
+        pull = self.github.pull(repo, number)
+        if (not _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=True)
+                or pull.get("draft") or pull["id"] != row["pull_id"] or pull["base"]["repo"]["id"] != row["repo_id"]
+                or pull["head"]["sha"] != head):
+            return False
+        command = self.read_command(repo, row, self.github.comments(repo, number))
+        self.decisions()
+        if command != row.get("command"):
+            remember_command(row, command)
+            return False
+        return self.authorized(row) and effective_reviews(self.config, self.github) == self.policy
 
     def save(self):
         _atomic_write_json(self.root, "review-watch.json", self.state)
@@ -291,7 +319,9 @@ class ReviewWatch:
         for row in self.rows.values():
             item = {key: row[key] for key in ("id", "repo", "number", "title", "author")}
             item["status"] = "ignored" if row.get("ignored") or stopped(row) else "pending"
-            if self.authorized(row):
+            if row.get("check_cleanup"):
+                item.update(status="blocked", detail="Waiting for GitHub review check cleanup.")
+            elif self.authorized(row):
                 item["status"] = "reviewing" if row is reviewing else row.get("status", "watching")
                 if item["status"] == "delayed":
                     item["review_after"] = self._review_after(row)
@@ -299,6 +329,9 @@ class ReviewWatch:
                     item["detail"] = row["detail"]
                 if row.get("check_warning"):
                     item["detail"] = " ".join(filter(None, (item.get("detail"), row["check_warning"])))
+                if dropped := row.get("check_dropped"):
+                    warning = f'{dropped["count"]} older check updates exceeded the retry queue limit.'
+                    item["detail"] = " ".join(filter(None, (item.get("detail"), warning)))
                 meta = row.get("meta", {})
                 if url := meta.get("review_url"):
                     item["review_url"] = url
@@ -393,6 +426,9 @@ class ReviewWatch:
         row = self.rows.get(key)
         if not row or not (idle := row.get("idle")):
             return None
+        if (row.get("check") and not self.publish_checks
+                or any(self.now >= item.get("retry_at", 0) for item in row.get("check_updates", []))):
+            return None
         if not 0 < idle["until"] - self.now <= _REFRESH_SECONDS or idle["authorized"] != bool(self.authorized(row)):
             return None
         if row.get("status") == "delayed" and self.now >= self._review_after(row):
@@ -429,17 +465,11 @@ class ReviewWatch:
             if "HTTP 410" not in str(exc):
                 raise
             self.record("gone", repo, number)
-            self.remove(key)
+            self.retire(key)
             return
         # Switching to the PR author must not erase a different account's pending review.
         row = self.rows.get(key)
         pending = row and row.get("local", {}).get("pending")
-        if row and (row.get("check") or row.get("check_updates")):
-            review_checks.reconcile(self, row, cancel=(
-                pull.get("state") != "open" or pull.get("draft") or pull.get("id") != row["pull_id"]
-                or row.get("check", {}).get("head") != (pull.get("head") or {}).get("sha")
-                or not self.authorized(row)
-            ))
         if (pending and pull.get("state") == "open" and pull.get("id") == row["pull_id"]
                 and not self.worker._owns_intent(pending)):
             self.record("identity_changed", repo, number)
@@ -453,12 +483,20 @@ class ReviewWatch:
             else:
                 kind = "invalid"
             self.record(kind, repo, number)
-            self.remove(key)
+            self.retire(key)
             return
+        if row:
+            row.pop("check_cleanup", None)
         job = self._inspect_pull(key, repo, number, pull, force)
         row = self.rows.get(key)
-        if row and stopped(row):
-            review_checks.reconcile(self, row, cancel=True)
+        if row and row.get("check_cleanup"):
+            return
+        if row and (row.get("check") or row.get("check_updates")):
+            head = pull["head"]["sha"]
+            review_checks.reconcile(self, row, head=head, cancel=(
+                pull.get("draft") or not self.authorized(row)
+                or row.get("check", {}).get("head", head) != head
+            ))
         if not job and row and pull.get("node_id") and not row.get("local", {}).get("pending"):
             # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
             until = self.now + _REFRESH_SECONDS
@@ -519,7 +557,7 @@ class ReviewWatch:
         if (not auto_review and not requested and not command and not pending
                 and (not handled or handled.get("auto_review"))):
             self.record("withdrawn", repo, number)
-            self.remove(key)
+            self.retire(key)
             return
         if not self.authorized(row):
             self.record("pending", repo, number)
@@ -543,7 +581,7 @@ class ReviewWatch:
             event = {} if auto_review and not requested else _request_event(self.github, repo, number, self.owner)
             if not auto_review and not requested and not command and event.get("event") == "review_request_removed":
                 self.record("withdrawn", repo, number)
-                self.remove(key)
+                self.retire(key)
                 return
             row["discussion"] = _discussion(
                 self.owner, row["author"], thread if thread is not None else self.github.comments(repo, number),
