@@ -412,6 +412,7 @@ class Store(McpStoreMixin):
         self.allowed = {pattern.lower() for pattern in config["allowed_repos"]}
         self.emit = emit
         self.known_issue_urls = set()
+        self.managed_prs = set()
 
     def _git(self):
         return specs_git(self.config)
@@ -1142,10 +1143,24 @@ class Store(McpStoreMixin):
         return not job.technical_failure or job.local.get("pending") or time() >= job.technical_failure["retry_at"]
 
     def monitor_jobs(self, *, mcp_only: bool = False):
+        # Explicit maintenance takes precedence even while blocked, backing off,
+        # or claimed by another worker. A review alone does not own the branch.
+        self.managed_prs.clear()
+
+        def reserve(job):
+            if job.meta["work_type"] == REVIEW or self._is_terminal(job):
+                return
+            url = job.meta.get("implementation_pr")
+            if job.meta["work_type"] == PR_MAINTENANCE:
+                url = url or job.meta.get("source_pr_url")
+            if url:
+                self.managed_prs.add(url.lower().rstrip("/"))
+
         self.ingest_inbox()
         urgent_mcp: list[Job] = []
         regular_mcp: list[Job] = []
         for job in sorted(self._mcp_jobs(active_only=True), key=self._sort):
+            reserve(job)
             if not self._monitorable(job) or not self._owned(job):
                 continue
             if self._mcp_has_urgent_update(job):
@@ -1159,6 +1174,8 @@ class Store(McpStoreMixin):
         queued_keys = set()
         manuals = list(self._manual_jobs())
         inboxes = list(self._inbox_jobs())
+        for job in manuals + inboxes:
+            reserve(job)
         if self.url:
             try:
                 with self._git() as git:
@@ -1185,7 +1202,11 @@ class Store(McpStoreMixin):
                             snapshot = git.fetched_head
                     queued_keys.update(identity_index)
                     queued_keys.update(job.key for job in queued)
+                    for matches in identity_index.values():
+                        for job in matches:
+                            reserve(job)
                     for job in sorted(queued, key=self._sort):
+                        reserve(job)
                         if self._monitorable(job) and self._owned(job) and self._retry_due(job):
                             yield job
             except RuntimeError as error:

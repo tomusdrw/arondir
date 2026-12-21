@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from arondir import cli
+from arondir.assigned_prs import assigned_jobs
 from arondir.config import load
 from arondir.coordination import Store
 from arondir.github import GitHub, GitHubError
@@ -122,6 +123,29 @@ def test_installation_token_reuse_refresh_and_separate_subprocess_env(app_config
     GitHub().api("user")
     assert run.call_args.kwargs["env"]["GH_TOKEN"] == "personal"
     assert KEY not in run.call_args.kwargs["env"]
+
+
+def test_assigned_pull_uses_maintenance_app_but_searches_for_owner(app_config, monkeypatch):
+    config, _ = app_config
+    config["github"].update(pr_maintenance="app", pr_review="user")
+    config["auto_merge_assigned_prs"] = ["acme/lib"]
+    run = Mock(side_effect=[
+        subprocess.CompletedProcess([], 0, '[[{"number":7,"pull_request":{}}]]', ""),
+        subprocess.CompletedProcess([], 0, json.dumps({
+            "id": 100, "number": 7, "html_url": "https://github.com/acme/lib/pull/7",
+            "state": "open", "draft": False, "assignees": [{"login": "green-elf[bot]"}],
+            "head": {"repo": {"full_name": "acme/lib"}}, "base": {"repo": {"full_name": "acme/lib"}},
+        }), ""),
+    ])
+    monkeypatch.setattr(subprocess, "run", run)
+    worker = Workflow(config, None, Mock())
+    job, = assigned_jobs(worker, set())
+    worker.monitor(job)
+    discovery, live_pull = run.call_args_list
+    assert "assignee=worker" in discovery.args[0][4]
+    assert live_pull.args[0][4] == "repos/acme/lib/pulls/7"
+    assert all(call.kwargs["env"]["GH_TOKEN"] == "installation-2" for call in run.call_args_list)
+    assert job.meta["status"] == "withdrawn"
 
 
 def test_worker_and_editor_share_one_token_refresh(app_config):

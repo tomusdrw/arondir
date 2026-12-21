@@ -35,6 +35,18 @@ def _choice_list(value: object, allowed: tuple[str, ...], field: str) -> list[st
     return list(dict.fromkeys(value))
 
 
+def exact_repos(value, allowed, field):
+    from .github import REPO
+    from .inbox import _repo_allowed
+
+    if not isinstance(value, list) or not all(
+        isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}
+        and _repo_allowed(repo, allowed) for repo in value
+    ):
+        raise ValueError(f"{field} must list exact repositories within allowed_repos")
+    return list(dict.fromkeys(repo.lower() for repo in value))
+
+
 def _validate_github(settings, directory):
     from .coordination import WORK_TYPES
 
@@ -117,6 +129,9 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
         for scope in allowed
     ):
         raise ValueError("allowed_repos must list owner/repository or owner/* entries")
+    config["auto_merge_assigned_prs"] = exact_repos(
+        config.get("auto_merge_assigned_prs", []), allowed, "auto_merge_assigned_prs",
+    )
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())
     rules_file = config.get("rules_file", DEFAULT_RULES_FILE)

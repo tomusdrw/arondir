@@ -28,6 +28,9 @@ def _identity(description, default=None):
 SCHEMA = _table(
     owner=_field("string", "GitHub login that claims work. Must match the deployed identity."),
     allowed_repos=_field("array", 'Allowed targets, e.g. ["org/app", "team/*"].', minItems=1),
+    auto_merge_assigned_prs=_field(
+        "array", "Exact allowed repositories where assigning a PR to owner authorizes fixes and automatic merge.", [],
+    ),
     legacy_owner=_field("string", "Previous owner ID for resuming existing claims."),
     specs_url=_field("string", "Private specifications repository for assignments and this file. Set in the deployment.", ""),
     specs_branch=_field("string", "Shared branch for assignments and this file. Set in the deployment.", "main"),
