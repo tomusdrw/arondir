@@ -147,6 +147,8 @@ echo METRIC elapsed=1 >&2
 
 @pytest.mark.parametrize(("response", "error"), [
     ("redirect", "returned 302"), ("login", "did not return the public file"), ("file", ""),
+    ("truncated", "did not return the public file"), ("longer", "did not return the public file"),
+    ("different_tail", "did not return the public file"),
 ])
 def test_public_asset_is_retrieved_anonymously_from_built_application(tmp_path, response, error, sandbox):
     from arondir.autoresearch_checks import candidate_checks, required_checks
@@ -154,7 +156,7 @@ def test_public_asset_is_retrieved_anonymously_from_built_application(tmp_path, 
 
     root = tmp_path / "source"
     (root / "public").mkdir(parents=True)
-    (root / "public/start up.png").write_bytes(b"actual image")
+    (root / "public/start up.png").write_bytes(b"actual image" * 14000)
     (root / "package.json").write_text(json.dumps({
         "scripts": {"build": "make", "start": "serve"},
     }))
@@ -173,7 +175,10 @@ class App(BaseHTTPRequestHandler):
         if mode == "redirect":
             self.send_header("Location", "/login")
         self.end_headers()
-        self.wfile.write(b"actual image" if mode == "file" else b"<html>Login</html>")
+        expected = b"actual image" * 14000
+        bodies = {"file": expected, "truncated": expected[:-1], "longer": expected + b"!",
+                  "different_tail": expected[:-1] + b"!"}
+        self.wfile.write(bodies.get(mode, b"<html>Login</html>"))
 
 HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
 """)

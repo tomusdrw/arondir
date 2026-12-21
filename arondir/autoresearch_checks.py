@@ -27,6 +27,12 @@ import http.client, os, signal, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote
 
+def matches(response, stream):
+    while chunk := stream.read(64 * 1024):
+        if response.read(len(chunk)) != chunk:
+            return False
+    return not response.read(1)
+
 port = 18387
 server = subprocess.Popen([sys.argv[1], "run", "start"], start_new_session=True,
                           env=dict(os.environ, PORT=str(port), HOSTNAME="127.0.0.1"))
@@ -43,9 +49,9 @@ try:
                 response = conn.getresponse()
                 if response.status != 200:
                     raise SystemExit(f"Anonymous GET {path} returned {response.status}, expected 200.")
-                file = Path(name)
-                if response.read(file.stat().st_size + 1) != file.read_bytes():
-                    raise SystemExit(f"Anonymous GET {path} did not return the public file.")
+                with Path(name).open("rb") as stream:
+                    if not matches(response, stream):
+                        raise SystemExit(f"Anonymous GET {path} did not return the public file.")
                 break
             except ConnectionRefusedError:
                 if time.monotonic() >= deadline:
