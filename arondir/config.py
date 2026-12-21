@@ -13,6 +13,8 @@ LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
+DEFAULT_REASONING_EFFORT = "high"
+REASONING_EFFORTS = ("default", "low", "medium", "high")
 MAX_WORKERS = 64
 
 
@@ -121,6 +123,8 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     for name in ("owner", "model", "endpoint"):
         if not isinstance(config.get(name), str) or not config[name].strip():
             raise ValueError(f"set {name} in the configuration file")
+    if config.setdefault("reasoning_effort", DEFAULT_REASONING_EFFORT) not in REASONING_EFFORTS:
+        raise ValueError(f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}")
     if not LOGIN.fullmatch(config["owner"]):
         raise ValueError("owner must be a GitHub login")
     _validate_github(config.setdefault("github", {}), path.parent)

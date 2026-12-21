@@ -241,7 +241,6 @@ def test_repairs_use_all_validation_feedback_and_publish_only_the_final_reply(en
     calls = []
 
     def answer(config, messages, **kwargs):
-        assert kwargs["reasoning_effort"] == "high"
         calls.append(messages)
         if len(calls) == 1:
             return {"reply": "Private invalid reply", "tasks": [IMPLEMENT | {"depends_on": [1]}]}

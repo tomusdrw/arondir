@@ -309,7 +309,7 @@ class ReviewMixin:
             "path, line (right-hand diff line), and body. Request changes only for verified blocking findings. "
             "Avoid private spec prose, secrets, and local paths in every public field."
         )
-        result = wf.structured(self._ask(job, "reviewing", checkout, prompt))
+        result = self._ask_json(job, "reviewing", checkout, prompt)
         if automatic and result.get("verdict") == "REQUEST_CHANGES" and not result.get("question"):
             if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
                 return
@@ -322,7 +322,7 @@ class ReviewMixin:
                 "the same JSON format with REQUEST_CHANGES only for confirmed blockers, or COMMENT if "
                 "none remain. Do not approve on the strength of this verification pass alone."
             )
-            result = wf.structured(self._ask(job, "reviewing", checkout, prompt + confirmation))
+            result = self._ask_json(job, "reviewing", checkout, prompt + confirmation)
             if result.get("verdict") not in {"REQUEST_CHANGES", "COMMENT"}:
                 raise wf.WorkflowError("Blocking finding verification requires a review or comment")
         if result.get("question") and automatic:

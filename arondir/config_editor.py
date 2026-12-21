@@ -118,7 +118,7 @@ def _smtp_settings(email):
 
 def _complete(active, messages):
     try:
-        answer = request_json(active, messages, timeout_limit=900, max_bytes=_MAX_REPLY_BYTES)
+        answer = request_json(active, messages, timeout_limit=900, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
         reply, proposal = answer["reply"], answer["text"]
         if not isinstance(reply, str) or not reply.strip() or (proposal is not None and not isinstance(proposal, str)):
             raise ValueError

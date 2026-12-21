@@ -1007,6 +1007,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     (checkout / ".auto/measure.sh").write_text(scripts["measure.sh"])
     seen_tools: list[str] = []
     seen_models: list[str] = []
+    efforts = []
 
     class _RealPiSmokeModel(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -1019,6 +1020,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length))
             seen_models.append(body.get("model"))
+            efforts.append(body.get("reasoning_effort"))
             if body.get("model") != "fixture-model":
                 self.send_error(400)
                 return
@@ -1152,6 +1154,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
             "endpoint": f"http://127.0.0.1:{model_server.server_port}/v1",
             "model": "fixture-model",
             "timeout": 30,
+            "reasoning_effort": "medium",
             "data_dir": str(tmp_path / "state"),
         }
         if autoresearch_cfg:
@@ -1192,6 +1195,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
         "delta_pct": -40.0,
     }
     assert seen_models and set(seen_models) == {"fixture-model"}
+    assert set(efforts) == {"medium"}
     assert "experiment_set" in seen_tools and "experiment" in seen_tools
     log = read_session(trace.path.parent, trace.run_id)
     measurements = [row for row in log if row["kind"] == "experiment"]

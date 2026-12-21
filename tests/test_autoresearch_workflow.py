@@ -153,6 +153,11 @@ class _FakeHarness:
         self.measured = []
         self.name = "latency"
 
+    def reason(self, stage, instructions, data):
+        assert stage == "research_goal"
+        assert set(data) == {"goal"}
+        return {"outcome": "Measure the user-visible result.", "shorter_wait": False}
+
     def ask(self, stage, checkout, prompt, *, runtime=None):
         self.ask_calls.append(stage)
         if stage == "benchmark_setup":
@@ -2042,8 +2047,13 @@ def test_unmeasurable_pwa_goal_stops_before_pi(tmp_path, review, output, reason)
     })
 
     class Reviewer(_FakeHarness):
+        def reason(self, stage, instructions, data):
+            assert stage == "research_goal" and data == {"goal": job.body}
+            return {"outcome": "Measure time to the first usable screen.", "shorter_wait": True}
+
         def ask(self, stage, checkout, prompt, **_):
             assert stage == "benchmark_review" and "launch.sh" in prompt and job.body in prompt
+            assert "first usable screen" in prompt
             return json.dumps(dict(review, problem="A blank page.", method="Cold launch.", inputs=[]))
 
         def measure(self, *args):
@@ -2056,6 +2066,43 @@ def test_unmeasurable_pwa_goal_stops_before_pi(tmp_path, review, output, reason)
     assert reason in snap["diagnostic_tail"]
     assert not pi.calls and not github.create_calls and not snap["branch"]
     assert _git(remote, "branch", "--list", "arondir/*") == ""
+
+
+@pytest.mark.parametrize(("goal", "assessment", "expected"), [
+    ("Quiero esperar menos hasta poder usar la aplicación.",
+     {"outcome": "Time until the application is usable.", "shorter_wait": True}, "elapsed time"),
+    ("Make things nicer.", {"reason": "No observable outcome specified."}, "No observable outcome"),
+    ("Improve cold-start image coverage, keeping latency unchanged.",
+     {"outcome": "Fraction of devices with splash images.", "shorter_wait": False}, None),
+])
+def test_goal_is_interpreted_before_seeing_the_suggested_metric(tmp_path, goal, assessment, expected):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {
+        "repo": "example/project", "goal": goal, "metric_name": "coverage", "metric_unit": "%",
+        "metric_direction": "higher", "measure_cmd": "bash count-devices.sh",
+    })
+
+    class Reviewer(_FakeHarness):
+        def reason(self, stage, instructions, data):
+            assert stage == "research_goal" and data == {"goal": goal}
+            assert "count-devices.sh" not in instructions
+            assert not self.ask_calls
+            return assessment
+
+    def baseline(checkout, prompt, **_):
+        _write_log(checkout, [_baseline(checkout)], name="coverage", unit="%")
+        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout, default_direction="higher"))
+
+    github, harness, pi = _FakeGitHub(remote), Reviewer(), _FakePiHarness(baseline)
+    _make_workflow(config, remote, github, harness, pi, []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert not github.create_calls
+    if expected:
+        assert expected in snap["diagnostic_tail"] and not pi.calls and not harness.measured
+    else:
+        assert snap["stop_reason"] == "no_improvement" and pi.calls
+        assert job.local["benchmark"]["outcome"] == assessment["outcome"]
 
 
 @pytest.mark.parametrize(("series", "reason"), [

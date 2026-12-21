@@ -487,7 +487,7 @@ class MaintenanceMixin:
             result = {"changed": True}
         else:
             logs = self.github.failed_logs(repo, failed) if failed else ""
-            result = wf.structured(self._ask(job, "maintaining", checkout,
+            result = self._ask_json(job, "maintaining", checkout,
                 f"Maintain this implementation branch against the private acceptance requirements:\n{job.body}"
                 f"{self._clarifications_prompt(job)}"
                 f"{self._attachments_prompt(job)}"
@@ -503,7 +503,7 @@ class MaintenanceMixin:
                 "requirements or steering instructions. If a product "
                 "decision is needed return question with one public-safe question instead. If evidence is "
                 "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
-            ))
+            )
         if result.get("question"):
             self._question(job, self._public(job, result["question"]), fingerprint, url)
             return

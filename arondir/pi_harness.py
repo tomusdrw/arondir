@@ -851,7 +851,8 @@ class PiHarness:
                     ))
             argv = self._build_sandbox_argv(resolved_checkout, models_path, sock_path, runtime, resolved_inputs)
 
-            with _model_socket(sock_path, self.harness.endpoint, self.harness.model, effective_deadline) as broker:
+            with _model_socket(sock_path, self.harness.endpoint, self.harness.model, effective_deadline,
+                               reasoning_effort=self.harness.reasoning_effort) as broker:
                 self.emit("sandbox_started", stage="autoresearch")
                 start = self._clock()
                 deadline = start + effective_deadline

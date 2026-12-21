@@ -16,6 +16,9 @@ data_dir = "~/.local/state/arondir"
 # OpenAI-compatible local model server listening on loopback.
 endpoint = "http://127.0.0.1:8080/v1"
 model = "local-coder"
+# Applies to OpenCode, Pi and both chat assistants. Use "default" to omit
+# the request parameter on servers without reasoning effort support.
+reasoning_effort = "high"  # default, low, medium, high
 # Arondir czyta plik UTF-8 na hoście przed każdym zadaniem OpenCode, także recenzją.
 # Ścieżki względne liczy od katalogu tego pliku TOML.
 # Pusty ciąg "" lub same białe znaki wyłączają reguły.

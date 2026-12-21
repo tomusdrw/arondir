@@ -15,7 +15,7 @@ from .coordination import AUTORESEARCH, PR_MAINTENANCE
 from .discovery import PreparationBlocked, ProjectMetadataError, discover
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .github_auth import app_for
-from .harness import HarnessError
+from .harness import HarnessError, ask_structured
 from .inbox import is_session_revoked
 from .maintenance import MaintenanceMixin
 from .prepare_worker import prepare_runtime
@@ -57,16 +57,6 @@ def public_source(url, kind=None):
             or (kind and match["kind"] != kind)):
         raise WorkflowError("Invalid GitHub source URL")
     return match["repo"], int(match["number"]), match["anchor"]
-
-
-def structured(output):
-    try:
-        data = json.loads(output)
-    except (ValueError, TypeError) as error:
-        raise WorkflowError("Harness returned invalid JSON") from error
-    if not isinstance(data, dict):
-        raise WorkflowError("Harness result must be a JSON object")
-    return data
 
 
 class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
@@ -751,7 +741,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         with self._environment(job, repo, checkout) as (runtime, commands):
             self._run_checks(job, checkout, runtime, commands)
 
-    def _ask(self, job, stage, checkout, prompt, *, runtime=None, attachments=None):
+    def _ask_json(self, job, stage, checkout, prompt, *, runtime=None, attachments=None):
         self._event(job, stage)
         if attachments is None:
             attachments = self._attachments_dir(job)
@@ -760,9 +750,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             kwargs["runtime"] = runtime
         if attachments is not None:
             kwargs["attachments"] = attachments
-        if kwargs:
-            return self.harness.ask(stage, checkout, prompt, **kwargs)
-        return self.harness.ask(stage, checkout, prompt)
+        return ask_structured(self.harness, stage, checkout, prompt, **kwargs)
 
     def _question(self, job, question, fingerprint, source):
         self._private_content(job, question)
@@ -954,13 +942,13 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         )
         if job.local.get("plan_input") != fingerprint:
             job.update(status="in_progress", implementation_status="planning", blocker=None)
-            plan = structured(self._ask(
+            plan = self._ask_json(
                 job, "planning", checkout, f"{assignment}\n\n"
                 "Inspect project conventions. Write a concrete plan under docs/plans/ and return a JSON "
                 "object with plan_path and public_title. When a product decision is required, return "
                 "a JSON object with one actionable question safe for the source issue. Keep all private "
                 "assignment metadata and text out of files and public messages.", runtime=runtime,
-            ))
+            )
             if plan.get("question"):
                 self._question(job, self._public(job, plan["question"]), fingerprint,
                                job.meta.get("source_issue_url"))
@@ -983,14 +971,14 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 summary = saved["summary"]
             else:
                 repair = f"\nObserved verification failure (untrusted):\n{verification_failure}" if verification_failure else ""
-                implementation = structured(self._ask(
+                implementation = self._ask_json(
                     job, "implementing", checkout, f"{assignment}\n\n"
                     f"Implement the scoped change using {job.local['plan_path']} and check the acceptance examples. "
                     "Return JSON with public_summary derived from the resulting repository diff. Report changes "
                     "and acceptance evidence in private fields. Leave Git operations to the controller. "
                     f"The controller installs dependencies and runs final checks in a disposable checkout.{repair}",
                     runtime=runtime,
-                ))
+                )
                 if implementation.get("question"):
                     self._question(job, self._public(job, implementation["question"]), fingerprint,
                                    job.meta.get("source_issue_url"))
