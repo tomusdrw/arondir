@@ -1247,7 +1247,7 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
     def pi_resume_kept(checkout, prompt, *, max_iterations, max_minutes, runtime, **_):
         assert max_iterations == 5
         assert 9 <= max_minutes <= 10
-        assert "1 experiment(s) already recorded in .auto/log.jsonl" in prompt
+        assert "1 attempt already recorded in .auto/log.jsonl" in prompt
         assert "resumed_winner" in prompt and "resumed_winner" in (checkout / ".auto/checks.sh").read_text()
         assert not (checkout / "dirty.tmp").exists()
         assert _git(checkout, "rev-parse", "HEAD") == kept_sha
@@ -1724,6 +1724,50 @@ def test_mcp_autoresearch_end_to_end_live_projection_cancel_and_auto_merge(tmp_p
     cancel_ar_id = cancelled_proj["progress"]["autoresearch_job_id"]
     assert autoresearch_store.read_state(data_dir / "autoresearch-state", cancel_ar_id)["status"] == "cancelled"
 
+
+
+def test_preflight_timeout_is_not_reported_as_a_successful_search(tmp_path):
+    remote = _setup_remote(tmp_path)
+    config = _make_config(tmp_path / "data", checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Reduce size"})
+
+    def run(checkout, prompt, **_):
+        return PiRunResult("timeout", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(tmp_path / "data/autoresearch-state", jid)
+    assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
+    assert "time" in snap["diagnostic_tail"] and "baseline" in snap["diagnostic_tail"]
+    assert snap["iterations_completed"] == snap["setup_count"] == 0
+
+
+def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path):
+    remote = _setup_remote(tmp_path)
+    data = tmp_path / "data"
+    config = _make_config(data, checks={"*": ["true"]})
+    _, job, jid = _enqueue_and_claim(config, {
+        "repo": "example/project", "goal": "Reduce size", "max_iterations": 3,
+    })
+    target = _LocalTarget(data / "targets" / job.key, "example/project", "worker")
+    target._local_remote = remote
+    start = target.fetch_branch("main")
+    checkout = target.prepare(start, fresh=True)
+    baseline = target.init_disposable_git()
+    rows = [{"status": "crash", "metric": 0, "asi": {"rollback_reason": "offline build failed"}}]
+    _write_log(checkout, rows)
+    job.local.update(pi_started=True, baseline_commit=baseline, base="main", start=start)
+    job.save_local()
+
+    def run(checkout, prompt, *, max_iterations, **_):
+        assert "smoke-test" in prompt and "2 remaining" in prompt
+        assert max_iterations == 3
+        _write_log(checkout, rows + [{"status": "keep", "metric": 120, "commit": baseline}])
+        return PiRunResult("completed", 0, baseline, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+    snap = autoresearch_store.read_state(data / "autoresearch-state", jid)
+    assert snap["stop_reason"] == "no_improvement" and snap["setup_count"] == 1
+    assert snap["iterations_completed"] == 2 and snap["crashed_count"] == 0
 
 
 def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):

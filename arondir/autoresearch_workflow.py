@@ -499,16 +499,15 @@ class AutoresearchWorkflowMixin:
         if resumed_from is not None:
             remaining = max(0, max_iterations - resumed_from)
             hints.append(
-                f"Resuming interrupted session: {resumed_from} experiment(s) already recorded in .auto/log.jsonl; "
-                f"continue from the current workspace and .auto/prompt.md with up to {remaining} remaining "
-                f"iteration(s) and {max_minutes} minute(s) remaining."
+                f"Resume with {resumed_from} attempt{'s' if resumed_from != 1 else ''} already recorded in "
+                f".auto/log.jsonl. Continue from the current workspace and .auto/prompt.md with up to "
+                f"{remaining} remaining attempt{'s' if remaining != 1 else ''}."
             )
-        if not resumed_from:
-            hints.append(
-                "Before the first experiment, prepare dependencies and smoke-test .auto/measure.sh on the "
-                "unchanged checkout using bash. Verify that it emits the requested numeric METRIC. Fix setup "
-                "errors first. Use the experiment tool to record the baseline and every candidate."
-            )
+        hints.append(
+            "If the log has no passing baseline, prepare dependencies and smoke-test .auto/measure.sh on the "
+            "unchanged checkout using bash. Verify that it emits the requested numeric METRIC. Fix setup "
+            "errors before recording the baseline. Use the experiment tool to record the baseline and every candidate."
+        )
         hints.append("Work inside /workspace using the local Git repository and record experiments in .auto/log.jsonl.")
         return "\n\n".join([*parts, "\n".join(hints)])
 
@@ -1142,12 +1141,16 @@ class AutoresearchWorkflowMixin:
             return
         log, best_commit, stop_reason = outcome
 
-        if log.get("setup_count") and log["setup_count"] == len(log["experiments"]):
-            last_error = log["experiments"][-1].get("diagnostic")
+        if log.get("setup_count", 0) == len(log["experiments"]):
+            last_error = log["experiments"][-1].get("diagnostic") if log["experiments"] else None
+            fallback = (
+                "The time budget expired before a valid baseline was measured."
+                if stop_reason == "timeout" else "No valid baseline was measured."
+            )
             self._fail_autoresearch(
                 job, save_snapshot, stop_reason="benchmark_setup_failed", log=log,
                 blocker="The benchmark failed before establishing a baseline.",
-                diagnostic_tail=last_error or job.local.get("diagnostic_tail") or "No valid baseline was measured.",
+                diagnostic_tail=last_error or job.local.get("diagnostic_tail") or fallback,
             )
             return
 
