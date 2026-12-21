@@ -518,7 +518,7 @@ def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tm
         conflict = client.post("/config", data=two, headers=headers)
         assert conflict.status_code == 409 and "monitor_limit = 7" in conflict.text
         assert _fields(conflict)["revision"] == two["revision"]
-        assert 'value="review-1"' in conflict.text and 'http-equiv="refresh"' not in conflict.text
+        assert 'value="review-1"' in conflict.text and 'data-refresh-seconds=' not in conflict.text
         assert editor.activate()["timeout"] == 150
         turn = _finished_turn(client)
         assert requests[0]["base"] == base and requests[0]["draft"] == second and requests[0]["latest"] == first
@@ -527,6 +527,9 @@ def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tm
         review = client.post("/config", data=two | {"action": "review-1"}, headers=headers)
         assert review.status_code == 303
         result = client.get(review.headers["location"])
+        fragment = client.get(review.headers["location"], headers={"X-Arondir-Refresh": "1"})
+        assert fragment.text.startswith("<main>") and "Review merged changes" in fragment.text
+        assert _fields(fragment)["revision"] == two["revision"]
         assert _fields(result)["revision"] == two["revision"]
         assert "<ins>+monitor_limit = 7</ins>" in result.text and "<ins>+timeout" not in result.text
         accept = two | {"action": "use-1"}
