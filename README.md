@@ -315,6 +315,8 @@ Open **Tasks → Reviews → Review ledger** and compare **Last GitHub search** 
 | Waiting for required checks | Arondir retries after 30 seconds, doubling the interval up to five minutes. A new review request or eligible comment skips this wait. |
 | Review stopped before publication | Check whether the request was withdrawn or the PR changed. If the PR reports a permission denial (HTTP 403), check write access for the account submitting reviews. |
 | Submission unconfirmed | Arondir checks GitHub for an accepted review before retrying after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |
+| Waiting for GitHub review check cleanup | Restore access for the original app installation. The worker retries outstanding updates even after closing the PR or disabling new checks. |
+| Older check updates exceeded the retry queue limit | Check GitHub for unfinished runs after an outage. Arondir retries the eight most recent pending updates per PR. |
 | Review interrupted or scan failed | Open **View run**. Check **PR history** for a confirmed verdict before requesting another review. The worker can fail after GitHub has accepted a submission. |
 | PR unavailable | Check that the account still has access. A temporary GitHub 404 preserves the watch and any decision to ignore the PR. |
 

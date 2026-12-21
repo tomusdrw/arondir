@@ -17,11 +17,13 @@ The reviewing account always skips its own PRs. A different GitHub App can revie
 
 ## Repository-wide reviews and checks
 
-The local `auto_review_repos` list supplies both discovery targets and consent. The app lists open PRs using the paginated pulls endpoint per repository. Merge those candidates with direct requests, command search and webhook hints by repository and PR number. Validate the live PR even for a signed hint. Changing the list invalidates discovery and idle caches. A failed list operation leaves other sources usable and prevents caching a partial scan.
+Only the local `auto_review_repos` list supplies discovery targets and consent. Check it against `allowed_repos` before making requests. The app queries up to 20 repositories per GraphQL request and advances independent cursors through up to 20 pages of 100 open PRs per repository, oldest first. Merge those candidates with direct requests, command search and webhook hints by repository and PR number. Validate the live PR even for a signed hint. Changing the list invalidates discovery and idle caches. An inaccessible repository or incomplete page leaves other results usable and prevents caching a partial scan.
 
 Keep the trigger in the review snapshot. Removing an opt-in must end unsolicited follow-up even if that repository still trusts direct requests. Reconcile any pending receipt before discarding a superseded review. A stop command or dashboard ignore takes precedence over the repository grant.
 
 With `publish_checks`, [the check writer](../arondir/review_checks.py) saves an external ID before creating a check. On restart match the app, head, name and external ID before using the GitHub run ID. Only that exact running check can be excluded from its own approval gate. Another provider with the same check name still counts. Save the conclusion alongside the confirmed review and retry failed updates independently of later commits. Retain the review URL as the check's details link. Keep private prompts and raw errors out of GitHub output.
+
+After an uncertain creation, look up the external ID before retrying. If the run is missing, verify the live head, commands and consent again. A published review can create its completed check directly. Removing the repository grant or turning off `publish_checks` prevents new runs. The same installation can still settle its previous runs within the local allowlist. Keep closed PRs until pending cancellations drain. Each PR retains eight outstanding updates, with a 60-second retry delay and at most two overdue updates per inspection. Overflow keeps a count and the last discarded check ID and head in private state. The Reviews panel shows the count.
 
 ## Review commands
 
