@@ -1279,13 +1279,29 @@ def test_review_rechecks_app_authorship_before_posting_an_approval(checked_case)
     assert gh.runs[-1]["conclusion"] == "neutral"
 
 
+def _pre_authorship_fingerprint(worker, job, sha, pull, evidence):
+    """Reproduce the previous automatic digest for a PR with no discussion."""
+    from arondir.workflow import digest
+
+    assert not any(evidence[key] for key in ("thread", "inline", "prior_reviews", "thread_state"))
+    return digest([
+        sha, worker._review_base(pull), job.body, pull.get("title"), pull.get("body"),
+        [pull.get("state"), pull.get("draft")],
+        sorted((worker._check_shape(item) for item in evidence["checks"]), key=str),
+        evidence["required_checks"], [], [], job.local["review_event"]["request"], job.meta.get("review_round", 0),
+    ])
+
+
 @pytest.mark.parametrize("own_first", [False, True])
 @pytest.mark.parametrize("legacy", [False, True])
-def test_same_head_authorship_transition_starts_a_distinct_review(auto_case, own_first, legacy):
+def test_same_head_authorship_transition_starts_a_distinct_review(auto_case, monkeypatch, own_first, legacy):
     case = auto_case
     gh = case.github
     gh.data["user"]["login"] = gh.login() if own_first else "dev"
-    case.poll()
+    with monkeypatch.context() as patch:
+        if legacy:
+            patch.setattr(Workflow, "_review_fingerprint", _pre_authorship_fingerprint)
+        case.poll()
     if legacy:
         # A previous receipt can predate the optional review round counter.
         path = case.root / "review-watch.json"
@@ -1299,6 +1315,123 @@ def test_same_head_authorship_transition_starts_a_distinct_review(auto_case, own
     assert [item["state"] for item in gh.submissions] == expected
     assert gh.submissions[0]["body"] != gh.submissions[1]["body"]
     assert len(case.prompts) == 2
+
+
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("follow_up", ["Please also verify bounds.", "@green-elf rereview"])
+def test_upgrading_an_unchanged_automatic_review_keeps_old_evidence(auto_case, monkeypatch, own, follow_up):
+    case = auto_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login() if own else "dev"
+    with monkeypatch.context() as patch:
+        patch.setattr(Workflow, "_review_fingerprint", _pre_authorship_fingerprint)
+        case.poll()
+    path = case.root / "review-watch.json"
+    state = json.loads(path.read_text())
+    row = state["requests"]["acme/lib#7"]
+    previous = row["local"]["review_evidence"]
+    # Force the workflow to recheck a stored receipt with an older handled
+    # snapshot. An ordinary idle scan would never reach the digest comparison.
+    row["handled"].pop("auto_review")
+    row["meta"].pop("review_round")
+    path.write_text(json.dumps(state))
+    assert case.poll(1) and case.poll(2)
+    assert len(gh.submissions) == len(case.prompts) == 1
+    assert _saved_review(case)["local"]["review_evidence"] == previous
+    _comment(case, follow_up)
+    assert case.poll(3)
+    assert len(gh.submissions) == len(case.prompts) == 2
+
+
+def test_upgrading_a_review_waiting_for_ci_does_not_rerun_the_model(auto_case, monkeypatch):
+    case = auto_case
+    case.github.fail_ci = True
+    with monkeypatch.context() as patch:
+        patch.setattr(Workflow, "_review_fingerprint", _pre_authorship_fingerprint)
+        case.poll()
+    assert case.poll(30)
+    assert len(case.prompts) == 1 and not case.github.submissions
+    case.github.fail_ci = False
+    assert case.poll(90)
+    assert len(case.github.submissions) == 1
+
+
+@pytest.mark.parametrize("pause", ["ignore", "author"])
+@pytest.mark.parametrize("node", [False, True])
+def test_paused_receipt_lookup_has_a_persistent_deadline(checked_case, pause, node):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    if node:
+        gh.data["node_id"] = "PR1"
+        gh.review_activity = lambda ids, owner: {"PR1": _saved_review(case)["idle"]["signal"]}
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    receipt = gh.submissions.pop()
+    if pause == "ignore":
+        case.command("ignore")
+    else:
+        case.config["reviews"]["auto_review_self"] = False
+    reads = []
+    gh.reviews = lambda *a: reads.append(True) or gh.submissions
+    gh.review = lambda *a: pytest.fail("A paused review must never be resubmitted")
+    assert case.poll(1)
+    assert len(reads) == 1 and _saved_review(case)["local"]["pending"]["marker"] in receipt["body"]
+    if node:
+        assert _saved_review(case)["idle"]["until"] == 301
+    gh.submissions.append(receipt)
+    assert case.poll(31) and case.poll(300)
+    assert len(reads) == 1 and _saved_review(case)["local"].get("pending")
+    assert case.poll(301) and case.poll(302)
+    row = _saved_review(case)
+    assert len(reads) == 2 and not row["local"].get("pending")
+    assert row["meta"]["review_url"] == receipt["html_url"] and len(case.prompts) == 1
+
+
+def test_opt_out_rechecks_a_paused_intent_before_retiring_it(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    receipt = gh.submissions.pop()
+    case.config["reviews"]["auto_review_self"] = False
+    assert case.poll(1)
+    gh.submissions.append(receipt)
+    case.config["reviews"]["auto_review_repos"] = []
+    assert case.poll(2)
+    assert not _saved_review(case)
+    assert any(e["kind"] == "commented" for e in case.state()["ledger"]["events"])
+    assert len(gh.submissions) == len(case.prompts) == 1
+
+
+@pytest.mark.parametrize("pause", ["ignore", "author"])
+def test_failed_paused_lookup_backs_off_without_cancelling_the_check(checked_case, pause):
+    case = checked_case
+    gh = case.github
+    gh.data["user"]["login"] = gh.login()
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    if pause == "ignore":
+        case.command("ignore")
+    else:
+        case.config["reviews"]["auto_review_self"] = False
+    reads = []
+
+    def reviews(repo, number):
+        reads.append(True)
+        if len(reads) == 1:
+            raise GitHubError("HTTP 502")
+        return gh.submissions
+
+    gh.reviews = reviews
+    assert not case.poll(1)
+    assert case.poll(31) and case.poll(300)
+    assert len(reads) == 1 and not gh.updates and _saved_review(case)["local"]["pending"]
+    assert case.poll(301)
+    assert len(reads) == 2 and gh.runs[0]["conclusion"] == "neutral"
+    assert not _saved_review(case)["local"].get("pending")
+    assert len(gh.submissions) == len(case.prompts) == 1
 
 
 @pytest.mark.parametrize("withdrawal", ["repo", "author"])

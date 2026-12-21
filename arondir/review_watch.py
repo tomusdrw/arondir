@@ -584,8 +584,19 @@ class ReviewWatch:
             return
         valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
         excluded = self.excluded(repo, pull) if valid else None
-        if pending and (not valid or excluded or row.get("ignored")
-                        or (row.get("check") and not (self.publish_checks and self.auto_granted(row)))):
+        paused = valid and (excluded == "author" or bool(row and row.get("ignored")))
+        if pending and paused:
+            if self.now >= pending.get("receipt_retry_at", 0):
+                # Back off even when GitHub fails to list reviews.
+                pending["receipt_retry_at"] = self.clock() + _RETRY_SECONDS
+                self._recover_before_cleanup(row, pull)
+            elif row.get("check"):
+                # The last lookup failed before cancellation. Preserve the
+                # active check until we can confirm the review's outcome.
+                return
+        elif pending and (not valid or excluded
+                          or (row.get("check") and not (self.publish_checks and self.auto_granted(row)))):
+            # Retirement still needs a final lookup after a recent pause.
             self._recover_before_cleanup(row, pull)
         if not valid:
             if pull.get("state") == "closed" or pull.get("merged"):
@@ -610,9 +621,13 @@ class ReviewWatch:
             cancel = (bool(excluded) or not self.authorized(row)
                       or (check is not None and not self.matches_review(row, pull, check)))
             review_checks.reconcile(self, row, head=head, cancel=cancel)
-        if not job and row and pull.get("node_id") and not row.get("local", {}).get("pending"):
+        pending = row and row.get("local", {}).get("pending")
+        recovery_at = pending.get("receipt_retry_at", 0) if paused and pending else 0
+        if not job and row and pull.get("node_id") and (not pending or recovery_at > self.now):
             # Never defer a retry, an expiring CI wait, or the periodic full discussion refresh.
             until = self.now + _REFRESH_SECONDS
+            if recovery_at:
+                until = min(until, recovery_at)
             if self.authorized(row) and not excluded:
                 until = min(until, row.get("refresh_at", until), row.get("retry_at", until),
                             row.get("ci_retry_at", until))

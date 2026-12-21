@@ -10,7 +10,8 @@ The [operator guide](../README.md#choose-an-identity-per-task) covers one GitHub
 - [Review permissions](../arondir/review.py) distinguish private MCP analysis from consent to publish. The app can review an owner-authored PR with `publish_review` on a manual or authorized MCP assignment, or a local [repository-wide grant](../docs/automatic-reviews.md#repository-wide-reviews-and-checks) with `auto_review_owner` enabled.
 - Repository auto-review includes open, ready human PRs and comment-only feedback on the app's own PRs by default. Local settings control owner, app, other bot and draft coverage. Draft reviews are also comments. Revalidate authorship, draft state and saved verdicts before posting or retrying. Retain per-repository GraphQL cursors and uninspected PRs across scan windows.
 - Other bots excluded from automatic discovery consent can still receive independently authorized requested reviews. Reserve space for each discovery page within 2,000 queued PRs per repository. Preserve pending hints after transient errors and reject GraphQL errors outside the requested aliases.
-- Include app authorship in the automatic review fingerprint. Before retiring a pending app review after opt-out, reconcile any accepted receipt against the original PR and settle its existing check without resubmitting.
+- Include app authorship in the automatic review fingerprint. Preserve matching pre-upgrade evidence for unchanged reviews and CI waits. An authorship change still starts a fresh round.
+- Retry receipt lookups for ignored or author-excluded reviews every five minutes across restarts. Before retiring a pending app review after opt-out, check the original PR immediately and settle its existing check without resubmitting.
 
 ## Testing recovery
 
