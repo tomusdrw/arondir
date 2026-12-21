@@ -194,13 +194,34 @@ class GitHub:
             since = boundary
 
     def review_requests(self, login):
+        return self._review_search("--review-requested", login)
+
+    def review_command_pulls(self, slug):
+        # A text search also finds app slugs that GitHub doesn't resolve as user mentions.
+        return self._review_search("--match", "comments", f'"{slug}"')
+
+    def _review_search(self, *query):
         result = self._run([
-            "gh", "search", "prs", "--review-requested", login, "--state", "open",
+            "gh", "search", "prs", *query, "--state", "open",
             "--limit", "1000", "--sort", "updated", "--json", "url",
         ], "review requests")
         if result.returncode:
             raise GitHubError("GitHub review request discovery failed")
         return [item["url"] for item in json.loads(result.stdout)]
+
+    def can_command_review(self, repo, user):
+        login = user.get("login") or ""
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", login) or type(user.get("id")) is not int:
+            return False
+        try:
+            data = self.api(f"repos/{repo}/collaborators/{login}/permission")
+        except GitHubError as error:
+            if "HTTP 404" in str(error):
+                return False
+            raise
+        # A login may have changed hands since this comment was written.
+        return ((data.get("user") or {}).get("id") == user["id"]
+                and data.get("permission") in {"write", "maintain", "admin"})
 
     def review_activity(self, ids, login):
         """Return freshness signals only. Missing or partial nodes require a regular PR read."""

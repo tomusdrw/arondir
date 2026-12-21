@@ -1,4 +1,4 @@
-"""Discover direct GitHub requests and supervise consent and repeat reviews under worker.lock."""
+"""Discover GitHub requests and supervise consent and repeat reviews under worker.lock."""
 import re
 import shutil
 import time
@@ -8,6 +8,7 @@ from uuid import uuid4
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .github import GitHubError, REPO, SOURCE
 from .inbox import _read_json, _repo_allowed
+from .review_commands import command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
 from .review_hook import queue_review_refresh
 from .workflow import digest
@@ -29,11 +30,14 @@ def _request_event(github, repo, number, owner):
                  and (event.get("requested_reviewer") or {}).get("login", "").lower() == owner), {})
 
 
-def _discussion(owner, author, thread, inline, reviews):
+def _discussion(owner, author, thread, inline, reviews, slug):
     """Only new or edited human messages can start a round. Deletions and bot activity cannot."""
     result = {}
     for kind, items in (("comment", thread), ("inline", inline), ("review", reviews)):
         for item in items:
+            if kind == "comment" and command_text(slug, item):
+                # Commands have a separate permission check and trigger, including for the owner.
+                continue
             user = item.get("user") or {}
             login = user.get("login", "").lower()
             if (not login or login == owner or login.endswith("[bot]") or user.get("type") == "Bot"
@@ -66,6 +70,8 @@ class ReviewJob:
         self.outcome = None
         self.key = _job_key(row)
         self.body = watch.policy["instructions"] or "Review this pull request and follow up on fixes and questions."
+        if row.get("command", {}).get("action") == "review security":
+            self.body += "\nPrioritize security issues, including authorization, data exposure and unsafe input handling."
         self.local = row.setdefault("local", {})
         self.local["private_sources"] = [watch.policy["config_repo"]]
         self.meta = row.setdefault("meta", {
@@ -79,7 +85,7 @@ class ReviewJob:
     def capture_discussion(self, thread, inline, reviews):
         # A message can arrive between deciding to run and collecting the model input.
         self.row["discussion"] = self.local["review_event"]["discussion"] = _discussion(
-            self.watch.owner, self.row["author"], thread, inline, reviews,
+            self.watch.owner, self.row["author"], thread, inline, reviews, self.watch.slug,
         )
 
     def update(self, **fields):
@@ -148,6 +154,16 @@ class ReviewJob:
         watch.decisions()
         if not watch.authorized(row):
             return "automatic review stopped by operator"
+        expected = self.local["review_event"].get("command")
+        if watch.slug or expected:
+            # Re-read even for a direct request: a stop may have arrived during model execution.
+            live = watch.read_command(repo, row, watch.github.comments(repo, number))
+            if live != expected:
+                # Retain this newer ID even if the command disappears before the next scan.
+                remember_command(row, live)
+                return "review command changed or was withdrawn"
+            if live:
+                return None
         if _requested(pull, watch.owner):
             return None
         if not self.meta.get("review_url") or _request_event(
@@ -165,6 +181,7 @@ class ReviewWatch:
         self.worker = worker
         self.github = worker.github
         self.owner = config["owner"].lower()
+        self.slug = None
         self.clock = time.time if now is None else lambda: now
         self.now = self.clock()
         self.state = _read_json_file(self.root / "review-watch.json", missing_ok=True) or {}
@@ -234,7 +251,7 @@ class ReviewWatch:
 
     def authorized(self, row):
         repo = row["repo"]
-        return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored")
+        return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
                 and (row.get("approved") or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
 
@@ -248,7 +265,7 @@ class ReviewWatch:
         requests = []
         for row in self.rows.values():
             item = {key: row[key] for key in ("id", "repo", "number", "title", "author")}
-            item["status"] = "ignored" if row.get("ignored") else "pending"
+            item["status"] = "ignored" if row.get("ignored") or stopped(row) else "pending"
             if self.authorized(row):
                 item["status"] = "reviewing" if row is reviewing else row.get("status", "watching")
                 if item["status"] == "delayed":
@@ -292,7 +309,7 @@ class ReviewWatch:
                             self.record("ignored", row["repo"], row["number"])
                             row["ignored"] = True
                             row.pop("approved", None)
-                        elif not row.get("ignored") and not self.authorized(row):
+                        elif not row.get("ignored") and not stopped(row) and not self.authorized(row):
                             if action == "approve":
                                 row["approved"] = True
                             else:
@@ -308,10 +325,20 @@ class ReviewWatch:
         """Keep the entire allowed search page so later rotations can reach the remaining PRs."""
         cache = self.state.get("discovery")
         if force or not cache or not 0 <= self.now - cache["at"] < _DISCOVERY_SECONDS:
-            urls = self.github.review_requests(self.config["owner"])
+            searches = [(self.github.review_requests, self.config["owner"])]
+            if self.slug:
+                searches.append((self.github.review_command_pulls, self.slug))
+            urls = []
+            for search, login in searches:
+                try:
+                    urls.extend(search(login))
+                except GitHubError as exc:
+                    # Either search can still return valid candidates when the other fails.
+                    self.scan["errors"] += 1
+                    self.worker.emit("review_discovery_failed", reason=str(exc))
             found = {}
             excluded = 0
-            for url in urls:
+            for url in dict.fromkeys(urls):
                 match = SOURCE.fullmatch(url)
                 if not match or match["kind"] != "pull":
                     continue
@@ -320,6 +347,9 @@ class ReviewWatch:
                     continue
                 repo, number = match["repo"].lower(), int(match["number"])
                 found[f"{repo}#{number}"] = [repo, number]
+            if self.scan["errors"]:
+                self.scan.update(source="search_failed", found=len(found), excluded=excluded)
+                return found
             cache = self.state["discovery"] = {"at": self.now, "pulls": found, "excluded": excluded}
             self.scan["source"] = "github"
         self.scan.update(found=len(cache["pulls"]), excluded=cache.get("excluded", 0))
@@ -401,6 +431,9 @@ class ReviewWatch:
             }
         return job
 
+    def read_command(self, repo, row, thread):
+        return latest_command(self.github, repo, self.slug, thread, row.get("command"))
+
     def _inspect_pull(self, key, repo, number, pull, force):
         row = self.rows.get(key)
         requested = _requested(pull, self.owner)
@@ -408,16 +441,28 @@ class ReviewWatch:
         if row and (row["pull_id"] != pull["id"] or row["repo_id"] != repo_id):
             self.remove(key)
             row = None
+        if row and row.get("ignored"):
+            return
+        # A saved submission must first be reconciled with GitHub. Its permission
+        # check will re-read the command before any retry of the original write.
+        pending = row and row.get("local", {}).get("pending")
+        thread = None
+        command = None
+        if not pending and (self.slug or (row and row.get("command"))):
+            thread = self.github.comments(repo, number) if self.slug else []
+            command = self.read_command(repo, row or {}, thread)
         if not row:
-            if not requested:
+            if not requested and not command:
                 self.record("not_requested", repo, number)
                 return
             row = self.rows[key] = {"id": uuid4().hex, "pull_id": pull["id"], "repo_id": repo_id,
                                     "repo": repo, "number": number}
         row.update(title=pull.get("title", "")[:300], author=pull["user"]["login"])
-        if row.get("ignored"):
+        remember_command(row, command)
+        if stopped(row):
+            self.record("ignored", repo, number)
             return
-        if not requested and not row.get("handled") and not row.get("local", {}).get("pending"):
+        if not requested and not command and not row.get("handled") and not pending:
             self.record("withdrawn", repo, number)
             self.remove(key)
             return
@@ -441,13 +486,13 @@ class ReviewWatch:
         change = [pull.get("updated_at"), head, pull["base"]["ref"], requested]
         if force or row.get("change") != change or self.now >= row.get("refresh_at", 0):
             event = _request_event(self.github, repo, number, self.owner)
-            if not requested and event.get("event") == "review_request_removed":
+            if not requested and not command and event.get("event") == "review_request_removed":
                 self.record("withdrawn", repo, number)
                 self.remove(key)
                 return
             row["discussion"] = _discussion(
-                self.owner, row["author"], self.github.comments(repo, number),
-                self.github.review_comments(repo, number), self.github.reviews(repo, number),
+                self.owner, row["author"], thread if thread is not None else self.github.comments(repo, number),
+                self.github.review_comments(repo, number), self.github.reviews(repo, number), self.slug,
             )
             # A request can reappear before GitHub exposes the corresponding timeline event.
             if requested and (not row.get("requested") or row.get("event_id") != event.get("id")):
@@ -458,14 +503,18 @@ class ReviewWatch:
             row["refresh_at"] = self.now + _REFRESH_SECONDS
 
         snapshot = {"head": head, "ref": pull["base"]["ref"],
-                    "request": row["request"], "discussion": row["discussion"]}
+                    "request": row.get("request", 0), "discussion": row["discussion"]}
+        if command:
+            snapshot["command"] = command
         return self._schedule(job, snapshot)
 
     def _schedule(self, job, snapshot):
         """New messages and requests take priority over push delays and retries of the last attempt."""
         row = job.row
         previous = job.local.get("review_event")
-        if not previous or (row["requested"] and previous["request"] != snapshot["request"]):
+        if snapshot.get("command") and (not previous or previous.get("command") != snapshot["command"]):
+            reason = "GitHub App command: " + snapshot["command"]["action"]
+        elif not previous or (row["requested"] and previous["request"] != snapshot["request"]):
             reason = "Direct GitHub review request"
         elif new := [key for key, value in snapshot["discussion"].items()
                      if previous["discussion"].get(key) != value]:
@@ -548,6 +597,8 @@ def _scan_reviews(watch, process, wake_only, force_scan):
     worker = watch.worker
     try:
         worker._login()
+        if worker.github_app:
+            watch.slug = worker.actor.removesuffix("[bot]").lower()
     except Exception:
         watch.scan["source"] = "login_failed"
         raise
@@ -567,12 +618,9 @@ def _scan_reviews(watch, process, wake_only, force_scan):
     if not wake_only:
         try:
             candidates.update(watch.discover(force=force_scan))
-        except Exception as exc:
+        except Exception:
             watch.scan["source"] = "search_failed"
-            if not isinstance(exc, GitHubError):
-                raise
-            watch.scan["errors"] += 1
-            worker.emit("review_discovery_failed", reason=str(exc))
+            raise
     # Frequent deliveries for one PR must not displace quiet PRs from the regular rotation.
     cursor_key = "wake_cursor" if wake_only else "cursor"
     cursor = watch.state.get(cursor_key, "")
