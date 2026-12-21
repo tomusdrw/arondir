@@ -57,7 +57,7 @@ class _Handler(socketserver.StreamRequestHandler):
             if len(raw) > MAX_REQUEST_BYTES or not raw.endswith(b"\n"):
                 raise EditorError(413, "Configuration request too large.")
             data = json.loads(raw)
-            result = _dispatch(self.server.editor, data["action"], data["body"])
+            result = self.server.dispatch(data["action"], data["body"])
             response = [200, result]
         except StaleRevision as exc:
             response = [exc.status, {"error": str(exc), "code": "stale_revision", "revision": exc.latest["revision"]}]
@@ -82,11 +82,23 @@ class _EditorServer(socketserver.ThreadingUnixStreamServer):
     def server_bind(self):
         # Bind before starting the serving thread. Unix socket permissions apply at connect time.
         self.slots = BoundedSemaphore(12)
+        # One writer can wait for the active writer without tying up the read and chat handlers.
+        self.writers = BoundedSemaphore(2)
         previous = os.umask(0o177)
         try:
             super().server_bind()
         finally:
             os.umask(previous)
+
+    def dispatch(self, action, body):
+        if action not in ("save", "save_apply", "apply"):
+            return _dispatch(self.editor, action, body)
+        if not self.writers.acquire(blocking=False):
+            raise EditorError(503, "A configuration change is already queued. Retry in a few seconds.")
+        try:
+            return _dispatch(self.editor, action, body)
+        finally:
+            self.writers.release()
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):

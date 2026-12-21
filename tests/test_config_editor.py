@@ -5,7 +5,7 @@ import re
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -834,34 +834,49 @@ def test_simultaneous_writers_report_the_new_revision_even_before_activation(edi
         assert editor.activate()["monitor_limit"] == 5
 
 
-def test_git_save_does_not_block_status_or_chat(editor, tmp_path, monkeypatch):
+def test_writer_burst_leaves_room_for_config_reads_status_and_chat(editor, tmp_path, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
     commit = editor._commit
 
     def slow(*args):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(10)
         return commit(*args)
 
     monkeypatch.setattr(editor, "_commit", slow)
     app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
-    with serve_editor(tmp_path, editor), TestClient(app) as client, ThreadPoolExecutor(3) as pool:
-        csrf = _fields(client.get("/config"))["_csrf"]
-        headers = {"origin": "http://testserver", "x-arondir-csrf": csrf}
+    with serve_editor(tmp_path, editor), TestClient(app) as client, ThreadPoolExecutor(12) as pool:
+        form = _fields(client.get("/config"))
+        headers = {"origin": "http://testserver", "x-arondir-csrf": form["_csrf"]}
         draft = editor.read()
         draft["text"] += "# slow save\n"
         saving = pool.submit(client.post, "/api/config/save", json=draft, headers=headers)
         try:
             assert entered.wait(3)
+            # One request may wait for the slow save. The rest must release their socket slots.
+            writers = [pool.submit(client.post, "/api/config/apply", json=draft, headers=headers) for _ in range(11)]
+            completed = as_completed(writers, timeout=3)
+            for _ in range(10):
+                assert next(completed).result().status_code == 503
+            queued, = [writer for writer in writers if not writer.done()]
+            retry = form | {"action": "save_apply", "text": draft["text"] + "# another edit\n"}
+            busy = pool.submit(client.post, "/config", data=retry, headers=headers).result(timeout=2)
+            assert busy.status_code == 503 and "# another edit" in busy.text
+            assert _fields(busy)["revision"] == form["revision"]
+            read = pool.submit(client.get, "/api/config")
             status = pool.submit(client.get, "/api/config/status")
             chat = pool.submit(client.get, "/api/config/conversation")
+            assert read.result(timeout=2).json()["text"] == editor.active_text
             assert status.result(timeout=2).json()["pending"] is False
             assert chat.result(timeout=2).json()["turns"] == []
-            assert not saving.done()
+            assert not saving.done() and not queued.done()
         finally:
             release.set()
-        assert saving.result(timeout=5).status_code == 200
+        saved = saving.result(timeout=5)
+        conflict = queued.result(timeout=5)
+        assert saved.status_code == 200 and conflict.status_code == 409
+        assert conflict.json()["revision"] == saved.json()["revision"]
         assert editor.mirror.read_text() == draft["text"]
 
 
