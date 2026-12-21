@@ -121,6 +121,21 @@ class _MockModelHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def test_failed_index_export_removes_only_the_new_destination(tmp_path):
+    target, _, _ = _setup_repo_and_target(tmp_path)
+    (target.control / "escape").symlink_to("../outside")
+    target.git("add", "escape")
+    destination = tmp_path / "export"
+    with pytest.raises(TargetGitError):
+        target.export_index(destination)
+    assert not destination.exists()
+    destination.mkdir()
+    (destination / "owned").touch()
+    with pytest.raises(FileExistsError):
+        target.export_index(destination)
+    assert (destination / "owned").exists()
+
+
 def test_disposable_git_isolation_reset_and_clean_stage(tmp_path):
     target, work, _base_sha = _setup_repo_and_target(tmp_path)
 

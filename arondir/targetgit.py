@@ -364,8 +364,12 @@ class TargetGit:
     def export_index(self, destination: Path):
         """Export exactly the staged files, excluding even ignored files in the controller."""
         destination.mkdir(mode=0o700)
-        self.git("checkout-index", "--all", f"--prefix={destination.absolute()}/")
-        self._validate_copy_source(destination)
+        try:
+            self.git("checkout-index", "--all", f"--prefix={destination.absolute()}/")
+            self._validate_copy_source(destination)
+        except BaseException:
+            shutil.rmtree(destination)
+            raise
 
     def staged_paths(self):
         """Include both sides of renames when checking protected inputs."""
