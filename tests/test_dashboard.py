@@ -179,6 +179,27 @@ def _exercise_refresh(tmp_path, initial, responses, actions, *, seconds=0):
     return json.loads(result)
 
 
+def test_browser_keeps_focus_on_the_same_entry_when_the_run_finishes(tmp_path):
+    from arondir.dashboard_session import run_session
+    from arondir.telemetry import Trace
+
+    trace = Trace(tmp_path, "run")
+    trace.emit("sandbox_started", stage="planning")
+    tool = trace.session.tool("planning", "bash", {"command": "pytest -q"}, "Passed")
+    live = run_session(trace.path.parent, trace.run_id, active=True, paused=False, before=None)
+    trace.emit("run.finished", success=True)
+    finished = run_session(trace.path.parent, trace.run_id, active=False, paused=False, before=None)
+    result = _exercise_refresh(tmp_path, live, [finished], """
+        const entry = find("#session-log .session-line:last-child");
+        entry.focus();
+        while (find("main").hasAttribute("data-refresh-seconds")) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        return [entry.tagName, document.activeElement.tagName, document.activeElement.id];
+    """, seconds=2)
+    assert result == ["A", "SUMMARY", f"entry-{tool}"]
+
+
 def test_browser_pausing_a_live_log_supersedes_an_unfinished_poll(tmp_path):
     from arondir.dashboard_session import run_session
     from arondir.telemetry import Trace

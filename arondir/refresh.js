@@ -75,8 +75,10 @@ function update(next, trigger, url) {
   if (target) {
     target.focus({ preventScroll: true });
     target.scrollIntoView({ block: paging ? "start" : "nearest" });
-  } else if (focused.isConnected && focused !== document.activeElement) {
-    focused.focus({ preventScroll: true });
+  } else if (focused && focused !== document.activeElement) {
+    // At completion a live entry link becomes a summary with the same ID.
+    const replacement = focused.isConnected ? focused : document.getElementById(focused.id);
+    replacement?.focus({ preventScroll: true });
   }
   if (follow) window.scrollTo(0, document.documentElement.scrollHeight);
 }
