@@ -1248,6 +1248,7 @@ def test_autoresearch_resume_on_restart_keeps_and_baseline_and_budget_exhausted(
         assert max_iterations == 5
         assert 9 <= max_minutes <= 10
         assert "1 experiment(s) already recorded in .auto/log.jsonl" in prompt
+        assert "resumed_winner" in prompt and "resumed_winner" in (checkout / ".auto/checks.sh").read_text()
         assert not (checkout / "dirty.tmp").exists()
         assert _git(checkout, "rev-parse", "HEAD") == kept_sha
         assert (checkout / ".auto" / "prompt.md").read_text(encoding="utf-8") == "Playbook step 1\n"
@@ -1746,3 +1747,40 @@ def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):
     assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
     assert "offline font fetch failed" in snap["diagnostic_tail"]
     assert snap["iterations_completed"] == 1
+
+
+def test_pi_gets_every_verification_command_and_job_guardrail_before_baseline(tmp_path):
+    remote = _setup_remote(tmp_path)
+    commands = ["printf '%s' 'first step' > checks.out", "test -f pass", "echo ok >> checks.out"]
+    cfg = _make_config(tmp_path / "data", checks={"*": ["false"], "example/project": commands})
+    _, job, _ = _enqueue_and_claim(cfg, {
+        "repo": "example/project", "goal": "Reduce size", "checks_cmd": "echo job >> checks.out",
+    })
+
+    def run(checkout, prompt, **_):
+        assert "offline" in prompt.lower() and "before" in prompt and ".auto/measure.sh" in prompt
+        assert all(command in prompt for command in commands)
+        checks = checkout / ".auto/checks.sh"
+        assert subprocess.run([checks], cwd=checkout).returncode != 0
+        assert (checkout / "checks.out").read_text() == "first step"
+        (checkout / "pass").touch()
+        subprocess.run([checks], cwd=checkout, check=True)
+        assert (checkout / "checks.out").read_text() == "first stepok\njob\n"
+        _write_log(checkout, [{"status": "keep", "metric": 10, "commit": _git(checkout, "rev-parse", "HEAD")}])
+        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(cfg, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
+
+
+def test_pi_guardrails_do_not_embed_config_credentials(tmp_path):
+    remote = _setup_remote(tmp_path)
+    cfg = _make_config(tmp_path / "data", checks={"*": ["echo safe", "TOKEN=do-not-disclose check"]})
+    _, job, _ = _enqueue_and_claim(cfg, {"repo": "example/project", "goal": "Reduce size"})
+
+    def run(checkout, prompt, **_):
+        checks = (checkout / ".auto/checks.sh").read_text()
+        assert "echo safe" in checks
+        assert "do-not-disclose" not in checks + prompt
+        return PiRunResult("completed", 0, None, autoresearch_store.parse_experiment_log(checkout))
+
+    _make_workflow(cfg, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)

@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import shlex
 import tempfile
 import time
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from .autoresearch_store import (
     JOB_ID_RE,
+    contains_credentials,
     format_delta_pct,
     format_metric_number,
     is_cancelled,
@@ -460,13 +462,20 @@ class AutoresearchWorkflowMixin:
             yield runtime, commands
 
     @staticmethod
-    def _autoresearch_prompt(job, max_iterations, max_minutes, *, resumed_from=None):
+    def _autoresearch_prompt(job, max_iterations, max_minutes, *, commands, resumed_from=None):
         parts = [job.body.strip()]
-        hints = []
+        hints = [
+            "The sandbox is offline. Use the prepared dependency store and local fixtures for network-only "
+            "inputs. Keep benchmark helpers in .auto/ and leave production behavior unchanged.",
+        ]
         if job.meta.get("measure_cmd"):
             hints.append(f"Measurement command: {job.meta['measure_cmd']}")
-        if job.meta.get("checks_cmd"):
-            hints.append(f"Correctness guardrail command (for .auto/checks.sh): {job.meta['checks_cmd']}")
+        if commands:
+            hints.append(
+                "Keep all of these checks in .auto/checks.sh for every experiment. Preserve any extra project "
+                "checks. Fix failures including formatting before keeping code. Allow enough checks_timeout_seconds.\n"
+                + "\n".join(commands)
+            )
         if job.meta.get("metric_name"):
             metric_hint = f"Primary metric: {job.meta['metric_name']}"
             if job.meta.get("metric_unit"):
@@ -484,8 +493,38 @@ class AutoresearchWorkflowMixin:
                 f"continue from the current workspace and .auto/prompt.md with up to {remaining} remaining "
                 f"iteration(s) and {max_minutes} minute(s) remaining."
             )
+        if not resumed_from:
+            hints.append(
+                "Before the first experiment, prepare dependencies and smoke-test .auto/measure.sh on the "
+                "unchanged checkout using bash. Verify that it emits the requested numeric METRIC. Fix setup "
+                "errors first. Use the experiment tool to record the baseline and every candidate."
+            )
         hints.append("Work inside /workspace using the local Git repository and record experiments in .auto/log.jsonl.")
         return "\n\n".join([*parts, "\n".join(hints)])
+
+    @staticmethod
+    def _prepare_pi_checks(checkout, base_commands, extra):
+        # Leave credential-bearing operator commands to the independent verification sandbox.
+        commands = [cmd for cmd in base_commands if not contains_credentials(cmd)]
+        if extra and extra not in commands and not contains_credentials(extra):
+            commands.append(extra)
+        if not commands:
+            return commands
+        auto = checkout / ".auto"
+        if auto.is_symlink():
+            raise HarnessError("The checkout has a symbolic link at .auto")
+        auto.mkdir(mode=0o700, exist_ok=True)
+        checks = auto / "checks.sh"
+        if checks.is_symlink():
+            raise HarnessError("The checkout has a symbolic link at .auto/checks.sh")
+        # Preserve existing project or resumed checks. Pi also receives the current commands in the prompt.
+        if not checks.exists():
+            with checks.open("x", encoding="utf-8") as script:
+                script.write("#!/bin/bash\nset -e\n")
+                for command in commands:
+                    script.write(f"/bin/bash -c {shlex.quote(command)}\n")
+            checks.chmod(0o700)
+        return commands
 
     def _autoresearch_pr_title(self, job, log):
         explicit = job.meta.get("public_title")
@@ -571,7 +610,7 @@ class AutoresearchWorkflowMixin:
         job,
         target,
         checkout,
-        prompt,
+        base_commands,
         inbox_dir,
         job_id,
         max_iterations,
@@ -581,6 +620,7 @@ class AutoresearchWorkflowMixin:
         *,
         direction=None,
         deadline_seconds=None,
+        resumed_from=None,
     ):
         seg_started_iso = self._utc_now()
         job.local["pi_segment_started_at"] = seg_started_iso
@@ -588,6 +628,10 @@ class AutoresearchWorkflowMixin:
         job.save_local()
         seg_started_mono = time.monotonic()
         try:
+            commands = self._prepare_pi_checks(checkout, base_commands, job.meta.get("checks_cmd"))
+            prompt = self._autoresearch_prompt(
+                job, max_iterations, segment_minutes, commands=commands, resumed_from=resumed_from,
+            )
             result = self._pi().run(
                 checkout,
                 prompt,
@@ -777,20 +821,17 @@ class AutoresearchWorkflowMixin:
                 job.local.pop("pi_segment_started_at", None)
                 job.local.pop("diagnostic_tail", None)
                 job.save_local()
-                runtime, _ = self._prepare_baseline_runtime(
+                runtime, base_commands = self._prepare_baseline_runtime(
                     job, target, repo, job.local.get("start"), save_snapshot, log=log,
                 )
                 job.update(status="in_progress", implementation_status="researching", blocker=None)
                 save_snapshot("researching", log=log)
                 self._event(job, "researching", job_id=job_id, resumed=True)
-                prompt = self._autoresearch_prompt(
-                    job, max_iterations, remaining_minutes, resumed_from=len(log["experiments"]),
-                )
                 return self._execute_pi_segment(
                     job,
                     target,
                     target.work,
-                    prompt,
+                    base_commands,
                     inbox_dir,
                     job_id,
                     max_iterations,
@@ -799,6 +840,7 @@ class AutoresearchWorkflowMixin:
                     save_snapshot,
                     direction=direction,
                     deadline_seconds=remaining_seconds,
+                    resumed_from=len(log["experiments"]),
                 )
             job.local["pi_elapsed_seconds"] = round(elapsed_s, 3)
             job.local.pop("pi_segment_started_at", None)
@@ -866,12 +908,11 @@ class AutoresearchWorkflowMixin:
         self._event(job, "researching", job_id=job_id)
 
         direction = job.meta.get("metric_direction")
-        prompt = self._autoresearch_prompt(job, max_iterations, max_minutes)
         return self._execute_pi_segment(
             job,
             target,
             checkout,
-            prompt,
+            base_commands,
             inbox_dir,
             job_id,
             max_iterations,
