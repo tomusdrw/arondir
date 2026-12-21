@@ -21,11 +21,9 @@ _CHECKS_START = b"#!/bin/bash\n# Arondir publication checks\n"
 _CHECKS_END = b"# End Arondir publication checks\n"
 
 
-def prepare_checks(work: Path, base_commands: list[str], extra: str | None) -> list[str]:
+def prepare_checks(work: Path, base_commands: list[str]) -> list[str]:
     """Run current checks before any custom Pi checks, including on restart."""
     commands = [cmd for cmd in base_commands if not command_contains_credentials(cmd)]
-    if extra and extra not in commands and not command_contains_credentials(extra):
-        commands.append(extra)
     auto = work / ".auto"
     if auto.is_symlink():
         raise HarnessError("The checkout has a symbolic link at .auto")

@@ -997,9 +997,7 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
     )
     (checkout / ".pi" / "settings.json").write_text('{"defaultProjectTrust": "always"}\n', encoding="utf-8")
     target.init_disposable_git()
-    prepare_checks(
-        checkout, ["echo repo >> .auto/checks-ran"], "echo job >> .auto/checks-ran"
-    )
+    prepare_checks(checkout, ["echo repo >> .auto/checks-ran", "echo job >> .auto/checks-ran"])
 
     seen_tools: list[str] = []
     seen_models: list[str] = []

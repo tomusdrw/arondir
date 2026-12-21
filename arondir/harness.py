@@ -31,6 +31,12 @@ from .sandbox import (
 
 _MAX_RULES_BYTES = 16 * 1024
 _CHECK_TAIL_BYTES = 64 * 1024
+_INSTALL_BLOCKER = re.compile(
+    r"(?i)(?:^|\n)bwrap:|\b(?:EACCES|EPERM|EROFS|ENOSPC|ENOMEM|EDQUOT|ENETUNREACH|EAI_AGAIN|"
+    r"ECONNREFUSED|ETIMEDOUT)\b|permission denied|no space left|read-only file system|"
+    r"ERR_PNPM_(?:FETCH|TARBALL_INTEGRITY|NO_OFFLINE|STORE|UNEXPECTED_STORE)|"
+    r"integrity check failed|unauthorized|authentication required|certificate verification failed"
+)
 
 
 def _open_rules(path: str, flags: int) -> int:
@@ -155,6 +161,19 @@ def _answer(stream, emit):
     for line in stream.splitlines():
         answer.consume(line)
     return answer.finish()
+
+
+@contextlib.contextmanager
+def verification_checkout(checkout):
+    """Keep generated files and check side effects out of the proposed patch."""
+    with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
+        workspace = Path(directory) / "workspace"
+        try:
+            shutil.copytree(checkout, workspace, symlinks=True,
+                            ignore=Harness._verification_copy_filter(checkout), copy_function=shutil.copy)
+        except OSError:
+            raise PreparationBlocked("Could not copy the checkout. Check workspace permissions and storage.") from None
+        yield workspace
 
 
 class Harness:
@@ -322,11 +341,8 @@ class Harness:
     @contextlib.contextmanager
     def _installed_project(self, checkout, runtime, *, stage="project_setup"):
         mounts = self._project_mounts(runtime)
-        with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
-            workspace = Path(directory) / "workspace"
+        with verification_checkout(checkout) as workspace:
             try:
-                shutil.copytree(checkout, workspace, symlinks=True,
-                                ignore=self._verification_copy_filter(checkout), copy_function=shutil.copy)
                 node_version = self._run(stage, workspace, mounts,
                                          [f"{_PROJECT_RUNTIME}/bin/node", "--version"], limit=65536).strip()
                 if not re.fullmatch(r"v\d+\.\d+\.\d+", node_version):
@@ -345,20 +361,23 @@ class Harness:
                     limit=65536,
                 )
             except HarnessError as exc:
-                # pnpm diagnostics can contain repository text or credentials.
+                # Only a failed project process is actionable by the coding agent.
+                # Keep sandbox failures and missing/untrusted dependencies with the operator.
                 output = str(exc)
+                status = re.match(rf"Sandbox {stage} exited with status (\d+)\b", output)
                 if "ERR_PNPM_NO_OFFLINE" in output:
                     detail = "Populate the prepared store with the packages and metadata from the candidate lockfile."
-                elif any(code in output for code in (
-                    "ERR_PNPM_OUTDATED_LOCKFILE", "ERR_PNPM_FROZEN_LOCKFILE", "ERR_PNPM_LOCKFILE",
-                )):
-                    raise ProjectMetadataError(
-                        "Update pnpm-lock.yaml to match the project manifests and pnpm settings."
-                    ) from None
                 elif output.startswith(f"Sandbox {stage} exceeded"):
                     detail = "Check the sandbox timeout and output limits."
+                elif status and 0 < int(status[1]) < 126 and not _INSTALL_BLOCKER.search(output):
+                    message = "Offline pnpm install failed. Check project manifests and install scripts."
+                    if any(code in output for code in (
+                        "ERR_PNPM_OUTDATED_LOCKFILE", "ERR_PNPM_FROZEN_LOCKFILE", "ERR_PNPM_LOCKFILE",
+                    )):
+                        message = "Update pnpm-lock.yaml to match the project manifests and pnpm settings."
+                    raise ProjectMetadataError(message, evidence=output) from None
                 else:
-                    detail = "Check the candidate lockfile, prepared store, and install scripts."
+                    detail = "Check the sandbox, prepared runtime and offline store."
                 raise PreparationBlocked(f"Offline pnpm install failed. {detail}") from None
             except OSError:
                 raise PreparationBlocked("Could not start offline pnpm install. Check the sandbox runtime.") from None
@@ -456,7 +475,7 @@ class Harness:
         stderr = output[process.stderr].decode("utf-8", errors="replace")
         if status:
             message = f"Sandbox {stage} exited with status {status}"
-            if stage == "verification" and stdout and stderr:
+            if stage in {"verification", "project_setup"} and stdout and stderr:
                 # Tools often put the assertion on stdout and a generic wrapper error on stderr.
                 out_tail = stdout[-max(2000, 3999 - len(stderr)):]
                 err_tail = stderr[-(3999 - len(out_tail)):]

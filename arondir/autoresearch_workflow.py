@@ -41,6 +41,11 @@ def _still_in_setup(log):
     return not any(row.get("phase") == "baseline" for row in log["experiments"])
 
 
+def _has_experiment_changes(job, diff):
+    # A setup repair is part of the measured baseline, even if it differs from Git's starting tree.
+    return bool(diff) and hashlib.sha256(diff).hexdigest() != job.local.get("setup_patch_digest")
+
+
 class AutoresearchWorkflowMixin:
     """Autoresearch execution, recovery, verification, and PR monitoring methods."""
 
@@ -432,16 +437,7 @@ class AutoresearchWorkflowMixin:
         wf = _wf()
         max_iterations, max_minutes, open_pr = self._autoresearch_limits(job)
         recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
-        checks = self.config.get("checks", {})
-        commands = checks.get(repo, checks.get("*"))
-        if commands is not None:
-            commands = list(commands)
-        else:
-            required = () if baseline else job.local.get("baseline_checks", ())
-            detected = recipe.checks if recipe else ()
-            commands = list(dict.fromkeys((*required, *detected)))
-            if not commands and job.meta.get("checks_cmd"):
-                commands = [job.meta["checks_cmd"]]
+        commands = self._verification_commands(job, repo, checkout, recipe, baseline=baseline)
         if open_pr and not commands:
             job_id = self._autoresearch_job_id(job)
             state_dir, _ = self._autoresearch_state_dirs()
@@ -633,7 +629,7 @@ class AutoresearchWorkflowMixin:
                 if job.local["benchmark_reused"]:
                     job.save_local()
                     save_snapshot("researching")
-            commands = autoresearch_benchmark.prepare_checks(checkout, base_commands, job.meta.get("checks_cmd"))
+            commands = autoresearch_benchmark.prepare_checks(checkout, base_commands)
             prompt = self._autoresearch_prompt(
                 job, max_iterations, segment_minutes, commands=commands, resumed_from=resumed_from,
                 cached_metric=cached_metric,
@@ -741,15 +737,7 @@ class AutoresearchWorkflowMixin:
 
     def _prepare_baseline_runtime(self, job, target, repo, start, save_snapshot, *, log=None):
         try:
-            with self._autoresearch_environment(job, repo, target.control, baseline=True) as (runtime, base_commands):
-                if (
-                    runtime
-                    and self.harness is not None
-                    and hasattr(self.harness, "project_checks")
-                    and job.local.get("preparation_base") != start
-                ):
-                    self.harness.project_checks(target.control, runtime, (), None)
-                return runtime, base_commands
+            return self._prepare_project(job, repo, target, start, self._autoresearch_environment)
         except PreparationBlocked as error:
             terminal_resume = bool(
                 job.local.get("pi_started")
@@ -887,19 +875,13 @@ class AutoresearchWorkflowMixin:
         start = previous_start
         if not start or job.local.get("refresh_preparation_base"):
             start = target.fetch_branch(base)
-        target.reset(start)
+        checkout = target.prepare(start, fresh=job.local.get("repaired_base") != start)
         if start != previous_start:
             job.local["start"] = start
             job.save_local()
         runtime, base_commands = self._prepare_baseline_runtime(job, target, repo, start, save_snapshot)
         if job.local.pop("refresh_preparation_base", False):
             job.save_local()
-        checks_cfg = self.config.get("checks", {})
-        if runtime and checks_cfg.get(repo, checks_cfg.get("*")) is None:
-            job.local["baseline_checks"] = [cmd for cmd in base_commands if cmd.startswith("pnpm ")]
-        else:
-            job.local["baseline_checks"] = []
-        job.local["preparation_base"] = start
         if open_pr and job.meta.get("public_title"):
             try:
                 checked_title = self._public(job, job.meta["public_title"])
@@ -918,7 +900,6 @@ class AutoresearchWorkflowMixin:
             job.update(status="cancelled", implementation_status="cancelled", blocker=None)
             self._event(job, "cancelled", stop_reason="cancelled", kept_count=0)
             return None
-        checkout = target.prepare(start, fresh=True)
         baseline_sha = target.init_disposable_git()
         job.local["baseline_commit"] = baseline_sha
         job.local["pi_started"] = True
@@ -957,7 +938,7 @@ class AutoresearchWorkflowMixin:
                 raise Cancelled
 
         def verify(candidate, required):
-            if not candidate:
+            if not _has_experiment_changes(job, candidate):
                 return None
             try:
                 self._private_content(job, candidate.decode("utf-8", errors="replace"))
@@ -1011,7 +992,7 @@ class AutoresearchWorkflowMixin:
             )
             return
 
-        if not diff:
+        if results is None:
             # A repair can undo the entire candidate.
             self._no_improvement(job, save_snapshot, log)
             return
@@ -1199,7 +1180,7 @@ class AutoresearchWorkflowMixin:
             )
             raise
 
-        if not diff:
+        if not _has_experiment_changes(job, diff):
             self._no_improvement(job, save_snapshot, log)
             return
 

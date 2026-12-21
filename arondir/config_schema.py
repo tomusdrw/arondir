@@ -45,7 +45,7 @@ SCHEMA = _table(
     max_repair_rounds=_field("integer", "Agent repair rounds after failed verification. Zero disables repairs.",
                              DEFAULT_REPAIR_ROUNDS, minimum=0),
     retention_days=_field("integer", "How long to keep logs and completed experiments, in days.", 30),
-    auto_prepare=_field("boolean", "Prepare an offline environment for pnpm projects.", True),
+    auto_prepare=_field("boolean", "Discover offline checks and prepare pnpm environments.", True),
     project_cache_limit_mib=_field("integer", "Cache budget for completed projects, in MiB.", 10240),
     toolchains=_field("array", "Directory names under data_dir/toolchains, in PATH order.", [], uniqueItems=True),
     checks={"type": "object", "additionalProperties": _field(

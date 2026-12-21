@@ -29,7 +29,7 @@ monitor_limit = 20
 # Agent edits and full rechecks after failed verification. Set to 0 to disable.
 max_repair_rounds = 4
 retention_days = 30
-# Discover and prepare a frozen offline environment for pnpm projects.
+# Discover offline checks and prepare a frozen offline environment for pnpm projects.
 auto_prepare = true
 # Combined retention budget for completed project runtimes and stores, in MiB.
 project_cache_limit_mib = 10240
@@ -55,7 +55,7 @@ toolchains = []
 # Supply the PEM via ARONDIR_GITHUB_APP_PRIVATE_KEY or set a worker-only file.
 # private_key_file = "github-app.pem"  # Relative to this TOML file
 
-# Optional overrides for discovered checks. Other projects can specify their own checks here.
+# An exact match takes precedence over "*". Either overrides automatic check discovery.
 [checks]
 "example-org/widget" = ["python3 -m unittest discover -s tests"]
 # "*" = ["make test"]

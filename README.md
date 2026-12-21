@@ -387,7 +387,9 @@ Without `--now`, `arondir autoresearch` writes an atomic job file to `data_dir/i
 
 ### Running an offline benchmark
 
-When `open_pr` is `true` (the default), Arondir requires at least one configured `[checks]` command, auto-discovered `pnpm` check, or job `checks_cmd` before starting Pi. Arondir gives Pi these checks up front and refreshes the generated block at the start of `.auto/checks.sh` on each launch. Put extra project checks after the block. Existing scripts larger than 128 KiB stay intact and Pi gets the commands in its prompt. Arondir skips checks flagged as containing credentials when preparing Pi and independently verifies the winning change before opening a PR.
+When `open_pr` is `true` (the default), Arondir requires at least one configured or [discovered check](#automatic-project-preparation) or a job-specific `checks_cmd` before starting Pi. **A job's `checks_cmd` is an additional requirement.** Arondir includes it once alongside project checks and independently reruns the checks on the winning change before publication and on subsequent PR fixes.
+
+Arondir gives Pi the checks up front and refreshes the generated block at the start of `.auto/checks.sh` on each launch. Put extra project checks after the block. Existing scripts larger than 128 KiB stay intact and Pi gets the commands in its prompt. Arondir withholds commands flagged as containing credentials from Pi.
 
 Arondir asks Pi to smoke-test the measurement offline on the unchanged checkout before recording a baseline. Use local fixtures for inputs that normally require network access. If you omit `measure_cmd`, the worker can save `.auto/measure.sh` and top-level helper scripts when it observes a successful numeric baseline on the starting commit. A later run with the same submission source (including MCP session), repository, branch, goal, metric settings and checks can start with those scripts. Pi must review them and measure a fresh baseline.
 
@@ -484,7 +486,9 @@ MCP auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an activ
 
 ## Automatic project preparation
 
-For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir reads the root manifests, version files and GitHub Actions workflows before implementation. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts. Arondir discovers root verification scripts from CI and falls back to conventional script names. A repository-specific `[checks]` entry or the `"*"` entry takes precedence.
+A repository-specific `[checks]` entry takes precedence over `"*"`. If neither is set, Arondir uses a read-only agent to inspect the clean checkout for offline verification commands. This lets it find project-specific checks in CI, build files and documentation across languages. It keeps the checks selected on the base commit even if a candidate edits the scripts or workflow files. A change still needs verification before publication.
+
+For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir also discovers root verification scripts from CI and falls back to conventional script names. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts.
 
 Preparation runs in three steps:
 
@@ -494,9 +498,9 @@ Preparation runs in three steps:
 
 Missing inputs or unsupported dependencies create an actionable blocker in the private assignment and an email when alerts are enabled. Arondir retries through its existing queue after the retry delay. If a project needs a private registry, prepare a credential-free offline bundle outside Arondir. Place `bin/node`, `bin/pnpm`, the files those executables need, and the pnpm `store/` in the exact `data_dir/provided-runtimes/…` directory named in the blocker. The next attempt validates it by running the same frozen offline install. Keep registry credentials out of the bundle. Transient download failures can recover automatically.
 
-If the clean base has a missing or inconsistent lockfile, fix it on the target branch. A queued implementation becomes eligible for retry after 15 minutes. For a manual assignment, rerun `arondir run path/to/spec.md`. When the model introduces a missing, malformed, or out-of-date lockfile during implementation, Arondir passes the diagnostic back to the model for repair. If verification instead needs a missing package from an offline store, Arondir saves the candidate and resumes verification after the store is supplied.
+When the project itself breaks setup, Arondir can repair it before planning or starting an experiment. For example, the agent can update inconsistent manifests or fix a failing install script using the private install diagnostic. Arondir repeats the frozen offline installation to verify the repair. Changes stay on the task branch. Missing packages in the offline store, failed integrity checks and sandbox failures still require an environment fix. Queued implementations can retry after 15 minutes. For a manual assignment, rerun `arondir run path/to/spec.md`.
 
-Other project types can use operator-provided checks and toolchains. Set the top-level `auto_prepare = false` to use that path for pnpm projects too.
+Set the top-level `auto_prepare = false` to turn off both automatic check discovery and pnpm preparation. Use `[checks]` to select commands and [local toolchains](#local-toolchains) to supply any missing tools. Discovering a command does not install its dependencies.
 
 Verification commands can produce long logs. Arondir drains stdout and stderr until the command exits or reaches its timeout, keeping the last 64 KiB of each stream in memory. When it drops earlier output, the `sandbox_finished` trace records the byte counts in `stdout_dropped_bytes` or `stderr_dropped_bytes`. The output limits for offline installation and OpenCode still stop those processes.
 

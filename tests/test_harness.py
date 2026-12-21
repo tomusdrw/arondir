@@ -210,6 +210,23 @@ class HarnessTests(unittest.TestCase):
                 harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
             self.assertNotIn("private diagnostic", str(invalid.exception))
 
+            (runtime / "bin/pnpm").write_text(
+                "#!/bin/sh\necho 'Fixture not found in scripts/setup.js'\n"
+                "echo 'TOKEN=sensitive-test-value' >&2\nexit 2\n"
+            )
+            with self.assertRaises(ProjectMetadataError) as lifecycle:
+                harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
+            self.assertNotIn("setup.js", str(lifecycle.exception))
+            self.assertIn("Fixture not found in scripts/setup.js", lifecycle.exception.evidence)
+            self.assertNotIn("sensitive-test-value", lifecycle.exception.evidence)
+
+            for detail in ("bwrap: creating sandbox failed", "ERR_PNPM_TARBALL_INTEGRITY", "ENOSPC", "EACCES"):
+                with self.subTest(detail=detail):
+                    (runtime / "bin/pnpm").write_text(f"#!/bin/sh\necho '{detail}' >&2\nexit 1\n")
+                    with self.assertRaises(PreparationBlocked) as infra:
+                        harness.project_checks(checkout, runtime, (), None)
+                    self.assertNotIsInstance(infra.exception, ProjectMetadataError)
+
     def test_nonlocal_endpoint_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             for endpoint in ("https://example.test/v1", "http://127.0.0.1.evil.test/v1",
