@@ -1792,11 +1792,14 @@ def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):
     states = tmp_path / "data/autoresearch-state"
 
     def run(checkout, prompt, on_progress, **_):
-        _write_log(checkout, [{"status": "crash", "metric": 0, "asi": {"rollback_reason": "exit 1",
-                              "learning": "offline font fetch failed"}}])
+        _write_log(checkout, [{"status": "crash", "metric": 0, "asi": {
+            "rollback_reason": "exit 1 in bench --token private-cli-value",
+            "learning": 'offline font fetch failed {"password": "private-json-value"}',
+        }}])
         log = autoresearch_store.parse_experiment_log(checkout)
         on_progress(log)
         current = autoresearch_store.read_state(states, jid)
+        assert "private-" not in (states / f"{jid}.json").read_text()
         assert current["setup_count"] == 1 and current["crashed_count"] == 0
         assert current["experiments"][0]["phase"] == "setup"
         return PiRunResult("timeout", 0, None, log)
@@ -1805,6 +1808,7 @@ def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):
     snap = autoresearch_store.read_state(states, jid)
     assert (snap["status"], snap["stop_reason"]) == ("failed", "benchmark_setup_failed")
     assert "offline font fetch failed" in snap["diagnostic_tail"]
+    assert "private-" not in json.dumps(snap)
     assert snap["iterations_completed"] == 1
 
 

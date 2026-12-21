@@ -559,6 +559,18 @@ def test_sanitize_diagnostic_text_and_read_prompt_summary(tmp_path):
         autoresearch_store.read_prompt_summary(work_sym_dir)
 
 
+@pytest.mark.parametrize("keep_tail", [True, False])
+def test_diagnostics_redact_command_and_json_credentials_before_clipping(keep_tail):
+    for raw in (
+        "bench --to\x1b[31mken\x1b[0m " + "private" * 100,
+        '{"password": "' + "private" * 100 + '"}',
+        "token=first bench --api-key private",
+    ):
+        cleaned = autoresearch_store.sanitize_diagnostic_text(raw, max_chars=40, keep_tail=keep_tail)
+        assert "[redacted]" in cleaned
+        assert "private" not in cleaned and "first" not in cleaned
+
+
 def test_parse_experiment_log_extracts_sanitized_per_experiment_diagnostic(tmp_path):
     work = tmp_path / "diag_log"
     (work / ".auto").mkdir(parents=True)
