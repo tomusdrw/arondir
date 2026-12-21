@@ -1147,6 +1147,47 @@ def test_auto_review_skips_bots_until_opted_in_and_preserves_ignore(checked_case
     assert len(gh.submissions) == 1 and case.state()["requests"][0]["status"] == "ignored"
 
 
+@pytest.mark.parametrize("trigger", ["command", "request"])
+def test_excluded_bot_can_receive_an_independently_authorized_request(checked_case, trigger):
+    case = checked_case
+    gh = case.github
+    gh.data["user"] = {"login": "dependency-updates", "type": "Bot"}
+    if trigger == "command":
+        _comment(case, "@green-elf review")
+    else:
+        gh.request()
+    case.poll()
+    assert case.state()["requests"][0]["status"] == "pending"
+    assert not case.prompts and not gh.runs
+    case.command("approve")
+    case.poll(1)
+    assert len(gh.submissions) == 1 and not gh.runs
+    assert "Repository auto-review" not in case.prompts[0]
+
+
+def test_excluded_bot_request_never_inherits_draft_access_or_automatic_consent(checked_case):
+    case = checked_case
+    gh = case.github
+    case.config["reviews"].update(auto_review_drafts=True, trusted_repos=["acme/lib"])
+    gh.data.update(user={"login": "deps[bot]"}, draft=True)
+    gh.request()
+    case.poll()
+    assert not case.prompts
+    gh.data["draft"] = False
+    case.during_review = lambda: gh.request(remove=True)
+    case.poll(1)
+    assert len(case.prompts) == 1 and not gh.submissions and not gh.runs
+
+
+def test_owner_opt_out_keeps_existing_owner_consent_boundary(checked_case):
+    case = checked_case
+    case.config["reviews"].update(auto_review_owner=False, trusted_repos=["acme/lib"])
+    case.github.data["user"]["login"] = "Worker"
+    _comment(case, "@green-elf review")
+    case.poll()
+    assert not case.prompts and not case.github.runs
+
+
 @pytest.mark.parametrize("change", [{"state": "closed"}, {"merged": True}])
 def test_auto_review_filters_cannot_enable_closed_reviews(checked_case, change):
     case = checked_case
@@ -1325,6 +1366,21 @@ def test_auto_review_draft_feedback_is_neutral_until_ready_on_same_commit(checke
     case.poll(34)
     assert [payload["event"] for payload in gh.payloads] == ["COMMENT", "APPROVE"]
     assert [run["conclusion"] for run in gh.runs] == ["neutral", "success"]
+
+
+@pytest.mark.parametrize("reason", ["own", "draft"])
+def test_comment_only_reviews_validate_the_normalized_verdict(checked_case, reason):
+    case = checked_case
+    gh = case.github
+    if reason == "draft":
+        gh.data["draft"] = True
+        case.config["reviews"]["auto_review_drafts"] = True
+    else:
+        gh.data["user"]["login"] = gh.login()
+    case.ask = lambda *args: json.dumps({"verdict": "REQUEST_CHANGES", "body": "Summary only."})
+    case.poll()
+    assert gh.payloads[0]["event"] == "COMMENT" and gh.payloads[0]["comments"] == []
+    assert gh.runs[0]["conclusion"] == "neutral"
 
 
 @pytest.mark.parametrize("draft", [True, False])
@@ -1644,6 +1700,30 @@ def test_active_check_retry_wakes_idle_pr_before_next_ci_poll(checked_case):
     gh.fail_ci = False
     case.poll(90)
     assert len(gh.runs) == 1 and gh.runs[0]["conclusion"] == "success"
+
+
+def test_unauthorized_active_check_retry_preserves_receipt_without_lookup(checked_case):
+    from arondir import review_checks
+    from arondir.review_config import validate_reviews
+    from arondir.review_watch import ReviewWatch
+
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    gh.api = unavailable
+    case.poll()
+    worker = Workflow(case.config, case, lambda *args, **kwargs: None, github=gh)
+    with worker.github_task("pr_review"):
+        watch = ReviewWatch(case.config, worker, validate_reviews(case.config), 61)
+        row = watch.rows["acme/lib#7"]
+        row["ignored"] = True
+        gh.review_check_runs = lambda *args: pytest.fail("No lookup without current consent")
+        review_checks.reconcile(watch, row, head=gh.data["head"]["sha"])
+        assert row["check"]["retry_at"] == 60
 
 
 def test_failed_creation_retries_same_intent_after_review_is_published(checked_case):

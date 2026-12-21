@@ -73,7 +73,7 @@ class ReviewJob:
     def __init__(self, watch, row):
         self.watch = watch
         self.row = row
-        self.auto_review = row["repo"] in watch.auto_repos
+        self.auto_review = watch.auto_granted(row)
         self.outcome = None
         self.key = _job_key(row)
         self.body = watch.policy["instructions"] or "Review this pull request and follow up on fixes and questions."
@@ -307,14 +307,22 @@ class ReviewWatch:
         return (isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}
                 and _repo_allowed(repo, self.config["allowed_repos"]))
 
+    def auto_granted(self, row):
+        return row["repo"] in self.auto_repos and not row.get("request_only")
+
     def authorized(self, row):
         repo = row["repo"]
         return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
-                and (row.get("approved") or repo in self.auto_repos or repo in self.policy["trusted_repos"]
+                and (row.get("approved") or self.auto_granted(row) or repo in self.policy["trusted_repos"]
                      or self.trusted.get(repo) == row["repo_id"]))
 
     def own_pr(self, pull):
         return pull["user"]["login"].casefold() == self.worker.actor.casefold()
+
+    def request_only(self, repo, pull):
+        # A filtered bot still supports the normal request and operator-consent flow.
+        return (repo in self.auto_repos and not self.auto_bots and _bot(pull["user"])
+                and not self.own_pr(pull))
 
     def excluded(self, repo, pull):
         """Only a local repository grant can change the normal draft and author rules."""
@@ -323,9 +331,9 @@ class ReviewWatch:
             if self.own_pr(pull):
                 if not self.auto_self:
                     return "author"
-            elif (not self.auto_owner and user["login"].lower() == self.owner) or (not self.auto_bots and _bot(user)):
+            elif not self.auto_owner and user["login"].lower() == self.owner:
                 return "author"
-            if self.auto_drafts:
+            if self.auto_drafts and not self.request_only(repo, pull):
                 return None
         return "draft" if pull.get("draft") else None
 
@@ -333,6 +341,7 @@ class ReviewWatch:
         repo = row["repo"]
         return (_valid_pull(pull, repo, row["number"], self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
                 and pull["id"] == row["pull_id"] and pull["base"]["repo"]["id"] == row["repo_id"]
+                and self.request_only(repo, pull) == bool(row.get("request_only"))
                 and not self.excluded(repo, pull) and pull["head"]["sha"] == snapshot["head"]
                 and self.own_pr(pull) == bool(snapshot.get("own_pr"))
                 and bool(pull.get("draft")) == bool(snapshot.get("draft")))
@@ -340,7 +349,7 @@ class ReviewWatch:
     def can_recreate_check(self, row, check):
         """A missing receipt is not a grant. Recheck after the potentially paginated lookup."""
         repo, number = row["repo"], row["number"]
-        if not self.publish_checks or repo not in self.auto_repos:
+        if not self.publish_checks or not self.auto_granted(row):
             return False
         pull = self.github.pull(repo, number)
         if not self.matches_review(row, pull, check):
@@ -572,7 +581,8 @@ class ReviewWatch:
 
     def _inspect_pull(self, key, repo, number, pull, force, excluded):
         row = self.rows.get(key)
-        auto_review = repo in self.auto_repos
+        request_only = self.request_only(repo, pull)
+        auto_review = repo in self.auto_repos and not request_only
         requested = _requested(pull, self.owner)
         repo_id = pull["base"]["repo"]["id"]
         if row and (row["pull_id"] != pull["id"] or row["repo_id"] != repo_id):
@@ -607,7 +617,7 @@ class ReviewWatch:
                 return
             row = self.rows[key] = {"id": uuid4().hex, "pull_id": pull["id"], "repo_id": repo_id,
                                     "repo": repo, "number": number}
-        row.update(title=pull.get("title", "")[:300], author=pull["user"]["login"])
+        row.update(title=pull.get("title", "")[:300], author=pull["user"]["login"], request_only=request_only)
         remember_command(row, command)
         if stopped(row):
             self.record("ignored", repo, number)

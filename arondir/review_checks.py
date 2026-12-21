@@ -94,11 +94,11 @@ def bound_updates(row):
 
 def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
     """Settle existing runs even after opt-out. Only a live grant permits a new run."""
-    enabled = watch.publish_checks and row["repo"] in watch.auto_repos
+    enabled = watch.publish_checks and watch.auto_granted(row)
     if cancel or not enabled or (row.get("check") and not _owned(watch, row["check"])):
         finish(row, "stopped")
     elif (not fresh_only and (check := row.get("check")) and check["head"] == head
-          and "retry_at" in check and watch.now >= check["retry_at"]):
+          and "retry_at" in check and watch.now >= check["retry_at"] and watch.authorized(row)):
         # A check creation retry can fall between two CI polls. Recover it
         # independently of the model and the review's own retry schedule.
         if _sync(watch, row, check, create=True) and not check.get("id"):

@@ -358,6 +358,7 @@ class ReviewMixin:
         if comment_only:
             # A draft or a PR by this app can only receive non-blocking feedback.
             verdict = "COMMENT"
+            result = {**result, "verdict": verdict}
         if self._is_private_mcp_review(job):
             summary, comments = self._review_content(job, target, base, sha, result)
             reviewed_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
