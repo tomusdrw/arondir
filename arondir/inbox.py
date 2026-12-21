@@ -14,6 +14,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from arondir.config import MCP_SCOPES, MERGE_METHODS
 
@@ -99,6 +100,38 @@ def _read_json(path: Path, *, max_bytes: int = MAX_COMMAND_BYTES) -> Any | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
+
+
+def _dashboard_origin(value: object) -> str:
+    """Only accept an HTTP(S) origin, including an optional port and trailing slash."""
+    if not isinstance(value, str) or not re.fullmatch(
+        r"https?://(?:[a-z0-9][a-z0-9.-]*|\[[a-f0-9:.]+\])(?::[0-9]{1,5})?/?", value, re.I | re.ASCII,
+    ):
+        return ""
+    try:
+        return value.rstrip("/") if urlsplit(value).port != 0 else ""
+    except ValueError:
+        return ""
+
+
+def publish_dashboard_url(inbox_dir: Path, public_url: str | None) -> None:
+    """Share the web container's configured address, never a request's Host header."""
+    if inbox_dir.is_symlink():
+        return
+    path = inbox_dir / "dashboard-url.json"
+    if origin := _dashboard_origin(public_url):
+        _atomic_write_json(path, origin)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def dashboard_url(inbox_dir: Path) -> str:
+    if value := os.environ.get("ARONDIR_MCP_PUBLIC_URL"):
+        return _dashboard_origin(value.strip())
+    if inbox_dir.is_symlink():
+        return ""
+    value = _read_json(inbox_dir / "dashboard-url.json", max_bytes=512)
+    return _dashboard_origin(value)
 
 
 def _is_valid_id(value: object) -> bool:

@@ -20,7 +20,8 @@ from email.message import EmailMessage
 from importlib.resources import files
 from pathlib import Path
 
-from .email_template import LOGO_CID, render_alert
+from .email_template import LOGO_CID, AlertLinks, render_alert, render_plain
+from .inbox import dashboard_url
 from .session_log import SessionLog
 
 _SENSITIVE = re.compile(r"password|passwd|secret|token|api[_-]?key|authorization|cookie", re.IGNORECASE)
@@ -136,7 +137,7 @@ class Alerts:
                     if source not in observed:
                         db.execute("DELETE FROM alerts WHERE source = ?", (source,))
 
-    def issue(self, source, kind, detail, *, repo="", url="", cause=None):
+    def issue(self, source, kind, detail, *, repo="", url="", cause=None, research_id=""):
         if not self.config.get("enabled", False):
             return
         detail = self.trace.clean(detail)[:2000]
@@ -154,14 +155,17 @@ class Alerts:
 
         repo = self.trace.clean(repo) if repo else ""
         url = self.trace.clean(url) if url else ""
+        links = AlertLinks(
+            repo=repo, url=url, origin=dashboard_url(self.path.parent / "inbox"),
+            run_id=self.trace.run_id, research_id=self.trace.clean(research_id),
+        )
         msg = EmailMessage()
         msg["Subject"] = f"Arondir {kind}" + (f" in {repo}" if repo else "")
         msg["From"] = self.config["from"]
         msg["To"] = ", ".join(self.config["to"])
-        msg.set_content(f"{detail}\n\nAssignment: {source}\n" + (f"{url}\n" if url else "") +
-                        f"Run: {self.trace.run_id}\nDiagnostic log: {self.trace.path.name}\n")
-        msg.add_alternative(render_alert(kind, detail, source, repo, url, self.trace.run_id, self.trace.path.name),
-                            subtype="html")
+        report = (detail, source, repo, links, self.trace.run_id, self.trace.path.name)
+        msg.set_content(render_plain(*report))
+        msg.add_alternative(render_alert(kind, *report), subtype="html")
         recipients = [addr for addr in msg["To"].addresses if addr.addr_spec not in accepted]
         refused = {}
         backend = self.config.get("backend", "smtp")
@@ -184,8 +188,10 @@ class Alerts:
             return
         self.trace.emit("alert.delivered", backend=backend, kind=kind)
 
-    def notify_autoresearch_complete(self, job_id, repo, detail, *, url=""):
-        self.issue(f"autoresearch:{job_id}:complete", "completed", detail, repo=repo, url=url)
+    def notify_autoresearch_complete(self, job_id, repo, detail, *, url="", state_job_id=""):
+        # Keep the original notification key even when the experiment store uses a different ID.
+        self.issue(f"autoresearch:{job_id}:complete", "completed", detail, repo=repo, url=url,
+                   research_id=state_job_id or job_id)
 
     def _send(self, msg):
         c = self.config

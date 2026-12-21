@@ -1,15 +1,57 @@
-"""Render a self-contained field report for HTML-capable mail clients."""
+"""Render the same alert destinations in plain text and HTML."""
 
 import re
-from html import escape
 
-from .github import SOURCE
-from .ui import PALETTE, humanize_label
+from .autoresearch_store import JOB_ID_RE
+from .github import REPO, SOURCE
+from .ui import PALETTE, escape, humanize_label
 
 LOGO_CID = "arondir-logo"
 _SANS = "-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,'Liberation Sans',Arial,sans-serif"
 _MONO = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace"
 _STATUS_LINE = re.compile(r"^(Status:\s*)([a-z0-9_]+)(?:\s*\(([a-z0-9_]+)\))?$", re.I)
+
+
+class AlertLinks:
+    """Resolve the same work item, run and event log for both message parts."""
+
+    def __init__(self, *, repo: str, url: str, origin: str, run_id: str, research_id: str = ""):
+        self.repository = ""
+        if REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}:
+            self.repository = f"https://github.com/{repo}"
+        self.github = ""
+        self.github_label = ""
+        if target := SOURCE.fullmatch(url):
+            item = "pull request" if target["kind"] == "pull" else "issue"
+            self.github = url
+            self.github_label = f'Open {item} #{target["number"]} on GitHub'
+        self.job_id = research_id if JOB_ID_RE.fullmatch(research_id) else ""
+        self.job = f"{origin}/autoresearch/{self.job_id}" if origin and self.job_id else ""
+        self.run = f"{origin}/runs/{run_id}" if origin else ""
+        self.log = f"{self.run}?paused=1&open=event-log#event-log" if self.run else ""
+
+
+def render_plain(detail, source, repo, links: AlertLinks, run_id, log_name):
+    lines = [detail, ""]
+    if links.job:
+        lines.append(f"Open autoresearch job: {links.job}")
+    if links.github:
+        lines.append(f"{links.github_label}: {links.github}")
+    if repo:
+        lines.append(f"Repository: {links.repository or repo}")
+    lines.extend([f"Assignment: {source}", f"Run: {run_id}"])
+    if links.run:
+        lines.append(links.run)
+    lines.append(f"Diagnostic log: {log_name}")
+    if links.log:
+        lines.append(links.log)
+    return "\n".join(lines) + "\n"
+
+
+def _link(url, label):
+    if not url:
+        return escape(label)
+    return f'<a href="{escape(url)}" style="color:{PALETTE["pine"]};text-decoration:underline">{escape(label)}</a>'
 
 
 def _format_detail_line(line: str) -> str:
@@ -22,7 +64,7 @@ def _format_detail_line(line: str) -> str:
     return f"{escape(prefix)}{escape(status_label)}{escape(reason_part)}"
 
 
-def render_alert(kind, detail, source, repo, url, run_id, log_name):
+def render_alert(kind, detail, source, repo, links: AlertLinks, run_id, log_name):
     if kind == "completed":
         heading = "Autoresearch complete"
         accent, tint_bg, badge = PALETTE["pine"], PALETTE["ok_bg"], "Completed"
@@ -33,15 +75,20 @@ def render_alert(kind, detail, source, repo, url, run_id, log_name):
         heading = "Worker failure"
         accent, tint_bg, badge = PALETTE["danger_fg"], PALETTE["danger_bg"], "Attention"
 
+    assignment = ("Assignment", source, source, links.github, False)
+    if links.job:
+        assignment = ("Job", source, links.job_id[:8], links.job, True)
+    elif re.fullmatch(r"[a-f0-9]{64}", source):
+        assignment = ("Assignment", source, source[:8], links.github, True)
+
     rows = []
-    for label, value, is_mono, shorten in (
-        ("Repository", repo, False, False),
-        ("Assignment", source, False, False),
-        ("Run", run_id, True, True),
-        ("Diagnostic log", log_name, True, False),
+    for label, value, display, href, is_mono in (
+        ("Repository", repo, repo, links.repository, False),
+        assignment,
+        ("Run", run_id, run_id[:8], links.run, True),
+        ("Diagnostic log", log_name, "View events" if links.log else log_name, links.log, not links.log),
     ):
         if value:
-            display = value[:8] if (shorten and len(str(value)) > 12) else value
             title_attr = f' title="{escape(value)}"' if display != value else ""
             val_style = (
                 f"padding:8px 0;border-top:1px solid {PALETTE['rule']};color:{PALETTE['ink']};"
@@ -49,22 +96,23 @@ def render_alert(kind, detail, source, repo, url, run_id, log_name):
                 + (f"font:12px/1.4 {_MONO}" if is_mono else "")
             )
             rows.append(
-                f'<tr><th align="left" valign="top" style="padding:8px 14px 8px 0;'
+                f'<tr><th align="left" valign="top" width="104" style="padding:8px 14px 8px 0;'
                 f'border-top:1px solid {PALETTE["rule"]};color:{PALETTE["quiet"]};font-weight:600;white-space:nowrap">'
                 f'{label}</th>'
-                f'<td style="{val_style}"{title_attr}>{escape(display)}</td></tr>'
+                f'<td style="{val_style}"{title_attr}>{_link(href, display)}</td></tr>'
             )
 
-    target = SOURCE.fullmatch(url)
+    primary = links.job or links.github or links.run
+    label = "Open autoresearch job" if links.job else links.github_label or "Open run"
     link = ""
-    if target:
-        item = "pull request" if target["kind"] == "pull" else "issue"
+    if primary:
         link = (
-            f'<p style="margin:0 0 18px"><a style="display:inline-block;padding:10px 16px;'
-            f'border-radius:9px;background:{PALETTE["pine"]};color:#ffffff;text-decoration:none;'
-            f'font:600 14px/1.2 {_SANS}" href="{escape(url)}">'
-            f'Open {item} #{target["number"]} on GitHub</a></p>'
+            f'<p style="margin:0 0 18px"><a style="display:inline-block;padding:12px 16px;'
+            f'border-radius:9px;background:{PALETTE["pine"]};color:{PALETTE["paper"]};text-decoration:none;'
+            f'font:600 14px/1.2 {_SANS}" href="{escape(primary)}">{escape(label)}</a></p>'
         )
+    if links.job and links.github:
+        link += f'<p style="margin:0 0 18px">{_link(links.github, links.github_label)}</p>'
 
     note = "<br>".join(_format_detail_line(line) for line in str(detail).splitlines())
     meta_table = (
@@ -83,7 +131,7 @@ def render_alert(kind, detail, source, repo, url, run_id, log_name):
  style="width:100%;max-width:600px;background:{PALETTE["paper"]};border:1px solid {PALETTE["rule"]};border-radius:14px;overflow:hidden;font:14px/1.45 {_SANS}">
 <tr><td style="background:{PALETTE["header_bg"]};border-bottom:3px solid {PALETTE["accent_gold"]};padding:16px 24px">
 <table role="presentation" cellspacing="0" cellpadding="0"><tr>
-<td width="44" align="center" bgcolor="#f8eaca" style="border-radius:50%;overflow:hidden"><img src="cid:{LOGO_CID}" width="44" height="44" alt=""
+<td width="44" align="center" bgcolor="{PALETTE["header_ink"]}" style="border-radius:50%;overflow:hidden"><img src="cid:{LOGO_CID}" width="44" height="44" alt=""
  style="display:block;border-radius:50%"></td><td style="padding-left:14px;color:{PALETTE["header_ink"]};font:600 25px Georgia,serif;letter-spacing:-0.6px">Arondir</td>
 </tr></table></td></tr>
 <tr><td style="padding:24px">
