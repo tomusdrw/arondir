@@ -413,7 +413,7 @@ class PiHarness:
                 # Pi rewrites the last run to add prev_learning. Keep earlier session
                 # rows in place and replace just the one whose diagnostic changed.
                 stamp = entry["timestamp"]
-                key = (offset, stamp) if type(stamp) is int else None
+                key = (offset, stamp) if stamp is not None else None
                 prior = previous.get(key) if key else None
                 if not appended:
                     if prior:

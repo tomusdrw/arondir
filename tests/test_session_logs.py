@@ -293,12 +293,17 @@ def test_experiment_cursor_resets_when_rewritten_log_regrows_between_polls(pi_lo
     ]
 
 
-def test_pi_learning_updates_one_existing_attempt_without_replaying_history(pi_log):
+@pytest.mark.parametrize("timestamps", [
+    (0, 1700000000002),
+    (1700000000.25, 1700000000.75),
+    ("2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"),
+])
+def test_pi_learning_updates_one_existing_attempt_without_replaying_history(pi_log, timestamps):
     pi, trace, work, log = pi_log
     attempts = [
-        {"run": i, "timestamp": 1700000000000 + i, "metric": 0, "status": "crash",
+        {"run": i, "timestamp": timestamp, "metric": 0, "status": "crash",
          "description": "offline build", "asi": {"rollback_reason": "benchmark failed (exit 1)"}}
-        for i in (1, 2)
+        for i, timestamp in enumerate(timestamps, start=1)
     ]
 
     def write_attempts():

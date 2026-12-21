@@ -258,7 +258,7 @@ class ExperimentLogCursor:
     offset: int = -1
     count: int = 0
     # (byte offset, Pi timestamp) -> (session row ID, displayed content hash).
-    session_rows: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict, repr=False)
+    session_rows: dict[tuple[int, int | float | str], tuple[int, int]] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
