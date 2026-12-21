@@ -378,6 +378,12 @@ A file or message can include an optional `target` hint. For a fixed single-task
 - **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `submit_autoresearch` (`pi-autoresearch` optimization loop with goal, benchmark/check commands, iteration/minute budgets, metric direction, `open_pr`, and optional `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope).
 - **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job` (including live autoresearch experiment metrics and sanitized diagnostics), `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job` (also aborts active `pi-autoresearch` loops cleanly).
 
+If an implementation hits a technical failure during planning, `get_job` shows `status=in_progress` and `stage=blocked`. The worker retains the assignment and can retry it after 15 minutes. A question for the requester uses `status=needs_clarification`.
+
+For a failed source issue read, check the `github` events in `get_job_logs(job_id, run_id=...)`. The `endpoint` field distinguishes `issue` from `issue_comments`. A failed command records its exit code, a safe reason and the HTTP status when available. Raw CLI error output stays out of the log.
+
+Arondir reads up to 20 pages of 100 items per GitHub REST collection within one timeout. If more pages remain, the worker reports a page limit error and discards the incomplete result.
+
 MCP auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an active non-revoked session holding `jobs:merge`, passing checks/reviews (with a 60s zero-check settle guard), and no pending clarifications or steering instructions.
 
 ## Automatic project preparation
