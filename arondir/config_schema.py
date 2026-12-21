@@ -68,10 +68,26 @@ SCHEMA = _table(
         },
     ),
     reviews=_table(
-        enabled=_field("boolean", "Watch direct GitHub review requests.", False),
+        enabled=_field("boolean", "Watch GitHub review requests, commands and opted-in repositories.", False),
         poll_seconds=_field("integer", "Seconds between review scans.", 30, maximum=86400),
         delay_seconds=_field("integer", "Wait after the latest push, in seconds.", 1800, minimum=0, maximum=86400),
-        trusted_repos=_field("array", "Exact allowed repositories with automatic review consent.", []),
+        trusted_repos=_field("array", "Approve requested reviews in these exact allowed repositories.", []),
+        auto_review_repos=_field(
+            "array", "Publish reviews of open PRs without a request in these exact allowed repositories. "
+            "Requires github.pr_review set to app.", [],
+        ),
+        auto_review_owner=_field("boolean", "Include PRs by the configured owner in auto_review_repos.", True),
+        auto_review_self=_field(
+            "boolean", "Give comment-only feedback on the reviewing app's own PRs in auto_review_repos.", True,
+        ),
+        auto_review_bots=_field("boolean", "Include PRs by other bots in auto_review_repos.", False),
+        auto_review_drafts=_field(
+            "boolean", "Comment on drafts in auto_review_repos and review again when ready.", False,
+        ),
+        publish_checks=_field(
+            "boolean", "Show Arondir Review progress for approved GitHub requests, commands and auto-reviews. "
+            "Requires a GitHub App with Checks write access.", False,
+        ),
         instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
         config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
         config_branch=_field("string", "Trusted branch for the review policy.", "main"),

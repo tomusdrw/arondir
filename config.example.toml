@@ -58,14 +58,21 @@ toolchains = []
 "example-org/widget" = ["python3 -m unittest discover -s tests"]
 # "*" = ["make test"]
 
-# Opt in to direct GitHub review requests. Keep trusted_repos empty to
-# approve individual PRs or trust a repository in the Reviews dashboard.
+# Enable requested reviews and optional repository-wide GitHub App reviews.
 [reviews]
 enabled = false
 poll_seconds = 30
 delay_seconds = 1800  # Wait 30 minutes after the latest push.
-trusted_repos = []
-# trusted_repos = ["example-org/widget"]  # Exact names inside allowed_repos
+trusted_repos = []  # Approve requests and commands, e.g. ["example-org/widget"].
+# Each entry authorizes public reviews without a request. Use exact names
+# covered by allowed_repos and set github.pr_review = "app".
+auto_review_repos = []  # E.g. ["example-org/widget"]
+auto_review_owner = true  # Include PRs opened by the configured owner.
+auto_review_self = true  # Comment on the app's own PRs without approving or requesting changes.
+auto_review_bots = false  # Include PRs from other bots if enabled.
+auto_review_drafts = false  # Enable feedback on drafts and review again when ready.
+# The app acknowledges accepted commands with reactions (Issues write access).
+publish_checks = false  # Show checks for requested and automatic app reviews (Checks write access).
 # instructions = "Pay particular attention to migrations and backward compatibility."
 # Optional shared policy, read from a trusted GitHub branch on each poll.
 # config_repo = "example-org/arondir-policy"

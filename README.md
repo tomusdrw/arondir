@@ -102,7 +102,7 @@ private_key_file = "github-app.pem"
 
 Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitted. For **app-only** operation, set `default = "app"`, remove all overrides and keep `[github.app]`. This requires no user token. Keep `owner` as the user login for incoming assignments in either mode.
 
-**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and [explicit publication consent for that PR](#review-a-pr-opened-by-owner). Automatic reviews and queued assignments cannot authorize this exception. The publishing account can never review its own PR publicly.
+**Reviewing a PR opened by `owner`** requires a GitHub App as the reviewer and [explicit publication consent](#review-a-pr-opened-by-owner). With [repository auto-review](#review-every-pr-in-selected-repositories), the app can also comment on PRs it opened. It cannot approve them or request changes.
 
 | Key under `[github]` | Operations |
 | --- | --- |
@@ -229,12 +229,54 @@ This setting works without an MCP session. The shared `[mcp]` settings `allow_pr
 
 ### Review a PR opened by owner
 
-Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The following options authorize a public verdict, including approval when required checks pass. Neither requires a GitHub review request.
+Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The following options authorize a public verdict, including approval when required checks pass.
 
+- **Repository.** [Enable auto-review](#review-every-pr-in-selected-repositories) for an exact repository and keep `auto_review_owner = true`.
 - **Manual file.** Copy [manual-review.md](examples/manual-review.md) to `review.md`. Update `target_repo`, `source_pr_url` and the review instructions. Keep `publish_review: true` and run `arondir run ./review.md`.
 - **MCP.** Call `submit_review` with the PR URL, the review scope and `publish_review` set to `true`. Omit that flag for private findings.
 
 ## Automatic PR reviews
+
+### Review every PR in selected repositories
+
+Install the [GitHub App](#choose-an-identity-per-task) on each repository. In **Settings → Configuration** or the worker TOML, edit the existing sections. Keep the installation IDs under `[github.app]` and make sure `allowed_repos` includes the target.
+
+```toml
+[github]
+pr_review = "app"
+
+[reviews]
+enabled = true
+auto_review_repos = ["example-org/widget"]
+auto_review_owner = true
+auto_review_self = true
+auto_review_bots = false
+auto_review_drafts = false
+publish_checks = false
+```
+
+Save and apply the configuration or restart the worker. **Each listed repository authorizes public reviews without a request.** Use exact repository names. The default list is empty. `trusted_repos` alone only grants consent for requested reviews.
+
+By default the app reviews existing and new open, ready PRs by people, including the configured `owner`. **On PRs the app opened, it only posts comments.** It skips other bots and waits for drafts to be ready. These local settings apply to automatic reviews in every listed repository.
+
+| Setting | Default | Effect when changed |
+| --- | --- | --- |
+| `auto_review_owner` | `true` | Set to `false` to skip PRs by the GitHub login in `owner`. |
+| `auto_review_self` | `true` | Set to `false` to skip PRs opened by the reviewing app, even when other bots are included. |
+| `auto_review_bots` | `false` | Set to `true` to include PRs from other bots. |
+| `auto_review_drafts` | `false` | Set to `true` for comment-only draft feedback. Marking the PR ready starts a new review even on the same commit. |
+
+When `auto_review_bots = false`, a direct request or authorized command for another bot’s PR follows the [review on request](#review-on-request) rules. It needs separate consent and waits for a ready PR. Commands cannot override a disabled owner or reviewing-app setting.
+
+Arondir posts a GitHub review with a summary and inline comments for findings on verified diff lines. New commits follow [the configured delay](#what-triggers-another-review). Use `@arondir-bot stop` or **Tasks → Reviews → Stop watching** for one PR. Removing the repository from `auto_review_repos` stops unsolicited follow-up. Direct requests and commands keep their own consent rules.
+
+### Show review progress on GitHub
+
+To show an optional **Arondir Review** check on the reviewed commit, grant the app [**Checks → Read and write**](https://docs.github.com/en/rest/checks/runs#create-a-check-run), [approve the permission change on the installation](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration) and set `publish_checks = true` under `[reviews]`. This covers opted-in repositories, authorized commands and direct GitHub requests handled by the app. You can leave `auto_review_repos` empty to use checks only on request.
+
+The check starts as `in_progress` after consent and before the model runs. It stays open while the review waits for required CI. The completed check links to the submitted review. Approval reports success, comments report neutral and requested changes report failure. Stopping a review cancels the running check. Check write errors appear in **Tasks → Reviews** and leave review submission enabled.
+
+### Review on request
 
 1. Set `allowed_repos` in the [worker configuration](config.example.toml). Use exact names or an organization such as `example-org/*`. This is the outer limit for review targets.
 2. Enable the following section and restart `arondir serve`. The worker account needs access to read code, PRs, discussions, checks and rules, and to submit reviews. Running `arondir reviews` performs one scan and **can publish to GitHub**.
@@ -252,7 +294,7 @@ Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The
 
 Use **Ignore** for a pending request. Expand an **In progress** row to open the latest review, check the earliest follow-up time in UTC or **Stop watching**. Ignoring or stopping a PR lasts until closure. Expand **Trusted repositories** to revoke a dashboard grant. Explicit single-PR grants and configuration grants remain independent. **Refresh** updates the worker's latest status and remaining wait time in place. Your choices stay with the same pull requests.
 
-Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments, ordinary mentions and self-reviews do not start a review. Drafts wait until ready. The opt-in mode runs independently of manual, queue and MCP assignments.
+Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments and ordinary mentions do not start a review. Feedback on the app's own PRs or drafts requires [repository auto-review](#review-every-pr-in-selected-repositories). The opt-in mode runs independently of manual, queue and MCP assignments.
 
 ### GitHub App review commands
 
@@ -265,13 +307,15 @@ With automatic reviews enabled and `github.pr_review = "app"`, post one command 
 | `@arondir-bot rereview` | Request a fresh review immediately, even on the same commit. |
 | `@arondir-bot stop` | Stop automatic reviews on this PR and clear its single-PR grant. A newer review command can resume them. |
 
+With [**Issues → Read and write**](https://docs.github.com/en/rest/reactions/reactions#create-reaction-for-an-issue-comment), the app reacts to the selected comment with 👀 when it starts a review and 👍 when it applies an explicit stop to an authorized watch. Approve the updated permissions on the installation. A command waiting for consent or a ready PR gets no reaction until work starts. Reactions work independently of `publish_checks`. A failed reaction does not interrupt the review.
+
 The author must be a human repository owner, member or collaborator with current write access. Arondir checks GitHub permissions again before publishing. The latest eligible command wins. Deleting the active command, editing it away or losing write access suspends follow-up and preserves any single-PR grant. Post a new command to resume. After an explicit `stop`, an untrusted repository requires fresh approval. A dashboard **Ignore** or **Stop watching** remains in effect until closure.
 
-The same repository allowlist, dashboard consent, draft, author and required-check rules apply. Arondir never publishes a review of its own PR. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
+The same repository allowlist, consent, draft, author and required-check rules apply. A command on the app's own PR can only trigger comment-only feedback when `auto_review_self` is enabled in a listed repository. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
 
 ### What triggers another review
 
-Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, a new review command or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing, merging or explicitly withdrawing a request stops follow-up.
+Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, a new review command or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing or merging stops follow-up. Withdrawing a direct request ends that request. A repository-wide grant remains active.
 
 The worker checks up to `monitor_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first.
 
@@ -292,6 +336,8 @@ Open **Tasks → Reviews → Review ledger** and compare **Last GitHub search** 
 | Waiting for required checks | Arondir retries after 30 seconds, doubling the interval up to five minutes. A new review request or eligible comment skips this wait. |
 | Review stopped before publication | Check whether the request was withdrawn or the PR changed. If the PR reports a permission denial (HTTP 403), check write access for the account submitting reviews. |
 | Submission unconfirmed | Arondir checks GitHub for an accepted review before retrying after five minutes. A rejected payload (HTTP 422) gets regenerated on retry. |
+| Waiting for GitHub review check cleanup | Restore access for the original app installation. The worker retries outstanding updates even after closing the PR or disabling new checks. |
+| Older check updates exceeded the retry queue limit | Check GitHub for unfinished runs after an outage. Arondir retries the eight most recent pending updates per PR. |
 | Review interrupted or scan failed | Open **View run**. Check **PR history** for a confirmed verdict before requesting another review. The worker can fail after GitHub has accepted a submission. |
 | PR unavailable | Check that the account still has access. A temporary GitHub 404 preserves the watch and any decision to ignore the PR. |
 
