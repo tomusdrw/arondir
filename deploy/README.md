@@ -2,7 +2,9 @@
 
 The CI workflow publishes the tested Linux/amd64 image to `ghcr.io/<owner>/<repo>:latest` after a passing push to the default branch. Every published commit also receives `sha-<full-git-sha>`. A private GHCR package requires registry credentials in Nori with package read access.
 
-Choose **Immediate** in Nori to deploy each new `latest` digest automatically. If the first CI run for the current default-branch push fails, [Retry failed release](../.github/workflows/retry-release.yml) reruns the failed jobs and their dependents once. Publication still requires **Required CI** to pass and checks the branch head before updating `latest`.
+Choose **Immediate** in Nori to deploy each new `latest` digest automatically. [Retry failed release](../.github/workflows/retry-release.yml) requests a retry of the failed jobs and their dependents only for a first-attempt failure on a default-branch push. Later attempts do not trigger recovery.
+
+The retry check is best effort. GitHub's [rerun endpoint](https://docs.github.com/en/rest/actions/workflow-runs#re-run-failed-jobs-from-a-workflow-run) accepts a run ID without an expected attempt or commit. A simultaneous push or manual retry can cause extra work. Publication still requires **Required CI** to pass. The publish job reads the branch head again and skips `latest` if the commit has been superseded.
 
 If the dashboard stays behind, check the **CI** push run for the latest commit, including **Publish tested image to GHCR**. A second failure needs investigation. If the image was published, compare its digest with the latest Nori deployment and check the deployment logs for a failed preflight or rollback.
 
