@@ -825,7 +825,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                 success = False
             if scheduled_review:
                 # Keep the activity feed useful with frequent polling. Full passes handle cache pruning.
-                if success and not trace.last_stage:
+                if success and not trace.last_stage and not trace.executed_job:
                     trace.path.unlink(missing_ok=True)
                 else:
                     trace.emit("run.finished", success=success)

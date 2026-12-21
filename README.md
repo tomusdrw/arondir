@@ -53,11 +53,13 @@ Use **Save & apply** in [Config](#editing-configuration-in-the-dashboard) or res
 
 The limit applies within each assignment or PR monitoring pass. Independent Chat, MCP, autoresearch and Git assignments can run together, including jobs in the same repository. Work on the same known issue or PR runs in sequence. Task dependencies still apply. During an assignment pass a free worker can pick up new inbox submissions. Automatic GitHub review scans run separately, one review at a time. One-shot CLI commands keep their existing behavior.
 
-Each parallel job has its own run log in **Tasks**. PR follow-up runs appear in **Monitoring**. The MCP tool `arondir_capabilities` reports the configured `workers` and the current `active_workers`. A busy controller may be scanning with zero active jobs.
+Each parallel job has its own run log in **Tasks**. PR follow-up runs appear in **Tasks → Monitoring**. The MCP tool `arondir_capabilities` reports the configured `workers` and the current `active_workers`. A busy controller may be scanning with zero active jobs.
 
 #### Manage the queue
 
-Open **Tasks** at `/` on the [dashboard](deploy/README.md#activity-dashboard-and-mcp-server). The same page shows running tasks, both waiting lists and recent run history. The old `/queue` link still works. Choose **Running** to open live logs, **Waiting** to manage the queue or **Attention** to find failed, blocked and incomplete runs. **Configure workers** opens the TOML editor when enabled.
+Open **Tasks → Overview** at `/` on the [dashboard](deploy/README.md#activity-dashboard-and-mcp-server). **New task** offers the task types enabled by the worker. Choose **Implementation**, **PR review** or **PR handoff** to enter a repository or pull request and prepare a draft. Review the settings in Chat and confirm before the worker starts. **Autoresearch** opens the experiment form when direct submission is enabled. Otherwise, workers that support research drafts can prepare one in Chat.
+
+Overview shows running tasks, both waiting lists and recent task history. The old `/queue` link still works. Open **All statuses** to filter by **Running**, **Waiting**, **Finished** or **Attention**. On a phone, use the filter button next to the tabs. **Configure workers** opens the TOML editor when enabled.
 
 | List | What the controls affect |
 |---|---|
@@ -68,7 +70,7 @@ Use **Previous** and **Next** to browse each list in groups of 50. The arrows mo
 
 **Pause** keeps a waiting job in place until **Resume**. Workers skip paused jobs, unmet dependencies and conflicts with a running assignment. Ordering and pauses survive restarts. A stale form shows the current queue so you can retry the change.
 
-Choose **Cancel** and confirm the request. For an unclaimed Git assignment, **Mark cancelled in Git** asks the controller to record `status: cancelled` on the specs branch. Running Chat, MCP and standalone Autoresearch jobs use their usual cancellation checkpoints. A request cannot undo a published change. Manage automatic GitHub review requests under **Reviews**.
+Choose **Cancel** and confirm the request. For an unclaimed Git assignment, **Mark cancelled in Git** asks the controller to record `status: cancelled` on the specs branch. Running Chat, MCP and standalone Autoresearch jobs use their usual cancellation checkpoints. A request cannot undo a published change. Manage automatic GitHub review requests under **Tasks → Reviews**.
 
 #### Choose an identity per task
 
@@ -107,10 +109,10 @@ Arondir uses the selected identity for GitHub API calls, Git fetches, commits an
 
 ### Editing configuration in the dashboard
 
-The **Config** tab at `/config` uses the worker's existing private specs repository and branch. Arondir reads `specs_url` and `specs_branch` from the host configuration. The file `arondir/config.toml` is separate from assignments under `<project>/requirements/*.md` and the optional review policy in `reviews.config_repo`.
+The **Settings → Configuration** tab at `/config` uses the worker's existing private specs repository and branch. Arondir reads `specs_url` and `specs_branch` from the host configuration. The file `arondir/config.toml` is separate from assignments under `<project>/requirements/*.md` and the optional review policy in `reviews.config_repo`.
 
 1. [Enable sync in Nori](deploy/README.md#configuration-editor) or set `ARONDIR_CONFIG_SYNC=1` for `arondir serve`. When running the dashboard separately, pass `--config-socket <data_dir>/config-editor/worker.sock` to `python -m arondir.web` and configure admin authentication.
-2. Open **Config**. If the file is absent in Git, the editor starts with the deployment's TOML. Check the draft before the first save. Nothing is published at startup.
+2. Open **Settings → Configuration**. If the file is absent in Git, the editor starts with the deployment's TOML. Check the draft before the first save. Nothing is published at startup.
 3. Edit the TOML or ask the **Configuration agent** about your draft. Review the proposed changes and choose **Apply to editor**. The agent uses the active local model, the draft, the schema and recent chat history. **Validate** checks the draft without saving and shows a numbered preview. If validation fails, **Ask agent to repair** requests a fix. **Configuration reference** lists fields, types and defaults and links to the JSON Schema.
 4. **Save & apply** validates the file, commits changes to the specs branch and writes a private copy to the state volume. The worker applies the saved settings after its current pass. The status changes from **Applying** to **Active** when the worker starts using them. The worker also reads Git on startup.
 
@@ -148,7 +150,7 @@ i wykonanie zadania bez reguł. Pusty plik jest pomijany bez ostrzeżenia.
 
 Open **Chat** at `/chat` on the [dashboard](deploy/README.md#task-conversations). Run `arondir serve` with `enabled = true` under `[mcp]` and allow `jobs:read` and `jobs:submit` in `max_scopes`. Chat uses this worker inbox policy even when the HTTP MCP endpoint is off.
 
-After **Save & apply** in **Config**, wait for **Active**. Chat uses the new model and worker policy on subsequent turns.
+After **Save & apply** in **Settings → Configuration**, wait for **Active**. Chat uses the new model and worker policy on subsequent turns.
 
 1. Describe what you want, attach a UTF-8 Markdown or text file up to 32 KiB, or do both. A message such as “Add CSV export to acme/shop and review the resulting PR” is enough to start. Choose **Send**.
 2. Answer any questions. Arondir works out which tasks are needed, their targets and the order in which to run them. The model can correct an invalid response up to three times. Arondir explains any remaining issues in the conversation. Send a clarification or choose **Retry reply** to repeat the last request. **Stop waiting** cancels further corrections and discards a late reply.
@@ -206,7 +208,7 @@ A [queued review](examples/queued-review.md) identifies a PR, the intended head 
    auto_merge_assigned_prs = ["example-org/widget"]
    ```
 
-2. Apply the configuration in **Config** or restart `arondir serve`. **This also covers existing assignments.** Enable it only where you trust everyone who can assign a PR to `owner` to authorize fixes and merging.
+2. Apply the configuration in **Settings → Configuration** or restart `arondir serve`. **This also covers existing assignments.** Enable it only where you trust everyone who can assign a PR to `owner` to authorize fixes and merging.
 3. Add the configured `owner` under **Assignees** on a same-repository PR. A review request alone starts no maintenance. With `github.pr_maintenance = "app"`, assign the user and grant the app access to read assignments, checks, rules and logs, rerun jobs, push fixes, reply to reviews and merge.
 
 The next full `arondir monitor` pass picks it up (`arondir serve` runs one every 10 minutes by default). PRs share the rotating `monitor_limit` batch. An active explicit maintenance or implementation job keeps its existing permissions and takes precedence. Drafts wait and forks are skipped. Remove the assignee to stop further writes. The worker checks the assignment again before each write. If you retarget a PR, remove the assignment for one scan before assigning it again.
@@ -237,7 +239,7 @@ Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The
    trusted_repos = []
    ```
 
-3. Request a review from the `owner` user on an open PR, even when `github.pr_review = "app"`. The app publishes as `<app-slug>[bot]`. Its review can leave the user's request pending on GitHub. Arondir tracks the submitted review to avoid repeating it. Open **Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews until that PR closes. For all current and future direct requests in that repository, select **Trust repository** and confirm with **Trust & review**.
+3. Request a review from the `owner` user on an open PR, even when `github.pr_review = "app"`. The app publishes as `<app-slug>[bot]`. Its review can leave the user's request pending on GitHub. Arondir tracks the submitted review to avoid repeating it. Open **Tasks → Reviews** at `/reviews` on the [authenticated dashboard](deploy/README.md#review-approvals-and-webhooks). Leave **This PR only** selected and click **Review PR** to permit public reviews until that PR closes. For all current and future direct requests in that repository, select **Trust repository** and confirm with **Trust & review**.
 
 Use **Ignore** for a pending request. Expand an **In progress** row to open the latest review, check the earliest follow-up time in UTC or **Stop watching**. Ignoring or stopping a PR lasts until closure. Expand **Trusted repositories** to revoke a dashboard grant. Explicit single-PR grants and configuration grants remain independent. **Refresh** updates the worker's latest status and remaining wait time in place. Your choices stay with the same pull requests.
 
@@ -253,7 +255,7 @@ Without a webhook, the worker checks known PRs every `poll_seconds` using batche
 
 ### If a review appears stuck
 
-Open **Reviews → Review ledger** and compare **Last GitHub search** with the time you requested review. **Last scan** can be more recent because the worker also checks known PRs using cached results or processes inbox updates. **Refresh** fetches the latest snapshot in the background. It does not force a GitHub search.
+Open **Tasks → Reviews → Review ledger** and compare **Last GitHub search** with the time you requested review. **Last scan** can be more recent because the worker also checks known PRs using cached results or processes inbox updates. **Refresh** fetches the latest snapshot in the background. It does not force a GitHub search.
 
 - **Worker busy** identifies the task occupying the worker. **Scanning** means the worker is checking requests. Use **View run** in either state to inspect the live log. A successful scan with no work discards its log.
 - **Scan history** lists the start times of the last 30 scans, the repository rules and how many candidates were selected. Excluded requests appear as counts only. **Scan overdue** appears when the worker is idle and the last scan finished more than two polling intervals or a minute ago, whichever is longer.
@@ -319,7 +321,7 @@ The private cache under `data_dir/autoresearch-benchmarks/` stores up to 16 scri
 
 ### Reading results and retrying
 
-1. Open a job under **Autoresearch** and expand **Benchmark setup** to inspect failures. Pi can add a follow-up explanation when it starts the next attempt. If Pi finishes or exhausts its budget with only setup failures or an empty log, the job ends with `benchmark_setup_failed`.
+1. Open a job under **Tasks → Autoresearch** and expand **Benchmark setup** to inspect failures. Pi can add a follow-up explanation when it starts the next attempt. If Pi finishes or exhausts its budget with only setup failures or an empty log, the job ends with `benchmark_setup_failed`.
 2. Read **Total attempts** against the iteration budget. For example, two failed builds, a baseline and one kept improvement consume four attempts. The dashboard shows two setup failures, one kept change and zero experiment crashes. The CLI and JSON API count both the baseline and improvement as keeps.
 3. Use **Retry job** on a finished inbox job to repeat the search. Look for **Reused measurement scripts** or run `arondir autoresearch status JOB_ID` and check for `benchmark_reused: true`. The flag means scripts were loaded for review. Pi may adapt them to the new revision. To specify a different measurement, submit a new job with `--measure-cmd`.
 
@@ -432,7 +434,7 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-The [dashboard](deploy/README.md#activity-dashboard-and-mcp-server) opens on **Tasks**. **Monitoring** at `/monitoring` shows PR follow-ups, idle queue polls, dispatch summaries and review scans. A review that executes a job appears in **Tasks**. Each tab keeps its own 30 most recent history entries, so frequent checks cannot crowd out assignments. Open a row to inspect the trace at `/runs/<run_id>`.
+The [dashboard](deploy/README.md#activity-dashboard-and-mcp-server) opens on **Tasks → Overview**. Pending review approvals and failed checks link to the corresponding tab. **Monitoring** at `/monitoring` shows PR follow-ups, idle queue polls, dispatch summaries and review scans. A review that executes a job appears in **Tasks**. Each tab keeps its own 30 most recent history entries, so frequent checks cannot crowd out assignments. Each assignment with a stable job ID shows its latest attempt. Earlier logs remain available at `/runs/<run_id>`. Experiment rows open the results and include a separate link to the run log.
 
 Start the local dashboard with the worker directories in place.
 

@@ -105,6 +105,42 @@ def _format_metric_summary(metric: dict) -> str:
     return f"{b_str} → {best_str}{delta_part}"
 
 
+def run_summary(state_dir, run):
+    """Only point to results published for this run, even across a restart."""
+    if not state_dir or run.check or not JOB_ID_RE.fullmatch(run.research):
+        return None
+    try:
+        state = read_state(state_dir, run.research)
+    except (OSError, ValueError):
+        return None
+    if (not state or state.get("job_id") != run.research or state.get("repo") != run.repo
+            or state.get("run_id") != run.id):
+        return None
+    title = str(state.get("public_title") or state.get("goal_summary") or "")[:240]
+    done, limit = state.get("iterations_completed"), state.get("max_iterations")
+    progress = ""
+    if type(done) is int and type(limit) is int and 0 <= done <= limit:
+        progress = f"{done} of {limit} iterations"
+    return title, progress
+
+
+def _active_metric(job):
+    metric = job.get("metric") or {}
+    if not job.get("experiments") or metric.get("best") is None:
+        return ""
+    unit = metric.get("unit") or ""
+    best = f'{_format_metric_number(metric["best"])}{unit}'
+    delta = _format_delta_pct(metric.get("delta_pct"))
+    baseline = metric.get("baseline")
+    start = f"Baseline {_format_metric_number(baseline)}{unit}" if baseline is not None else ""
+    return (
+        '<div class="experiment-metric">'
+        f'<div><span>Best {escape(metric.get("name") or "result")}</span>'
+        f'<strong>{escape(best)}</strong> {escape(delta or "")}<span>{escape(start)}</span></div>'
+        f'{_build_sparkline_svg(job["experiments"], metric)}</div>'
+    )
+
+
 def _format_duration_ms(duration_ms) -> str:
     if duration_ms is None or isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
         return "-"
@@ -697,7 +733,7 @@ class AutoresearchDashboardMixin:
                     return self._sanitize_queued_job(item)
         raise _HttpError(404, "Autoresearch job not found")
 
-    def _list_jobs(self) -> list[dict]:
+    def _list_jobs(self, *, active_experiments=False) -> list[dict]:
         jobs = []
         seen_ids = set()
         if self.inbox_dir is not None and not self.inbox_dir.is_symlink():
@@ -737,24 +773,16 @@ class AutoresearchDashboardMixin:
             jobs.append(self._sanitize_queued_job(item))
 
         for snap in states:
-            jobs.append(self._sanitize_state_snapshot(snap, include_experiments=False))
+            include = active_experiments and str(snap.get("status")) in _ACTIVE_STATUSES
+            jobs.append(self._sanitize_state_snapshot(snap, include_experiments=include))
         return jobs
 
     def _render_autoresearch_list(self, csrf_token: str, *, logout_csrf: str = "", fragment: bool = False) -> str:
-        jobs = self._list_jobs()
+        jobs = self._list_jobs(active_experiments=True)
 
         active_count = sum(1 for j in jobs if j.get("status") in _ACTIVE_STATUSES)
-        pr_count = sum(1 for j in jobs if j.get("pr_url"))
         refresh = 5 if active_count > 0 else 15
-        summary = (
-            '<div class="ui-stats">'
-            f'<div class="ui-stat"><strong>{len(jobs)}</strong><span>Jobs</span></div>'
-            f'<div class="ui-stat"><strong>{active_count}</strong><span>Active / queued</span></div>'
-            f'<div class="ui-stat"><strong>{pr_count}</strong><span>With PR</span></div>'
-            "</div>"
-        )
-
-        rows = []
+        active, past = [], []
         chevron = icon("chevron-right", cls="ui-icon ui-row-chevron")
         for job in jobs:
             jid = str(job.get("job_id") or "")
@@ -778,12 +806,13 @@ class AutoresearchDashboardMixin:
             if status == "queued":
                 kept_text = ""
             setup_text = _setup_failures(job["setup_count"]) if job.get("setup_count") else ""
-            metric_text = _format_metric_summary(job.get("metric") or {})
+            chart = _active_metric(job)
+            metric_text = "" if chart else _format_metric_summary(job.get("metric") or {})
             elapsed_text = _format_elapsed(job.get("started_at"), job.get("finished_at"), job.get("created_at"))
             meta_spans = "".join(
                 f"<span>{escape(p)}</span>"
                 for p in (job.get("repo"), iter_text, metric_text, kept_text, setup_text, elapsed_text)
-                if p
+                if p and p != "-"
             )
             goal_line = escape(job.get("goal_summary") or job.get("public_title") or jid[:12])
             pr_link = ""
@@ -793,6 +822,7 @@ class AutoresearchDashboardMixin:
                     f'<a class="ui-row-action" href="{escape(safe_pr)}" rel="noopener noreferrer">'
                     f'View PR&nbsp;{icon("external")}</a>'
                 )
+            rows = active if status in _ACTIVE_STATUSES else past
             rows.append(
                 f'<div class="ui-row ui-list-row ui-row-nav ui-row-link" id="job-{escape(jid)}">'
                 f'<span class="{mark_variant}">{icon("flask")}</span>'
@@ -800,35 +830,27 @@ class AutoresearchDashboardMixin:
                 f'<span class="ui-meta">{meta_spans}</span></span>'
                 f'<span class="ui-side"><span>{pill}</span>'
                 f'<span class="ui-side-links"><time class="mono">{escape(jid[:8])}</time>{pr_link}</span></span>'
-                f"{chevron}</div>"
+                f"{chevron}{chart}</div>"
             )
-
-        jobs_panel = "".join(rows) or '<p class="ui-empty">No autoresearch jobs yet.</p>'
 
         heading_meta = (
             f'{icon("delayed")}<span>Refreshes every {refresh}s</span>'
-            f'<span>{active_count} active · {len(jobs)} total</span>'
+            f'<span class="run-refresh">{refresh_link("/autoresearch")}</span>'
         )
-        heading = page_heading("Autoresearch", landscape="autoresearch", meta_html=heading_meta)
-        refresh_action = refresh_link("/autoresearch")
-        new_btn = (
-            f'<a class="btn btn-sm" href="/autoresearch/new">{icon("plus")}New job</a>'
-            if self.write_enabled
-            else ""
-        )
-        section_actions = f'<span class="section-actions">{refresh_action}{new_btn}</span>'
-        body = (
-            f"{heading}{summary}"
-            f'<section>{section_heading("Jobs", count=len(jobs), action_html=section_actions)}'
-            f'<div class="ui-card">{jobs_panel}</div></section>'
-        )
+        body = self.task_navigation().heading("/autoresearch", meta_html=heading_meta)
+        for key, title, rows in (("active", "Active experiments", active), ("past", "Past experiments", past)):
+            if rows:
+                body += (
+                    f'<section id="{key}">{section_heading(title, count=len(rows))}'
+                    f'<div class="ui-card">{"".join(rows)}</div></section>'
+                )
+        if not jobs:
+            body += '<div class="ui-card ui-empty">No autoresearch jobs yet.</div>'
         return self._page_shell(
             "Autoresearch",
             body,
             refresh_seconds=refresh,
             fragment=fragment,
-            active_nav="autoresearch",
-            show_nav=True,
             logout_csrf=logout_csrf,
         )
 
@@ -909,8 +931,6 @@ class AutoresearchDashboardMixin:
             "New Autoresearch Job",
             body,
             refresh_seconds=0,
-            active_nav="autoresearch",
-            show_nav=True,
             logout_csrf=logout_csrf,
         )
 
@@ -1121,8 +1141,6 @@ class AutoresearchDashboardMixin:
             body,
             refresh_seconds=refresh,
             fragment=fragment,
-            active_nav="autoresearch",
-            show_nav=True,
             logout_csrf=logout_csrf,
         )
 
@@ -1137,8 +1155,6 @@ class AutoresearchDashboardMixin:
             f"Error {status}",
             body,
             refresh_seconds=0,
-            active_nav="autoresearch",
-            show_nav=self.autoresearch_enabled,
             logout_csrf=logout_csrf,
         )
 

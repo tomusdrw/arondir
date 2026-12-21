@@ -73,7 +73,7 @@ function update(next, trigger, url) {
     window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
   // Only the original POST response contains a newly created MCP token.
   const token = main.querySelector("#created-token");
-  if (token) next.querySelector(".ui-heading").after(token.cloneNode(true));
+  if (token) (next.querySelector(".ui-toolbar") || next.querySelector(".ui-heading")).after(token.cloneNode(true));
   // A task or conversation update must leave the draft, its revision and
   // validation feedback together, even across edits in another tab.
   const scope = trigger?.closest("[data-refresh-scope]");
@@ -206,7 +206,25 @@ main.addEventListener("click", event => {
   const url = new URL(link.href);
   if (url.origin !== location.origin || url.pathname !== location.pathname) return;
   event.preventDefault();
+  const filters = link.closest(".run-filters");
+  if (filters) {
+    filters.open = false;
+    filters.querySelector("summary").focus({ preventScroll: true });
+  }
   refresh(url, link);
+});
+
+document.addEventListener("click", event => {
+  const filters = main.querySelector(".run-filters[open]");
+  if (filters && !filters.contains(event.target)) filters.open = false;
+});
+
+main.addEventListener("keydown", event => {
+  const filters = event.target.closest(".run-filters[open]");
+  if (filters && event.key === "Escape") {
+    filters.open = false;
+    filters.querySelector("summary").focus();
+  }
 });
 
 // Reading conversation history needs the current draft to render proposal diffs.

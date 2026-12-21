@@ -489,6 +489,24 @@ def test_home_combines_queue_live_logs_and_history_without_duplicates(controller
     assert "Paused" in browser.get("/").text
 
 
+def test_current_queue_and_slot_take_precedence_over_a_recent_abandoned_attempt(controller, browser):
+    from arondir.telemetry import Trace
+
+    _, inbox, store = controller
+    ref = submit(inbox, "resume", title="Resume work")
+    previous = Trace(inbox.logs_dir.parent, "run")
+    previous.emit("job.started", job_id="job-resume", repo="example/app")
+    page = browser.get("/").text
+    assert f'data-key="{ref}"' in page and previous.run_id not in page
+    current = Trace(inbox.logs_dir.parent, "run")
+    store.inbox.set_worker_busy(True, command="run", running=[
+        {"ref": ref, "run_id": current.run_id, "work_type": "implementation", "repo": "example/app"},
+    ])
+    page = browser.get("/").text
+    assert f'href="/runs/{current.run_id}"' in page and previous.run_id not in page
+    assert browser.get(f"/runs/{previous.run_id}").status_code == 200
+
+
 def test_monitoring_owns_live_checks_and_keeps_cancellation(controller, browser):
     _, inbox, store = controller
     ref = submit(inbox, "live", title="Watch the release")
@@ -508,6 +526,59 @@ def test_monitoring_owns_live_checks_and_keeps_cancellation(controller, browser)
     response = browser.post(form[1], data=dict(data, action="cancel"), headers=ORIGIN)
     assert response.status_code == 303 and response.headers["location"].startswith("/monitoring")
     assert store.inbox.has_pending_control("job-live")["cancel"]
+
+
+@pytest.mark.parametrize(("command", "tab"), [("monitor", "/monitoring"), ("reviews", "/")])
+def test_reserved_run_and_its_detail_share_the_worker_slot_before_first_event(controller, browser, command, tab):
+    _, inbox, store = controller
+    run = "e" * 32
+    path = inbox.logs_dir / f"run-{run}.jsonl"
+    path.touch()
+    store.inbox.set_worker_busy(True, command=command, running=[
+        {"run_id": run, "work_type": "pr_maintenance" if command == "monitor" else "pr_review", "repo": "example/app"},
+    ])
+    for content in ("", json.dumps(dict(event="run.started", command=command)) + "\n"):
+        path.write_text(content)
+        assert f'href="/runs/{run}"' in browser.get(tab).text
+        detail = browser.get(f"/runs/{run}").text
+        assert f'class="ui-back" href="{tab}"' in detail and "In progress" in detail
+        assert "example/app" in detail and ">Incomplete</span>" not in detail
+
+
+def test_experiment_row_links_results_to_the_right_run_and_retains_log_and_controls(controller, browser, tmp_path):
+    from arondir.autoresearch_store import write_state
+
+    _, inbox, store = controller
+    jid, run = "1" * 32, "2" * 32
+    store.inbox.set_worker_busy(True, command="run", running=[
+        {"ref": f"research:{jid}", "run_id": run, "work_type": "autoresearch", "repo": "example/app"},
+    ])
+    trace = inbox.logs_dir / f"run-{run}.jsonl"
+    trace.write_text(json.dumps(dict(command="run", event="job.started", repo="example/app",
+                                     research_id=jid, work_type="autoresearch")) + "\n")
+    state = {
+        "repo": "example/app", "status": "researching", "goal_summary": "Reduce <latency>",
+        "iterations_completed": 2, "max_iterations": 10, "run_id": run,
+        "metric": {"name": "latency", "unit": "ms", "baseline": 50, "best": 42, "delta_pct": -16},
+        "experiments": [{"index": 1, "metric": 50}, {"index": 2, "metric": 42}],
+    }
+    write_state(tmp_path / "autoresearch-state", jid, state)
+    home = browser.get("/").text
+    assert f'class="ui-title" href="/autoresearch/{jid}"' in home
+    assert home.count(f'href="/runs/{run}"') == 1
+    assert "Reduce &lt;latency&gt;" in home and "2 of 10 iterations" in home
+    assert 'class="queue-cancel"' in home
+    experiments = browser.get("/autoresearch").text
+    assert "Active experiments" in experiments and "Experiment metric sparkline" in experiments
+    assert "42ms" in experiments
+    assert "experiments" not in browser.get("/api/autoresearch/jobs").json()["jobs"][0]
+    trace.write_text(trace.read_text() + '{"event":"run.finished","command":"run"}\n')
+    store.inbox.set_worker_busy(False)
+    assert f'href="/autoresearch/{jid}"' in browser.get("/?view=finished").text
+    write_state(tmp_path / "autoresearch-state", jid, state | {"run_id": "3" * 32})
+    page = browser.get("/").text
+    assert f'href="/autoresearch/{jid}"' not in page and f'href="/runs/{run}"' in page
+    assert "Reduce &lt;latency&gt;" not in page
 
 
 def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_queue(controller, browser):

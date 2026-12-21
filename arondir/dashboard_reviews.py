@@ -12,7 +12,7 @@ from .config import LOGIN, REPO_NAME
 from .dashboard_autoresearch import _HttpError
 from .github import REPO
 from .inbox import _read_json
-from .ui import count_badge, escape, icon, page_heading, section_heading, status_pill
+from .ui import count_badge, escape, icon, section_heading, status_pill
 
 STYLE = ui.STYLE
 _STATUS = {
@@ -45,7 +45,7 @@ def _repo(value):
     return isinstance(value, str) and REPO.fullmatch(value) and value.split("/")[1] not in {".", ".."}
 
 
-def _snapshot(public_state: Path) -> dict:
+def snapshot(public_state: Path) -> dict:
     _check_not_symlink(public_state)
     state = _read_json_file(public_state / "reviews.json", missing_ok=True)
     if state and state.get("error"):
@@ -79,7 +79,7 @@ def enqueue(public_state: Path, inbox: Path, form: dict[str, list[str]]) -> None
     if action not in {"approve", "trust", "ignore", "revoke"} or set(form) != {"_csrf", "action", key}:
         raise _HttpError(400, "Invalid review decision")
     value = form[key][0]
-    state = _snapshot(public_state)
+    state = snapshot(public_state)
     if action == "revoke":
         valid = value in state.get("trusted_repos", [])
     else:
@@ -115,12 +115,12 @@ def _duration(seconds):
     return f"{seconds} sec"
 
 
-def _heading(delay):
+def _heading(delay, navigation):
     meta_html = ""
     if type(delay) is int and 0 <= delay <= 86400:
         wait = f"{_duration(delay)} after a push" if delay else "Immediate after a push"
         meta_html = f'{icon("delayed")}<span>{wait}</span><span>Comments and re‑requests skip the delay</span>'
-    return page_heading("Reviews", landscape="reviews", meta_html=meta_html)
+    return navigation.heading("/reviews", meta_html=meta_html)
 
 
 def _status(item, now):
@@ -269,6 +269,17 @@ def _scan_time(scan):
     return finished if _stamp(finished) else scan["at"]
 
 
+def last_success(state):
+    """Successful idle scans remove their run logs. The ledger records recovery."""
+    ledger = state.get("ledger")
+    scans = ledger.get("scans") if isinstance(ledger, dict) else None
+    if isinstance(scans, list):
+        for scan in scans[:30]:
+            if isinstance(scan, dict) and scan.get("errors") == 0 and _stamp(scan.get("finished_at")):
+                return scan["finished_at"]
+    return 0
+
+
 def _worker_notice(public_state, scan, poll, now):
     worker = _read_json(public_state / "worker-status.json")
     if isinstance(worker, dict) and worker.get("worker_busy") is True:
@@ -335,9 +346,14 @@ def _ledger(public_state, data, now, webhook_enabled, refresh):
     )
 
 
-def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False) -> str:
-    state = _snapshot(public_state)
-    heading = _heading(state.get("delay_seconds"))
+def pending_count(state):
+    return sum(item["status"] == "pending" for item in state.get("requests", []))
+
+
+def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False, task_navigation=None) -> str:
+    state = snapshot(public_state)
+    navigation = task_navigation(state) if task_navigation else ui.TaskNavigation(pending=pending_count(state))
+    heading = _heading(state.get("delay_seconds"), navigation)
     if state.get("error"):
         return heading + f'<div class="banner error" role="alert">{escape(state["error"])}</div>'
     if state.get("paused_by_policy"):

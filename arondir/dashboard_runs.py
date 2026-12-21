@@ -6,6 +6,8 @@ import re
 import stat
 from datetime import UTC, datetime
 
+from .autoresearch_store import JOB_ID_RE
+from .inbox import _is_valid_id
 from .session_log import latest_session_time
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
@@ -89,7 +91,8 @@ def _check_kind(events, command, *, occupied=False):
     if command == "monitor" or any(e.get("event") == "monitor.selected" for e in events):
         return "PR monitor"
     if occupied or any(
-        e.get("job") or e.get("event") in ("job.started", "job.finished", "job.failed", "workflow")
+        e.get("executed_job") is True or e.get("job")
+        or e.get("event") in ("job.started", "job.finished", "job.failed", "workflow")
         for e in events
     ):
         return ""
@@ -107,11 +110,13 @@ class Run:
 
     def __init__(self, logs, run_id, events, *, slot=None, command=""):
         self.id = run_id
+        latest = events[-1] if events else {}
+        self.terminal = latest.get("event") in _TERMINAL_EVENTS
+        if self.terminal:
+            slot, command = None, ""
         self.slot = slot
         self.command = _last(events, "command") or command
         self.check = _check_kind(events, self.command, occupied=slot is not None)
-        latest = events[-1] if events else {}
-        self.terminal = latest.get("event") in _TERMINAL_EVENTS
         self.updated = latest.get("time")
         self.session = None if self.terminal else latest_session_time(logs, run_id)
         if not _is_recent_iso(self.updated) and _is_recent_iso(self.session):
@@ -124,6 +129,10 @@ class Run:
         self.stage = _last(events, "stage")
         self.research = _last(events, "research_id")
         self.job_id = _last(events, "job_id")
+        if slot and slot.ref.startswith("research:"):
+            self.research = slot.ref[9:]
+        if slot and slot.ref.startswith("mcp:"):
+            self.job_id = slot.ref[4:]
         self.kind = slot.kind if slot else _last(events, "work_type")
         if not self.kind:
             if self.research or self.command == "autoresearch":
@@ -146,6 +155,14 @@ class Run:
     def attention(self):
         return self.status in ("Attention", "Incomplete")
 
+    @property
+    def task_ref(self):
+        if _is_valid_id(self.job_id):
+            return f"mcp:{self.job_id}"
+        if JOB_ID_RE.fullmatch(self.research):
+            return f"research:{self.research}"
+        return ""
+
 
 def read_run(logs, run_id):
     path = logs / f"run-{run_id}.jsonl"
@@ -158,12 +175,12 @@ def read_run(logs, run_id):
 
 
 class RunIndex:
-    """Cache only the tab for unchanged files, never private trace contents."""
+    """Cache classification and check outcomes, never private trace contents."""
 
     def __init__(self):
-        self._tabs = {}
+        self._classification = {}
 
-    def latest(self, logs, *, monitoring, queue=None):
+    def latest(self, logs, *, monitoring, queue=None, review_success=0):
         running, history = [], []
         slots = {}
         # A slot can be reserved just before its first event, or have a much
@@ -175,6 +192,9 @@ class RunIndex:
                 if not run.terminal:
                     slots[slot.run] = run
         running.extend(run for run in slots.values() if bool(run.check) == monitoring)
+        seen = {run.task_ref for run in running}
+        if queue:
+            seen.update(item.ref for item in queue.waiting)
 
         files = []
         with os.scandir(logs) as entries:
@@ -191,24 +211,47 @@ class RunIndex:
 
         # Infrequent tasks can sit behind days of minute-by-minute polls.
         # Invalidate on append/replacement and drop expired files on refresh.
-        tabs = self._tabs
-        current = {key: tabs[key] for key in files if key in tabs}
+        cache = self._classification
+        current = {key: cache[key] for key in files if key in cache}
+        outcomes = {}
+        checks = 0
         for key in sorted(files, reverse=True):
-            if key in current and current[key] != monitoring:
-                continue
             run_id = key[1]
-            events = read_run(logs, run_id)
-            if not events:
+            events = None
+            if key not in current:
+                events = read_run(logs, run_id)
+                if events is None:
+                    continue
+                check = _check_kind(events, _last(events, "command"))
+                failed = None
+                if check and events[-1].get("event") in _TERMINAL_EVENTS:
+                    failed = _run_status(events, active=False)[0] == "Attention"
+                current[key] = check, failed
+
+            check, failed = current[key]
+            if check and failed is not None and checks < HISTORY_SIZE:
+                if check == "Review scan" and review_success > key[0] / 1e9:
+                    failed = False
+                outcomes.setdefault(check, failed)
+                checks += 1
+            if bool(check) != monitoring:
                 continue
-            current[key] = bool(_check_kind(events, _last(events, "command")))
-            if current[key] != monitoring:
+            if events is None:
+                events = read_run(logs, run_id)
+            if events is None:
                 continue
             run = Run(logs, run_id, events)
+            # A retry/resume can leave several traces for one assignment.
+            # Never merge independent manual jobs by repository or PR number.
+            if not monitoring and (ref := run.task_ref):
+                if ref in seen:
+                    continue
+                seen.add(ref)
             if run.active:
                 running.append(run)
             else:
                 history.append(run)
                 if len(history) == HISTORY_SIZE:
                     break
-        self._tabs = current
-        return running, history
+        self._classification = current
+        return running, history, {kind for kind, failed in outcomes.items() if failed}

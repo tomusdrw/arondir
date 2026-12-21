@@ -35,6 +35,22 @@ class Entry:
     editable: bool = False
 
 
+def running_slots(inbox, allowed):
+    """Read the same reservations for the queue and for individual run pages."""
+    status = _read_json(inbox.public_state_dir / "worker-status.json") or {}
+    if not isinstance(status, dict) or not isinstance(status.get("running", []), list):
+        raise ValueError("Invalid worker status")
+    slots = []
+    for row in status.get("running", []):
+        run = row.get("run_id") if isinstance(row, dict) else None
+        if not isinstance(run, str) or not re.fullmatch("[a-f0-9]{32}", run):
+            continue
+        repo = row.get("repo")
+        slots.append(Entry(str(row.get("ref", "")), repo if _repo_allowed(repo, allowed) else "",
+                           str(row.get("work_type") or ""), run=run))
+    return status.get("command"), slots
+
+
 class Queue:
     def __init__(self, inbox: InboxClient, *, research: bool, git: bool = False):
         self.inbox = inbox
@@ -87,28 +103,18 @@ class Queue:
 
     def _inbox_jobs(self, inbox, caps, research):
         steer = caps.get("enabled") and "jobs:steer" in caps.get("max_scopes", [])
-        status = _read_json(inbox.public_state_dir / "worker-status.json") or {}
-        if not isinstance(status, dict) or not isinstance(status.get("running", []), list):
-            raise ValueError("Invalid worker status")
-        self.command = status.get("command")
-        running = [row for row in status.get("running", [])
-                   if isinstance(row, dict) and isinstance(row.get("run_id"), str)
-                   and re.fullmatch("[a-f0-9]{32}", row["run_id"])]
-        live = {str(row.get("ref", "")) for row in running}
+        self.command, self.running = running_slots(inbox, self.allowed)
+        live = {entry.ref for entry in self.running}
         jobs = inbox.queue_jobs({ref[4:] for ref in live if ref.startswith("mcp:")})
-        for row in running:
-            ref = str(row.get("ref", ""))
-            source, _, job_id = ref.partition(":")
-            entry = Entry(ref, row.get("repo") or "", row.get("work_type") or "", run=row["run_id"])
-            if _repo_allowed(entry.repo, self.allowed):
-                if source == "mcp" and _is_valid_id(job_id) and job_id in jobs:
-                    self._mcp_details(entry, jobs[job_id], steer)
-                elif research and source == "research" and JOB_ID_RE.fullmatch(job_id):
-                    entry.editable = True
-                    entry.cancelling = is_cancelled(inbox.inbox_dir, job_id)
-            else:
-                entry.repo = ""
-            self.running.append(entry)
+        for entry in self.running:
+            if not entry.repo:
+                continue
+            source, _, job_id = entry.ref.partition(":")
+            if source == "mcp" and _is_valid_id(job_id) and job_id in jobs:
+                self._mcp_details(entry, jobs[job_id], steer)
+            elif research and source == "research" and JOB_ID_RE.fullmatch(job_id):
+                entry.editable = True
+                entry.cancelling = is_cancelled(inbox.inbox_dir, job_id)
 
         for job_id, job in jobs.items():
             ref = f"mcp:{job_id}"

@@ -10,7 +10,7 @@ from starlette.responses import RedirectResponse
 from .config_editor import EditorError
 from .config_schema import SCHEMA
 from .config_socket import request_editor
-from .ui import escape, icon, page_heading, refresh_link, status_pill
+from .ui import escape, icon, page_heading, refresh_link, settings_heading, status_pill
 
 
 def _reference():
@@ -153,7 +153,7 @@ def _conversation(history, draft, merge):
     return "".join(parts)
 
 
-def _heading(info):
+def _heading(info, mcp):
     repo, branch = escape(info["config_repo"]), escape(info["config_branch"])
     if info["github"]:
         repo = f'<a href="https://github.com/{repo}" target="_blank" rel="noopener noreferrer">{repo}</a>'
@@ -167,13 +167,13 @@ def _heading(info):
         state = status_pill("Active", icon_name="check")
     else:
         state = status_pill("Saved", "open")
-    return page_heading(
-        "Configuration", landscape="config",
+    return settings_heading(
+        "/config", both=mcp,
         meta_html=f'{icon("repo")}<span>{repo}</span><span>{icon("branch")} {branch}</span>{state}',
     )
 
 
-def _render(csrf, draft, info, history, *, message="", notice="", error=None, validated=False):
+def _render(csrf, draft, info, history, *, mcp=False, message="", notice="", error=None, validated=False):
     text = draft["text"]
     merge = None
     if history["turns"]:
@@ -223,7 +223,7 @@ def _render(csrf, draft, info, history, *, message="", notice="", error=None, va
     clear = ('<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text">Clear</button>'
              if history["turns"] else "")
     eol = "crlf" if "\r\n" in text else "lf"
-    return _heading(info) + f"""
+    return _heading(info, mcp) + f"""
 <form id="config-editor" method="post" action="/config" autocomplete="off">
   <input type="hidden" name="_csrf" value="{escape(csrf)}">
   <input type="hidden" name="revision" value="{escape(draft["revision"])}">
@@ -291,7 +291,7 @@ def _progress(render, title, detail, until):
     )
 
 
-async def page(socket, csrf, form, query, render):
+async def page(socket, csrf, form, query, render, *, mcp=False):
     """Keep the original file revision across form submissions, including a slow model reply."""
     async def call(action, **body):
         status, result = await request_editor(socket, action, body)
@@ -373,7 +373,7 @@ async def page(socket, csrf, form, query, render):
         error = {"status": exc.status, "error": str(exc), "line": exc.line}
 
     if draft is None:
-        return render(page_heading("Configuration", actions_html=refresh_link("/config", "Reload file"))
+        return render(settings_heading("/config", both=mcp, error=True, meta_html=refresh_link("/config", "Reload file"))
                       + f'<div class="banner error" role="alert">{escape(error["error"])}</div>',
                       status_code=error["status"])
     try:
@@ -382,8 +382,8 @@ async def page(socket, csrf, form, query, render):
             history = await call("conversation")
     except EditorError as exc:
         # Keep the draft recoverable even if the worker shuts down mid-request.
-        return render(page_heading("Configuration", actions_html=refresh_link("/config", "Reload file"))
+        return render(settings_heading("/config", both=mcp, error=True, meta_html=refresh_link("/config", "Reload file"))
                       + f'<div class="banner error" role="alert">{escape(exc)}</div>'
                       + f'<pre class="diag">{escape(draft["text"])}</pre>', status_code=exc.status)
-    return render(_render(csrf, draft, info, history, message=message, notice=notice, error=error, validated=validated),
+    return render(_render(csrf, draft, info, history, mcp=mcp, message=message, notice=notice, error=error, validated=validated),
                   status_code=error["status"] if error else 200)

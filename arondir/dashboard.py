@@ -6,13 +6,14 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlencode
 
-from . import dashboard_queue, ui
+from . import dashboard_chat, dashboard_queue, dashboard_reviews, ui
 from .autoresearch_store import JOB_ID_RE
 from .dashboard_autoresearch import (
     AutoresearchDashboardMixin,
     _HttpError,
     escape,
     normalize_allowed_hosts,
+    run_summary,
 )
 from .dashboard_runs import HISTORY_SIZE, Run, RunIndex, read_run
 from .dashboard_session import run_session
@@ -26,15 +27,6 @@ STYLE = ui.STYLE
 _EVENT_FIELDS = ("outcome", "success", "blocker", "next", "issue", "pr")
 _AGENT_FIELDS = ("tool", "tool_status", "stop_reason", "duration_ms", "is_error")
 _CONTEXT_FIELDS = ("stage", "repo", "job")
-
-_NAV_HREF = {
-    "tasks": "/",
-    "monitoring": "/monitoring",
-    "reviews": "/reviews",
-    "autoresearch": "/autoresearch",
-    "mcp": "/mcp/sessions",
-}
-
 
 def _log_value(value: object) -> str:
     if isinstance(value, bool):
@@ -93,22 +85,15 @@ def _page_shell(
     *,
     refresh_seconds: int = 15,
     fragment: bool = False,
-    active_nav: str = "tasks",
-    show_nav: bool = False,
     nav_links=None,
     show_logout: bool = False,
     logout_csrf: str = "",
 ) -> str:
-    links = nav_links
-    if links is None:
-        links = list(ui.RUN_TABS)
-        if show_nav:
-            links.append(("Autoresearch", "/autoresearch"))
     return render_page(
         title,
         body_html,
-        nav_links=links,
-        active_href=_NAV_HREF.get(active_nav, "/"),
+        nav_links=ui.primary_links() if nav_links is None else nav_links,
+        active_href="/",
         refresh_seconds=refresh_seconds,
         fragment=fragment,
         show_logout=show_logout,
@@ -122,39 +107,49 @@ _RUN_ICONS = {
 }
 
 
-def _run_row(run, queue, token, action_url):
+def _run_row(run, queue, token, action_url, state_dir):
     kind = run.check or ui.humanize_label(run.kind) or "Assignment"
     repo = f"{run.repo} {run.ref}".strip()
-    title = run.title or (queue.run_title(run) if queue else "") or repo or kind
-    stage = ui.humanize_label(run.stage)
+    experiment = run_summary(state_dir, run)
+    goal, progress = experiment or ("", "")
+    title = run.title or (queue.run_title(run) if queue else "") or goal or repo or kind
+    stage = progress or ui.humanize_label(run.stage)
     meta = [repo if title != repo else "", kind if title != kind else "", stage if stage != kind else ""]
     labels = "".join(f"<span>{escape(value)}</span>" for value in meta if value)
     if run.active and run.updated:
         labels += f'<span>{format_time(run.updated)}</span>'
-    labels += f'<span class="mono" title="{run.id}">{run.id[:8]}</span>'
+    href = f"/runs/{run.id}"
+    link = "Live log" if run.session else "View run"
+    log_link = ""
+    if experiment:
+        log_link = f'<a class="ui-row-action" href="{href}">{link}</a>'
+        href, link = f"/autoresearch/{run.research}", "Results"
+    else:
+        labels += f'<span class="mono" title="{run.id}">{run.id[:8]}</span>'
     glyph = _RUN_ICONS.get(run.check or run.kind, "activity")
     mark = f'<span class="{run.mark}">{icon(glyph)}</span>'
     detail = f'<span class="ui-row-detail">{escape(run.blocker)}</span>' if run.blocker else ""
     if run.active:
         controls = dashboard_queue.controls(queue, run.slot, token, action_url=action_url) if run.slot else ""
-        link = "Live log" if run.session else "View run"
         if run.attention:
             labels += status_pill(run.status, run.color)
-        return (
-            f'<div class="ui-row ui-list-row ui-row-link queue-row queue-live" id="run-{run.id}">{mark}'
-            f'<div class="ui-info"><a class="ui-title" href="/runs/{run.id}" '
-            f'aria-label="{link} for {escape(title)}">{escape(title)}</a>'
-            f'<div class="ui-meta">{labels}</div></div>'
+        row_class = "queue-row queue-live"
+        side = (
             f'<div class="queue-actions"><span class="run-link" aria-hidden="true">{link} {icon("arrow")}</span>'
-            f'{controls}</div>'
-            f'{detail}</div>'
+            f'{log_link}{controls}</div>'
+        )
+    else:
+        row_class = "ui-row-nav"
+        labels += log_link
+        side = (
+            f'<span class="ui-side">{status_pill(run.status, run.color)}{format_time(run.updated)}</span>'
+            f'{icon("chevron-right", cls="ui-icon ui-row-chevron")}'
         )
     return (
-        f'<a class="ui-row ui-list-row ui-row-nav" href="/runs/{run.id}" id="run-{run.id}">{mark}'
-        f'<span class="ui-info"><span class="ui-title">{escape(title)}</span>'
-        f'<span class="ui-meta">{labels}</span></span>'
-        f'<span class="ui-side">{status_pill(run.status, run.color)}{format_time(run.updated)}</span>'
-        f'{icon("chevron-right", cls="ui-icon ui-row-chevron")}{detail}</a>'
+        f'<div class="ui-row ui-list-row ui-row-link {row_class}" id="run-{run.id}">{mark}'
+        f'<div class="ui-info"><a class="ui-title" href="{href}" '
+        f'aria-label="{link} for {escape(title)}">{escape(title)}</a>'
+        f'<div class="ui-meta">{labels}</div></div>{side}{detail}</div>'
     )
 
 
@@ -164,21 +159,27 @@ def _filters(route, view, counts):
         href = f"{route}?view={key}" if key else route
         current = ' aria-current="true"' if key == view else ""
         alert = ' class="has-alerts"' if key == "attention" and count else ""
-        label = key.capitalize() if key else "All"
+        label = key.capitalize() if key else "All statuses"
         links.append(
             f'<a data-refresh data-refresh-page id="filter-{key or "all"}" href="{href}"{current}{alert}>'
             f'{label}{ui.count_badge(count)}</a>'
         )
-    return f'<nav class="run-filters" aria-label="Filter by status">{"".join(links)}</nav>'
+    selected = view.capitalize() if view else "All statuses"
+    return (
+        '<details class="run-filters">'
+        f'<summary aria-label="Filter by status, {selected}">{icon("filter")}<span>{selected}</span>{icon("down")}</summary>'
+        f'<nav aria-label="Filter by status">{"".join(links)}</nav></details>'
+    )
 
 
-def overview(logs, route, index, query, *, inbox=None, token="", research=False, config=False, error=""):
+def overview(logs, route, index, query, *, inbox=None, token="", navigation=ui.TaskNavigation(),
+             state_dir=None, review_success=0, config=False, error=""):
     monitoring = route == "/monitoring"
     title = "Monitoring" if monitoring else "Tasks"
     queue = git = None
     if inbox:
         try:
-            queue = dashboard_queue.Queue(inbox, research=research)
+            queue = dashboard_queue.Queue(inbox, research=navigation.research)
             if not monitoring and queue.git_enabled:
                 git = dashboard_queue.Queue(inbox, research=False, git=True)
         except (OSError, ValueError):
@@ -186,7 +187,9 @@ def overview(logs, route, index, query, *, inbox=None, token="", research=False,
                 raise
             error = "Queue state unavailable. Run logs are still available."
 
-    running, history = index.latest(logs, monitoring=monitoring, queue=queue)
+    running, history, failures = index.latest(
+        logs, monitoring=monitoring, queue=queue, review_success=review_success,
+    )
     limited = len(history) == HISTORY_SIZE
     queues = [q for q in (queue, git) if q and q.waiting and not monitoring]
     waiting = sum(len(q.waiting) for q in queues)
@@ -211,16 +214,29 @@ def overview(logs, route, index, query, *, inbox=None, token="", research=False,
         meta = dashboard_queue.worker_status(queue, config)
     else:
         meta = f'{icon("activity")}<span>Worker run logs</span>'
-    body = page_heading(
-        title, landscape="activity" if monitoring else "queue",
+    body = navigation.heading(
+        "/monitoring" if monitoring else "/",
         meta_html=f'{meta}<span class="run-refresh">{refresh}</span>',
+        tools=_filters(route, view, counts),
     )
     if inbox:
         body += dashboard_queue.notice_html(query.get("updated"), error)
-    body += _filters(route, view, counts)
+    if not monitoring and not view and navigation.pending:
+        n = navigation.pending
+        message = "1 review request needs approval" if n == 1 else f"{n} review requests need approval"
+        body += (
+            f'<a class="task-notice" href="/reviews#approvals">{icon("shield")}{message}'
+            f'<span>View requests</span>{icon("arrow")}</a>'
+        )
+    if not monitoring and not view and failures:
+        message = f"{next(iter(failures))} failed" if len(failures) == 1 else f"{len(failures)} monitoring checks failed"
+        body += (
+            f'<a class="task-notice failure" href="/monitoring?view=attention">{icon("blocked")}{message}'
+            f'<span>View checks</span>{icon("arrow")}</a>'
+        )
 
     def section(anchor, heading, runs):
-        rows = "".join(_run_row(run, queue, token, action_url) for run in runs)
+        rows = "".join(_run_row(run, queue, token, action_url, state_dir) for run in runs)
         hint = ""
         if anchor == "history" and limited:
             hint = f'<span class="history-limit">Latest {HISTORY_SIZE} runs</span>'
@@ -236,8 +252,8 @@ def overview(logs, route, index, query, *, inbox=None, token="", research=False,
         if not view and not monitoring and queue and queue.can_submit:
             return title, body + (
                 f'<div class="ui-card task-empty"><span class="ui-mark">{icon("chat")}</span>'
-                '<div><strong>No tasks yet</strong><p>Describe a task or attach a specification in Chat.</p></div>'
-                f'<a href="/chat" class="btn">{icon("plus")}New task</a></div>'
+                '<div><strong>No tasks yet</strong><p><a href="/chat">Open Chat</a> to plan your work '
+                'or attach a specification.</p></div></div>'
             )
         empty = {
             "running": "No checks running." if monitoring else "No tasks running.",
@@ -272,6 +288,7 @@ def render(
     open_target: str = "",
     fragment: bool = False,
     run_index=None,
+    inbox_client=None,
     query=None,
 ):
     selected = _RUN_ROUTE.fullmatch(route)
@@ -281,7 +298,17 @@ def render(
         run_events = read_run(logs, selected[1])
         if run_events is None:
             return None
-        run = Run(logs, selected[1], run_events)
+        slot, command = None, ""
+        if inbox_client:
+            try:
+                allowed = inbox_client.capabilities().get("allowed_repos", [])
+                worker_command, slots = dashboard_queue.running_slots(inbox_client, allowed)
+                slot = next((entry for entry in slots if entry.run == selected[1]), None)
+                if slot:
+                    command = worker_command
+            except (OSError, ValueError):
+                pass  # Worker projections are optional. The trace is still readable.
+        run = Run(logs, selected[1], run_events, slot=slot, command=command)
         monitoring = bool(run.check)
         active = run.active
         session = run_session(logs, selected[1], active=active, paused=paused, before=before, open_target=open_target)
@@ -307,7 +334,8 @@ def render(
         )
         body = f"{heading}{notice}{session}{log}"
     elif route in ("/", "/monitoring"):
-        title, body = overview(logs, route, run_index or RunIndex(), query or {})
+        title, body = overview(logs, route, run_index or RunIndex(), query or {},
+                               navigation=ui.TaskNavigation(research=autoresearch_nav))
     else:
         return None
     return _page_shell(
@@ -315,8 +343,6 @@ def render(
         body,
         refresh_seconds=refresh_seconds,
         fragment=fragment,
-        active_nav="monitoring" if monitoring else "tasks",
-        show_nav=autoresearch_nav,
         nav_links=nav_links,
         show_logout=show_logout,
         logout_csrf=logout_csrf,
@@ -333,6 +359,7 @@ class DashboardApp(AutoresearchDashboardMixin):
         meta: Path | None = None,
         inbox: Path | None = None,
         *,
+        inbox_client=None,
         allowed_hosts: Iterable[str] | None = None,
         nav_links=None,
         show_logout: bool = False,
@@ -344,8 +371,39 @@ class DashboardApp(AutoresearchDashboardMixin):
         self.inbox_dir = Path(inbox) if inbox is not None else None
         self.allowed_hosts = normalize_allowed_hosts(allowed_hosts)
         self.nav_links = nav_links
+        self.inbox_client = inbox_client
         self._show_logout = show_logout
         self._csrf_key = secrets.token_bytes(32)
+
+    def _review_state(self):
+        if self.inbox_client:
+            try:
+                return dashboard_reviews.snapshot(self.inbox_client.public_state_dir)
+            except (OSError, ValueError):
+                pass  # Failure of one projection must not hide unrelated tasks.
+        return {}
+
+    def task_navigation(self, review_state=None):
+        pending, caps = None, {}
+        if self.inbox_client:
+            try:
+                caps = self.inbox_client.capabilities()
+            except (OSError, ValueError):
+                pass  # Keep the read-only tabs usable without a worker policy.
+            pending = dashboard_reviews.pending_count(self._review_state() if review_state is None else review_state)
+        direct = self.write_enabled and self._load_meta().get("enabled") is True
+        return ui.TaskNavigation(
+            pending=pending, research=self.autoresearch_enabled,
+            choices=dashboard_chat.task_choices(caps, direct_research=direct),
+        )
+
+    def overview(self, route, query, *, token, config, error):
+        reviews = self._review_state()
+        return overview(
+            self.logs_dir, route, self.run_index, query, inbox=self.inbox_client, token=token,
+            navigation=self.task_navigation(reviews), state_dir=self.state_dir, config=config, error=error,
+            review_success=dashboard_reviews.last_success(reviews),
+        )
 
     def _page_shell(
         self,
@@ -354,8 +412,6 @@ class DashboardApp(AutoresearchDashboardMixin):
         *,
         refresh_seconds: int = 15,
         fragment: bool = False,
-        active_nav: str = "tasks",
-        show_nav: bool = False,
         logout_csrf: str = "",
     ) -> str:
         return _page_shell(
@@ -363,8 +419,6 @@ class DashboardApp(AutoresearchDashboardMixin):
             body_html,
             refresh_seconds=refresh_seconds,
             fragment=fragment,
-            active_nav=active_nav,
-            show_nav=show_nav,
             nav_links=self.nav_links,
             show_logout=self._show_logout,
             logout_csrf=logout_csrf,
@@ -386,6 +440,7 @@ class DashboardApp(AutoresearchDashboardMixin):
                 self.logs_dir,
                 route,
                 run_index=self.run_index,
+                inbox_client=self.inbox_client,
                 query=query,
                 autoresearch_nav=self.autoresearch_enabled,
                 nav_links=self.nav_links,

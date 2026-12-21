@@ -6,6 +6,7 @@ import base64
 import hashlib
 import html
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -55,7 +56,13 @@ def page_csp(base: str, document: bytes) -> str:
     return base
 
 
-RUN_TABS = (("Tasks", "/"), ("Monitoring", "/monitoring"))
+def primary_links(*, chat=False, config=False, mcp=False):
+    links = [("Tasks", "/")]
+    if chat:
+        links.append(("Chat", "/chat"))
+    if config or mcp:
+        links.append(("Settings", "/config" if config else "/mcp/sessions"))
+    return links
 
 LANDSCAPES: dict[str, str] = {
     name: (_DIR / f"landscape-{name}.svg").read_text(encoding="utf-8").strip()
@@ -77,6 +84,9 @@ _ICONS: dict[str, str] = {
     "resume": "M7 4v16l13-8Z",
     "chevron-right": "m9 6 6 6-6 6",
     "plus": "M12 5v14M5 12h14",
+    "settings": "M3 6h3m6 0h9M3 18h9m6 0h3M6 6a3 3 0 1 0 6 0 3 3 0 1 0-6 0m6 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
+    "close": "m6 6 12 12M18 6 6 18",
+    "filter": "M3 6h18M6 12h12m-9 6h6",
     "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
     "pause": "M8 5v14M16 5v14",
     "terminal": "M3 4h18v16H3zM6 9l3 3-3 3m6 0h5",
@@ -186,6 +196,7 @@ def page_heading(
     meta_html: str = "",
     back: tuple[str, str] | None = None,
     actions_html: str = "",
+    title_action: str = "",
 ) -> str:
     art = LANDSCAPES[landscape] if landscape else ""
     heading_cls = "ui-heading" if art else "ui-heading ui-heading-plain"
@@ -196,7 +207,76 @@ def page_heading(
     )
     meta = f'<div class="ui-meta-strip">{meta_html}</div>' if meta_html else ""
     actions = f'<div class="ui-heading-actions">{actions_html}</div>' if actions_html else ""
-    return f'<div class="{heading_cls}">{art}{back_html}<h1>{escape(title)}</h1>{meta}{actions}</div>'
+    heading = f"<h1>{escape(title)}</h1>"
+    if title_action:
+        heading = f'<div class="ui-heading-line">{heading}{title_action}</div>'
+    return f'<div class="{heading_cls}">{art}{back_html}{heading}{meta}{actions}</div>'
+
+
+def _tabs(label, links, active, *, pending=0, tools=""):
+    items = []
+    for name, href in links:
+        selected = ' aria-current="page"' if href == active else ""
+        badge = count_badge(pending) if href == "/reviews" and pending else ""
+        items.append(f'<a href="{escape(href)}"{selected}>{escape(name)}{badge}</a>')
+    return (
+        f'<div class="ui-toolbar"><nav aria-label="{escape(label)}" class="ui-tabs">'
+        f'{"".join(items)}</nav>{tools}</div>'
+    )
+
+
+def settings_heading(active, *, both, meta_html="", error=False):
+    config = active == "/config"
+    links = [("Configuration", "/config"), ("MCP Sessions", "/mcp/sessions")]
+    title = "Settings" if both else ("Configuration" if config else "MCP Sessions")
+    landscape = "config" if config else "mcp"
+    heading = page_heading(title, landscape=None if error else landscape, meta_html=meta_html)
+    return heading + (_tabs("Settings", links, active) if both else "")
+
+
+@dataclass(frozen=True)
+class TaskChoice:
+    label: str
+    glyph: str
+    description: str
+    href: str
+
+
+@dataclass(frozen=True)
+class TaskNavigation:
+    pending: int | None = None  # None when the reviews route is unavailable.
+    research: bool = False
+    choices: Sequence[TaskChoice] = ()
+
+    def _picker(self):
+        if not self.choices:
+            return ""
+        rows = "".join(
+            f'<a class="ui-row ui-list-row ui-row-nav" href="{escape(choice.href)}">'
+            f'<span class="ui-mark">{icon(choice.glyph)}</span>'
+            f'<span class="ui-info"><span class="ui-title">{escape(choice.label)}</span>'
+            f'<span class="ui-meta">{escape(choice.description)}</span></span>'
+            f'{icon("chevron-right", cls="ui-icon ui-row-chevron")}</a>'
+            for choice in self.choices
+        )
+        return (
+            f'<button type="button" class="btn-sm" popovertarget="task-picker">{icon("plus")}New task</button>'
+            '<div id="task-picker" popover role="dialog" aria-labelledby="picker-title">'
+            '<h2 id="picker-title">New task<button type="button" class="ui-btn-text" aria-label="Close" '
+            f'popovertarget="task-picker" popovertargetaction="hide">{icon("close")}</button></h2>'
+            f'<div class="ui-card">{rows}</div></div>'
+        )
+
+    def heading(self, active, *, meta_html, tools=""):
+        links = [("Overview", "/")]
+        if self.pending is not None:
+            links.append(("Reviews", "/reviews"))
+        if self.research:
+            links.append(("Autoresearch", "/autoresearch"))
+        links.append(("Monitoring", "/monitoring"))
+        landscape = {"/": "queue", "/monitoring": "activity", "/reviews": "reviews", "/autoresearch": "autoresearch"}
+        heading = page_heading("Tasks", landscape=landscape[active], meta_html=meta_html, title_action=self._picker())
+        return heading + _tabs("Tasks", links, active, pending=self.pending, tools=tools)
 
 
 def section_heading(title: str, *, count: int | None = None, action_html: str = "") -> str:
@@ -233,7 +313,8 @@ def render_page(
         items = []
         for label, href in nav_links:
             active = ' class="active" aria-current="page"' if active_href == href else ""
-            items.append(f'<a href="{escape(href)}"{active}>{escape(label)}</a>')
+            glyph = icon("settings") if label == "Settings" else ""
+            items.append(f'<a href="{escape(href)}"{active}>{glyph}{escape(label)}</a>')
         nav_html = f'<nav class="nav" aria-label="Primary">{"".join(items)}</nav>'
 
     csrf_input = (

@@ -31,7 +31,8 @@ def env(tmp_path):
         admin_password="password", allowed_hosts={"testserver"},
     )
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
-        for response in (client.get("/chat"), client.post("/chat"), client.get("/chat/" + "a" * 32)):
+        for response in (client.get("/chat"), client.post("/chat"), client.get("/chat/" + "a" * 32),
+                         client.get("/tasks/new/pr_review")):
             assert response.status_code == 303 and response.headers["location"].startswith("/login?")
         client.post("/login", data={"password": "password"})
         response = client.get("/chat")
@@ -41,6 +42,56 @@ def env(tmp_path):
         assert 'enctype="multipart/form-data"' in response.text and "<script" not in response.text
         token = re.search(r'name="_csrf" value="([^"]+)"', response.text)[1]
         yield config, worker, client, token
+
+
+@pytest.mark.parametrize("kind", ["implementation", "pr_review", "pr_maintenance", "autoresearch"])
+def test_new_task_prepares_the_selected_draft_before_queueing(env, kind):
+    _, worker, client, _ = env
+    path = f"/tasks/new/{kind}"
+    assert f'href="{path}"' in client.get("/").text
+    response = client.get(path)
+    assert response.status_code == 200 and 'aria-current="page">Tasks</a>' in response.text
+    assert response.headers["content-security-policy"] == FORM_CSP_HEADER
+    assert f'name="job_type" value="{kind}"' in response.text and 'action="/chat"' in response.text
+    token = re.search(r'name="_csrf" value="([^"]+)"', response.text)[1]
+    target = "pr_url" if kind.startswith("pr_") else "target_repo"
+    assert f'name="{target}"' in response.text
+    data = {"_csrf": token, "job_type": kind, "draft": "Check <input> validation", target: "no/access"}
+    error = client.post("/chat", headers=ORIGIN, data=data)
+    assert error.status_code == 400
+    assert "Check &lt;input&gt; validation" in error.text and 'value="no/access"' in error.text
+    assert error.text.count("<h1>") == 1
+    data[target] = "https://github.com/acme/app/pull/42" if target == "pr_url" else "acme/app"
+    response = client.post("/chat", headers=ORIGIN, data=data)
+    assert response.status_code == 303
+    draft = response.headers["location"]
+    html = client.get(draft).text
+    assert "Check &lt;input&gt; validation" in html and 'value="submit"' in html
+    assert not worker.pending_files()
+    assert client.post(draft, headers=ORIGIN, data={"_csrf": token, "revision": 1, "action": "submit"}).status_code == 303
+    command, = worker.pending_files()
+    job = json.loads(command.read_text())
+    assert job["payload"]["job_type"] == kind
+    assert f'data-key="mcp:{job["job_id"]}"' in client.get("/").text
+    assert "View in Tasks" in client.get(draft).text
+
+
+def test_task_picker_respects_worker_policy_changes_and_read_only_mode(env):
+    config, worker, client, token = env
+    config["mcp"]["allow_pr_maintenance"] = False
+    config["autoresearch"]["enabled"] = False
+    worker.write_capabilities(config, sorted(WORK_TYPES))
+    for path in ("/", "/reviews", "/monitoring"):
+        page = client.get(path).text
+        assert "/tasks/new/implementation" in page and "/tasks/new/pr_review" in page
+        assert "/tasks/new/pr_maintenance" not in page and "/tasks/new/autoresearch" not in page
+    config["mcp"]["max_scopes"] = ["jobs:read"]
+    worker.write_capabilities(config, sorted(WORK_TYPES))
+    assert 'id="task-picker"' not in client.get("/", headers={"X-Arondir-Refresh": "1"}).text
+    assert client.get("/tasks/new/pr_review").status_code == 400
+    data = {"_csrf": token, "job_type": "implementation", "draft": "Fix issue", "target_repo": "acme/app"}
+    assert client.post("/chat", headers=ORIGIN, data=data).status_code == 400
+    assert not worker.pending_files()
 
 
 def test_file_preview_save_stale_tab_and_dispatch(env):

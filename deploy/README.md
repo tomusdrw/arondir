@@ -87,7 +87,7 @@ Set `ARONDIR_MCP_PUBLIC_URL` to the dashboard origin recipients can reach, inclu
 
 ### Review approvals and webhooks
 
-Enable [automatic PR reviews](../README.md#automatic-pr-reviews) in the worker TOML. Protect the dashboard with Nori authentication or set `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can authorize public reviews within the worker's `allowed_repos`. The **Reviews** tab at `/reviews` reads `public-state/reviews.json` and sends decisions through `inbox/reviews/`. Consent, delayed reviews and pending GitHub writes persist in the worker's private `review-watch.json`.
+Enable [automatic PR reviews](../README.md#automatic-pr-reviews) in the worker TOML. Protect the dashboard with Nori authentication or set `ARONDIR_ADMIN_PASSWORD`. Anyone with dashboard access can authorize public reviews within the worker's `allowed_repos`. The **Tasks → Reviews** tab at `/reviews` reads `public-state/reviews.json` and sends decisions through `inbox/reviews/`. Consent, delayed reviews and pending GitHub writes persist in the worker's private `review-watch.json`.
 
 Polling works without exposing a webhook. To wake the worker promptly for review requests and discussion, follow these steps.
 
@@ -101,9 +101,9 @@ Repeated deliveries for an already queued PR coalesce. Each web process admits u
 
 ### Autoresearch UI and JSON API
 
-**Tasks** (`/`) shows assignments, the live queue and task history. **Monitoring** (`/monitoring`) shows background checks. Both tabs open run details at `/runs/<run_id>` and work read-only with only the logs mount. Keep `/queue` accessible for queue forms and old bookmarks when using the inbox.
+**Tasks → Overview** (`/`) shows assignments, the live queue and task history. **Monitoring** (`/monitoring`) shows background checks. Both tabs open run details at `/runs/<run_id>` and work read-only with only the logs mount. With the inbox enabled, keep `/queue` accessible for queue forms and old bookmarks, and allow `/tasks/new/<kind>` and `/chat` for starting drafts. Settings links directly to the available page when only one of Configuration and MCP Sessions is enabled.
 
-The **Autoresearch** tab provides server-rendered HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. Interactive pages allow the bundled refresh script by its SHA-256 hash. Preserve the dashboard’s CSP response headers and the `X-Arondir-Refresh` request header through any reverse proxy. For automation behind Nori's authentication proxy (or authenticated admin sessions), the web container also exposes a secret-free JSON API:
+The **Tasks → Autoresearch** tab provides server-rendered HTML views (`GET /autoresearch`, `POST /autoresearch/new`, `GET /autoresearch/<job_id>`, `POST /autoresearch/<job_id>/cancel`, `POST /autoresearch/<job_id>/retry`) with strict CSP (`default-src 'none'`), inline SVG metric charts, sanitized diagnostic tails and `.auto/prompt.md` playbooks, CSRF tokens, and same-origin enforcement. Interactive pages allow the bundled refresh script by its SHA-256 hash. Preserve the dashboard’s CSP response headers and the `X-Arondir-Refresh` request header through any reverse proxy. For automation behind Nori's authentication proxy (or authenticated admin sessions), the web container also exposes a secret-free JSON API:
 
 - `GET /api/autoresearch/jobs` — list queued/active/completed jobs and operator metadata from `meta/allowed-repos.json`.
 - `POST /api/autoresearch/jobs` — enqueue `inbox/job-<job_id>.json` (`Content-Type: application/json`, 64 KiB body limit, same-origin check when `Origin` is sent, validated against `allowed_repos` and configured limits; returns `201`).
@@ -121,7 +121,7 @@ To enable remote Streamable HTTP MCP (`/mcp`) and OAuth 2.1 (`/authorize`, `/tok
    - `ARONDIR_MCP_PUBLIC_URL=https://<your-host>.<tailnet>.ts.net` (the public Tailscale HTTPS URL without a trailing path, used for OAuth metadata and redirect URIs)
    - `ARONDIR_ADMIN_PASSWORD=<strong-password>` (recommended when Nori browser authentication is disabled — protects `/`, `/runs/*`, `/oauth/consent`, and `/mcp/sessions` with an HttpOnly login cookie while leaving `/healthz` open for deploy probes and `/mcp` protected by scoped Bearer tokens)
 3. Enable `[mcp]` settings in `config.toml` (for example `enabled = true`, `allow_auto_merge = false`, `allow_pr_maintenance = true`, `max_scopes`, and `monitor_interval_seconds`).
-4. Manage headless tokens and active OAuth sessions from `/mcp/sessions` in the dashboard or via the worker CLI (without holding `worker.lock`):
+4. Manage headless tokens and active OAuth sessions under **Settings → MCP Sessions** (`/mcp/sessions`) or via the worker CLI (without holding `worker.lock`):
    - `docker exec <service> arondir mcp-token create --label claude --scopes jobs:read,jobs:submit,jobs:steer`
    - `docker exec <service> arondir mcp-token list`
    - `docker exec <service> arondir mcp-token revoke <session-id>`

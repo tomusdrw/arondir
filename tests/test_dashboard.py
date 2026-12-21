@@ -1799,9 +1799,9 @@ def test_task_and_monitoring_histories_have_independent_limits_and_detail_links(
     monitoring = render(tmp_path, "/monitoring")
     assert re.findall('href="(/runs/[^"]+)"', home) == list(reversed(tasks[-30:]))
     assert re.findall('href="(/runs/[^"]+)"', monitoring) == list(reversed(checks[-30:]))
-    for path, tab, label in [(tasks[-1], "/", "Tasks"), (checks[-1], "/monitoring", "Monitoring")]:
+    for path, tab in [(tasks[-1], "/"), (checks[-1], "/monitoring")]:
         detail = render(tmp_path, path)
-        assert f'href="{tab}" class="active" aria-current="page">{label}</a>' in detail
+        assert 'href="/" class="active" aria-current="page">Tasks</a>' in detail
         assert f'class="ui-back" href="{tab}"' in detail
 
 
@@ -1860,6 +1860,100 @@ def test_scan_cache_skips_unchanged_checks_but_reclassifies_new_work(tmp_path, m
     (tmp_path / "outside").write_text('{"event":"job.finished","repo":"private/file"}\n')
     assert "private/file" not in render(logs, "/", run_index=index)
     assert render(logs, f"/runs/{scan.run_id}") is None
+
+
+def test_overview_shows_only_the_latest_failed_check_of_each_kind(tmp_path):
+    import os
+
+    from arondir.dashboard_runs import RunIndex
+
+    index = RunIndex()
+
+    def finish(n, command, success):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text(json.dumps(dict(command=command, event="run.finished", success=success)) + "\n")
+        os.utime(path, (n, n))
+
+    finish(1, "monitor", False)
+    finish(2, "monitor", False)
+    finish(3, "reviews", True)
+    render(tmp_path, "/monitoring", run_index=index)
+    page = render(tmp_path, "/", run_index=index)
+    assert 'href="/monitoring?view=attention"' in page and "PR monitor failed" in page
+    assert 'href="/runs/' not in page
+    finish(4, "monitor", True)
+    assert "PR monitor failed" not in render(tmp_path, "/", run_index=index)
+    assert render(tmp_path, "/monitoring", run_index=index).count('href="/runs/') == 4
+
+
+def test_executed_review_stays_in_tasks_after_its_job_events_leave_the_log_tail(tmp_path):
+    from arondir.telemetry import Trace
+
+    for command in ("reviews", "review-events"):
+        trace = Trace(tmp_path, command)
+        trace.emit("run.started")
+        trace.emit("job.started", work_type="pr_review")
+        trace.emit("job.finished")
+        for i in range(130):
+            trace.emit("github.request", number=i)
+        trace.emit("run.finished", success=True)
+        logs = trace.path.parent
+        assert trace.run_id in render(logs, "/")
+        assert trace.run_id not in render(logs, "/monitoring")
+        assert 'class="ui-back" href="/"' in render(logs, f"/runs/{trace.run_id}")
+
+
+def test_empty_and_incomplete_traces_are_visible_on_cached_and_initial_loads(tmp_path):
+    from arondir.dashboard_runs import RunIndex
+
+    index = RunIndex()
+    paths = []
+    for n, content in enumerate(("", '{"event":', "malformed\n")):
+        (tmp_path / f"run-{n:032x}.jsonl").write_text(content)
+        paths.append(f"/runs/{n:032x}")
+    for _ in range(2):
+        page = render(tmp_path, "/", query={"view": "attention"}, run_index=index)
+        assert all(f'href="{path}"' in page for path in paths)
+        assert page.count(">Incomplete</span>") == len(paths)
+
+
+def test_resumed_task_uses_latest_attempt_and_keeps_old_log_addressable(tmp_path):
+    import os
+
+    for n, job in [(1, "job-first"), (2, "job-first"), (3, "job-other")]:
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text(json.dumps(dict(command="run", event="run.finished", repo="acme/app",
+                                        job_id=job, success=n != 1)) + "\n")
+        os.utime(path, (n, n))
+    page = render(tmp_path, "/")
+    assert re.findall('href="(/runs/[^"]+)"', page) == [f"/runs/{n:032x}" for n in (3, 2)]
+    assert "Attention" in render(tmp_path, f"/runs/{1:032x}")
+
+
+def test_browser_task_controls_keep_their_state_and_focus_during_refresh(tmp_path):
+    from arondir.dashboard import overview
+    from arondir.dashboard_runs import RunIndex
+
+    choice = ui.TaskChoice("Implementation", "terminal", "Change a repository", "/tasks/new/implementation")
+
+    def body(view):
+        return overview(tmp_path, "/", RunIndex(), {"view": view},
+                        navigation=ui.TaskNavigation(pending=1, choices=[choice]))[1]
+
+    result = _exercise_refresh(tmp_path, body(""), [body("running"), body("running")], """
+        const filter = find(".run-filters");
+        const summary = filter.querySelector("summary");
+        summary.click();
+        await click("#filter-running");
+        const focus = document.activeElement === summary;
+        const picker = find("#task-picker");
+        find("button[popovertarget]").click();
+        await click(".run-refresh a");
+        const open = picker.matches(":popover-open");
+        picker.querySelector("button").click();
+        return [filter.open, focus, find("#filter-running").ariaCurrent, open, picker.matches(":popover-open")];
+    """)
+    assert result == [False, True, "true", True, False]
 
 
 def test_browser_overview_refresh_keeps_cancel_on_the_same_task_after_reorder(tmp_path):

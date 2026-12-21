@@ -795,6 +795,9 @@ def test_web_directory_serves_one_complete_dashboard(tmp_path, monkeypatch, sour
             assert page.status_code == 200
             assert 'href="/reviews"' in page.text and 'href="/autoresearch"' in page.text
             assert 'href="/mcp/sessions"' not in page.text
+        # An empty install has no worker policy or enabled research metadata yet.
+        assert 'id="task-picker"' not in client.get("/autoresearch").text
+        (tmp_path / "meta/allowed-repos.json").write_text(json.dumps({"enabled": True, "allowed_repos": ["acme/app"]}))
         assert 'href="/autoresearch/new"' in client.get("/autoresearch").text
         assert 'action="/autoresearch/new"' in client.get("/autoresearch/new").text
         assert client.get("/api/autoresearch/jobs").status_code == 200
