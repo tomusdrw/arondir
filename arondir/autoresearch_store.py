@@ -14,9 +14,10 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from .config import REPO_NAME
 
@@ -247,6 +248,15 @@ def _read_json_file(path: Path, *, missing_ok: bool = False) -> dict | None:
     return data
 
 
+@dataclass(frozen=True)
+class ExperimentSessionRow:
+    """Only the last complete Pi attempt can receive a learning note."""
+
+    timestamp: int | float | str
+    row_id: int
+    fingerprint: int
+
+
 @dataclass
 class ExperimentLogCursor:
     """Source identity and session numbering for one observed log generation."""
@@ -257,9 +267,9 @@ class ExperimentLogCursor:
     size: int
     fingerprint: bytes
     offset: int = -1  # Start of the last complete attempt, independent of session logging.
+    change: Literal["new", "append", "rewrite"] = "new"
     count: int = 0
-    # (byte offset, Pi timestamp) -> (session row ID, displayed content hash).
-    session_rows: dict[tuple[int, int | float | str], tuple[int, int]] = field(default_factory=dict, repr=False)
+    session_row: ExperimentSessionRow | None = None
     # The session counter can span multiple windows. Only a full log gives an exact total.
     total_attempts: int | None = None
     first_attempt: tuple | None = None
@@ -759,12 +769,11 @@ def poll_experiment_log(
             if appended:
                 if st.st_size == previous.size:
                     return replace(previous, mtime_ns=st.st_mtime_ns, ctime_ns=st.st_ctime_ns), None
-                cursor.offset, cursor.count = previous.offset, previous.count
+                cursor.offset = previous.offset
     finally:
         os.close(fd)
     # Stage offsets until we know the snapshot is complete. A verified append
     # may shift the bounded window and legitimately show fewer experiments.
-    rewriting = previous is not None and not appended
     offsets = [] if source_offsets is not None else deque(maxlen=1)
     parsed = _parse_log_window(window, default_direction, offsets)
     if offsets:
@@ -783,8 +792,13 @@ def poll_experiment_log(
     if cursor.first_attempt is None and attempts:
         first = attempts[0]
         cursor.first_attempt = (first["timestamp"], first["commit"], first["metric"], first["status"])
-    if rewriting and cursor.incomplete_rewrite_of(previous):
-        return previous, None
+    if previous is not None:
+        if appended:
+            cursor.change = "append"
+        elif cursor.incomplete_rewrite_of(previous):
+            return previous, None
+        elif cursor.first_attempt == previous.first_attempt:
+            cursor.change = "rewrite"
     if source_offsets is not None:
         source_offsets.extend(offsets)
     return cursor, parsed

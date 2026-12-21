@@ -13,7 +13,6 @@ import stat
 import subprocess
 import tempfile
 import time
-from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +20,7 @@ from pathlib import Path
 from .autoresearch_benchmark import write_scripts
 from .autoresearch_store import (
     ExperimentLogCursor,
+    ExperimentSessionRow,
     format_metric_number,
     parse_experiment_log,
     poll_experiment_log,
@@ -401,33 +401,29 @@ class PiHarness:
             return sig, None
         if on_progress is not None:
             on_progress(parsed)
+        # History determines numbering even if the previous attempt has left
+        # the window or the optional session database could not record it.
+        if sig.change == "new":
+            last_sig = None
+        if last_sig is not None:
+            sig.count = last_sig.count
+            if sig.change == "append" and sig.offset == last_sig.offset:
+                sig.session_row = last_sig.session_row
         if offsets:
             experiments = parsed["experiments"]
             metric = parsed["metric"]
-            previous = last_sig.session_rows if last_sig and last_sig.source == sig.source else {}
-            seen_through = last_sig.offset if sig.count else -1
-            edited = None
-            if previous and not sig.count:
-                # After an in-place annotation the window can expose older
-                # rows or lose some of them. Resume at the same Pi attempt.
-                index = bisect_left(offsets, last_sig.offset)
-                if (index < len(offsets) and offsets[index] == last_sig.offset
-                        and (last_sig.offset, experiments[index]["timestamp"]) in previous):
-                    seen_through = edited = last_sig.offset
-                    sig.count = last_sig.count
+            seen_through = last_sig.offset if last_sig else -1
             for offset, entry in zip(offsets, experiments, strict=True):
+                prior = None
                 if offset > seen_through:
                     sig.count += 1
-                if entry["index"] <= len(experiments) - 500:
+                elif offset == seen_through and sig.change == "rewrite":
+                    prior = last_sig.session_row
+                    if prior is None or prior.timestamp != entry["timestamp"]:
+                        continue
+                else:
                     continue
-                # Pi rewrites the last run to add prev_learning. Keep earlier session
-                # rows in place and replace just the one whose diagnostic changed.
-                stamp = entry["timestamp"]
-                key = (offset, stamp) if stamp is not None else None
-                prior = previous.get(key) if key else None
-                if offset <= seen_through and offset != edited:
-                    if prior:
-                        sig.session_rows[key] = prior
+                if entry["index"] <= len(experiments) - 500:
                     continue
                 label = "Benchmark setup" if entry["phase"] == "setup" else "Experiment"
                 title = f"{label} #{sig.count}"
@@ -436,14 +432,14 @@ class PiHarness:
                     title += f" · {metric['name'] or 'Metric'} {value}{metric['unit'] or ''}"
                 body = "\n".join(filter(None, (entry["description"], entry["diagnostic"])))
                 fingerprint = hash((title, body, entry["status"], entry["duration_ms"]))
-                row_id = prior[0] if prior else None
-                if not prior or fingerprint != prior[1]:
+                row_id = prior.row_id if prior else None
+                if not prior or fingerprint != prior.fingerprint:
                     row_id = self.harness.session.record(
                         "autoresearch", "experiment", title, body, status=_label(entry["status"]),
                         duration_ms=entry["duration_ms"], replace=row_id,
                     )
-                if key and row_id is not None:
-                    sig.session_rows[key] = (row_id, fingerprint)
+                if offset == sig.offset and entry["timestamp"] is not None and row_id is not None:
+                    sig.session_row = ExperimentSessionRow(entry["timestamp"], row_id, fingerprint)
         return sig, parsed
 
     @staticmethod

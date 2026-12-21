@@ -293,6 +293,28 @@ def test_experiment_cursor_resets_when_rewritten_log_regrows_between_polls(pi_lo
     ]
 
 
+def test_restarted_history_cannot_replace_a_session_row_at_the_same_offset_and_timestamp(pi_log):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    prefix = '{"timestamp":10,"metric":90}\n{"timestamp":11,"metric":80}\n'
+    log.write_text(header + prefix + '{"timestamp":12,"metric":70}\n')
+    cursor, _ = pi._poll_progress(work, None, None)
+    original = read_session(trace.path.parent, trace.run_id)
+
+    # A new first attempt takes exactly as many bytes as the first two old ones.
+    restarted = '{"timestamp":20,"metric":60}'.ljust(len(prefix) - 1) + "\n"
+    log.write_text(header + restarted + '{"timestamp":12,"metric":50}\n')
+    cursor, _ = pi._poll_progress(work, cursor, None)
+    with log.open("a") as out:
+        out.write('{"timestamp":21,"metric":40}\n')
+    pi._poll_progress(work, cursor, None)
+    rows = read_session(trace.path.parent, trace.run_id)
+    assert rows[3:] == original
+    assert [row["title"] for row in rows[:3]] == [
+        "Experiment #3 · latency 40ms", "Experiment #2 · latency 50ms", "Experiment #1 · latency 60ms",
+    ]
+
+
 @pytest.mark.parametrize("timestamps", [
     (0, 1700000000002),
     (1700000000.25, 1700000000.75),
@@ -453,6 +475,40 @@ def test_learning_edit_across_a_bounded_window_keeps_attempt_numbers(pi_log, mon
         out.write('{"timestamp":21,"status":"keep","metric":10}\n')
     pi._poll_progress(work, cursor, None)
     assert read_session(trace.path.parent, trace.run_id)[0]["title"] == "Experiment #4 · latency 10ms"
+
+
+@pytest.mark.parametrize("missing", ["outside_window", "no_timestamp", "write_failed"])
+def test_learning_edit_keeps_numbering_without_the_previous_session_row(pi_log, monkeypatch, missing):
+    pi, trace, work, log = pi_log
+    header = '{"type":"config","metricName":"latency","metricUnit":"ms"}\n'
+    attempts = [{"timestamp": n, "metric": 100 - n, "status": "keep"} for n in range(10, 15)]
+    if missing == "no_timestamp":
+        del attempts[1]["timestamp"]
+
+    def write(count):
+        log.write_text(header + "".join(json.dumps(row) + "\n" for row in attempts[:count]))
+
+    if missing == "outside_window":
+        monkeypatch.setattr(autoresearch_store, "_MAX_LOG_BYTES", 2 * (len(json.dumps(attempts[0])) + 1))
+    write(2)
+    with monkeypatch.context() as patch:
+        if missing == "write_failed":
+            patch.setattr(trace.session, "record", lambda *args, **kwargs: None)
+        cursor, _ = pi._poll_progress(work, None, None)
+    original = read_session(trace.path.parent, trace.run_id)
+
+    attempts[1]["asi"] = {"learning": "warm cache"}
+    write(4)
+    cursor, snapshot = pi._poll_progress(work, cursor, None)
+    if missing == "outside_window":
+        assert [row["timestamp"] for row in snapshot["experiments"]] == [12, 13]
+    write(5)
+    pi._poll_progress(work, cursor, None)
+    rows = read_session(trace.path.parent, trace.run_id)
+    assert [row["title"] for row in rows[:3]] == [
+        "Experiment #5 · latency 86ms", "Experiment #4 · latency 87ms", "Experiment #3 · latency 88ms",
+    ]
+    assert rows[3:] == original
 
 
 def test_experiment_cursor_survives_temporary_disappearance(pi_log):
