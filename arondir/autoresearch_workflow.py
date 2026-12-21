@@ -33,6 +33,11 @@ def _wf():
     return workflow
 
 
+def _still_in_setup(log):
+    """Include a preflight that ended before Pi logged the first attempt."""
+    return len(log["experiments"]) == log.get("setup_count", 0)
+
+
 class AutoresearchWorkflowMixin:
     """Autoresearch execution, recovery, verification, and PR monitoring methods."""
 
@@ -506,6 +511,10 @@ class AutoresearchWorkflowMixin:
             "unchanged checkout using bash. Verify that it emits the requested numeric METRIC. Fix setup "
             "errors before recording the baseline. Use the experiment tool to record the baseline and every candidate."
         )
+        hints.append(
+            "After a failed attempt, summarize the concrete error and the fix you are trying in prev_learning "
+            "on the next experiment. Omit credentials and raw logs."
+        )
         hints.append("Work inside /workspace using the local Git repository and record experiments in .auto/log.jsonl.")
         return "\n\n".join([*parts, "\n".join(hints)])
 
@@ -851,6 +860,8 @@ class AutoresearchWorkflowMixin:
             job.local["pi_elapsed_seconds"] = round(elapsed_s, 3)
             job.local.pop("pi_segment_started_at", None)
             job.save_local()
+            if _still_in_setup(log) and (remaining_seconds <= 0 or remaining_iterations <= 0):
+                return log, None, "timeout" if remaining_seconds <= 0 else "max_iterations"
         if not best_commit:
             if job.local.get("pi_stop_reason") in {"completed", "max_iterations", "timeout"}:
                 return log, None, job.local["pi_stop_reason"]
@@ -1117,7 +1128,7 @@ class AutoresearchWorkflowMixin:
             return
         log, best_commit, stop_reason = outcome
 
-        if log.get("setup_count", 0) == len(log["experiments"]):
+        if _still_in_setup(log):
             last_error = log["experiments"][-1].get("diagnostic") if log["experiments"] else None
             fallback = (
                 "The time budget expired before a valid baseline was measured."

@@ -1743,12 +1743,14 @@ def test_preflight_timeout_is_not_reported_as_a_successful_search(tmp_path):
     assert snap["iterations_completed"] == snap["setup_count"] == 0
 
 
-def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path):
+@pytest.mark.parametrize("budget", ["remaining", "time_expired", "attempts_exhausted"])
+def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path, budget):
     remote = _setup_remote(tmp_path)
     data = tmp_path / "data"
     config = _make_config(data, checks={"*": ["echo lint >> .auto/ran"]})
     _, job, jid = _enqueue_and_claim(config, {
-        "repo": "example/project", "goal": "Reduce size", "max_iterations": 3,
+        "repo": "example/project", "goal": "Reduce size",
+        "max_iterations": 1 if budget == "attempts_exhausted" else 3, "max_minutes": 5,
     })
     target = _LocalTarget(data / "targets" / job.key, "example/project", "worker")
     target._local_remote = remote
@@ -1759,10 +1761,14 @@ def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path):
     _write_log(checkout, rows)
     (checkout / ".auto/checks.sh").write_text("#!/bin/bash\necho typecheck >> .auto/ran\nexit 0\n")
     job.local.update(pi_started=True, baseline_commit=baseline, base="main", start=start)
+    if budget == "time_expired":
+        job.local["pi_elapsed_seconds"] = 300
     job.save_local()
 
     def run(checkout, prompt, *, max_iterations, **_):
+        assert budget == "remaining"
         assert "smoke-test" in prompt and "2 remaining" in prompt
+        assert "prev_learning" in prompt
         assert max_iterations == 3
         subprocess.run(["bash", ".auto/checks.sh"], cwd=checkout, check=True)
         assert (checkout / ".auto/ran").read_text().splitlines() == ["lint", "typecheck"]
@@ -1771,8 +1777,12 @@ def test_restart_during_setup_retains_attempt_budget_and_preflight(tmp_path):
 
     _make_workflow(config, remote, _FakeGitHub(remote), _FakeHarness(), _FakePiHarness(run), []).run(job)
     snap = autoresearch_store.read_state(data / "autoresearch-state", jid)
-    assert snap["stop_reason"] == "no_improvement" and snap["setup_count"] == 1
-    assert snap["iterations_completed"] == 2 and snap["crashed_count"] == 0
+    assert snap["setup_count"] == 1 and snap["crashed_count"] == 0
+    if budget == "remaining":
+        assert snap["stop_reason"] == "no_improvement" and snap["iterations_completed"] == 2
+    else:
+        assert snap["stop_reason"] == "benchmark_setup_failed" and snap["iterations_completed"] == 1
+        assert "offline build failed" in snap["diagnostic_tail"]
 
 
 def test_only_setup_errors_fail_the_benchmark_and_preserve_progress(tmp_path):
