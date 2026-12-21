@@ -39,6 +39,21 @@ def test_failed_check_explains_the_result_above_a_collapsed_log(tmp_path):
     assert '<details class="diag-box" open>' in _page(tmp_path, events, paused=True, open_target="event-log")
 
 
+def test_response_correction_is_distinct_from_code_repair(tmp_path):
+    events = [
+        {"event": event, "stage": stage, "status": 0}
+        for stage in ("discovering_checks", "correcting_response", "planning")
+        for event in ("workflow", "sandbox_started", "sandbox_finished")
+    ]
+    summary = _page(tmp_path, events + [
+        {"event": "job.finished", "repo": "team/app", "stage": "completed"},
+        {"event": "run.finished", "success": True},
+    ]).split("<details")[0]
+    assert summary.count("<strong>Correcting the agent’s reply</strong>") == 1
+    assert summary.index("Finding project checks") < summary.index("Correcting the agent’s reply") < summary.index("Planning")
+    assert "Repair round" not in summary
+
+
 def test_later_success_keeps_the_failed_attempt_in_the_timeline_only(tmp_path):
     events = [
         {"event": "run.started", "time": "2026-12-19T13:00:00Z"},

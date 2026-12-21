@@ -8,6 +8,8 @@ from .github import REPO, SOURCE
 from .ui import escape, format_duration_ms, format_time, icon, section_heading
 
 _STAGES = {
+    "discovering_checks": ("Finding project checks", "Finding checks for this project"),
+    "correcting_response": ("Correcting the agent’s reply", "Correcting the format of the agent’s reply"),
     "planning": ("Planning", "Planning the changes"),
     "implementing": ("Implementation", "Working on the changes"),
     "project_setup": ("Project setup", "Setting up the project"),
