@@ -734,6 +734,42 @@ def test_unmeasured_keep_cannot_supply_a_commit_for_resume_or_publication(tmp_pa
     assert parsed["best_commit"] is None
 
 
+@pytest.mark.parametrize(("results", "expected"), [
+    ([], (None, None, None)),
+    ([("discard", 47)], (47, None, None)),
+    ([("discard", 47), ("keep", 50), ("keep", 60)], (50, 60, 20)),
+    ([("keep", 0)], (0, 0, 0)),
+])
+def test_legacy_snapshot_recomputes_metric_after_setup_failures(tmp_path, results, expected):
+    rows = [{"index": 1, "status": "crash", "metric": 0}]
+    rows.extend({"index": i, "status": status, "metric": value}
+                for i, (status, value) in enumerate(results, start=2))
+    job_id = "a" * 32
+    metadata = {"name": "throughput", "unit": "ops/s", "direction": "higher"}
+    path = autoresearch_store.write_state(tmp_path, job_id, {
+        "experiments": rows, "iterations_completed": len(rows),
+        "metric": dict(metadata, baseline=0, best=0, delta_pct=0),
+    })
+    original = path.read_bytes()
+    snapshot = autoresearch_store.read_state(tmp_path, job_id)
+    assert snapshot["setup_count"] == 1
+    assert snapshot["experiments"][0]["metric"] is None
+    baseline, best, delta = expected
+    assert snapshot["metric"] == dict(metadata, baseline=baseline, best=best, delta_pct=delta)
+    assert autoresearch_store.list_states(tmp_path) == [snapshot]
+    assert path.read_bytes() == original
+
+
+def test_legacy_snapshot_keeps_original_metric_for_incomplete_history(tmp_path):
+    job_id = "b" * 32
+    metric = {"baseline": 100, "best": 80, "delta_pct": -20}
+    autoresearch_store.write_state(tmp_path, job_id, {
+        "experiments": [{"index": 1, "status": "crash", "metric": 0}],
+        "iterations_completed": 3, "metric": metric,
+    })
+    assert autoresearch_store.read_state(tmp_path, job_id)["metric"] == metric
+
+
 def test_pi_untrusted_metadata_is_bounded_and_optional(tmp_path):
     (tmp_path / ".auto").mkdir()
     rows = [

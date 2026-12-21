@@ -761,6 +761,35 @@ def classify_experiments(experiments: list[dict]) -> dict[str, int]:
     return counts
 
 
+def _summarize_metric(experiments: list[dict], direction: str) -> tuple[dict, str | None]:
+    """Derive scores and a winning commit from classified log or snapshot rows."""
+    kept = []
+    first_discard = None
+    for row in experiments:
+        value = _finite_number(row.get("metric"))
+        if value is None:
+            continue
+        if row.get("status") == "keep":
+            kept.append((value, row.get("commit")))
+        elif row.get("status") == "discard" and first_discard is None:
+            first_discard = value
+
+    if not kept:
+        return {"baseline": first_discard, "best": None, "delta_pct": None}, None
+
+    baseline = kept[0][0]
+    chooser = min if direction == "lower" else max
+    best, best_commit = chooser(kept, key=lambda pair: pair[0])
+    if best_commit is None:
+        best_commit = next((sha for score, sha in reversed(kept) if score == best and sha), None)
+    if baseline == 0.0:
+        delta_pct = 0.0 if best == 0.0 else None
+    else:
+        pct = round(((best - baseline) / abs(baseline)) * 100.0, 2)
+        delta_pct = pct if math.isfinite(pct) else None
+    return {"baseline": baseline, "best": best, "delta_pct": delta_pct}, best_commit
+
+
 def _experiment_diagnostic(record: dict, status: str) -> str:
     for key in ("error", "stderr", "output_tail", "output", "reason"):
         raw = record.get(key)
@@ -848,44 +877,14 @@ def _parse_log_window(
 
     counts = classify_experiments(experiments)
     effective_direction = direction or _normalize_direction(default_direction) or "lower"
-    kept_with_metric = [exp for exp in experiments if exp["status"] == "keep" and exp["metric"] is not None]
-
-    baseline: float | None = None
-    best: float | None = None
-    best_commit: str | None = None
-    delta_pct: float | None = None
-
-    if kept_with_metric:
-        baseline = kept_with_metric[0]["metric"]
-        chooser = min if effective_direction == "lower" else max
-        best_exp = chooser(kept_with_metric, key=lambda exp: exp["metric"])
-        best = best_exp["metric"]
-        best_commit = best_exp["commit"]
-        if best_commit is None:
-            for exp in reversed(kept_with_metric):
-                if exp["metric"] == best and exp["commit"]:
-                    best_commit = exp["commit"]
-                    break
-        if baseline == 0.0:
-            delta_pct = 0.0 if best == 0.0 else None
-        else:
-            pct = round(((best - baseline) / abs(baseline)) * 100.0, 2)
-            delta_pct = pct if math.isfinite(pct) else None
-    else:
-        for exp in experiments:
-            if exp["status"] == "discard" and exp["metric"] is not None:
-                baseline = exp["metric"]
-                break
-
+    summary, best_commit = _summarize_metric(experiments, effective_direction)
     return {
         "experiments": experiments,
         "metric": {
             "name": metric_name,
             "unit": metric_unit,
             "direction": effective_direction,
-            "baseline": baseline,
-            "best": best,
-            "delta_pct": delta_pct,
+            **summary,
         },
         **counts,
         "best_commit": best_commit,
@@ -907,14 +906,16 @@ def _classify_legacy_snapshot(data: dict) -> None:
     """Derive phases from complete pre-upgrade histories without rewriting state files."""
     rows = data.get("experiments")
     if ("setup_count" in data or not isinstance(rows, list) or not rows
-            or not all(isinstance(row, dict) for row in rows)
-            or rows[0].get("index", 1) != 1):
+            or data.get("iterations_completed", len(rows)) != len(rows)
+            or not all(isinstance(row, dict) and row.get("index", i) == i for i, row in enumerate(rows, 1))):
         return
     counts = classify_experiments(rows)
     if counts["setup_count"]:
         data.update(counts)
-        if counts["setup_count"] == len(rows) and isinstance(data.get("metric"), dict):
-            data["metric"].update(baseline=None, best=None, delta_pct=None)
+        metric = data.get("metric")
+        if isinstance(metric, dict):
+            summary, _ = _summarize_metric(rows, _normalize_direction(metric.get("direction")) or "lower")
+            metric.update(summary)
 
 
 def read_state(state_dir: Path, job_id: str) -> dict | None:
