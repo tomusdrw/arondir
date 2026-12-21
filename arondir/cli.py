@@ -237,7 +237,8 @@ def _notify_autoresearch_complete_if_needed(job, repo, stage, outcome, url, obse
 
 def process_job(job, action, trace, alerts, config=None, *, notify=True):
     repo = job.meta.get("target_repo", "")
-    scope_fields = {"job": job.key, "repo": repo}
+    # Keep the task type available in the bounded log tail for long assignments.
+    scope_fields = {"job": job.key, "repo": repo, "work_type": job.meta.get("work_type", "implementation")}
     if job.meta.get("work_type") == "autoresearch":
         scope_fields["research_id"] = _autoresearch_job_id(job)[1]
 
@@ -259,8 +260,7 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
                 save_local()
     with trace.scope(**scope_fields):
         trace.last_stage = {}
-        trace.emit("job.started", work_type=job.meta.get("work_type", "implementation"),
-                   stage=job.meta.get("implementation_status"))
+        trace.emit("job.started", stage=job.meta.get("implementation_status"))
         try:
             action(job)
             if finish_work := getattr(job, "finish_work", None):

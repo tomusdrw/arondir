@@ -5,6 +5,7 @@ import os
 import re
 import stat
 from datetime import UTC, datetime
+from typing import NamedTuple
 
 from .autoresearch_store import JOB_ID_RE
 from .inbox import _is_valid_id
@@ -37,26 +38,34 @@ def recent_events(path):
     return records
 
 
-def _is_recent_iso(raw: object, *, max_age_seconds: int = 1800) -> bool:
+def _event_time(raw: object) -> datetime | None:
     if not isinstance(raw, str) or not raw.strip():
-        return False
+        return None
     text = raw.strip()
     iso = text[:-1] + "+00:00" if text.endswith("Z") else text
     try:
         dt = datetime.fromisoformat(iso)
     except ValueError:
-        return False
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    return abs((datetime.now(UTC) - dt.astimezone(UTC)).total_seconds()) <= max_age_seconds
+    return dt
+
+
+def _recent(dt: datetime | None, *, max_age_seconds: int = 1800) -> bool:
+    return dt is not None and abs((datetime.now(UTC) - dt).total_seconds()) <= max_age_seconds
+
+
+def _failed(events):
+    return any(
+        e.get("event") in ("job.failed", "run.failed") or e.get("blocker") or e.get("success") is False
+        for e in events
+    )
 
 
 def _run_status(events: list[dict], *, active: bool) -> tuple[str, str, str]:
     latest = events[-1] if events else {}
-    if any(
-        e.get("event") in ("job.failed", "run.failed") or e.get("blocker") or e.get("success") is False
-        for e in events
-    ):
+    if _failed(events):
         return "Attention", "attention", "ui-mark ui-mark-danger"
     if latest.get("event") == "run.finished":
         return "Finished", "", "ui-mark"
@@ -119,9 +128,11 @@ class Run:
         self.check = _check_kind(events, self.command, occupied=slot is not None)
         self.updated = latest.get("time")
         self.session = None if self.terminal else latest_session_time(logs, run_id)
-        if not _is_recent_iso(self.updated) and _is_recent_iso(self.session):
+        recent = _recent(_event_time(self.updated))
+        if not recent and _recent(_event_time(self.session)):
             self.updated = self.session
-        self.active = not self.terminal and (slot is not None or _is_recent_iso(self.updated))
+            recent = True
+        self.active = not self.terminal and (slot is not None or recent)
         self.status, self.color, self.mark = _run_status(events, active=self.active)
         self.blocker = _run_blocker(events)
         self.repo = slot.repo if slot else _last(events, "repo")
@@ -174,6 +185,41 @@ def read_run(logs, run_id):
         return None
 
 
+def _trace_files(logs, slots):
+    with os.scandir(logs) as entries:
+        for entry in entries:
+            match = RUN.fullmatch(entry.name)
+            if not match or match[1] in slots:
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield info.st_mtime_ns, match[1], info.st_size, info.st_ino, info.st_ctime_ns
+
+
+class _Classification(NamedTuple):
+    check: str
+    failed: bool | None = None
+    updated: datetime | None = None
+
+    @classmethod
+    def from_events(cls, events):
+        check = _check_kind(events, _last(events, "command"))
+        if not check:
+            return cls("")
+        if events[-1].get("event") in _TERMINAL_EVENTS:
+            return cls(check, _failed(events))
+        return cls(check, updated=_event_time(events[-1].get("time")))
+
+    def in_check_history(self, logs, run_id):
+        # A scan can age into Incomplete without another write to its trace.
+        return self.failed is not None or not (
+            _recent(self.updated) or _recent(_event_time(latest_session_time(logs, run_id)))
+        )
+
+
 class RunIndex:
     """Cache classification and check outcomes, never private trace contents."""
 
@@ -196,45 +242,35 @@ class RunIndex:
         if queue:
             seen.update(item.ref for item in queue.waiting)
 
-        files = []
-        with os.scandir(logs) as entries:
-            for entry in entries:
-                match = RUN.fullmatch(entry.name)
-                if not match or match[1] in slots:
-                    continue
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISREG(info.st_mode):
-                    files.append((info.st_mtime_ns, match[1], info.st_size, info.st_ino, info.st_ctime_ns))
-
         # Infrequent tasks can sit behind days of minute-by-minute polls.
         # Invalidate on append/replacement and drop expired files on refresh.
+        files = sorted(_trace_files(logs, slots), reverse=True)
         cache = self._classification
         current = {key: cache[key] for key in files if key in cache}
         outcomes = {}
         checks = 0
-        for key in sorted(files, reverse=True):
+        for key in files:
+            # Overview needs both windows. Filling task history must never hide
+            # a failure that is still in the Monitoring tab's own history.
+            if len(history) == HISTORY_SIZE and (monitoring or checks == HISTORY_SIZE):
+                break
             run_id = key[1]
             events = None
             if key not in current:
                 events = read_run(logs, run_id)
                 if events is None:
                     continue
-                check = _check_kind(events, _last(events, "command"))
-                failed = None
-                if check and events[-1].get("event") in _TERMINAL_EVENTS:
-                    failed = _run_status(events, active=False)[0] == "Attention"
-                current[key] = check, failed
+                current[key] = _Classification.from_events(events)
 
-            check, failed = current[key]
-            if check and failed is not None and checks < HISTORY_SIZE:
-                if check == "Review scan" and review_success > key[0] / 1e9:
-                    failed = False
-                outcomes.setdefault(check, failed)
-                checks += 1
-            if bool(check) != monitoring:
+            info = current[key]
+            if info.check and not monitoring:
+                if checks < HISTORY_SIZE and info.in_check_history(logs, run_id):
+                    checks += 1
+                    if info.failed is not None:
+                        recovered = info.check == "Review scan" and review_success > key[0] / 1e9
+                        outcomes.setdefault(info.check, info.failed and not recovered)
+                continue
+            if bool(info.check) != monitoring or len(history) == HISTORY_SIZE:
                 continue
             if events is None:
                 events = read_run(logs, run_id)
@@ -251,7 +287,5 @@ class RunIndex:
                 running.append(run)
             else:
                 history.append(run)
-                if len(history) == HISTORY_SIZE:
-                    break
         self._classification = current
         return running, history, {kind for kind, failed in outcomes.items() if failed}

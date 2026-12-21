@@ -1886,6 +1886,58 @@ def test_overview_shows_only_the_latest_failed_check_of_each_kind(tmp_path):
     assert render(tmp_path, "/monitoring", run_index=index).count('href="/runs/') == 4
 
 
+def test_monitoring_alert_uses_the_check_history_window_independently_of_task_volume(tmp_path):
+    import os
+
+    from arondir.dashboard_runs import HISTORY_SIZE, RunIndex
+    from arondir.telemetry import timestamp
+
+    index = RunIndex()
+
+    def write(n, command, event="run.finished", **fields):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text(json.dumps(dict(command=command, event=event, **fields)) + "\n")
+        os.utime(path, (n, n))
+
+    write(1, "monitor", success=False)
+    for n in range(2, HISTORY_SIZE + 3):
+        write(n, "run", success=True)
+    for _ in range(2):
+        home = render(tmp_path, "/", run_index=index)
+        assert "PR monitor failed" in home
+        assert home.count('href="/runs/') == HISTORY_SIZE
+        checks = render(tmp_path, "/monitoring", run_index=index, query={"view": "attention"})
+        assert f'href="/runs/{1:032x}"' in checks
+
+    # Incomplete scans take up history rows too. Never advertise an unreachable failure.
+    for n in range(100, 100 + HISTORY_SIZE - 1):
+        write(n, "reviews", "run.started")
+    write(200, "reviews", "run.started", time=timestamp())
+    assert "PR monitor failed" in render(tmp_path, "/", run_index=index)
+    write(200, "reviews", "run.started")
+    assert "PR monitor failed" not in render(tmp_path, "/", run_index=index)
+    assert f'href="/runs/{1:032x}"' not in render(tmp_path, "/monitoring", run_index=index)
+
+
+def test_long_assignment_keeps_its_type_when_the_start_event_leaves_the_log_tail(tmp_path):
+    from types import SimpleNamespace
+
+    from arondir.cli import process_job
+    from arondir.telemetry import Alerts, Trace
+
+    trace = Trace(tmp_path, "run")
+    job = SimpleNamespace(key="job-1", meta={"work_type": "pr_maintenance", "target_repo": "team/app"})
+
+    def work(_job):
+        for _ in range(130):
+            trace.emit("github.request")
+
+    assert process_job(job, work, trace, Alerts(tmp_path, {}, trace))
+    trace.emit("run.finished", success=True)
+    home = render(tmp_path / "logs", "/")
+    assert "team/app" in home and "PR maintenance" in home
+
+
 def test_executed_review_stays_in_tasks_after_its_job_events_leave_the_log_tail(tmp_path):
     from arondir.telemetry import Trace
 

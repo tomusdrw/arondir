@@ -113,8 +113,9 @@ def run_summary(state_dir, run):
         state = read_state(state_dir, run.research)
     except (OSError, ValueError):
         return None
-    if (not state or state.get("job_id") != run.research or state.get("repo") != run.repo
-            or state.get("run_id") != run.id):
+    # Older session logs can lack the repository. Never use a mismatched snapshot.
+    if (not state or state.get("job_id") != run.research or state.get("run_id") != run.id
+            or (run.repo and state.get("repo") != run.repo)):
         return None
     title = str(state.get("public_title") or state.get("goal_summary") or "")[:240]
     done, limit = state.get("iterations_completed"), state.get("max_iterations")

@@ -568,6 +568,7 @@ def test_experiment_row_links_results_to_the_right_run_and_retains_log_and_contr
     assert home.count(f'href="/runs/{run}"') == 1
     assert "Reduce &lt;latency&gt;" in home and "2 of 10 iterations" in home
     assert 'class="queue-cancel"' in home
+    assert f'href="/autoresearch/{jid}"' in browser.get(f"/runs/{run}").text
     experiments = browser.get("/autoresearch").text
     assert "Active experiments" in experiments and "Experiment metric sparkline" in experiments
     assert "42ms" in experiments
@@ -575,10 +576,12 @@ def test_experiment_row_links_results_to_the_right_run_and_retains_log_and_contr
     trace.write_text(trace.read_text() + '{"event":"run.finished","command":"run"}\n')
     store.inbox.set_worker_busy(False)
     assert f'href="/autoresearch/{jid}"' in browser.get("/?view=finished").text
-    write_state(tmp_path / "autoresearch-state", jid, state | {"run_id": "3" * 32})
-    page = browser.get("/").text
-    assert f'href="/autoresearch/{jid}"' not in page and f'href="/runs/{run}"' in page
-    assert "Reduce &lt;latency&gt;" not in page
+    for change in ({"run_id": "3" * 32}, {"repo": "example/other"}):
+        write_state(tmp_path / "autoresearch-state", jid, state | change)
+        page = browser.get("/").text
+        assert f'href="/autoresearch/{jid}"' not in page and f'href="/runs/{run}"' in page
+        assert "Reduce &lt;latency&gt;" not in page
+        assert f'href="/autoresearch/{jid}"' not in browser.get(f"/runs/{run}").text
 
 
 def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_queue(controller, browser):

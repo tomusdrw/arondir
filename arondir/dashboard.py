@@ -7,7 +7,6 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from . import dashboard_chat, dashboard_queue, dashboard_reviews, ui
-from .autoresearch_store import JOB_ID_RE
 from .dashboard_autoresearch import (
     AutoresearchDashboardMixin,
     _HttpError,
@@ -110,7 +109,7 @@ _RUN_ICONS = {
 def _run_row(run, queue, token, action_url, state_dir):
     kind = run.check or ui.humanize_label(run.kind) or "Assignment"
     repo = f"{run.repo} {run.ref}".strip()
-    experiment = run_summary(state_dir, run)
+    experiment = run_summary(state_dir, run) if run.repo else None
     goal, progress = experiment or ("", "")
     title = run.title or (queue.run_title(run) if queue else "") or goal or repo or kind
     stage = progress or ui.humanize_label(run.stage)
@@ -289,6 +288,7 @@ def render(
     fragment: bool = False,
     run_index=None,
     inbox_client=None,
+    state_dir=None,
     query=None,
 ):
     selected = _RUN_ROUTE.fullmatch(route)
@@ -322,10 +322,11 @@ def render(
             f'<span class="mono" title="{selected[1]}">{selected[1][:8]}</span>',
             status_pill(run.status, run.color),
         ]
-        if autoresearch_nav and JOB_ID_RE.fullmatch(run.research):
+        if autoresearch_nav and run_summary(state_dir, run):
             meta_parts.append(f'<a href="/autoresearch/{run.research}">{icon("flask")} View experiments</a>')
         else:
-            meta_parts.append(f"<span>{len(run_events)} worker events</span>")
+            n = len(run_events)
+            meta_parts.append(f"<span>{n} worker event{'s' if n != 1 else ''}</span>")
         back = ("/monitoring", "Monitoring") if monitoring else ("/", "All tasks")
         heading = page_heading(heading_title, back=back, meta_html="".join(meta_parts))
         notice = f'<div class="banner notice">{escape(run.blocker)}</div>' if run.blocker else ""
@@ -441,6 +442,7 @@ class DashboardApp(AutoresearchDashboardMixin):
                 route,
                 run_index=self.run_index,
                 inbox_client=self.inbox_client,
+                state_dir=self.state_dir,
                 query=query,
                 autoresearch_nav=self.autoresearch_enabled,
                 nav_links=self.nav_links,
