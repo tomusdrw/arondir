@@ -315,6 +315,15 @@ def test_autoresearch_cli_submit_status_cancel_and_now(tmp_path, monkeypatch, ca
     )
     stale_time = time.time() - 40 * 86400
     os.utime(old_state, (stale_time, stale_time))
+    cache = state_dir / "autoresearch-benchmarks"
+    cache.mkdir()
+    stale_script = cache / ("a" * 64 + ".json")
+    current_script = cache / ("b" * 64 + ".json")
+    other_file = cache / "other.json"
+    for path in (stale_script, other_file):
+        path.write_text("{}")
+        os.utime(path, (stale_time, stale_time))
+    current_script.write_text("{}")
 
     # --now claims and executes immediately under worker.lock, refreshes meta, and prunes stale states.
     lock_verified = []
@@ -366,6 +375,8 @@ def test_autoresearch_cli_submit_status_cancel_and_now(tmp_path, monkeypatch, ca
     assert ran_jobs[0] in now_out
     assert (state_dir / "meta" / "allowed-repos.json").is_file()
     assert not old_state.exists()
+    assert not stale_script.exists()
+    assert current_script.is_file() and other_file.is_file()
     # Clean status reflects state snapshot from --now run.
     assert cli.main(["--config", str(cfg), "autoresearch", "status", ran_jobs[0]]) == 0
     output = capsys.readouterr().out

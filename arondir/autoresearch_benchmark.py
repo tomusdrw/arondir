@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from .autoresearch_store import _atomic_write_json, _open_regular_nofollow, contains_credentials
@@ -13,6 +14,7 @@ from .autoresearch_store import _atomic_write_json, _open_regular_nofollow, cont
 _MAX_BYTES = 128 * 1024
 _MAX_FILES = 16
 _SCRIPT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}\.(?:sh|bash|js|mjs|cjs|ts|py|rb)")
+_CACHE_DIR = "autoresearch-benchmarks"
 
 
 def cache_path(data_dir, job, repo, commands) -> Path | None:
@@ -30,7 +32,21 @@ def cache_path(data_dir, job, repo, commands) -> Path | None:
         *(job.meta.get(key) for key in ("metric_name", "metric_unit", "metric_direction", "checks_cmd")),
     ]
     digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    return Path(data_dir) / "autoresearch-benchmarks" / f"{digest}.json"
+    return Path(data_dir) / _CACHE_DIR / f"{digest}.json"
+
+
+def prune_benchmarks(data_dir: Path, retention_days: int) -> None:
+    """Expire worker-generated script bundles alongside old research snapshots."""
+    directory = data_dir / _CACHE_DIR
+    if directory.is_symlink() or not directory.is_dir():
+        return
+    cutoff = time.time() - retention_days * 86400
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not re.fullmatch(r"[a-f0-9]{64}\.json", entry.name) or not entry.is_file(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                Path(entry.path).unlink(missing_ok=True)
 
 
 def _valid_scripts(scripts) -> bool:

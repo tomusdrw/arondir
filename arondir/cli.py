@@ -17,6 +17,7 @@ import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
+from .autoresearch_benchmark import prune_benchmarks
 from .autoresearch_store import (
     JOB_ID_RE,
     enqueue_job,
@@ -610,6 +611,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             try:
                 prune_states(root / "autoresearch-state", config["retention_days"])
                 prune_cancel_markers(root / "inbox", root / "autoresearch-state", config["retention_days"])
+                prune_benchmarks(root, config["retention_days"])
             except (OSError, ValueError) as exc:
                 print(f"Autoresearch state cleanup failed: {trace.clean(str(exc))} (run {trace.run_id})", file=sys.stderr)
                 trace.emit("autoresearch_state_prune_failed", **error_fields(exc))
