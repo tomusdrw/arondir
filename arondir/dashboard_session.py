@@ -32,7 +32,7 @@ def _excerpt(row):
 def _entry(row, *, multiple_repos, preview, page_link, open_target):
     stage = row["stage"]
     agent = "Pi" if stage == "autoresearch" else "OpenCode"
-    if stage in ("verification", "project_setup", "formatting"):
+    if stage in ("verification", "project_setup"):
         agent = "Worker"
     mark = _MARKS.get(row["kind"], "activity")
     status = _STATUS.get(row["status"])

@@ -28,15 +28,17 @@
   Run `uv run pytest -q tests/test_dashboard.py -k browser` to check the
   clipboard and refresh behavior.
 
-## Automatic formatting
+## Verification repair rounds
 
-- Prepared pnpm candidates get one repair attempt for a recognized Prettier
-  report. Require every file to belong to the staged change. Treat all output
-  as untrusted, invoke the local formatter with fixed arguments in a disposable
-  installation and copy only the selected source contents.
-- Rebuild the proposed diff, repeat privacy validation and start verification
-  from the first check. Autoresearch keeps the measured experiment and skips
-  publication if formatting removes the entire change.
-- Run `uv run pytest -q tests/test_autoresearch_workflow.py tests/test_harness.py tests/test_workers.py`
-  to cover publication, sandbox isolation and automatic diagnosis in both
-  single-worker and parallel runs.
+- Implementations, PR updates and Autoresearch winners share the same loop.
+  Every failed check can supply a repair prompt, regardless of tool or language.
+  Preserve both output streams and keep commands, output and model notes private.
+- Allow four rounds by default, configurable via `max_repair_rounds`. Compare
+  staged diffs to detect no progress or cycles. Allow one explicit request to
+  recheck unchanged code for a suspected transient failure.
+- Repeat privacy validation and all required checks from the start on each
+  changed candidate. Keep Pi's original checkpoint isolated. When the repaired
+  change differs, label the measurements as taken before repair.
+- Run `uv run pytest -q tests/test_delivery.py tests/test_autoresearch_workflow.py tests/test_workflow.py tests/test_harness.py tests/test_workers.py`
+  to cover multi-round publication, environment recovery, sandbox isolation,
+  cancellation and automatic assessment in serial and parallel workers.

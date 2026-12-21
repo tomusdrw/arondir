@@ -12,7 +12,7 @@ _STAGES = {
     "implementing": ("Implementation", "Working on the changes"),
     "project_setup": ("Project setup", "Setting up the project"),
     "verification": ("Verification", "Checking the changes"),
-    "formatting": ("Prettier", "Formatting the changed files"),
+    "repairing": ("Agent repair", "The agent is working on a failed check"),
     "reviewing": ("Code review", "Reviewing the pull request"),
     "maintaining": ("PR maintenance", "Updating the pull request"),
     "autoresearch": ("Experiments", "Running experiments"),
@@ -27,7 +27,7 @@ _OUTCOMES = {
     "awaiting_input": "Waiting for input",
     "cancelled": "Task cancelled",
 }
-_STEP_LIMIT = 6
+_STEP_LIMIT = 8
 
 
 def _number(value):
@@ -42,6 +42,7 @@ class _Step:
     duration: int | None = None
     check: int | None = None
     retry: bool = False
+    repair_round: int | None = None
 
     @property
     def failed(self):
@@ -49,11 +50,20 @@ class _Step:
 
     @property
     def title(self):
+        if self.repair_round:
+            return f"Repair round {self.repair_round}"
         if self.check:
             return f"Verification check {self.check}"
         return _STAGES[self.stage][0] if self.stage in _STAGES else ui.humanize_label(self.stage)
 
     def result(self):
+        if self.stage == "repairing":
+            if self.status == "changed":
+                return "Edited files", "ok", "check"
+            if self.status == "retry":
+                return "Requested a recheck", "muted", "activity"
+            if self.status in ("unchanged", "repeated", "unavailable"):
+                return "No new fix", "danger", "close"
         if self.status == 0:
             return ("Passed" if self.stage == "verification" else "Done"), "ok", "check"
         if self.status == "running":
@@ -79,13 +89,22 @@ def _steps(events, active):
             continue
         stamp = event.get("time") if isinstance(event.get("time"), str) else None
         last = steps[-1] if steps and steps[-1].stage == stage else None
+        if stage == "repairing":
+            # One round can include several sandbox processes for tools and the agent.
+            if name in ("workflow", "repair.finished"):
+                if last and last.status == "started":
+                    steps.pop()
+                status = event.get("outcome") if name == "repair.finished" else "started"
+                steps.append(_Step(stage, stamp, status if isinstance(status, str) else None,
+                                   _number(event.get("duration_ms")), repair_round=_number(event.get("repair_round"))))
+            continue
         if name == "sandbox_finished":
             status = event.get("status")
             step = _Step(stage, stamp, status if type(status) in (str, int) else None, _number(event.get("duration_ms")))
             if last and last.status == "started":
                 steps.pop()
-            # Fold the runtime check and dependency install into their parent step.
-            if stage in ("project_setup", "formatting") and steps and steps[-1].stage == stage and steps[-1].status == 0:
+            # The runtime check and dependency install are one setup step.
+            if stage == "project_setup" and steps and steps[-1].stage == stage and steps[-1].status == 0:
                 first = steps.pop()
                 if step.duration is not None and first.duration is not None:
                     step.duration += first.duration
@@ -261,11 +280,18 @@ def run_overview(run, events, *, title, experiment, has_session, failure, advice
     steps = _steps(run.job_events, run.active)
     report = next((e for e in reversed(run.job_events) if e.get("event") in ("job.finished", "job.failed")), {})
     headline, detail = _result(run, report, steps, failure)
-    if run.status == "Finished" and any(
-        e.get("event") == "workflow" and e.get("stage") == "formatting" and e.get("formatter") == "prettier"
-        for e in run.job_events
-    ) and _number(report.get("verified_checks")):
-        detail = f"Arondir fixed the formatting with Prettier and all checks passed. {detail}".strip()
+    repair = next((e for e in reversed(run.job_events) if e.get("event") == "repair.finished"), {})
+    if rounds := _number(repair.get("repair_round")):
+        count = f"{rounds} repair round{'s' if rounds != 1 else ''}"
+        if run.status == "Finished" and run.stage != "cancelled" and _number(report.get("verified_checks")):
+            detail = f"All checks passed after {count}. {detail}".strip()
+        elif failure and failure.check:
+            reason = {
+                "unavailable": "The agent couldn’t finish the repair.",
+                "unchanged": "The agent made no further changes.",
+                "repeated": "The agent returned to a version that had already failed.",
+            }.get(str(repair.get("outcome")), f"The check still failed after {count}.")
+            detail = f"{detail} {reason}".strip()
     glyph = {"Attention": "blocked", "In progress": "activity", "Incomplete": "delayed"}.get(run.status, "check")
     links = _github_link(run)
     if experiment:

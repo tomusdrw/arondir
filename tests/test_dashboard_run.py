@@ -143,18 +143,29 @@ def test_supervisor_does_not_link_or_explain_the_previous_job(tmp_path):
     assert "pull/42" not in summary and "issues/99" not in summary and "#42" not in summary
 
 
-def test_successful_formatting_is_summarized_as_a_repair_and_retry(tmp_path):
+def test_repair_rounds_group_sandbox_processes_and_record_the_real_outcome(tmp_path):
     check = {"event": "workflow", "stage": "verification", "check_number": 1}
-    events = [
-        dict(check, exit_status=1),
-        *[{"event": "sandbox_finished", "stage": "formatting", "duration_ms": 1000, "status": 0}] * 3,
-        {"event": "workflow", "stage": "formatting", "formatter": "prettier"},
-        dict(check, exit_status=0),
+    events = [dict(check, exit_status=1)]
+    for attempt in (1, 2):
+        events.extend([
+            {"event": "workflow", "stage": "repairing", "repair_round": attempt},
+            *[{"event": "sandbox_finished", "stage": "repairing", "duration_ms": 1000, "status": 0}] * 3,
+            {"event": "repair.finished", "stage": "repairing", "repair_round": attempt,
+             "duration_ms": 3000, "outcome": "changed"},
+            dict(check, exit_status=int(attempt == 1)),
+        ])
+    summary = _page(tmp_path, events + [
         {"event": "job.finished", "repo": "team/app", "stage": "pr_open", "verified_checks": 1},
         {"event": "run.finished", "success": True},
-    ]
-    summary = _page(tmp_path, events).split("<details")[0]
-    assert "fixed the formatting with Prettier and all checks passed" in summary
-    assert summary.count("<strong>Prettier</strong>") == 1 and "3.0s" in summary
-    assert summary.index("Failed") < summary.index("<strong>Prettier") < summary.index("Retry")
+    ]).split("<details")[0]
+    assert "All checks passed after 2 repair rounds" in summary
+    assert summary.count("Edited files") == 2 and summary.count("3.0s") == 2
+    assert summary.index("Repair round 1") < summary.index("Retry") < summary.index("Repair round 2")
     assert "Ask agent" not in summary and "Attention" not in summary
+    events[-2]["outcome"] = "unchanged"
+    failure = _page(tmp_path, events[:-1] + [
+        {"event": "job.finished", "stage": "failed", "blocker": "Verification check 1 failed with status 1"},
+        {"event": "run.finished", "success": False},
+    ])
+    assert "made no further changes" in failure and "No new fix" in failure
+    assert "All checks passed" not in failure
