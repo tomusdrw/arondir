@@ -224,6 +224,12 @@ def check_tree(path: Path, label: str) -> None:
                 raise HarnessError(f"{label} contains a special file")
 
 
+def _sandbox_path(paths):
+    # The worker image puts its test dependencies under the read-only /usr mount.
+    # Operator bundles take precedence, including on source installations.
+    return ":".join([*paths, "/usr/local/share/arondir/test-python/bin", "/usr/bin", "/bin"])
+
+
 def build_base_bwrap(
     bwrap: str,
     checkout: Path,
@@ -278,7 +284,7 @@ def build_base_bwrap(
         destination = f"/toolchain/{name}"
         toolchain_paths.append(f"{destination}/bin")
         sandbox.extend(("--ro-bind", str(source), destination))
-    sandbox.extend(("--setenv", "PATH", ":".join([*toolchain_paths, "/usr/bin", "/bin"])))
+    sandbox.extend(("--setenv", "PATH", _sandbox_path(toolchain_paths)))
     for sys_path in ("/bin", "/sbin", "/lib", "/lib64"):
         p = Path(sys_path)
         if p.exists():
@@ -312,10 +318,8 @@ def project_runtime_mounts(runtime: Path, toolchains: list[tuple[str, Path]]) ->
     paths = [
         f"{_PROJECT_RUNTIME}/bin",
         *(f"/toolchain/{name}/bin" for name, _ in toolchains),
-        "/usr/bin",
-        "/bin",
     ]
-    mounts = ["--ro-bind", str(runtime), _PROJECT_RUNTIME, "--setenv", "PATH", ":".join(paths)]
+    mounts = ["--ro-bind", str(runtime), _PROJECT_RUNTIME, "--setenv", "PATH", _sandbox_path(paths)]
     for name, value in {
         "npm_config_manage_package_manager_versions": "false",
         "npm_config_pm_on_fail": "error",

@@ -190,7 +190,30 @@ class HarnessTests(unittest.TestCase):
                        side_effect=lambda name: str(opencode) if name == "opencode" else which(name)):
                 self.assertEqual(harness.ask("planning", checkout, "With runtime", runtime=runtime), "ok")
                 self.assertEqual(harness.ask("reviewing", checkout, "Without runtime"), "ok")
+                self.assertEqual(harness.ask("reviewing", checkout, "With runtime", runtime=runtime), "ok")
+                self.assertEqual(harness.ask("research_review", checkout, "Without runtime", runtime=runtime), "ok")
             self.assertFalse((checkout / "node_modules").exists())
+
+    @unittest.skipUnless(os.getenv("ARONDIR_REQUIRE_PACKAGED_PYTHON") == "1", "requires the worker image")
+    def test_packaged_python_runs_pytest_against_the_current_checkout(self):
+        self._require_sandbox(require=True)
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            (checkout / "arondir").mkdir()
+            (checkout / "arondir/__init__.py").write_text("candidate = True\n")
+            (checkout / "test_head.py").write_text(
+                "import httpx, jwt, mcp, pytest, subprocess, sys, yaml\n"
+                "def test_head():\n"
+                "    subprocess.run([sys.executable, '-I', '-c', 'import arondir; assert arondir.candidate'], "
+                "cwd='/tmp', check=True)\n"
+            )
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=30,
+                                   data_dir=directory), lambda *a, **k: None)
+            results = []
+            harness.project_checks(checkout, None, ["python3 -m pytest -q"],
+                                   lambda number, command, run: results.append(run()))
+            self.assertIn("1 passed", results[0])
+            self.assertFalse((checkout / ".pytest_cache").exists())
 
     def test_project_checks_install_offline_and_write_only_to_temporary_checkout(self):
         self._require_sandbox()
@@ -242,7 +265,7 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(PreparationBlocked, "stay inside the verification checkout"):
                 harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
 
-    def test_repair_agent_can_use_project_binaries_without_staging_the_install(self):
+    def test_repair_and_review_can_use_project_binaries_without_staging_the_install(self):
         self._require_sandbox()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -263,7 +286,13 @@ class HarnessTests(unittest.TestCase):
             (repo / "source.txt").write_text("original")
             opencode = root / "opencode"
             opencode.write_text(
-                "#!/bin/sh\nset -eu\ntest ! -w /project-runtime/store\n./node_modules/.bin/fix\n"
+                "#!/bin/sh\nset -eu\ntest ! -w /project-runtime/store\n"
+                "if grep -q '^Review$' /model/assignment.md; then\n"
+                "  test -x node_modules/.bin/fix && test ! -w node_modules/.bin/fix\n"
+                "  test ! -w source.txt && grep -q original source.txt\n"
+                "else\n"
+                "  ./node_modules/.bin/fix\n"
+                "fi\n"
                 """printf '%s\\n' '{"type":"text","part":{"text":"repaired"}}' '{"type":"step_finish","part":{"reason":"stop"}}'\n"""
             )
             opencode.chmod(0o755)
@@ -272,6 +301,9 @@ class HarnessTests(unittest.TestCase):
             which = shutil.which
             with patch("arondir.harness.shutil.which",
                        side_effect=lambda name: str(opencode) if name == "opencode" else which(name)):
+                self.assertEqual(harness.ask("reviewing", repo, "Review", runtime=runtime), "repaired")
+                self.assertFalse((repo / "node_modules").exists())
+                self.assertEqual((repo / "source.txt").read_text(), "original")
                 self.assertEqual(harness.ask("repairing", repo, "Repair", runtime=runtime), "repaired")
             self.assertEqual((repo / "source.txt").read_text(), "fixed\n")
             self.assertFalse(list((repo / "node_modules").glob("*")))

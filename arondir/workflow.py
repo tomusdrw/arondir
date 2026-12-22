@@ -10,13 +10,13 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import autoresearch_checks
+from . import autoresearch_checks, review_text
 from .assigned_prs import AssignedPull, AssignmentChanged
 from .autoresearch_store import command_contains_credentials, sanitize_diagnostic_text
 from .autoresearch_workflow import AutoresearchWorkflowMixin
 from .config import DEFAULT_REPAIR_ROUNDS
 from .coordination import AUTORESEARCH, PR_MAINTENANCE
-from .discovery import PreparationBlocked, ProjectMetadataError, discover, manifest_checks, proposed_checks
+from .discovery import PreparationBlocked, ProjectMetadataError, discover, manifest_checks, proposed_checks, pytest_checks
 from .github import REPO, SHA, SOURCE, GitHub, GitHubError
 from .github_auth import app_for
 from .harness import HarnessError, verification_checkout
@@ -747,7 +747,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         if not existing:
             verification = job.local.get("verification", [])
             count = len(verification)
-            checks = f"{count} configured check{'s' if count != 1 else ''} passed."
+            checks = f"{count} local check{'s' if count != 1 else ''} passed."
             if self._autoresearch_check(job):
                 checks = job.local["verification_summary"]
             source = job.meta.get("source_issue_url")
@@ -817,6 +817,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         if not self.config.get("auto_prepare", True):
             return []
         detected = recipe.checks if recipe else ()
+        if self._review(job) and not detected:
+            detected = pytest_checks(checkout)
         if not baseline:
             return list(dict.fromkeys((*job.local.get("baseline_checks", ()), *detected)))
         if self.harness is None:
@@ -831,7 +833,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             "Prefer package scripts (including custom names), test runners, lint/type checks and make or just "
             "verification targets. Use simple commands without shell operators. "
             f"{'A frozen offline pnpm install is provided for verification. ' if recipe else ''}"
-            f"Already required: {json.dumps(detected)}. "
+            f"Already required: {json.dumps(detected)}. Do not select a second invocation of the same suite. "
         )
         try:
             selection = self._ask_structured(
@@ -842,12 +844,15 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             # Optional discovery cannot take away a working deterministic verification path.
             self.emit("check_discovery_unavailable", stage="discovering_checks")
             return list(detected)
-        extra = proposed_checks(checkout, selection.get("checks"))
+        extra = proposed_checks(checkout, selection.get("checks"), required=detected)
         return list(dict.fromkeys((*detected, *extra)))
 
     def _configured_checks(self, repo):
         checks = self.config.get("checks", {})
-        return checks.get(repo, checks.get("*"))
+        if repo in checks:
+            return checks[repo]
+        # GitHub normalizes the repository name for automatic reviews.
+        return next((value for name, value in checks.items() if name.casefold() == repo.casefold()), checks.get("*"))
 
     def _verification_commands(self, job, repo, checkout, recipe, *, baseline=False):
         configured = self._configured_checks(repo)
@@ -867,7 +872,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
     def _environment(self, job, repo, checkout, *, baseline=False):
         recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
         commands = self._verification_commands(job, repo, checkout, recipe, baseline=baseline)
-        if not commands and (recipe or not baseline):
+        if not commands and (recipe or not baseline) and not self._review(job):
             raise PreparationBlocked("Configure checks for this repository or add a supported verification script.")
         if not recipe:
             yield None, commands
@@ -966,6 +971,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         # A repair can add checks through project discovery, but cannot drop earlier ones.
         commands = [*required, *(cmd for cmd in commands if cmd not in required)]
         results = []
+        review = self._review(job)
 
         def run_check(number, command, execute):
             try:
@@ -985,10 +991,11 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 if code is not None:
                     message += f" with status {code}"
                 raise VerificationFailure(message, detail, runtime=runtime, commands=commands, check=check) from error
-            results.append({"command": command, "output": str(output)[-4000:]})
+            # Keep only counts for review consumers. A review has no repair stage.
+            results.append({"check_number": number} if review else {"command": command, "output": str(output)[-4000:]})
             self._event(job, "verification", check_number=number, exit_status=0)
 
-        if runtime:
+        if runtime or review:
             try:
                 self.harness.project_checks(checkout, runtime, commands, run_check)
             except ProjectMetadataError as error:
@@ -1105,19 +1112,35 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 raise WorkflowError("MCP session authorization is no longer valid")
         elif issue and not self._assigned(issue):
             raise WorkflowError("Source issue is no longer assigned")
-        if self._review(job):
+
+        def authorized():
+            if not self._review(job):
+                return True
             problem = self._review_permission(job, repo, number, self.github.pull(repo, number))
             if problem:
                 self._review_problem(job, problem)
                 self._clear(job)
-                return
+                return False
+            return True
+
+        if not authorized():
+            return
+        posted = any(pending["marker"] in (item.get("body") or "") and
+                     item.get("user", {}).get("login", "").casefold() == self.actor.casefold()
+                     for item in self.github.comments(repo, number))
+        if not posted and "/pull/" in pending["url"]:
+            question = pending["body"].removesuffix(f"\n\n{pending['marker']}")
+            if review_text.needs_edit("question", question):
+                pending["question"], = self._review_texts(job, [("question", question)])
+                pending["body"] = f"{pending['question']}\n\n{pending['marker']}"
+                job.save_local()
+                if not authorized():
+                    return
         if "evidence" in pending:
             job.local["waiting"] = pending["evidence"]
             job.save_local()
             job.update(status="needs_clarification", implementation_status="blocked", blocker=pending["question"])
-        if not any(pending["marker"] in item.get("body", "") and
-                   item.get("user", {}).get("login", "").casefold() == self.actor.casefold()
-                   for item in self.github.comments(repo, number)):
+        if not posted:
             self._login()
             self._assert_current(job)
             self.github.comment(repo, number, self._public(job, pending["body"]))
@@ -1349,7 +1372,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 "Keep planning private by default. For simple changes a title alone is enough. "
                 "Write a plan file only when the assignment or repository conventions call for one. "
                 "Leave implementation to the next stage. Keep private details out of repository files.",
-                schema=("Include public_title (short text). Optionally include plan (private text for the "
+                schema=("Include public_title (a short imperative phrase naming the change, without a task ID "
+                        "or a progress label). Optionally include plan (private text for the "
                         "implementation stage) or plan_path (relative path of a plan file you wrote)."),
                 runtime=runtime,
             )
@@ -1389,8 +1413,9 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 "Implement the scoped change and check the acceptance examples. Inspect the files you changed "
                 "and clean up incidental build and test artifacts from your work. Leave Git operations to "
                 "the controller. The controller installs dependencies and runs final checks in a disposable "
-                f"checkout.{repair}",
-                schema=("Include public_summary (text derived from the resulting repository diff). "
+                f"checkout.{repair}\n{review_text.STYLE}",
+                schema=("Include public_summary (a short description of the behavior change and why it matters, "
+                        "grounded in the diff). The controller adds verification results separately. "
                         "Report changes and acceptance evidence in private fields."),
                 runtime=runtime,
             )
@@ -1398,8 +1423,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 self._question(job, self._public(job, implementation["question"]), fingerprint,
                                job.meta.get("source_issue_url"))
                 return
-            summary = self._public(job, implementation["public_summary"])
-            self._private_content(job, summary)
+            summary, = self._review_texts(job, [("description", implementation["public_summary"])],
+                                          stage="implementing")
         try:
             self._verify_changes(job, target, repo, context=assignment, runtime=runtime, implementation=True)
         except PreparationBlocked:

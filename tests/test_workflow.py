@@ -278,6 +278,8 @@ class ReviewLifecycleTests(unittest.TestCase):
                 self.corrections = 0
 
             def ask(self, stage, checkout, prompt):
+                if stage == "discovering_checks":
+                    return '{"checks":[]}'
                 draft = (
                     '{"verdict":"REQUEST_CHANGES","body":"The greeting is incomplete.",'
                     '"findings":[{"path":"hello.txt","line":1,"body":"Add a salutation."}]}'
@@ -396,7 +398,7 @@ class PublicationPrivacyTests(unittest.TestCase):
             job.meta = {**Job.meta, "source_issue_url": "https://github.com/example/private-source/issues/9"}
             job.local = {"verification": [{"command": "run --config ~/.private-check-fixture"}]}
             workflow._open_pull(job, "example/project", "work", "main", "Greeting")
-            self.assertIn("1 configured check passed.", github.payload["body"])
+            self.assertIn("1 local check passed.", github.payload["body"])
             self.assertNotIn("private-source", github.payload["body"])
             self.assertNotIn("private-check-fixture", github.payload["body"])
 
@@ -444,6 +446,29 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def test_saved_question_is_cleaned_and_consent_rechecked_before_posting(tmp_path):
+    from unittest.mock import Mock
+
+    url = "https://github.com/example/project/pull/2"
+    question = "Which greeting should appear?"
+    original = "One public question is needed. " + question
+    job = Job()
+    job.meta = {"source_pr_url": url, "work_type": "pr_review"}
+    job.local = {"pending": {"kind": "question", "url": url, "marker": "m", "question": original,
+                             "body": original + "\n\nm", "evidence": "original context"}}
+    github, harness = Mock(), Mock()
+    github.comments.return_value = []
+    current = {"state": "open", "user": {"login": "dev"}, "requested_reviewers": [{"login": "worker"}]}
+    github.pull.side_effect = [current, {**current, "requested_reviewers": []}]
+    harness.reason.return_value = {"texts": [question]}
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["example/*"]},
+                      harness, lambda *a, **k: None, github=github)
+    worker._resume_question(job)
+    harness.reason.assert_called_once()
+    github.comment.assert_not_called()
+    assert "pending" not in job.local
+
+
 def test_retargeted_pr_invalidates_saved_verdict(tmp_path):
     from unittest.mock import Mock
 
@@ -457,10 +482,14 @@ def test_retargeted_pr_invalidates_saved_verdict(tmp_path):
     github.pull.side_effect = [current, {**current, "base": {**base, "ref": "release"}}]
     github.login.return_value = "worker"
     job.local = {"pending": {"kind": "review", "marker": "m", "sha": head, "base": base,
-                             "outcome": "changes_requested", "payload": {}}}
+                             "outcome": "changes_requested",
+                             "payload": {"body": "The greeting is empty. No public question is needed.\n\nm"}}}
+    harness = Mock()
+    harness.reason.return_value = {"texts": ["The greeting is empty."]}
     worker = Workflow({"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["example/*"]},
-                      None, lambda *a, **k: None, github=github)
+                      harness, lambda *a, **k: None, github=github)
     worker._submit_review(job, "example/project", 2, [])
+    harness.reason.assert_called_once()
     github.review.assert_not_called()
     assert "pending" not in job.local
 

@@ -1,6 +1,7 @@
 """Automatic reviews through the real workflow, including process restarts."""
 import json
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -100,16 +101,19 @@ class Scenario:
         self.github = GitHub()
         self.root = path
         self.config = {"owner": "worker", "data_dir": str(path), "allowed_repos": ["acme/*"], "monitor_limit": 20,
+                       "auto_prepare": False,
                        "reviews": {"enabled": True, "delay_seconds": 90, "trusted_repos": ["Acme/Lib"],
                                    "instructions": "Examine overflow", "config_repo": "", "poll_seconds": 30}}
         self.prompts = []
         self.during_review = lambda: None
 
     def ask(self, stage, checkout, prompt):
+        if stage == "discovering_checks":
+            return '{"checks":[]}'
         assert stage == "reviewing"
         self.prompts.append(prompt)
         self.during_review()
-        return '{"verdict":"APPROVE","body":"Looks good."}'
+        return '{"verdict":"APPROVE","body":"The counter now starts at two."}'
 
     def poll(self, now=0, *, wake_only=False, supervised=False, run_id=None):
         from arondir.review_watch import poll_reviews
@@ -139,6 +143,272 @@ class Scenario:
 @pytest.fixture
 def case(tmp_path):
     return Scenario(tmp_path)
+
+
+def _review_checkout(case):
+    root = case.root / "head"
+    root.mkdir()
+    (root / "lib.py").write_text("x = 2\n")
+    case.target = Checkout()
+    case.target.prepare = lambda sha, fresh: root
+    return root
+
+
+def test_review_combines_pytest_with_validated_repository_checks_once(case):
+    head = _review_checkout(case)
+    (head / "pyproject.toml").write_text('[dependency-groups]\ndev = ["pytest>=8"]')
+    (head / "Makefile").write_text("verify-lib:\n\t./check\n")
+    case.config["auto_prepare"] = True
+    ran = []
+
+    def ask(stage, checkout, prompt):
+        if stage == "discovering_checks":
+            assert "python3 -m pytest -q" in prompt
+            return json.dumps({"checks": ["pytest", "uv run pytest -q", "make verify-lib", "make test && push"]})
+        assert stage == "reviewing" and "2 passed" in prompt
+        return '{"verdict":"APPROVE","body":"The initial ID now starts at two."}'
+
+    def checks(checkout, runtime, commands, run):
+        assert runtime is None
+        for i, command in enumerate(commands, 1):
+            run(i, command, lambda: ran.append(command))
+
+    case.ask = ask
+    case.project_checks = checks
+    case.poll()
+    assert ran == ["python3 -m pytest -q", "make verify-lib"]
+    assert case.github.submissions[0]["state"] == "APPROVED"
+
+
+_REVIEW_NARRATION = (
+    "Local test execution was not available in this workspace (no pytest or project dependencies installed), "
+    "so verification relied on code inspection, the regression tests in the diff, and the supplied CI results; "
+    "the title-lookup test exercises the OSError case directly while the ValueError case is covered by the "
+    "explicit except clause. No new public question is required."
+)
+
+
+@pytest.mark.parametrize("text", [
+    "I was unable to run the test suite.", "Testing was limited to code inspection.",
+    "No local checks selected.", "Verification check 2 failed with status 1.",
+    "Candidate project metadata failed verification.", "Tests: 2 passed.", "No further questions.",
+    "LGTM! The greeting is correct.", "Looks good to merge.", "Approved.",
+])
+def test_review_does_not_publish_worker_status_or_generic_praise(text):
+    from arondir.review_text import needs_edit
+
+    assert needs_edit("summary", text)
+
+
+@pytest.mark.parametrize("text", [
+    "Approved requests still need a valid session before publication.",
+    "Users cannot run a job after changing its title.",
+    "The error message exposes the private assignment to other users.",
+    "The test covers OSError. A malformed title raises ValueError and needs its own regression test.",
+])
+def test_review_retains_substantive_findings(text):
+    from arondir.review_text import needs_edit
+
+    assert not needs_edit("finding", text)
+
+
+def test_review_edits_only_author_text_and_recovers_the_accepted_review(case):
+    draft = "Prior findings verified against the current verified head.\n\n" + _REVIEW_NARRATION
+    final = "Title lookup handles both OSError and ValueError. The regression test exercises OSError directly."
+    case.ask = Mock(return_value=json.dumps({"verdict": "APPROVE", "body": draft}))
+    case.reason = Mock(return_value={"texts": [final], "verdict": "REQUEST_CHANGES"})
+    case.github.lose_response = True
+    with pytest.raises(ConnectionError):
+        case.poll()
+    case.poll(1)
+    case.ask.assert_called_once()
+    case.reason.assert_called_once()
+    stage, _, data = case.reason.call_args.args
+    assert stage == "review_wording"
+    assert data == {"drafts": [{"kind": "summary", "text": draft, "max_chars": 600}]}
+    submission, = case.github.submissions
+    assert submission["state"] == "APPROVED"
+    assert submission["body"].startswith(final + "\n\n<!-- arondir-review:")
+
+
+@pytest.mark.parametrize("reply", [
+    {}, {"texts": []}, {"texts": [""]}, {"texts": ["I couldn't run pytest locally."]},
+    {"texts": ["No further questions."]}, {"texts": ["File /home/private/data changed."]},
+    {"texts": ["Looks good!"]}, {"texts": ["<!-- arondir-review:bogus -->"]}, {"texts": ["\ud800"]},
+])
+def test_review_never_posts_a_failed_or_unsafe_rewrite(case, reply):
+    case.ask = Mock(return_value=json.dumps({"verdict": "COMMENT", "body": _REVIEW_NARRATION}))
+    case.reason = Mock(return_value=reply)
+    case.poll(supervised=True)
+    case.reason.assert_called_once()
+    assert not case.github.submissions
+    assert case.state()["requests"][0]["status"] == "blocked"
+
+
+def test_review_rewrites_confirmed_findings_without_moving_them(case):
+    summary = "Users cannot run the first job because ID 1 is skipped."
+    draft = "I verified that the counter starts at two. Start the sequence at one."
+    final = "Starting at two skips the first job. Initialize the counter to one."
+    case.ask = Mock(return_value=json.dumps({
+        "verdict": "REQUEST_CHANGES", "body": summary,
+        "findings": [{"path": "lib.py", "line": 1, "body": draft}],
+    }))
+    case.reason = Mock(return_value={"texts": [final], "path": "other", "line": 9})
+    case.github.review = Mock(wraps=case.github.review)
+    case.poll()
+    assert case.ask.call_count == 2
+    case.reason.assert_called_once()
+    assert case.reason.call_args.args[2]["drafts"] == [{"kind": "finding", "text": draft, "max_chars": 1000}]
+    payload = case.github.review.call_args.args[-1]
+    assert payload["event"] == "REQUEST_CHANGES" and payload["body"].startswith(summary)
+    assert payload["comments"] == [{"path": "lib.py", "line": 1, "side": "RIGHT", "body": final}]
+
+
+def test_review_preserves_specific_questions_and_omits_internal_deliberation(case):
+    question = "Should the first generated ID be one or two?"
+    case.ask = Mock(return_value=json.dumps({"question": "One public question is needed. " + question}))
+    case.reason = Mock(return_value={"texts": [question]})
+    case.poll()
+    submission, = case.github.submissions
+    assert submission["state"] == "COMMENTED" and submission["body"].startswith(question + "\n\n")
+
+
+def test_review_does_not_invent_a_question(case):
+    case.ask = Mock(return_value='{"question":"No new public question is required."}')
+    case.reason = Mock()
+    case.poll(supervised=True)
+    case.reason.assert_not_called()
+    assert not case.github.submissions
+
+
+def test_review_cleans_unsent_legacy_text_only_after_reconciling_the_receipt(case):
+    send = case.github.review
+    case.github.review = Mock(side_effect=ConnectionError("offline"))
+    with pytest.raises(ConnectionError):
+        case.poll()
+    path = case.root / "review-watch.json"
+    state = json.loads(path.read_text())
+    pending = state["requests"]["acme/lib#7"]["local"]["pending"]
+    pending["payload"]["body"] = _REVIEW_NARRATION + "\n\n" + pending["marker"]
+    path.write_text(json.dumps(state))
+    case.github.review = send
+    final = "The handler now catches both OSError and ValueError."
+    case.reason = Mock(return_value={"texts": [final]})
+    case.poll(301)
+    case.reason.assert_called_once()
+    assert len(case.prompts) == 1
+    assert case.github.submissions[0]["body"] == final + "\n\n" + pending["marker"]
+
+
+@pytest.mark.parametrize("configured, expected", [
+    ({}, ["pnpm test"]),
+    ({"*": ["verify-project"]}, ["verify-project"]),
+    ({"Acme/Lib": ["check-lib", "test-lib"], "*": ["other"]}, ["check-lib", "test-lib"]),
+])
+def test_review_checks_run_once_and_both_reviewers_get_prepared_runtime(case, monkeypatch, configured, expected):
+    head = _review_checkout(case)
+    (head / "package.json").write_text('{"packageManager":"pnpm@10.9.0","scripts":{"test":"vitest"}}')
+    (head / ".node-version").write_text("22")
+    (head / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    case.config.update(checks=configured, auto_prepare=True)
+    runtime = case.root / "runtime"
+    prepared, ran = [], []
+
+    def prepare(recipe, checkout, cache, repo, emit):
+        prepared.append((recipe.node, recipe.pnpm, checkout, repo))
+        return runtime
+
+    def checks(checkout, bundle, commands, run):
+        assert checkout == head and bundle == runtime
+        for i, command in enumerate(commands, 1):
+            ran.append(command)
+            run(i, command, lambda: "private process output")
+
+    def ask(stage, checkout, prompt, **kwargs):
+        if stage == "discovering_checks":
+            assert not configured
+            return '{"checks":[]}'
+        assert checkout == head and kwargs["runtime"] == runtime
+        assert ran == expected and "private process output" not in prompt
+        assert f"{len(expected)} passed" in prompt
+        case.prompts.append(prompt)
+        return json.dumps({"verdict": "REQUEST_CHANGES", "body": "The counter starts at two.",
+                           "findings": [{"path": "lib.py", "line": 1, "body": "Initialize the counter at one."}]})
+
+    monkeypatch.setattr("arondir.workflow.prepare_runtime", prepare)
+    case.project_checks = checks
+    case.ask = ask
+    case.github.lose_response = True
+    with pytest.raises(ConnectionError):
+        case.poll()
+    case.poll(1)
+    assert prepared == [("22", "10.9.0", head, "acme/lib")]
+    assert ran == expected and len(case.prompts) == 2 and len(case.github.submissions) == 1
+    assert "private process output" not in (case.root / "review-watch.json").read_text()
+
+
+def test_review_runs_configured_checks_without_discovery_and_isolates_writes(case):
+    from arondir.harness import Harness
+
+    head = _review_checkout(case)
+    (head / "package.json").write_text("invalid")
+    (head / ".git").mkdir()
+    tool = case.root / "toolchains" / "test" / "bin" / "test-lib"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    case.config.update(auto_prepare=False, checks={"*": ["test-lib"]})
+    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5,
+                           data_dir=str(case.root), toolchains=["test"]), lambda *a, **k: None)
+    workspaces = []
+
+    def verify(stage, workspace, mounts, command, **kwargs):
+        assert stage == "verification" and command[-1] == "test-lib"
+        assert not (workspace / ".git").exists()
+        (workspace / "lib.py").write_text("changed by checks")
+        workspaces.append(workspace)
+
+    harness._run = verify
+    case.project_checks = harness.project_checks
+    case.poll()
+    assert len(workspaces) == 1 and not workspaces[0].exists()
+    assert (head / "lib.py").read_text() == "x = 2\n"
+    assert "1 passed" in case.prompts[0]
+
+
+def test_review_cannot_approve_a_failed_local_check_or_publish_its_diagnostics(case):
+    from arondir.harness import HarnessError
+
+    _review_checkout(case)
+    case.config["checks"] = {"acme/lib": ["private-test"]}
+
+    def checks(checkout, runtime, commands, run):
+        def fail():
+            raise HarnessError("Sandbox verification exited with status 1\nsensitive stderr")
+        run(1, commands[0], fail)
+
+    case.project_checks = checks
+    case.poll(supervised=True)
+    assert not case.github.submissions
+    assert "failed" in case.prompts[0] and "Do not approve" in case.prompts[0]
+    assert "private-test" not in case.prompts[0] and "sensitive stderr" not in case.prompts[0]
+    assert case.state()["requests"][0]["status"] == "blocked"
+    case.ask = lambda *a: json.dumps({"verdict": "REQUEST_CHANGES", "body": "The first ID is skipped.",
+                                     "findings": [{"path": "lib.py", "line": 1, "body": "Start IDs at one."}]})
+    case.poll(301)
+    assert case.github.submissions[0]["state"] == "CHANGES_REQUESTED"
+
+
+def test_review_setup_failure_stays_private_and_retries(case):
+    head = _review_checkout(case)
+    case.config["auto_prepare"] = True
+    (head / "package.json").write_text('{"packageManager":"pnpm@10.9.0"}')
+    case.poll(supervised=True)
+    assert not case.prompts and not case.github.submissions
+    assert case.state()["requests"][0]["status"] == "blocked"
+    (head / "package.json").write_text("{}")
+    case.poll(301)
+    assert len(case.github.submissions) == 1
 
 
 def test_discovery_is_bounded_and_consent_is_bound_to_a_live_pr(case):
@@ -600,7 +870,7 @@ def test_new_comments_immediately_bypass_delay_after_an_automatic_question(case)
     case.poll()
     assert case.github.submissions[0]["state"] == "COMMENTED"
     assert "offline" in case.github.submissions[0]["body"]
-    case.ask = lambda *a: '{"verdict":"COMMENT","body":"Understood."}'
+    case.ask = lambda *a: '{"verdict":"COMMENT","body":"The cached result remains available offline."}'
     case.github.data["head"]["sha"] = "c" * 40
     case.github.thread.append({"id": 42, "user": {"login": "dev"}, "body": "Yes"})
     case.poll(1)
@@ -1102,7 +1372,7 @@ def test_auto_review_discovers_open_pr_without_request_and_posts_as_app(auto_cas
     assert len(case.prompts) == len(gh.submissions) == 1
     assert "Repository auto-review" in case.prompts[0]
     assert gh.submissions[0]["user"]["login"] == "green-elf[bot]"
-    assert gh.submissions[0]["body"].startswith("Looks good.")
+    assert gh.submissions[0]["body"].startswith("The counter now starts at two.")
     assert case.state()["configured_repos"] == ["acme/lib"]
     gh.data["head"]["sha"] = "c" * 40
     case.poll(122)
@@ -2259,6 +2529,8 @@ def test_auto_review_check_tracks_the_published_review_and_inline_findings(check
     case.poll(1)
     check, = gh.runs
     assert check["status"] == "completed" and check["conclusion"] == conclusion
+    assert check["output"]["summary"].endswith("PR #7.")
+    assert check["head_sha"][:8] in check["output"]["summary"]
     assert gh.updates == [71]
     assert check["details_url"] == gh.submissions[0]["html_url"]
     assert gh.payloads[0]["comments"] == [dict(f, side="RIGHT") for f in findings]

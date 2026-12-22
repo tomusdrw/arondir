@@ -9,6 +9,14 @@ See [setup and troubleshooting](../README.md#automatic-pr-reviews) for operator 
 3. `ReviewWatch.inspect` checks the live PR and samples the timeline and discussion. `row["change"]` controls when to refresh those inputs. `_schedule` compares the latest head, target branch, request generation and discussion with `local["review_event"]`, the last attempt. `row["handled"]` advances only after a confirmed submission. Keep these records separate so a failed attempt remains retryable.
 4. `ReviewJob` adapts the watcher state to [the shared review workflow](../arondir/review.py). [Project guidance](../arondir/review_rules.py) comes from the verified base commit. A second session verifies proposed blockers. Recheck the live diff and consent before spending that second session and again before publication. Automatic reviews continue watching after every verdict.
 
+## Local checks and author-facing text
+
+All review sources use the same path. After consent and the evidence check, discovery reads the PR head with proposed agent instructions hidden. The worker runs selected checks in a separate offline copy of the complete head without Git metadata. Reviewers have read-only access to the code, prepared binaries and project dependencies. A second session can confirm blocking findings without repeating the checks. No review invokes a repair.
+
+Pass only the outcome to the reviewer. A failed check prevents approval and does not establish a regression on its own. Preserve GitHub's required checks as a separate approval condition.
+
+[Review wording](../arondir/review_text.py) applies to review bodies, inline findings, replies and clarification questions. For a draft that contains process notes or exceeds its length limit, a tool-free editor receives only the affected text fields. Validate the revised text again. Keep the verdict, locations, recipients and receipt marker under controller control. When recovering a saved submission, look for a receipt before revisiting old wording.
+
 ## Review identity
 
 The `pr_review` setting in the [local GitHub configuration](../README.md#choose-an-identity-per-task) selects the credentials for discovery, policy reads, checkouts, reviews and follow-up. Direct requests and withdrawals always target the `owner` user. A bot review can leave that request open. The same request, head and discussion must remain idle after a confirmed submission. Check the publishing actor when reconciling a pending review or filtering earlier comments. A change of publishing identity must never cause a pending write to be sent again under the new login.

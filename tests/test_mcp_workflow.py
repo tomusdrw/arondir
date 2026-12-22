@@ -427,6 +427,12 @@ class _FakeReviewGitHub:
         return submitted
 
 
+class _ReviewChecks:
+    def project_checks(self, checkout, runtime, commands, run):
+        assert runtime is None and commands == ["true"]
+        run(1, commands[0], lambda: "private check output")
+
+
 class _FakeReviewGit:
     def fetch_pull(self, number, sha):
         pass
@@ -463,9 +469,10 @@ def test_mcp_private_review_returns_findings_without_posting_to_github(tmp_path:
     # PR authored by owner ("worker") with no requested_reviewers
     github = _FakeReviewGitHub(pr_author="worker", requested_reviewers=[])
 
-    class PrivateReviewHarness:
+    class PrivateReviewHarness(_ReviewChecks):
         def ask(self, stage, checkout, prompt):
             assert stage == "reviewing"
+            assert "1 passed" in prompt and "private check output" not in prompt
             return json.dumps({
                 "verdict": "REQUEST_CHANGES",
                 "body": "Greeting needs punctuation.",
@@ -523,12 +530,13 @@ def test_mcp_published_review_bypasses_requested_reviewers_and_posts(tmp_path: P
     # Another author's PR with NO requested_reviewers
     github = _FakeReviewGitHub(pr_author="contributor", requested_reviewers=[])
 
-    class PublishedReviewHarness:
+    class PublishedReviewHarness(_ReviewChecks):
         def ask(self, stage, checkout, prompt):
             assert stage == "reviewing"
+            assert "1 passed" in prompt and "private check output" not in prompt
             return json.dumps({
                 "verdict": "APPROVE",
-                "body": "Looks good to merge.",
+                "body": "The greeting includes the requested punctuation.",
             })
 
     workflow = Workflow(
@@ -639,10 +647,10 @@ def test_mcp_review_fingerprint_changes_after_clarification_answer(tmp_path: Pat
     github = _FakeReviewGitHub(pr_author="worker", requested_reviewers=[])
     responses = iter([
         json.dumps({"question": "Should backwards compatibility with v1 payloads be preserved?"}),
-        json.dumps({"verdict": "APPROVE", "body": "Looks good after clarification."}),
+        json.dumps({"verdict": "APPROVE", "body": "The greeting uses the requested punctuation."}),
     ])
 
-    class ClarifyReviewHarness:
+    class ClarifyReviewHarness(_ReviewChecks):
         def ask(self, stage, checkout, prompt):
             return next(responses)
 
