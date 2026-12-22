@@ -121,7 +121,14 @@ def _require_text(data, field):
     return value
 
 
-def _validate_response(stage, data, *, comment_only=False):
+def _validate_finding_metadata(item):
+    if "rule_id" in item:
+        _require_text(item, "rule_id")
+    if "severity" in item and item["severity"] not in ("blocking", "advisory"):
+        raise ResponseError("severity must be blocking or advisory")
+
+
+def _validate_response(stage, data, *, comment_only=False, allow_question=True, allowed_verdicts=None):
     if stage == "discovering_checks":
         checks = data.get("checks")
         if not isinstance(checks, list) or not all(isinstance(item, str) for item in checks):
@@ -130,6 +137,8 @@ def _validate_response(stage, data, *, comment_only=False):
     # Questions take precedence over edits and verdicts. The caller still applies
     # its privacy, repository, authorization and publication checks to the result.
     if "question" in data:
+        if not allow_question:
+            raise ResponseError("Questions are not allowed in this stage")
         return {"question": _require_text(data, "question")}
     if stage == "planning":
         if "plan_path" not in data or "public_title" in data:
@@ -155,21 +164,38 @@ def _validate_response(stage, data, *, comment_only=False):
                 raise ResponseError("Each reply must include an integer id")
             _require_text(reply, "body")
     elif stage == "reviewing":
-        if data.get("verdict") not in ("APPROVE", "COMMENT", "REQUEST_CHANGES"):
-            raise ResponseError("verdict must be APPROVE, COMMENT or REQUEST_CHANGES")
+        verdicts = (
+            tuple(allowed_verdicts)
+            if allowed_verdicts is not None
+            else ("APPROVE", "COMMENT", "REQUEST_CHANGES")
+        )
+        if data.get("verdict") not in verdicts:
+            if allowed_verdicts is None:
+                raise ResponseError("verdict must be APPROVE, COMMENT or REQUEST_CHANGES")
+            raise ResponseError(f"verdict must be one of {', '.join(verdicts)}")
         _require_text(data, "body")
         if "terminal" in data and type(data["terminal"]) is not bool:
             raise ResponseError("terminal must be a JSON boolean")
         findings = data.get("findings", [])
         if not isinstance(findings, list):
             raise ResponseError("findings must be an array of objects")
-        if data["verdict"] == "REQUEST_CHANGES" and not comment_only and not findings:
-            raise ResponseError("Blocking review verdict requires localized findings")
+        pr_findings = data.get("pr_findings", [])
+        if not isinstance(pr_findings, list):
+            raise ResponseError("pr_findings must be an array of objects")
+        if data["verdict"] == "REQUEST_CHANGES" and not comment_only and not (findings or pr_findings):
+            raise ResponseError("Blocking review verdict requires findings")
         for finding in findings:
             if not isinstance(finding, dict) or type(finding.get("line")) is not int or finding["line"] < 1:
                 raise ResponseError("Each finding must include a positive integer line")
             _require_text(finding, "path")
             _require_text(finding, "body")
+            _validate_finding_metadata(finding)
+        for pr_finding in pr_findings:
+            if not isinstance(pr_finding, dict):
+                raise ResponseError("Each pr_finding must be an object")
+            _require_text(pr_finding, "title")
+            _require_text(pr_finding, "body")
+            _validate_finding_metadata(pr_finding)
     return data
 
 
@@ -650,13 +676,14 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             raise WorkflowError("Public content contains private or local data")
         return value
 
-    def _private_content(self, job, text):
+    def _private_content(self, job, text, *, extra_private=()):
         if not text.strip():
             return
         self._public(job, text)
         # Spec prose, MCP clarifications, and MCP steering belong in private inputs.
         # Attachments are intentionally excluded so prototype code can be implemented.
         private_texts = [job.body, job.local.get("private_plan", "")]
+        private_texts.extend(item for item in (extra_private or ()) if isinstance(item, str) and item)
         if self._is_mcp(job):
             record = getattr(job, "record", None)
             mcp = record.get("mcp") if isinstance(record, dict) else None
@@ -1019,28 +1046,53 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             return self.harness.ask(stage, checkout, prompt, **kwargs)
         return self.harness.ask(stage, checkout, prompt)
 
-    def _ask_structured(self, job, stage, checkout, prompt, *, schema, runtime=None, comment_only=False):
+    def _ask_structured(
+        self,
+        job,
+        stage,
+        checkout,
+        prompt,
+        *,
+        schema,
+        runtime=None,
+        comment_only=False,
+        allow_question=True,
+        allowed_verdicts=None,
+    ):
         contract = f"Return exactly one JSON object. {schema}"
         if stage != "discovering_checks":
-            contract += (
-                ' If a product decision is required, return {"question":"one actionable public-safe question"} instead. '
-                "Keep private instructions, secrets and local paths out of public fields."
-            )
+            if allow_question:
+                contract += (
+                    ' If a product decision is required, '
+                    'return {"question":"one actionable public-safe question"} instead.'
+                )
+            contract += " Keep private instructions, secrets and local paths out of public fields."
         task = f"{prompt}\n\n{contract}"
         output = self._ask(job, stage, checkout, task, runtime=runtime)
+        effective_verdicts = (
+            tuple(allowed_verdicts)
+            if allowed_verdicts is not None
+            else ("APPROVE", "COMMENT", "REQUEST_CHANGES")
+        )
         decision = {}
         for attempt in range(_FORMAT_RETRIES + 1):
             try:
                 data = structured(output)
                 if "question" not in data:
-                    if stage == "reviewing" and data.get("verdict") in ("APPROVE", "COMMENT", "REQUEST_CHANGES"):
+                    if stage == "reviewing" and data.get("verdict") in effective_verdicts:
                         decision.setdefault("verdict", data["verdict"])
                     if stage == "maintaining" and type(data.get("changed")) is bool:
                         decision.setdefault("changed", data["changed"])
                     for field, value in decision.items():
                         if field in data and data[field] != value:
                             raise WorkflowError(f"Formatting cannot change the {field} decision")
-                result = _validate_response(stage, data, comment_only=comment_only)
+                result = _validate_response(
+                    stage,
+                    data,
+                    comment_only=comment_only,
+                    allow_question=allow_question,
+                    allowed_verdicts=allowed_verdicts,
+                )
                 if attempt and stage == "maintaining":
                     # A formatter cannot authorize posting replies or resolving review threads.
                     for field in ("addressed", "replies"):
