@@ -46,7 +46,17 @@ RUN set -eu; \
     PATH="/opt/pi/bin:$PATH" test "$(/opt/pi/bin/pi --version)" = "1.10.0"
 COPY README.md LICENSE pyproject.toml ./
 COPY arondir ./arondir
-RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+# Test subprocesses, including isolated Python invocations from another cwd,
+# must import the checked-out project. Never install the worker in this venv.
+RUN pip wheel --no-cache-dir --wheel-dir /wheels --group dev . \
+    && python -m venv --without-pip /usr/local/share/arondir/test-python \
+    && find /wheels -name '*.whl' ! -name 'arondir_worker-*.whl' \
+       -exec pip --python /usr/local/share/arondir/test-python install --no-index --no-deps {} + \
+    && cd /tmp \
+    && /usr/local/share/arondir/test-python/bin/python -c \
+       "import importlib.util, httpx, jwt, mcp, pytest, yaml; assert importlib.util.find_spec('arondir') is None" \
+    && site=$(/usr/local/share/arondir/test-python/bin/python -c "import sysconfig; print(sysconfig.get_path('purelib'))") \
+    && printf '%s\n' /workspace > "$site/workspace.pth"
 
 FROM python:3.15-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -57,6 +67,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -o arondir -g arondir -m 0700 /var/lib/arondir
 COPY --from=build /usr/local/bin/opencode /usr/local/bin/
 COPY --from=build /opt/pi /opt/pi
+COPY --from=build /usr/local/share/arondir/test-python /usr/local/share/arondir/test-python
 COPY --from=build /wheels /tmp/wheels
 RUN pip install --no-cache-dir --no-index --find-links=/tmp/wheels arondir-worker && rm -rf /tmp/wheels
 COPY deploy/licenses/opencode-LICENSE /usr/share/doc/opencode/copyright

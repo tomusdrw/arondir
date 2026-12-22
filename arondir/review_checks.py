@@ -9,11 +9,11 @@ _MAX_UPDATES = 8
 _RETRIES_PER_SCAN = 2
 _RETRY_SECONDS = 60
 _RESULTS = {
-    "approved": ("success", "Approved"),
-    "commented": ("neutral", "Review comments published"),
-    "changes_requested": ("failure", "Changes requested"),
-    "stopped": ("cancelled", "Review stopped or superseded"),
-    "failed": ("action_required", "Review interrupted"),
+    "approved": ("success", "Approved", "Arondir approved {commit} on PR #{pr}."),
+    "commented": ("neutral", "Review comments published", "See the feedback on {commit} in PR #{pr}."),
+    "changes_requested": ("failure", "Changes requested", "Address the findings on {commit} in PR #{pr}."),
+    "stopped": ("cancelled", "Review stopped", "The review of {commit} on PR #{pr} is no longer active."),
+    "failed": ("action_required", "Review interrupted", "No verdict was confirmed for {commit} on PR #{pr}."),
 }
 
 
@@ -140,9 +140,9 @@ def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
 
 
 def _completion(row, check):
-    conclusion, title = _RESULTS[check["result"]]
+    conclusion, title, summary = _RESULTS[check["result"]]
     payload = {"status": "completed", "conclusion": conclusion,
-               "output": {"title": title, "summary": f"{title} for PR #{row['number']}."}}
+               "output": {"title": title, "summary": summary.format(commit=check["head"][:8], pr=row["number"])}}
     if check.get("url"):
         payload["details_url"] = check["url"]
     return payload

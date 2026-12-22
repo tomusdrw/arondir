@@ -1,9 +1,10 @@
-"""Discover Node/pnpm preparation inputs and validate proposed local checks."""
+"""Discover project preparation inputs and validate proposed local checks."""
 
 import hashlib
 import json
 import re
 import stat
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,8 +76,9 @@ _INVOCATION = re.compile(
 )
 _SCRIPT_CHECK = re.compile(r"(pnpm|npm|yarn|bun) (?:run )?([A-Za-z0-9][A-Za-z0-9_.:-]*)")
 # Projects with tests but no published instructions can also use conventional runners.
+_PYTEST = "python3 -m pytest -q"
 _CONVENTIONAL_CHECK = re.compile(
-    r"(?:(?:uv run (?:--offline )?)?(?:python3? -m )?(?:pytest|unittest|ruff check|mypy|flake8)"
+    r"(?:(?:uv run (?:--offline )?)?(?:python3? -m )?(?:(?P<pytest>pytest)|unittest|ruff check|mypy|flake8)"
     r"|cargo (?:test|check|clippy)|go (?:test|vet)|dotnet test|node --test|vitest run|jest|eslint"
     r"|(?:make|just) (?:test|check|verify|validate|lint|typecheck|build|qa))(?: |$)"
 )
@@ -118,7 +120,7 @@ def _local_executable(root, path):
     return entry is not None and stat.S_ISREG(entry[1]) and bool(entry[1] & 0o111)
 
 
-def proposed_checks(checkout, proposals):
+def proposed_checks(checkout, proposals, *, required=()):
     """Return bounded, non-shell verification commands in the agent's order."""
     if not isinstance(proposals, list):
         return []
@@ -155,7 +157,11 @@ def proposed_checks(checkout, proposals):
         elif "/" in executable:
             if not _local_executable(checkout, executable):
                 continue
-        elif not _CONVENTIONAL_CHECK.match(command):
+        elif match := _CONVENTIONAL_CHECK.match(command):
+            # The required full suite already covers proposed flags and test paths.
+            if match["pytest"] and _PYTEST in required:
+                continue
+        else:
             if documented is None:
                 documented = set(_documented_checks(checkout))
             if command not in documented:
@@ -206,6 +212,25 @@ def _read(root, name, limit=1024 * 1024):
 
 def _mapping(value):
     return value if isinstance(value, dict) else {}
+
+
+def pytest_checks(checkout: Path) -> tuple[str, ...]:
+    """Recognize pytest projects without running or interpolating manifest text."""
+    try:
+        data = _read(checkout, "pyproject.toml")
+        manifest = tomllib.loads(data.decode("utf-8")) if data else {}
+    except (PreparationBlocked, ValueError, RecursionError):
+        return ()
+    groups = _mapping(manifest.get("dependency-groups"))
+    project = _mapping(manifest.get("project"))
+    extras = _mapping(project.get("optional-dependencies"))
+    dependencies = [project.get("dependencies"), *groups.values(), *extras.values()]
+    if "pytest" in _mapping(manifest.get("tool")) or any(
+        isinstance(item, str) and re.match(r"(?i)^\s*pytest\s*(?:[<>=!~;\[]|$)", item)
+        for items in dependencies if isinstance(items, list) for item in items
+    ):
+        return (_PYTEST,)
+    return ()
 
 
 def _registry_blocker(root):

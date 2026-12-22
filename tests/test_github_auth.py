@@ -294,7 +294,9 @@ def test_explicit_app_review_can_publish_on_owner_pr(app_config, tmp_path, monke
 
     monkeypatch.setattr(GitHub, "review", submit)
     harness, git = Mock(), Mock()
-    harness.ask.return_value = '{"verdict":"APPROVE","body":"Looks good."}'
+    git.return_value.prepare.return_value = tmp_path
+    cfg["auto_prepare"] = False
+    harness.ask.return_value = '{"verdict":"APPROVE","body":"Legacy manifests retain their file order."}'
     git.return_value.text.return_value = "diff"
     worker = Workflow(cfg, harness, Mock(), git_factory=git)
     store = Store(cfg, Mock())
@@ -352,7 +354,8 @@ def test_explicit_app_review_rechecks_mcp_consent_before_publication(app_config,
     submit = Mock(side_effect=AssertionError("Review posted without publication consent"))
     monkeypatch.setattr(GitHub, "review", submit)
     with worker.github_task("pr_review"):
-        worker._intent(job, "review", sha=pull["head"]["sha"], base=pull["base"], outcome="commented", payload={})
+        worker._intent(job, "review", sha=pull["head"]["sha"], base=pull["base"], outcome="commented",
+                       marker="<!-- id -->", payload={"body": "The check covers empty names.\n\n<!-- id -->"})
         worker._submit_review(job, "acme/lib", 7, [])
     assert job.meta["blocker"] == blocker
     assert "pending" not in job.local
@@ -525,7 +528,9 @@ def test_automatic_app_review_finds_user_request_and_recovers_lost_response(app_
     monkeypatch.setattr(GitHub, "review_threads", lambda *args: [])
     monkeypatch.setattr(GitHub, "checks", lambda *args: [])
     harness, git = Mock(), Mock()
-    harness.ask.return_value = '{"verdict":"APPROVE","body":"Looks good."}'
+    git.return_value.prepare.return_value = tmp_path
+    cfg["auto_prepare"] = False
+    harness.ask.return_value = '{"verdict":"APPROVE","body":"Legacy manifests retain their file order."}'
     git.return_value.text.return_value = "diff"
     for now in range(3):
         worker = Workflow(cfg, harness, Mock(), git_factory=git)

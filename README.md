@@ -357,6 +357,10 @@ Use [AGENTS.md](https://agents.md/) for portable guidance. Arondir reads the roo
 
 All review modes take advisory rules from regular files at the verified **base commit**. Proposed changes to those rules remain visible in the diff. Guidance is bounded to 1,024 changed paths, 64 files (64 KiB each, 128 KiB combined) and 24 KiB of prompt text. Malformed or oversized rules can be skipped. The read-only reviewer inspects the diff, surrounding code, callers, tests, prior threads and CI. In automatic mode a separate model session challenges proposed blocking findings. The controller checks inline locations against the diff and requires passing required checks for approval. Reviews never authorize branch edits or merging.
 
+Before a fresh review, Arondir runs the repository's [local checks](#automatic-project-preparation) on a disposable copy of the PR head. Both review sessions receive the same result. A failed local check prevents approval. A reviewer can still flag a defect supported by the diff. If no local check is configured or discovered, review proceeds with code, tests and GitHub evidence. Setup errors stay in the worker's diagnostics.
+
+The review describes the change in behavior. Inline findings identify the trigger, impact and a suggested fix or test. Follow-ups address remaining issues and questions. The worker screens summaries, findings, questions and replies for internal commentary before sending them to GitHub.
+
 ### Shared review policy on GitHub
 
 Keep the worker's credentials and local access limits on the host. To share the review policy, set these additional keys inside the local `[reviews]` table and put [this example](examples/arondir.toml) in the selected repository. Choose a trusted branch and restrict who can merge into it.
@@ -498,7 +502,9 @@ MCP auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an activ
 
 ## Automatic project preparation
 
-A repository-specific `[checks]` entry takes precedence over `"*"`. If neither is set, Arondir uses a read-only agent to inspect the clean checkout for offline verification commands. This lets it find project-specific checks in CI, build files and documentation across languages. It keeps the checks selected on the base commit even if a candidate edits the scripts or workflow files. A change still needs verification before publication.
+For implementations and reviews, a repository-specific `[checks]` entry takes precedence over `"*"`. Repository names are case-insensitive. If neither is set, Arondir uses a read-only agent to inspect the clean checkout for offline verification commands. This lets it find project-specific checks in CI, build files and documentation across languages. For implementations it keeps the checks selected on the base commit even if a candidate edits the scripts or workflow files.
+
+For reviews of Python projects that declare pytest in `pyproject.toml`, Arondir can select `python3 -m pytest -q` directly. The worker image includes a read-only Python environment with pytest and Arondir's runtime and development dependencies. Tests import the checked-out code. Use [local toolchains](#local-toolchains) for additional dependencies or a source installation. The worker does not install arbitrary Python packages from pull requests.
 
 For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir also discovers root verification scripts from CI and falls back to conventional script names. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts.
 
