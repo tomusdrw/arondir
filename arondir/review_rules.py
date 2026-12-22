@@ -362,7 +362,6 @@ def _apply_toml_overrides(
     *,
     source: str,
     trusted_layer: bool,
-    private_texts: list[str] | None = None,
 ) -> str:
     if "\0" in text:
         warnings.append(("review_rules_warning", {"path": source, "reason": "NUL byte in TOML"}))
@@ -374,7 +373,8 @@ def _apply_toml_overrides(
         return ""
     if not isinstance(doc, dict):
         return ""
-    unknown_top = doc.keys() - {"review", "rules"}
+    allowed_top = {"rules"} if trusted_layer else {"review", "rules"}
+    unknown_top = doc.keys() - allowed_top
     if unknown_top:
         warnings.append((
             "review_rules_warning",
@@ -382,7 +382,7 @@ def _apply_toml_overrides(
         ))
 
     instructions = ""
-    if "review" in doc:
+    if "review" in doc and not trusted_layer:
         review_tbl = doc["review"]
         if not isinstance(review_tbl, dict):
             warnings.append(("review_rules_warning", {"path": source, "reason": "[review] must be a table"}))
@@ -407,11 +407,7 @@ def _apply_toml_overrides(
                 else:
                     cleaned = raw_instr.strip()
                     if cleaned:
-                        if trusted_layer:
-                            if private_texts is not None:
-                                private_texts.append(cleaned)
-                        else:
-                            instructions = cleaned
+                        instructions = cleaned
 
     if "rules" in doc:
         rules_tbl = doc["rules"]
@@ -586,7 +582,7 @@ def resolve_review_rules(
         else:
             _apply_toml_overrides(
                 toml_text, rules_by_id, warnings,
-                source=toml_path, trusted_layer=True, private_texts=private_texts,
+                source=toml_path, trusted_layer=True,
             )
 
     repo_toml_text, repo_md_texts = _load_repo_arondir_blobs(target, base, warnings)

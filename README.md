@@ -382,7 +382,7 @@ locked: true
 Verify every new or modified handler checks authentication and ownership before reading or mutating records.
 ```
 
-To customize reviews per repository, commit `.arondir/review.toml` and optional `.arondir/reviews/*.md` files on the target base branch. Repository overrides on an unlocked built-in or global rule attach as untrusted addenda rather than replacing the trusted rule body:
+To customize reviews per repository, commit `.arondir/review.toml` and optional `.arondir/reviews/*.md` files on the target base branch. In `.arondir/review.toml`, `[rules.<id>]` adjusts metadata (`enabled`, `severity`, `pass`, `paths`, `exclude`) on unlocked built-in or global rules, while a colliding `.arondir/reviews/<id>.md` file attaches as an untrusted addendum rather than replacing the trusted rule body:
 
 ```toml
 # .arondir/review.toml

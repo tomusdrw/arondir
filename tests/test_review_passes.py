@@ -771,3 +771,109 @@ def test_global_rule_private_prose_is_blocked_on_review_output_and_non_automatic
     assert "pending" not in job.local
 
 
+def test_named_passes_without_default_still_receive_repo_instructions_and_legacy_guidance_on_pass0(tmp_path):
+    repo = "org/repo"
+    repo_toml = (
+        '[review]\n'
+        'instructions = "Always verify public API backwards compatibility."\n\n'
+        '[rules.defects]\npass = "core"\n\n'
+        '[rules.closing-issues]\nenabled = false\n\n'
+        '[rules.consistency]\npass = "core"\n\n'
+        '[rules.duplication]\npass = "core"\n\n'
+        '[rules.repo-fit]\npass = "design"\n\n'
+        '[rules.alternatives]\npass = "design"\n'
+    )
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": repo_toml,
+            "AGENTS.md": "Preserve deterministic ordering in outputs.",
+            "app.py": "x = 1\n",
+        },
+        {"app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    prompts = []
+
+    def ask(stage, checkout, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return json.dumps({"verdict": "APPROVE", "body": "Core pass clean.", "findings": []})
+        return json.dumps({"verdict": "COMMENT", "body": "Design pass clean.", "findings": []})
+
+    harness = Mock()
+    harness.ask.side_effect = ask
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 2
+    assert "Review pass: core" in prompts[0]
+    assert "Always verify public API backwards compatibility." in prompts[0]
+    assert "Preserve deterministic ordering in outputs." in prompts[0]
+    assert '"question"' not in prompts[0]
+    assert "Review pass: design" in prompts[1]
+    assert "Always verify public API backwards compatibility." not in prompts[1]
+    assert "Preserve deterministic ordering in outputs." not in prompts[1]
+
+
+def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    harness = Mock()
+    harness.ask.return_value = json.dumps({
+        "verdict": "COMMENT",
+        "body": "Draft feedback only.",
+        "findings": [
+            {
+                "rule_id": "defects",
+                "severity": "blocking",
+                "path": "app.py",
+                "line": 1,
+                "body": "Check edge case before marking ready.",
+            }
+        ],
+        "pr_findings": [
+            {
+                "rule_id": "closing-issues",
+                "severity": "blocking",
+                "title": "Missing flag handling",
+                "body": "Consider adding the CLI flag mentioned in the issue.",
+            }
+        ],
+    })
+    job = _make_auto_job(repo, head=head, comment_only=True)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert harness.ask.call_count == 1
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "COMMENT"
+    assert payload["comments"] == [
+        {
+            "path": "app.py",
+            "line": 1,
+            "side": "RIGHT",
+            "body": "**[advisory · defects]** Check edge case before marking ready.",
+        }
+    ]
+    assert "**[blocking" not in payload["comments"][0]["body"]
+    assert "### Blocking issues" not in payload["body"]
+    assert "### Suggestions & review notes" in payload["body"]
+    assert "[closing-issues] Missing flag handling" in payload["body"]
+
+

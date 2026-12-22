@@ -443,3 +443,26 @@ def test_repo_rules_read_strictly_from_base_and_reject_git_symlinks(tmp_path):
     assert "head-only" not in by_id
     assert any(event == "review_rules_warning" for event, _ in resolved.warnings)
     assert all("HEAD_OR_SYMLINK_SECRET" not in rule.body for rule in resolved.rules)
+
+
+def test_global_review_toml_warns_on_review_table(tmp_path):
+    from arondir.review_rules import resolve_review_rules
+
+    rules_dir = tmp_path / "reviews"
+    rules_dir.mkdir()
+    (rules_dir / "review.toml").write_text(
+        '[review]\ninstructions = "Should not be accepted globally."\n\n[rules.duplication]\nseverity = "blocking"\n',
+        encoding="utf-8",
+    )
+    git, base, head = _git_fixture(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"})
+    resolved = resolve_review_rules(
+        git, base, head, rules_dir=str(rules_dir), rules_dir_explicit=True, has_closing_issues=False,
+    )
+    assert any(
+        event == "review_rules_warning" and "['review']" in payload.get("reason", "")
+        for event, payload in resolved.warnings
+    )
+    assert all("Should not be accepted globally." not in text for text in resolved.private_texts)
+    assert resolved.repo_instructions == ""
+    by_id = {rule.id: rule for rule in resolved.rules}
+    assert by_id["duplication"].severity == "blocking"

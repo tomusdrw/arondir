@@ -101,7 +101,8 @@ SCHEMA = _table(
         instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
         rules_dir=_field("string", "Host directory for modular review rules. Empty disables it.", DEFAULT_REVIEW_RULES_DIR),
         max_passes=_field(
-            "integer", "Maximum review passes before escalation.", DEFAULT_MAX_PASSES, maximum=MAX_REVIEW_PASSES,
+            "integer", "Maximum review passes before overflow passes merge into default.", DEFAULT_MAX_PASSES,
+            maximum=MAX_REVIEW_PASSES,
         ),
         config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
         config_branch=_field("string", "Trusted branch for the review policy.", "main"),

@@ -296,3 +296,25 @@ def test_closing_issues_skips_transferred_issues_and_propagates_non_404_errors(m
 
     with pytest.raises(GitHubError, match="HTTP 500"):
         gh.closing_issues("org/repo", 1, {"body": "Fixes #16"})
+
+
+def test_closing_issues_caps_supplemental_rest_lookups_at_20(monkeypatch):
+    gh = GitHub()
+    monkeypatch.setattr(
+        gh,
+        "api",
+        lambda *a, **k: {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}},
+    )
+    issue_calls = []
+
+    def fake_issue(repo, number):
+        issue_calls.append(number)
+        raise GitHubError("GitHub GET failed (issue, HTTP 404)")
+
+    monkeypatch.setattr(gh, "issue", fake_issue)
+    monkeypatch.setattr(gh, "comments", lambda *a: [])
+
+    body = "\n".join(f"Fixes #{idx}" for idx in range(1, 31))
+    assert gh.closing_issues("org/repo", 1, {"title": "Many fixes", "body": body}) == []
+    assert len(issue_calls) == 20
+    assert issue_calls == list(range(1, 21))

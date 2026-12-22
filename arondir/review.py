@@ -92,7 +92,9 @@ def _merge_pr_findings(items):
     return [merged[key] for key in order]
 
 
-def _normalize_item_metadata(item, rule_map, default_rule_id, *, default_blocking: bool = True):
+def _normalize_item_metadata(
+    item, rule_map, default_rule_id, *, default_blocking: bool = True, comment_only: bool = False,
+):
     explicit_rule = "rule_id" in item
     explicit_severity = "severity" in item
     rule_id = item.get("rule_id") or default_rule_id
@@ -107,6 +109,8 @@ def _normalize_item_metadata(item, rule_map, default_rule_id, *, default_blockin
         severity = raw_severity
     else:
         severity = rule.severity if default_blocking else "advisory"
+    if comment_only and severity == "blocking":
+        severity = "advisory"
     return rule_id, severity, (explicit_rule or explicit_severity or ceiling_downgraded)
 
 
@@ -120,7 +124,7 @@ def _normalize_pass_result(result, pass_rules, *, comment_only=False):
     norm_findings = []
     for item in result.get("findings") or []:
         rule_id, severity, show_badge = _normalize_item_metadata(
-            item, rule_map, default_rule_id, default_blocking=default_blocking,
+            item, rule_map, default_rule_id, default_blocking=default_blocking, comment_only=comment_only,
         )
         norm_findings.append({
             "path": item["path"],
@@ -134,7 +138,7 @@ def _normalize_pass_result(result, pass_rules, *, comment_only=False):
     norm_pr_findings = []
     for item in result.get("pr_findings") or []:
         rule_id, severity, _ = _normalize_item_metadata(
-            item, rule_map, default_rule_id, default_blocking=default_blocking,
+            item, rule_map, default_rule_id, default_blocking=default_blocking, comment_only=comment_only,
         )
         norm_pr_findings.append({
             "title": item["title"],
@@ -749,8 +753,8 @@ class ReviewMixin:
                     return
             trusted_rules_json, untrusted_guidance_json, truncated = render_pass_rules(
                 pass_rules,
-                repo_instructions=resolved.repo_instructions if pass_name == "default" else "",
-                legacy_guidance=resolved.legacy_guidance if pass_name == "default" else (),
+                repo_instructions=resolved.repo_instructions if pass_index == 0 else "",
+                legacy_guidance=resolved.legacy_guidance if pass_index == 0 else (),
             )
             if truncated:
                 self._event(job, "review_rules_truncated", pass_name=pass_name)

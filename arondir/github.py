@@ -19,6 +19,7 @@ MAX_REST_PAGES = 20
 _REVIEW_REPO_BATCH = 20
 _REVIEW_PAGE_SIZE = 100
 _REVIEW_PAGE_LIMIT = 20
+_MAX_CLOSING_ISSUE_CANDIDATES = 20
 _CLOSING_FENCE_RE = re.compile(r"(`{3,}|~{3,})[\s\S]*?\1")
 _UNCLOSED_FENCE_RE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*)?$")
 _INLINE_CODE_RE = re.compile(r"(`+)[^\n`]*?\1")
@@ -773,10 +774,14 @@ class GitHub:
             if len(collected) >= 5:
                 break
         if len(collected) < 5 and isinstance(pull, dict):
+            attempts = 0
             for num in parse_closing_issue_numbers(repo, pull.get("title"), pull.get("body")):
                 if num in seen:
                     continue
                 seen.add(num)
+                if attempts >= _MAX_CLOSING_ISSUE_CANDIDATES:
+                    break
+                attempts += 1
                 try:
                     issue_data = self.issue(repo, num)
                 except GitHubError as error:
