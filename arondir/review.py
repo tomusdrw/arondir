@@ -817,7 +817,9 @@ class ReviewMixin:
                         "pr_findings": [],
                     }
                     break
-                self._question(job, self._public(job, raw_result["question"]), fingerprint, job.meta["source_pr_url"])
+                question_text = self._public(job, raw_result["question"])
+                self._private_content(job, question_text, extra_private=resolved.private_texts)
+                self._question(job, question_text, fingerprint, job.meta["source_pr_url"])
                 return
             normalized, downgraded = _normalize_pass_result(
                 raw_result, pass_rules, comment_only=comment_only,

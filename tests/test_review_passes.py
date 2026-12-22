@@ -715,3 +715,59 @@ def test_upgrade_legacy_fingerprint_avoids_re_reviewing_pr_with_closing_issues(t
     assert harness.ask.call_count == 1
     assert job.local["review_evidence"] == expected_new_fp
 
+
+@pytest.mark.parametrize("mode", ["review_output", "manual_question"])
+def test_global_rule_private_prose_is_blocked_on_review_output_and_non_automatic_question(tmp_path, mode):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    rules_dir = tmp_path / "global-rules"
+    rules_dir.mkdir()
+    secret_rule = (
+        "Always reject deployments touching internal billing ledgers without secondary approval from finance."
+    )
+    assert len(secret_rule) >= 70 and len(secret_rule.split()) >= 10
+    (rules_dir / "billing.md").write_text(
+        f"---\nid: billing\nseverity: advisory\n---\n{secret_rule}\n",
+        encoding="utf-8",
+    )
+    github = _make_github(repo, base, head)
+    harness = Mock()
+    if mode == "review_output":
+        harness.ask.return_value = json.dumps({
+            "verdict": "COMMENT",
+            "body": "Review complete.",
+            "pr_findings": [
+                {
+                    "rule_id": "billing",
+                    "severity": "advisory",
+                    "title": "Billing policy",
+                    "body": f"Policy says: {secret_rule}",
+                }
+            ],
+        })
+    else:
+        harness.ask.return_value = json.dumps({
+            "question": f"Can you confirm whether {secret_rule}",
+        })
+
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "reviews": {"rules_dir": str(rules_dir), "max_passes": 4},
+        },
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    with pytest.raises(WorkflowError, match="Target content copies private assignment prose"):
+        worker.run(job)
+
+    github.review.assert_not_called()
+    github.comment.assert_not_called()
+    assert "pending" not in job.local
+
+
