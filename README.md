@@ -353,9 +353,52 @@ Open **Tasks → Reviews → Review ledger** and compare **Last GitHub search** 
 
 ### Project rules and review depth
 
-Use [AGENTS.md](https://agents.md/) for portable guidance. Arondir reads the root file and those in directories containing changed code, plus root `CLAUDE.md` and `.github/copilot-instructions.md`. It understands [CodeRabbit path instructions](https://docs.coderabbit.ai/pr-reviews/review-instructions) in root `.coderabbit.yaml` or `.coderabbit.yml` and [instruction documents](https://docs.coderabbit.ai/configuration/documents) under root `.coderabbit/instructions/`. Supported patterns include `*`, `**`, `?`, bracket classes and a single brace list. Custom checks, nested package configurations and full Minimatch syntax are outside this subset.
+Arondir combines built-in review rules, optional global operator rules on the worker host, and repository rules read strictly from the verified **base commit**. Set these optional keys under `[reviews]` in `config.toml`:
 
-All review modes take advisory rules from regular files at the verified **base commit**. Proposed changes to those rules remain visible in the diff. Guidance is bounded to 1,024 changed paths, 64 files (64 KiB each, 128 KiB combined) and 24 KiB of prompt text. Malformed or oversized rules can be skipped. The read-only reviewer inspects the diff, surrounding code, callers, tests, prior threads and CI. In automatic mode a separate model session challenges proposed blocking findings. The controller checks inline locations against the diff and requires passing required checks for approval. Reviews never authorize branch edits or merging.
+- `rules_dir` (default `"reviews"`, resolved relative to `config.toml`'s directory; set `""` to disable): host directory for global `review.toml` and `*.md` rules. Stays local to the host, is excluded from `reviews.config_repo`, and cannot be pointed to a different path in the dashboard editor.
+- `max_passes` (integer `1`–`6`, default `4`): maximum rule-evaluation passes per review. `default` runs first, followed by named passes in alphabetical order; overflow passes fold into `default`.
+
+| Built-in rule ID | Default severity | Scope / trigger |
+| --- | --- | --- |
+| `defects` | `blocking` | Correctness, regressions, and security defects in the diff |
+| `closing-issues` | `blocking` | Linked same-repository closing issues (`requires_issues: true`) |
+| `consistency` | `advisory` | Adherence to existing codebase conventions and patterns |
+| `duplication` | `advisory` | Duplicated logic or reimplemented existing helpers |
+| `repo-fit` | `advisory` | Scope necessity and architectural fit (`pr` scope) |
+| `alternatives` | `advisory` | Simpler or safer alternative approaches (`pr` scope) |
+
+To customize rules globally across repositories, place Markdown files with YAML frontmatter (and optional `review.toml`) in `<rules_dir>/`. Setting `locked = true` prevents repositories from disabling, weakening, or overriding that rule (for example, `reviews/auth-guards.md`):
+
+```markdown
+---
+id: auth-guards
+title: Enforce authorization checks on new endpoints
+severity: blocking
+pass: security
+paths:
+  - "api/**"
+locked: true
+---
+Verify every new or modified handler checks authentication and ownership before reading or mutating records.
+```
+
+To customize reviews per repository, commit `.arondir/review.toml` and optional `.arondir/reviews/*.md` files on the target base branch. Repository overrides on an unlocked built-in or global rule attach as untrusted addenda rather than replacing the trusted rule body:
+
+```toml
+# .arondir/review.toml
+[review]
+instructions = "Prioritize backward compatibility for public CLI flags."
+
+[rules.alternatives]
+enabled = false
+
+[rules.defects]
+pass = "core"
+```
+
+Arondir also continues to read [AGENTS.md](https://agents.md/) (root and directories containing changed code), root `CLAUDE.md`, `.github/copilot-instructions.md`, [CodeRabbit path instructions](https://docs.coderabbit.ai/pr-reviews/review-instructions) in root `.coderabbit.yaml` or `.coderabbit.yml`, and [instruction documents](https://docs.coderabbit.ai/configuration/documents) under root `.coderabbit/instructions/`. Supported patterns include `*`, `**`, `?`, bracket classes and a single brace list. Custom checks, nested package configurations and full Minimatch syntax are outside this subset.
+
+All review modes take repository rules from regular files at the verified **base commit**. Proposed changes to those rules remain visible in the diff. Guidance is bounded to 1,024 changed paths, 64 files (64 KiB each, 128 KiB combined), `32 KiB` of trusted rules and `24 KiB` of untrusted guidance per pass. Malformed or oversized rules can be skipped. The read-only reviewer inspects the diff, surrounding code, callers, tests, linked closing issues, prior threads and CI. In automatic mode a separate model session challenges proposed blocking findings against their cited rule criteria. The controller checks inline locations against the diff and requires passing required checks for approval. Reviews never authorize branch edits or merging.
 
 ### Shared review policy on GitHub
 
