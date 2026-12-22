@@ -19,6 +19,137 @@ MAX_REST_PAGES = 20
 _REVIEW_REPO_BATCH = 20
 _REVIEW_PAGE_SIZE = 100
 _REVIEW_PAGE_LIMIT = 20
+_CLOSING_FENCE_RE = re.compile(r"(`{3,}|~{3,})[\s\S]*?\1")
+_UNCLOSED_FENCE_RE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*)?$")
+_INLINE_CODE_RE = re.compile(r"(`+)[^\n`]*?\1")
+_CLOSING_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[:\s]+"
+    r"(?:(?P<ref_repo>[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9_.-]+)#(?P<repo_num>[1-9][0-9]*)"
+    r"|#(?P<local_num>[1-9][0-9]*)"
+    r"|https://github\.com/(?P<url_repo>[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9_.-]+)/issues/(?P<url_num>[1-9][0-9]*))"
+)
+
+
+def parse_closing_issue_numbers(repo: str, *texts: str | None) -> list[int]:
+    """Return deduplicated same-repository issue numbers from closing keywords."""
+    repo_cf = repo.casefold()
+    seen = set()
+    numbers = []
+    for text in texts:
+        if not isinstance(text, str) or not text:
+            continue
+        cleaned = _CLOSING_FENCE_RE.sub("\x00", text)
+        cleaned = _UNCLOSED_FENCE_RE.sub("\x00", cleaned)
+        cleaned = _INLINE_CODE_RE.sub("\x00", cleaned)
+        for match in _CLOSING_KEYWORD_RE.finditer(cleaned):
+            ref_repo = match.group("ref_repo")
+            url_repo = match.group("url_repo")
+            if ref_repo is not None:
+                if ref_repo.casefold() != repo_cf:
+                    continue
+                num = int(match.group("repo_num"))
+            elif url_repo is not None:
+                if url_repo.casefold() != repo_cf:
+                    continue
+                num = int(match.group("url_num"))
+            else:
+                num = int(match.group("local_num"))
+            if num not in seen:
+                seen.add(num)
+                numbers.append(num)
+    return numbers
+
+
+def _normalize_issue_comment(comment: dict) -> dict:
+    user = comment.get("user")
+    author = comment.get("author")
+    if isinstance(user, dict):
+        login = user.get("login") or ""
+    elif isinstance(author, dict):
+        login = author.get("login") or ""
+    elif isinstance(author, str):
+        login = author
+    else:
+        login = ""
+    return {
+        "id": comment.get("id"),
+        "author": str(login),
+        "created_at": str(comment.get("created_at") or comment.get("createdAt") or ""),
+        "body": str(comment.get("body") or ""),
+    }
+
+
+def _normalize_closing_issue(repo: str, num: int, data: dict, raw_labels, raw_comments) -> dict:
+    labels = []
+    for label in raw_labels or []:
+        if isinstance(label, dict) and label.get("name"):
+            labels.append(str(label["name"]))
+        elif isinstance(label, str) and label:
+            labels.append(label)
+    comments = [
+        _normalize_issue_comment(comment)
+        for comment in (raw_comments or [])
+        if isinstance(comment, dict)
+    ]
+    return {
+        "number": int(data.get("number") or num),
+        "url": str(data.get("html_url") or data.get("url") or f"https://github.com/{repo}/issues/{num}"),
+        "title": str(data.get("title") or ""),
+        "state": str(data.get("state") or "").lower(),
+        "updated_at": str(data.get("updated_at") or data.get("updatedAt") or ""),
+        "labels": labels,
+        "body": str(data.get("body") or ""),
+        "comments": comments,
+    }
+
+
+def _closing_issues_json_bytes(issues: list[dict]) -> int:
+    return len(json.dumps(issues).encode("utf-8"))
+
+
+def _bound_closing_issues(issues: list[dict], max_bytes: int = 24 * 1024) -> list[dict]:
+    """Cap closing issues at 5 entries and max_bytes UTF-8 serialized JSON."""
+    marker = "\n...[truncated]"
+    bounded = [
+        {
+            **issue,
+            "labels": list(issue.get("labels") or []),
+            "comments": list(issue.get("comments") or []),
+            "body": str(issue.get("body") or ""),
+        }
+        for issue in issues[:5]
+    ]
+    while bounded and _closing_issues_json_bytes(bounded) > max_bytes:
+        with_comments = [item for item in bounded if item["comments"]]
+        if with_comments:
+            most = max(with_comments, key=lambda item: len(item["comments"]))
+            most["comments"].pop(0)
+            continue
+        longest = max(bounded, key=lambda item: len(item["body"]))
+        body = longest["body"]
+        if not body:
+            bounded.pop()
+            continue
+        raw = body[:-len(marker)] if body.endswith(marker) else body
+        if not raw:
+            longest["body"] = ""
+            continue
+        longest["body"] = marker
+        if _closing_issues_json_bytes(bounded) <= max_bytes:
+            lo, hi, best = 0, len(raw) - 1, 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                longest["body"] = raw[:mid] + marker
+                if _closing_issues_json_bytes(bounded) <= max_bytes:
+                    best = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            longest["body"] = raw[:best] + marker
+            break
+        if len(body) <= len(marker):
+            longest["body"] = ""
+    return bounded
 
 
 def _failure(result):
@@ -595,3 +726,81 @@ class GitHub:
             if not connection["pageInfo"]["hasNextPage"]:
                 return pulls
             cursor = connection["pageInfo"]["endCursor"]
+
+    def closing_issues(self, repo: str, number: int, pull: dict | None = None) -> list[dict]:
+        """Fetch up to 5 bounded same-repository issues closed by a pull request."""
+        owner, name = repo.split("/")
+        query = """query($owner: String!, $name: String!, $number: Int!) {
+          repository(owner: $owner, name: $name) {
+            pullRequest(number: $number) {
+              closingIssuesReferences(first: 20) {
+                nodes {
+                  number url title body state updatedAt
+                  repository { nameWithOwner }
+                  labels(first: 20) { nodes { name } }
+                  comments(first: 20) { nodes { id author { login } body createdAt } }
+                }
+              }
+            }
+          }
+        }"""
+        response = self.api("graphql", {"query": query, "variables": {
+            "owner": owner, "name": name, "number": int(number),
+        }})
+        data = (response or {}).get("data") or {}
+        pull_node = (data.get("repository") or {}).get("pullRequest") or {}
+        nodes = (pull_node.get("closingIssuesReferences") or {}).get("nodes") or []
+        collected = []
+        seen = set()
+        repo_cf = repo.casefold()
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            node_repo = (node.get("repository") or {}).get("nameWithOwner") or ""
+            if node_repo.casefold() != repo_cf:
+                continue
+            num = node.get("number")
+            if type(num) is not int or num < 1 or num in seen:
+                continue
+            seen.add(num)
+            collected.append(_normalize_closing_issue(
+                repo,
+                num,
+                node,
+                (node.get("labels") or {}).get("nodes"),
+                (node.get("comments") or {}).get("nodes"),
+            ))
+            if len(collected) >= 5:
+                break
+        if len(collected) < 5 and isinstance(pull, dict):
+            for num in parse_closing_issue_numbers(repo, pull.get("title"), pull.get("body")):
+                if num in seen:
+                    continue
+                seen.add(num)
+                try:
+                    issue_data = self.issue(repo, num)
+                except GitHubError as error:
+                    if "HTTP 404" in str(error) or "HTTP 410" in str(error):
+                        continue
+                    raise
+                if not isinstance(issue_data, dict) or "pull_request" in issue_data:
+                    continue
+                issue_repo = (issue_data.get("repository") or {}).get("full_name") or ""
+                if issue_repo and issue_repo.casefold() != repo_cf:
+                    continue
+                html_url = issue_data.get("html_url") or ""
+                if html_url:
+                    matched = SOURCE.match(html_url)
+                    if matched and matched["repo"].casefold() != repo_cf:
+                        continue
+                raw_comments = self.comments(repo, num)
+                collected.append(_normalize_closing_issue(
+                    repo,
+                    num,
+                    issue_data,
+                    issue_data.get("labels"),
+                    raw_comments,
+                ))
+                if len(collected) >= 5:
+                    break
+        return _bound_closing_issues(collected)
