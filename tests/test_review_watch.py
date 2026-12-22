@@ -164,7 +164,10 @@ def test_review_combines_pytest_with_validated_repository_checks_once(case):
     def ask(stage, checkout, prompt):
         if stage == "discovering_checks":
             assert "python3 -m pytest -q" in prompt
-            return json.dumps({"checks": ["pytest", "uv run pytest -q", "make verify-lib", "make test && push"]})
+            return json.dumps({"checks": [
+                "pytest", "uv run pytest -q", "python3 -m pytest -q -x",
+                "uv run --offline python -m pytest tests/test_lib.py", "make verify-lib", "make test && push",
+            ]})
         assert stage == "reviewing" and "2 passed" in prompt
         return '{"verdict":"APPROVE","body":"The initial ID now starts at two."}'
 
@@ -192,6 +195,8 @@ _REVIEW_NARRATION = (
     "I was unable to run the test suite.", "Testing was limited to code inspection.",
     "No local checks selected.", "Verification check 2 failed with status 1.",
     "Candidate project metadata failed verification.", "Tests: 2 passed.", "No further questions.",
+    "Test suite was not run.", "Test suite passed.", "I cannot install the package.", "Could not run pytest locally.",
+    "1 passed.", "**23 passed**", "The greeting is correct. 2 passed, 1 skipped.",
     "LGTM! The greeting is correct.", "Looks good to merge.", "Approved.",
 ])
 def test_review_does_not_publish_worker_status_or_generic_praise(text):
@@ -203,6 +208,10 @@ def test_review_does_not_publish_worker_status_or_generic_praise(text):
 @pytest.mark.parametrize("text", [
     "Approved requests still need a valid session before publication.",
     "Users cannot run a job after changing its title.",
+    "Cannot install the package on Python 3.15.",
+    "The service starts. Cannot run a second job until the first is deleted.",
+    "The worker cannot execute queued jobs after a restart.",
+    "2 failed requests trigger exponential backoff.",
     "The error message exposes the private assignment to other users.",
     "The test covers OSError. A malformed title raises ValueError and needs its own regression test.",
 ])
@@ -242,6 +251,15 @@ def test_review_never_posts_a_failed_or_unsafe_rewrite(case, reply):
     case.poll(supervised=True)
     case.reason.assert_called_once()
     assert not case.github.submissions
+    assert case.state()["requests"][0]["status"] == "blocked"
+
+
+def test_review_does_not_publish_a_check_count_as_an_approval(case):
+    case.ask = Mock(return_value='{"verdict":"APPROVE","body":"1 passed."}')
+    case.reason = Mock(return_value={"texts": ["1 passed."]})
+    case.poll(supervised=True)
+    assert not case.github.submissions
+    case.reason.assert_called_once()
     assert case.state()["requests"][0]["status"] == "blocked"
 
 

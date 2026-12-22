@@ -25,11 +25,19 @@ REVIEW = (
 _LIMITS = {"summary": 600, "finding": 1000, "question": 400, "reply": 600, "description": 1600}
 _MARKUP = str.maketrans("", "", "*_\x60")
 
-# Keep references to specific regression tests and genuine CI defects intact.
+# Match standalone results even when appended to a substantive paragraph.
+_CHECK_REPORT = re.compile(
+    r"(?:^|[.!?] )(?:[-+] )?\d+ (?:passed|failed|skipped|errors?)(?=$|[,!.?](?: |$)| in \d)",
+    re.IGNORECASE,
+)
+
+# A product defect can also start with "Cannot install" or "Cannot run".
 _PROCESS = re.compile(
-    r"(?:^|[.!?] |\b(?:I|we) (?:(?:was|were|am|are) )?)"
+    r"\b(?:I|we) (?:(?:was|were|am|are) )?"
     r"(?:could not|couldn't|cannot|can't|did not|didn't|unable to|not able to|haven't|wasn't able to) "
     r"(?:locally )?(?:run|execute|rerun|install|verify|test)\b"
+    r"|(?:^|[.!?] )(?:(?:the worker|the reviewer) )?(?:could not|couldn't|cannot|can't|did not|didn't|unable to) "
+    r"(?:locally )?(?:run|execute|rerun) (?:the )?(?:tests|test suite|checks|pytest)(?: locally)?(?=[.!?]|$)"
     r"|\b(?:"
     r"no (?:new |further |additional )*(?:public |clarifying |clarification )?questions?(?:(?=[.!]|$)| "
     r"(?:(?:are|is|were|was) )?(?:needed|required|necessary|remain|to ask))"
@@ -37,11 +45,11 @@ _PROCESS = re.compile(
     r"|no local checks selected|verification check \d+ failed|candidate project metadata failed verification"
     r"|(?:in|from|within) (?:this|my|the current) (?:local )?(?:workspace|sandbox|environment)"
     r"|(?:verification|validation|review|testing) (?:relied on|was based on|was limited to)"
-    r"|(?:local )?(?:tests|checks|test execution|testing|verification|pytest) "
+    r"|(?:local )?(?:tests|test suites?|checks|test execution|testing|verification|pytest) "
     r"(?:(?:was|were|is|are) )?(?:unavailable|not (?:available|installed|run|executed)|could not be run)"
     r"|(?:I|we) (?:ran|executed|reviewed|inspected|verified|checked)"
-    r"|(?:local )?(?:tests|verification|checks)[: ]+(?:\d+ passed|not run|skipped|passed locally)"
-    r"|(?:all |local )?(?:tests|checks) (?:have )?passed|as an AI"
+    r"|(?:local )?(?:tests|test suites?|verification|checks)[: ]+(?:\d+ passed|not run|skipped|passed locally)"
+    r"|(?:all |local )?(?:tests|test suites?|checks) (?:(?:has|have) )?passed|as an AI"
     r")\b",
     re.IGNORECASE,
 )
@@ -51,7 +59,7 @@ def needs_edit(kind, text):
     plain = " ".join(text.translate(_MARKUP).split()).replace("’", "'")
     return (
         len(text) > _LIMITS[kind] or not plain or "<!--" in text or "\x00" in text
-        or bool(_PROCESS.search(plain))
+        or bool(_CHECK_REPORT.search(plain) or _PROCESS.search(plain))
         or bool(re.match(r"(?i)^(?:lgtm|looks good|great work|(?:approved|understood)(?=[.!:,]|$))\b", plain))
         or (kind == "question" and not plain.endswith("?"))
     )

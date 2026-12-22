@@ -78,7 +78,7 @@ _SCRIPT_CHECK = re.compile(r"(pnpm|npm|yarn|bun) (?:run )?([A-Za-z0-9][A-Za-z0-9
 # Projects with tests but no published instructions can also use conventional runners.
 _PYTEST = "python3 -m pytest -q"
 _CONVENTIONAL_CHECK = re.compile(
-    r"(?:(?:uv run (?:--offline )?)?(?:python3? -m )?(?:pytest|unittest|ruff check|mypy|flake8)"
+    r"(?:(?:uv run (?:--offline )?)?(?:python3? -m )?(?:(?P<pytest>pytest)|unittest|ruff check|mypy|flake8)"
     r"|cargo (?:test|check|clippy)|go (?:test|vet)|dotnet test|node --test|vitest run|jest|eslint"
     r"|(?:make|just) (?:test|check|verify|validate|lint|typecheck|build|qa))(?: |$)"
 )
@@ -134,10 +134,6 @@ def proposed_checks(checkout, proposals, *, required=()):
                 or re.search(r" --?(?:help|version|fix|write|exec|watch|h|V)\b", command)):
             continue
         executable = command.partition(" ")[0]
-        if _PYTEST in required and re.fullmatch(
-            r"(?:uv run (?:--offline )?)?(?:python3? -m )?pytest(?: -[qv]+)?", command
-        ):
-            continue
         if executable in {"true", "false", "echo", "printf", "exit", "sh", "bash", "git", "gh", "rm", "env"}:
             continue
         if match := _SCRIPT_CHECK.fullmatch(command):
@@ -161,7 +157,11 @@ def proposed_checks(checkout, proposals, *, required=()):
         elif "/" in executable:
             if not _local_executable(checkout, executable):
                 continue
-        elif not _CONVENTIONAL_CHECK.match(command):
+        elif match := _CONVENTIONAL_CHECK.match(command):
+            # The required full suite already covers proposed flags and test paths.
+            if match["pytest"] and _PYTEST in required:
+                continue
+        else:
             if documented is None:
                 documented = set(_documented_checks(checkout))
             if command not in documented:
