@@ -21,6 +21,7 @@ from .conversations import (
 from .coordination import WORK_TYPES, _source
 from .inbox import InboxClient, _repo_from_pr_url, is_session_revoked
 from .local_model import ModelHTTPError, request_json
+from .run_diagnostics import process_diagnosis
 from .task_plans import MAX_PLAN_TASKS, PlanError, planning_context, validate_plan
 from .task_specs import ALIASES, PR_TYPES, TaskPolicyError, checked_job_type, draft_text
 
@@ -322,7 +323,7 @@ def serve_drafts(active_config: Callable[[], dict], stop: threading.Event) -> No
     while not stop.is_set():
         try:
             config = active_config()
-            if config.get("mcp", {}).get("enabled") and process_turn(config):
+            if config.get("mcp", {}).get("enabled") and (process_turn(config) or process_diagnosis(config)):
                 continue
         except (ValueError, KeyError, OSError) as exc:
             print(f"Draft storage unavailable ({type(exc).__name__})", file=sys.stderr)

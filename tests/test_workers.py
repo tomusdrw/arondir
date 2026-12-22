@@ -26,6 +26,17 @@ def test_workers_default_and_editor_override(tmp_path):
     assert parse(BASE + "workers = 2", path, strict=True)["workers"] == 2
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_verification_repair_budget(tmp_path, strict):
+    path = tmp_path / "config.toml"
+    assert parse(BASE, path, strict=strict)["max_repair_rounds"] == 4
+    for rounds in (0, 1, 8):
+        assert parse(BASE + f"max_repair_rounds = {rounds}", path, strict=strict)["max_repair_rounds"] == rounds
+    for bad in ("-1", "false", "1.5"):
+        with pytest.raises(ValueError, match="max_repair_rounds"):
+            parse(BASE + f"max_repair_rounds = {bad}", path, strict=strict)
+
+
 @pytest.mark.parametrize("value", ["false", "0", "-1", "1.5", '"2"'])
 def test_invalid_worker_count_rejected(tmp_path, value):
     with pytest.raises(ValueError, match="workers"):
@@ -320,3 +331,53 @@ def test_pool_size_limit_is_shared_by_host_and_editor(tmp_path, strict):
     assert parse(BASE + "workers = 64", path, strict=strict)["workers"] == 64
     with pytest.raises(ValueError, match="workers must be at most 64"):
         parse(BASE + "workers = 65", path, strict=strict)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("outcome", ["failed", "exception", "recovered", "awaiting_input"])
+def test_only_final_failures_queue_a_diagnosis_without_opening_the_dashboard(queue, tmp_path, monkeypatch,
+                                                                          workers, outcome):
+    from arondir import run_diagnostics
+
+    config, inbox, client = queue
+    config["workers"] = workers
+    submit(client, "diagnosis")
+    alerts = []
+    model_calls = []
+
+    def answer(active, messages, **opts):
+        model_calls.append(json.loads(messages[1]["content"]))
+        return {"assessment": "A test failed.", "prompt": "Reproduce and fix it."}
+
+    def run(self, job):
+        self._event(job, "verification", check_number=1, exit_status=1)
+        if outcome == "exception":
+            raise RuntimeError("private full exception")
+        if outcome == "failed":
+            job.update(status="failed", implementation_status="failed",
+                       blocker="Verification check 1 failed with status 1")
+        elif outcome == "awaiting_input":
+            self._event(job, "awaiting_input")
+            job.update(status="needs_clarification", implementation_status="blocked", blocker="Which option?")
+        else:
+            self._event(job, "verification", check_number=1, exit_status=0)
+            job.update(status="completed", implementation_status="completed")
+
+    monkeypatch.setattr(Workflow, "run", run)
+    monkeypatch.setattr(cli.Alerts, "issue", lambda self, *args, **kwargs: alerts.append(args))
+    monkeypatch.setattr(run_diagnostics, "request_json", answer)
+    assert cli._run_pass("run", config, tmp_path, inbox=inbox) == int(outcome != "recovered")
+    assert not model_calls
+    if outcome in ("recovered", "awaiting_input"):
+        if outcome == "recovered":
+            assert not alerts
+        assert not run_diagnostics.process_diagnosis(config)
+        return
+    marker, = (inbox.inbox_dir / "diagnoses").glob("*.json")
+    assert len(json.loads(marker.read_text())) == 64
+    assert run_diagnostics.process_diagnosis(config)
+    assert model_calls[0]["repo"] == "example/app" and "private full exception" not in str(model_calls)
+    assert len(model_calls) == 1 and len(alerts) == 1
+    assert (inbox.logs_dir / f"diagnosis-{marker.stem}.json").is_file()
+    run_diagnostics.schedule_failure(config, marker.stem)
+    assert not run_diagnostics.process_diagnosis(config)

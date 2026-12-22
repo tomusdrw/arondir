@@ -29,8 +29,10 @@ timeout = 900
 # Accepts 1–64. Set to 2 to run two independent jobs in one arondir serve process.
 workers = 1
 monitor_limit = 20
+# Agent edits and full rechecks after failed verification. Set to 0 to disable.
+max_repair_rounds = 4
 retention_days = 30
-# Discover and prepare a frozen offline environment for pnpm projects.
+# Discover offline checks and prepare a frozen offline environment for pnpm projects.
 auto_prepare = true
 # Combined retention budget for completed project runtimes and stores, in MiB.
 project_cache_limit_mib = 10240

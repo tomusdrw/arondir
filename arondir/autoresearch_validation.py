@@ -297,7 +297,7 @@ def compare(harness, base, candidate, runtime, contract, cancelled):
 
 def review_candidate(harness, target, candidate, contract):
     """The reviewer sees only the proposed Git tree, its diff and the frozen methodology."""
-    review_diff = target.git("diff", "--cached", "--no-ext-diff", "--no-renames")[1]
+    review_diff = target.git("diff", "--cached", "--no-ext-diff", "--no-renames", contract["start"])[1]
     if len(review_diff) > 128 * 1024:
         raise HarnessError("The proposed diff is too large for a complete independent review.")
     result = review(harness, "research_review", candidate, (

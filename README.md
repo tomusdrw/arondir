@@ -19,7 +19,7 @@ The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub C
 
 | Source install requirement | How Arondir uses it |
 | --- | --- |
-| **OpenCode v2.2.5** | Required for `implementation`, `pr_review` and the benchmark and diff reviews in `autoresearch`. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
+| **OpenCode v2.2.5** | Required for implementation, verification repairs, PR reviews and the benchmark and diff reviews in Autoresearch. Install the self-contained Linux executable on `PATH` and check it with `opencode --version`. The image pins this release by checksum and CI exercises its `opencode run --standalone --format json` interface. Other versions are unverified. [OpenCode release](https://github.com/anomalyco/opencode/releases/tag/v2.2.5) |
 | **Pi 1.10.0 (`@earendil-works/pi-coding-agent`) + `pi-autoresearch` v2.4.0** | Required for `autoresearch` optimization jobs. The container image bundles Node.js v26.15.0, `pi`, and `davebcn87/pi-autoresearch` offline under `/opt/pi/`. For source installs, install them separately and set `autoresearch.pi_bin` (if not on `PATH`) and `autoresearch.extension_path` in `config.toml`. |
 | **GitHub CLI (`gh`) and Git** | The controller calls `gh api` for GitHub REST and GraphQL operations and `gh search issues` for assignment reconciliation. Git fetches and pushes over HTTPS using `gh auth git-credential` for target repositories. |
 | **Linux, Python 3.11+, bubblewrap (`bwrap`)** | The controller runs OpenCode and repository checks in separate sandboxes. The host must permit unprivileged user namespaces. |
@@ -45,7 +45,7 @@ Edit the [example configuration](config.example.toml) for your login, repository
 
 The top-level `reasoning_effort` setting applies to OpenCode, Pi, task conversations, configuration suggestions and tool-free interpretation. Arondir requests `"high"` by default. Choose `"medium"` or `"low"` to reduce the requested effort, or `"default"` to omit the parameter. The configured model and endpoint determine whether the setting takes effect. Higher effort may increase response time.
 
-Arondir accepts a complete JSON object, including one enclosed in a Markdown code fence. If a planning, implementation or maintenance agent returns prose, the local model gets one tool-free attempt to restate the report. This cannot rerun edits or supply review IDs and replies. An unreadable review gets one fresh read-only assessment of the original evidence. An explicit rejection stands. The controller still checks permissions, Git state, benchmark values and command results.
+Arondir accepts a complete JSON object, including one enclosed in a Markdown code fence. Invalid agent reports can receive up to two corrections. Corrections cannot rerun edits or supply new review IDs and replies. An unreadable benchmark review gets one fresh read-only assessment of the original evidence. An explicit rejection stands. The controller still checks permissions, Git state, benchmark values and command results.
 
 #### Run independent jobs in parallel
 
@@ -115,7 +115,7 @@ Each entry accepts `"user"` or `"app"` and inherits `github.default` when omitte
 | `pr_review` | Manual, queued, MCP and automatic reviews, including discovery, shared policy reads and follow-up |
 | `implementation` | Issue reconciliation, implementation, PR creation and maintenance of those PRs |
 | `pr_maintenance` | Standalone PR maintenance, including discovery, fixes and merging of assigned PRs |
-| `autoresearch` | Experiment checkout, publication and monitoring |
+| `autoresearch` | Experiment checkout, publication and maintenance of the resulting PRs |
 | `specs` | Fetches and pushes to the private assignment queue. App mode supports GitHub.com HTTPS remotes. Local paths need no credentials. |
 | `propose_config` | Branch, commit and PR creation for `arondir propose-config` |
 
@@ -192,6 +192,10 @@ arondir monitor
 ```
 
 These commands can publish to GitHub. The target must match an entry in `allowed_repos`, and Arondir uses the configured or discovered verification commands. Manual files use local state. Reuse the same file to resume an interrupted job. Set `specs_url = ""` to use only manual assignments.
+
+Arondir keeps planning notes private by default. A small change can proceed with just a title. If the assignment or repository calls for a written plan, the agent can put it in the project's chosen location. A plan alone cannot satisfy an implementation task.
+
+When a model response has a formatting error, the worker can request up to two corrections without repeating edits. The formatter gets the validation error and a sanitized response, with no tools or access to the project. If a review verdict is ambiguous, the read-only reviewer inspects the evidence again. The usual permission, privacy and verification checks still apply.
 
 If an unlinked manual implementation asks for clarification, answer in the Markdown body and run the same file again. Keep the YAML frontmatter exactly as it was. Arondir accepts the revision while the assignment is waiting for clarification and before publication, and retains both versions in the private assignment record.
 
@@ -394,7 +398,7 @@ Choose an outcome users can observe. For example, to improve PWA startup, time a
 1. **Prepare the benchmark.** A tool-free model call reads the goal alone to identify the user outcome before seeing any suggested metric, scripts or scores. If success requires a shorter wait, the worker requires elapsed time with lower values better. Supply `measure_cmd` or let OpenCode prepare scripts in an isolated copy. The command runs from the project root and must print exactly one finite primary value on stdout, for example `METRIC launch_ms=824.5`. Secondary metrics can have their own lines. Set `metric_name`, `metric_unit` and `metric_direction` to constrain the selection.
 2. **Validate the goal.** A separate read-only OpenCode review checks that the script measures the requested outcome. It identifies fixed drivers and fixtures and names the application paths that Pi may optimize. If there are no fixed repository inputs, the review must name individual application files. The worker runs the benchmark on the unchanged base and saves the measurement and path restrictions before starting Pi. Pi gets read-only copies of the scripts and must record its first passing run on the original commit.
 3. **Verify the candidate.** Pi's logged scores select a commit. Arondir independently reviews its staged diff and runs the frozen benchmark three times on each clean Git tree, alternating run order. Every candidate sample must beat every baseline sample in the requested direction. The difference between medians must exceed the range of each series. This also applies to runs with `open_pr: false`. A changed project runtime, an edited benchmark driver or fixture, or changes to existing package scripts prevent verification.
-4. **Check for regressions.** Arondir combines repository or wildcard `[checks]`, discovered pnpm checks, a root package `build` script when present, and `checks_cmd`. At least one check is required to open a PR. Pi gets the credential-free checks in `.auto/checks.sh`. The worker runs the required checks independently. For changed files under `public/`, it runs the production `start` script on the supplied `PORT` and checks anonymous HTTP responses for status 200 and matching content. Redirects to login fail verification.
+4. **Check for regressions.** Arondir combines repository or wildcard `[checks]`, discovered pnpm checks, agent-selected checks when no override is set, a root package `build` script when present, and `checks_cmd`. At least one check is required to open a PR. Pi gets the credential-free checks in `.auto/checks.sh`. The worker runs the required checks independently. For changed files under `public/`, it runs the production `start` script on the supplied `PORT` and checks anonymous HTTP responses for status 200 and matching content. Redirects to login fail verification.
 5. **Publish the evidence.** The PR describes the user problem, the staged changes, the workload, both sample series, their medians and the local checks. The experiment history stays in the job. A rejected metric, an inconclusive comparison or a failed check prevents publication.
 
 When `measure_cmd` is omitted, a later job with the same submission source (including MCP session), repository, branch, goal, metric settings and checks can reuse the reviewed baseline scripts. The private cache under `data_dir/autoresearch-benchmarks/` stores up to 16 scripts totaling 128 KiB per entry. It excludes `checks.sh`, configuration, logs and previous scores. Entries older than `retention_days` are ignored immediately and removed during worker cleanup.
@@ -409,7 +413,9 @@ A missing or rejected measurement ends with `benchmark_setup_failed`. Changes to
 
 The JSON API retains the original attempt numbers and exposes `setup_count`, `kept_count`, `benchmark_reused` and each attempt's `phase`. Older complete histories are classified on read. Only newly observed baselines can populate the cache.
 
-By default, the next `arondir run` resumes an interrupted search from its best kept commit or the starting commit within the remaining time and attempt budgets. Set `resume_on_restart = false` to finalize existing results immediately on restart. Harness and verification failures remain terminal. You can retry finished inbox jobs from the dashboard or JSON API.
+By default, the next `arondir run` resumes an interrupted search from its best kept commit or the starting commit within the remaining time and attempt budgets. Set `resume_on_restart = false` to finalize existing results immediately on restart. Failed publication checks can trigger [agent repair rounds](#verification-repairs) on a copy of the winning change. The original experiment stays intact. The worker reviews and measures each revised patch against the same baseline before publication. Unresolved verification and harness failures remain terminal. You can retry finished inbox jobs from the dashboard or JSON API.
+
+After publication, `arondir monitor` follows CI and trusted review feedback on the same PR. It works in a separate checkout and preserves Pi's experiment history. Before pushing each fix, the worker repeats the review, measurements and checks against the same baseline. The PR description records the measurements at opening. The job shows the verified results for the latest published revision. Opening a research PR grants no permission to merge it. Existing MCP authorization and merge conditions still apply.
 
 ### Autoresearch settings
 
@@ -492,7 +498,9 @@ MCP auto-merge requires `mcp.allow_auto_merge = true` in `config.toml`, an activ
 
 ## Automatic project preparation
 
-For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir reads the root manifests, version files and GitHub Actions workflows before implementation. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts. Arondir discovers root verification scripts from CI and falls back to conventional script names. For implementation jobs, a repository-specific `[checks]` entry or the `"*"` entry takes precedence. [Autoresearch](#running-an-offline-benchmark) combines the checks.
+A repository-specific `[checks]` entry takes precedence over `"*"`. If neither is set, Arondir uses a read-only agent to inspect the clean checkout for offline verification commands. This lets it find project-specific checks in CI, build files and documentation across languages. It keeps the checks selected on the base commit even if a candidate edits the scripts or workflow files. A change still needs verification before publication.
+
+For a pnpm project, commit the lockfile and declare the Node and pnpm versions. Arondir also discovers root verification scripts from CI and falls back to conventional script names. A numeric Node major such as `24` selects a release on the first cold start. A full Node version and an exact pnpm version make the runtime reproducible across hosts.
 
 Preparation runs in three steps:
 
@@ -502,11 +510,19 @@ Preparation runs in three steps:
 
 Missing inputs or unsupported dependencies create an actionable blocker in the private assignment and an email when alerts are enabled. Arondir retries through its existing queue after the retry delay. If a project needs a private registry, prepare a credential-free offline bundle outside Arondir. Place `bin/node`, `bin/pnpm`, the files those executables need, and the pnpm `store/` in the exact `data_dir/provided-runtimes/…` directory named in the blocker. The next attempt validates it by running the same frozen offline install. Keep registry credentials out of the bundle. Transient download failures can recover automatically.
 
-If the clean base has a missing or inconsistent lockfile, fix it on the target branch. A queued implementation becomes eligible for retry after 15 minutes. For a manual assignment, rerun `arondir run path/to/spec.md`. When the model introduces a missing, malformed, or out-of-date lockfile during implementation, Arondir passes the diagnostic back to the model for repair. If verification instead needs a missing package from an offline store, Arondir saves the candidate and resumes verification after the store is supplied.
+When the project itself breaks setup, Arondir can repair it before planning or starting an experiment. For example, the agent can update inconsistent manifests or fix a failing install script using the private install diagnostic. Arondir repeats the frozen offline installation to verify the repair. Changes stay on the task branch. Missing packages in the offline store, failed integrity checks and sandbox failures still require an environment fix. Queued implementations can retry after 15 minutes. For a manual assignment, rerun `arondir run path/to/spec.md`.
 
-Other project types can use operator-provided checks and toolchains. Set the top-level `auto_prepare = false` to use that path for pnpm projects too.
+Set the top-level `auto_prepare = false` to turn off both automatic check discovery and pnpm preparation. Use `[checks]` to select commands and [local toolchains](#local-toolchains) to supply any missing tools. Discovering a command does not install its dependencies.
 
 Verification commands can produce long logs. Arondir drains stdout and stderr until the command exits or reaches its timeout, keeping the last 64 KiB of each stream in memory. When it drops earlier output, the `sandbox_finished` trace records the byte counts in `stdout_dropped_bytes` or `stderr_dropped_bytes`. The output limits for offline installation and OpenCode still stop those processes.
+
+## Verification repairs
+
+When an implementation, PR update or final Autoresearch candidate fails a check, OpenCode gets the current change, the latest failure and notes from previous rounds. It can inspect the repository, run local tools and fix code or configuration in the offline sandbox. For prepared pnpm projects, Arondir mounts dependencies from a separate disposable installation so the agent can use the project's own tools. Commands flagged as containing credentials are withheld from the repair prompt along with their output.
+
+Arondir checks the revised diff for private content and runs all verification commands again from the start. A new failure goes back to the agent. Set the top-level `max_repair_rounds` to change the default of four rounds per verification pass. Zero disables repairs. The worker stops early if the agent makes no changes or returns to a previously failed version. For a suspected transient failure the agent may request one recheck without edits within the same budget.
+
+**Recent steps** shows the repair rounds and rechecks. Successful recovery sends no failure alert. Unresolved failures block publication and can trigger an automatic assessment. Missing infrastructure, cancellation and authorization checks retain their own handling.
 
 ## Local toolchains
 
@@ -540,7 +556,11 @@ Open **Live log** in **Tasks** or **Monitoring** to follow a running Pi or OpenC
 
 New runs keep up to 4,000 entries with up to 4,000 characters per body in `data_dir/logs/session-<run_id>.sqlite3`. These files expire with their run traces and use the existing logs mount. The dashboard masks recognized credentials and omits oversized payloads. Messages and command output can still contain private repository data. Protect dashboard access with Nori authentication or `ARONDIR_ADMIN_PASSWORD`. The CLI, MCP job logs and Autoresearch JSON API exclude session transcripts.
 
-Expand **Latest events** for a plain-text log, newest first. Each line shows the UTC time, event name and relevant `key=value` fields. The stage, repository and job appear when they change. During a live session, **Pause updates & view log** pauses updates while the worker keeps running. Runs without a session show the event log by default.
+Open a run to see its outcome and any next step. **Recent steps** shows up to eight stages in order, including individual verification checks and retries. The timeline uses the latest worker events, so the first visible step can be partway through a long run. **Run details** shows available timing, notification status and the run ID. For a failed verification check, **Check output** shows a redacted excerpt from that attempt. Older Autoresearch runs can recover this from their matching experiment snapshot. If no output was saved, use the check number to find and rerun the command locally.
+
+When a task ends in failure, the worker automatically queues a local assessment and a suggested prompt for fixing the code or configuration. The dashboard updates while the model works. **Ask agent** remains available for earlier failures and **Try again** retries an unsuccessful assessment. Review the suggestion before using **Copy prompt**. The diagnosis has no tools and cannot edit files. It requires a running `arondir serve` worker with `[mcp]` enabled, both `jobs:read` and `jobs:submit`, and an allowed repository. Mount the inbox and public state in the dashboard to see the response. The private answer expires with the trace.
+
+Expand **Latest events** for a plain-text log, newest first. Each line shows the UTC time, event name and relevant `key=value` fields. The stage, repository and job appear when they change. During a live session, **Pause updates & view log** pauses updates while the worker keeps running. Diagnostic links from email open the log directly.
 
 Worker runs write private JSON Lines traces under `data_dir/logs/`. The worker discards successful idle automatic review polls to keep the activity feed useful. The run ID correlates assignment transitions, harness activity, verification, publication and errors. Use the CLI to inspect the latest runs or print a particular trace.
 

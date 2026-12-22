@@ -8,6 +8,7 @@ import pytest
 from arondir import cli
 from arondir.discovery import PreparationBlocked
 from arondir.coordination import Store
+from arondir.harness import HarnessError
 from arondir.targetgit import TargetGit
 from arondir.workflow import Workflow
 
@@ -16,8 +17,8 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
 
-@pytest.mark.parametrize("prepared", [False, True])
-def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch, prepared):
+@pytest.mark.parametrize("prepared,repair", [(False, False), (True, False), (False, True), (True, True)])
+def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch, prepared, repair):
     source = tmp_path / "project"
     source.mkdir()
     git(source, "init", "-b", "main")
@@ -51,6 +52,7 @@ endpoint = "http://127.0.0.1:8000/v1"
     stages = []
     runtime = tmp_path / "prepared-runtime"
     setup_attempts = []
+    private_plan = "Check greeting.txt for a newline after the greeting."
     monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: runtime)
     class Model:
         def project_checks(self, checkout, selected, commands, on_check):
@@ -66,14 +68,32 @@ endpoint = "http://127.0.0.1:8000/v1"
             assert (runtime is not None) == prepared
             stages.append(stage)
             if stage == "planning":
-                plan = checkout / "docs/plans/greeting.md"
-                plan.parent.mkdir(parents=True)
-                plan.write_text("Add greeting.txt and check its contents.\n")
-                return json.dumps({"plan_path": "docs/plans/greeting.md", "public_title": "Add greeting"})
-            if stage == "implementing":
+                assert "docs/plans" not in prompt
+                plan = {"public_title": "Add greeting"}
+                if prepared:
+                    plan["plan"] = private_plan
+                return f"```json\n{json.dumps(plan)}\n```"
+            if stage == "repairing" and repair:
+                greeting = checkout / "greeting.txt"
+                expected = "Good morning" if "maintaining" in stages else "Hello"
+                assert "test -f greeting.txt" in prompt
+                if greeting.read_text() == "Hi":
+                    assert "Wrong greeting" in prompt
+                    greeting.write_text(expected)
+                    return "Updated the text."
+                assert "Updated the text." in prompt and "Missing punctuation" in prompt
+                assert greeting.read_text() == expected
+                greeting.write_text(expected + "!\n")
+                return "Added punctuation."
+            if stage in ("implementing", "repairing"):
+                if stage == "implementing":
+                    assert (private_plan in prompt) == prepared
+                if repair:
+                    (checkout / "greeting.txt").write_text("Hi")
+                    return json.dumps({"public_summary": "Includes a plain text greeting."})
                 if prepared:
                     lock = checkout / "pnpm-lock.yaml"
-                    if stages.count("implementing") == 1:
+                    if stage == "implementing":
                         lock.unlink()
                     else:
                         assert "pnpm-lock.yaml" in prompt
@@ -82,12 +102,18 @@ endpoint = "http://127.0.0.1:8000/v1"
                 return json.dumps({"public_summary": "Includes a plain text greeting."})
             if stage == "maintaining":
                 assert "expected a friendly greeting" in prompt
-                (checkout / "greeting.txt").write_text("Good morning!\n")
+                (checkout / "greeting.txt").write_text("Hi" if repair else "Good morning!\n")
                 return json.dumps({"changed": True, "addressed": []})
             raise AssertionError(stage)
 
         def check(self, checkout, command):
             assert command == "test -f greeting.txt"
+            if repair:
+                greeting = (checkout / "greeting.txt").read_text()
+                if greeting == "Hi":
+                    raise HarnessError("Sandbox verification exited with status 1\nWrong greeting")
+                if not greeting.endswith("!\n"):
+                    raise HarnessError("Sandbox verification exited with status 1\nMissing punctuation")
             subprocess.run(["test", "-f", "greeting.txt"], cwd=checkout, check=True)
             return ""
 
@@ -128,6 +154,7 @@ endpoint = "http://127.0.0.1:8000/v1"
         def open_pull(self, repo, branch, base):
             return self.published[0] if self.published else None
         def create_pull(self, repo, payload):
+            assert private_plan not in json.dumps(payload)
             self.published.append({"html_url": "https://github.com/example/project/pull/3",
                                    "user": {"login": "example-bot"},
                                    "number": 3, "head": {"ref": payload["head"], "repo": {"full_name": repo},
@@ -152,9 +179,12 @@ endpoint = "http://127.0.0.1:8000/v1"
     assert len(forge.published) == 1
     branch = forge.published[0]["head"]["ref"]
     assert git(remote, "show", branch + ":greeting.txt") == "Hello!"
+    assert git(remote, "diff", "--name-only", "main", branch) == "greeting.txt"
     assert cli.main(args) == 0
     assert len(forge.published) == 1
-    assert stages.count("implementing") == (2 if prepared else 1)
+    assert stages.count("planning") == 1
+    assert stages.count("implementing") == 1
+    assert stages.count("repairing") == (2 if repair else int(prepared))
     (record,) = (data / "assignments").glob("*.json")
     assert json.loads(record.read_text())["manual"]["meta"]["implementation_pr"] == forge.published[0]["html_url"]
     # Repair one observed failing check on the original branch, then inspect it twice.
@@ -164,6 +194,7 @@ endpoint = "http://127.0.0.1:8000/v1"
     assert git(remote, "show", branch + ":greeting.txt") == "Good morning!"
     assert cli.main(monitor) == 0
     assert stages.count("maintaining") == 1
+    assert stages.count("repairing") == (4 if repair else int(prepared))
     forge.merged = True
     assert cli.main(monitor) == 0
     assert json.loads(record.read_text())["manual"]["meta"]["implementation_status"] == "merged"

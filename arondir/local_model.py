@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import re
 import time
 
 from .config import DEFAULT_REASONING_EFFORT
@@ -18,19 +19,38 @@ class InvalidReply(ValueError):
     """A completed model response did not contain one JSON object."""
 
 
-def json_object(content: str) -> dict:
-    if not isinstance(content, str):
-        raise InvalidReply("Missing model response text.")
-    content = content.strip()
-    if content.startswith(("```json\n", "```\n")) and content.endswith("```"):
-        content = content.partition("\n")[2][:-3]
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise InvalidReply("Each JSON field must occur only once")
+    return fields
+
+
+def _invalid_constant(_):
+    raise InvalidReply("JSON numbers must be finite")
+
+
+def json_object(output: str) -> dict:
+    """Accept one complete object, optionally enclosed in a single Markdown fence."""
+    if not isinstance(output, str):
+        raise InvalidReply("Harness result must be JSON text")
+    output = output.strip().removeprefix("\ufeff").strip()
+    fence = re.fullmatch(r"(```|~~~)[ \t]*(?:json)?[ \t]*\r?\n(.*)\n[ \t]*\1", output, re.I | re.S)
+    if fence:
+        output = fence[2]
     try:
-        answer = json.loads(content)
+        data = json.loads(output, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+    except InvalidReply:
+        raise
+    except json.JSONDecodeError as error:
+        raise InvalidReply(
+            f"Harness returned invalid JSON at line {error.lineno}, column {error.colno}: {error.msg}"
+        ) from None
     except (ValueError, RecursionError):
-        raise InvalidReply("Unreadable JSON response from the model.") from None
-    if not isinstance(answer, dict):
-        raise InvalidReply("Expected one JSON object from the model.")
-    return answer
+        raise InvalidReply("Harness returned invalid or excessively nested JSON") from None
+    if not isinstance(data, dict):
+        raise InvalidReply("Harness result must be a JSON object")
+    return data
 
 
 def request_json(active: dict, messages: list[dict], *, timeout_limit: int, max_bytes: int,

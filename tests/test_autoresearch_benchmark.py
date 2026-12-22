@@ -65,16 +65,16 @@ def test_restore_never_writes_through_links_or_accepts_invalid_names(tmp_path):
 
 def test_repeated_preparation_refreshes_only_managed_checks(tmp_path):
     checks = tmp_path / ".auto/checks.sh"
-    benchmark.prepare_checks(tmp_path, ["echo old"], None)
+    benchmark.prepare_checks(tmp_path, ["echo old"])
     with checks.open("a") as out:
         out.write("echo custom\n")
     for _ in range(2):
-        benchmark.prepare_checks(tmp_path, ["echo lint"], "echo tests")
+        benchmark.prepare_checks(tmp_path, ["echo lint", "echo tests"])
     assert subprocess.check_output([checks], cwd=tmp_path, text=True) == "lint\ntests\ncustom\n"
-    benchmark.prepare_checks(tmp_path, ["false"], None)
+    benchmark.prepare_checks(tmp_path, ["false"])
     failed = subprocess.run([checks], cwd=tmp_path, capture_output=True)
     assert failed.returncode == 1 and not failed.stdout
-    benchmark.prepare_checks(tmp_path, [], None)
+    benchmark.prepare_checks(tmp_path, [])
     assert subprocess.check_output([checks], cwd=tmp_path, text=True) == "custom\n"
 
 
@@ -91,7 +91,7 @@ def test_preparing_checks_rejects_non_regular_files(tmp_path, kind):
     else:
         os.mkfifo(checks)
     with pytest.raises(HarnessError, match="checks.sh"):
-        benchmark.prepare_checks(tmp_path, ["true"], None)
+        benchmark.prepare_checks(tmp_path, ["true"])
     assert target.read_text() == "unchanged"
 
 

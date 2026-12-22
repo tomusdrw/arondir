@@ -275,14 +275,21 @@ class ReviewLifecycleTests(unittest.TestCase):
         class ReviewHarness:
             def __init__(self):
                 self.calls = 0
+                self.corrections = 0
 
             def ask(self, stage, checkout, prompt):
+                draft = (
+                    '{"verdict":"REQUEST_CHANGES","body":"The greeting is incomplete.",'
+                    '"findings":[{"path":"hello.txt","line":1,"body":"Add a salutation."}]}'
+                )
+                if stage == "correcting_response":
+                    self.corrections += 1
+                    assert "positive integer line" in prompt and "Complete pull request diff" not in prompt
+                    return draft
+                assert stage == "reviewing"
                 self.calls += 1
                 if self.calls == 1:
-                    return (
-                        '{"verdict":"REQUEST_CHANGES","body":"The greeting is incomplete.",'
-                        '"findings":[{"path":"hello.txt","line":1,"body":"Add a salutation."}]}'
-                    )
+                    return draft.replace('"line":1', '"line":"1"')
                 return '{"verdict":"APPROVE","body":"The greeting is complete."}'
 
         with tempfile.TemporaryDirectory() as root:
@@ -305,6 +312,7 @@ class ReviewLifecycleTests(unittest.TestCase):
                 workflow.monitor(job)
             workflow.monitor(job)
             self.assertEqual(harness.calls, 2)
+            self.assertEqual(harness.corrections, 1)
             self.assertEqual([item["commit_id"] for item in github.submissions], ["1" * 40, "2" * 40])
             self.assertEqual(job.meta["status"], "completed")
             self.assertEqual(len(job.meta["review_history"]), 2)
@@ -548,3 +556,70 @@ def test_environment_request_resumes_with_operator_supplied_offline_tools(tmp_pa
     (checkout / ".node-version").write_text("22")
     with pytest.raises(PreparationBlocked):
         worker._check(job, "example/project", checkout)
+
+
+def test_repair_keeps_required_commands_and_protects_the_verified_files(tmp_path):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    import pytest
+    from arondir.harness import HarnessError
+    from arondir.workflow import WorkflowError
+
+    harness = Mock()
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, Mock())
+    job = Job()
+    job.local = {}
+    source = tmp_path / "source.py"
+    source.write_text("before")
+    target = Mock(work=tmp_path)
+    target.stage.side_effect = source.read_bytes
+    target.changed_files.return_value = ["source.py"]
+    worker._environment = Mock(side_effect=[
+        nullcontext((None, ["required-check"])), nullcontext((None, ["added-check"])),
+    ])
+    executed = []
+
+    def check(checkout, command):
+        executed.append(command)
+        if source.read_text() == "before":
+            raise HarnessError("Sandbox verification exited with status 1\nprivate diagnostic")
+        if command == "added-check":
+            source.write_text("written by verification")
+        return "ok"
+
+    def ask(stage, checkout, prompt):
+        assert stage == "repairing" and "private diagnostic" in prompt
+        source.write_text("repaired")
+        return "Changed a file."
+
+    harness.ask.side_effect = ask
+    harness.check.side_effect = check
+    with pytest.raises(WorkflowError, match="Verification modified"):
+        worker._verify_changes(job, target, "example/project", context="Fix it")
+    assert executed == ["required-check", "required-check", "added-check"]
+    assert "private diagnostic" not in str(worker.emit.call_args_list)
+
+
+def test_one_evidence_based_recheck_without_edits_and_no_credential_disclosure(tmp_path):
+    from unittest.mock import Mock
+
+    import pytest
+    from arondir.harness import HarnessError
+    from arondir.workflow import VerificationFailure
+
+    job = Job()
+    job.local = {}
+    target = Mock(work=tmp_path)
+    target.stage.return_value = b"candidate"
+    for rounds, calls in ((4, 2), (0, 0)):
+        harness = Mock()
+        harness.check.side_effect = HarnessError("Sandbox verification exited with status 1\nprivate output")
+        harness.ask.return_value = "RETRY"
+        worker = Workflow({"data_dir": str(tmp_path), "owner": "worker", "max_repair_rounds": rounds,
+                           "checks": {"*": ["check --token dangerous-value"]}}, harness, Mock())
+        with pytest.raises(VerificationFailure):
+            worker._verify_changes(job, target, "example/project", context="Keep checks enabled")
+        assert harness.ask.call_count == calls and harness.check.call_count == (2 if rounds else 1)
+        assert "dangerous-value" not in str(harness.ask.call_args_list)
+        assert "private output" not in str(harness.ask.call_args_list)

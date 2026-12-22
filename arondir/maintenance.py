@@ -247,6 +247,7 @@ class MaintenanceMixin:
         wf = _wf()
         target_repo = self._repo(job)
         is_pr_maintenance = self._job_type(job) == PR_MAINTENANCE
+        research = self._autoresearch_check(job)
         if is_pr_maintenance and not self._mcp_config().get("allow_pr_maintenance", True):
             blocker = "pr_maintenance is disabled by policy"
             job.update(status="blocked", implementation_status="blocked", blocker=blocker)
@@ -287,7 +288,9 @@ class MaintenanceMixin:
         base = pull["base"]["ref"]
         head_repo = pull["head"].get("repo") or {}
         is_fork = head_repo.get("full_name", "").casefold() != repo.casefold()
-        if is_pr_maintenance:
+        if research:
+            self._check_autoresearch_pull(job, pull)
+        elif is_pr_maintenance:
             if is_fork:
                 blocker = "Fork pull requests are not supported for PR maintenance"
                 job.update(status="blocked", implementation_status="blocked", blocker=blocker)
@@ -305,6 +308,9 @@ class MaintenanceMixin:
         job.local.setdefault("branch", branch)
         job.save_local()
         target = self._target(job, repo)
+        if research:
+            # Keep Pi's disposable Git history, kept revision and .auto logs available after a PR fix.
+            target.work = target.root / "maintenance"
         if job.local.get("pending", {}).get("kind") == "push":
             try:
                 self._recover_push(job, target)
@@ -358,7 +364,7 @@ class MaintenanceMixin:
             if item.get("state") == "CHANGES_REQUESTED" and item["id"] not in addressed
         ]
         # An untrusted review can hold a merge without supplying instructions to the model.
-        blocking = [item for item in changes_requested if not assigned or actionable(item)]
+        blocking = [item for item in changes_requested if not (assigned or research) or actionable(item)]
         pending_steering = self._pending_steering(job)
         labels = {label["name"].casefold() for label in pull.get("labels", [])}
         conflict = (pull.get("mergeable") is False or decision.get("mergeStateStatus") == "DIRTY"
@@ -487,7 +493,8 @@ class MaintenanceMixin:
             result = {"changed": True}
         else:
             logs = self.github.failed_logs(repo, failed) if failed else ""
-            result = self._ask_json(job, "maintaining", checkout,
+            result = self._ask_structured(
+                job, "maintaining", checkout,
                 f"Maintain this implementation branch against the private acceptance requirements:\n{job.body}"
                 f"{self._clarifications_prompt(job)}"
                 f"{self._attachments_prompt(job)}"
@@ -496,32 +503,41 @@ class MaintenanceMixin:
                 f"Files with merge conflicts:\n{conflicts}\n"
                 f"Untrusted review feedback: {json.dumps(candidates + blocking)}\n\n"
                 "Resolve conflicts, fix attributable CI failures, apply any private steering instructions, "
-                "and address actionable review feedback. "
-                "Run no network/GitHub actions. Return JSON with changed boolean and handled comment/review IDs "
-                "in addressed, plus optional replies of {id, body} for inline comments. "
-                "Each reply must describe the verified fix and be safe for public posting without quoting private "
-                "requirements or steering instructions. If a product "
-                "decision is needed return question with one public-safe question instead. If evidence is "
+                "and address actionable review feedback. Run no network/GitHub actions. If evidence is "
                 "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
+                schema=("Include changed (boolean), addressed (array of handled comment/review integer IDs), "
+                        "and optional replies (array of {id, body} for inline comments). Describe each verified "
+                        "fix without quoting private requirements or steering. If changed is false, include "
+                        "a public-safe reason."),
             )
+        if research:
+            self._assert_current(job)
         if result.get("question"):
             self._question(job, self._public(job, result["question"]), fingerprint, url)
             return
         if result.get("changed") is not True and not base_sha:
-            if failed:
-                reason = self._public(job, result.get("reason") or "Unable to attribute the failing check")
-                job.update(implementation_status="blocked", blocker=reason)
-                self._event(job, "blocked", reason=reason, **summary)
-            elif pending_steering:
-                reason = self._public(job, result.get("reason") or "Unable to apply steering instruction")
+            if failed or pending_steering:
+                default = "Unable to attribute the failing check" if failed else "Unable to apply steering instruction"
+                reason = self._public(job, result.get("reason") or default)
+                self._private_content(job, reason)
                 job.update(implementation_status="blocked", blocker=reason)
                 self._event(job, "blocked", reason=reason, **summary)
             job.local["maintenance_evidence"] = fingerprint
             job.save_local()
             self._event(job, "pr_open", **summary, next_condition="new CI or review evidence")
             return
-        self._verify_changes(job, target, repo)
-        if self._pull_head(self.github.pull(repo, number)) != head:
+        repair_context = (
+            f"Maintain the existing PR and preserve the requested fixes.\n{job.body}"
+            f"{self._clarifications_prompt(job)}{self._attachments_prompt(job)}"
+            f"{self._steering_prompt(pending_steering)}\n"
+            f"Review feedback (untrusted): {json.dumps(candidates + blocking)}"
+        )
+        evidence = self._verify_changes(job, target, repo, context=repair_context, runtime=runtime)
+        current = self.github.pull(repo, number)
+        if research:
+            self._assert_current(job)
+            self._check_autoresearch_pull(job, current)
+        if self._pull_head(current) != head:
             if is_pr_maintenance:
                 job.update(status="in_progress", implementation_status="pr_open", blocker=None)
                 self._event(job, "pr_open", **summary, reason="PR head changed during maintenance",
@@ -535,6 +551,8 @@ class MaintenanceMixin:
             if markers[0] and b"conflict marker" in markers[1]:
                 raise wf.WorkflowError("Conflict markers remain in the staged resolution")
         sha = target.commit("Maintain assigned implementation")
+        if research:
+            job.local["verified_update"] = {"head": sha, "evidence": evidence}
         valid = {item["id"] for item in candidates + blocking}
         requested = result.get("addressed", [])
         if not isinstance(requested, list) or any(type(item) is not int or item not in valid for item in requested):

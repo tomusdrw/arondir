@@ -7,7 +7,7 @@ import stat
 from datetime import UTC, datetime
 from typing import NamedTuple
 
-from .autoresearch_store import JOB_ID_RE
+from .autoresearch_store import JOB_ID_RE, read_state
 from .inbox import _is_valid_id
 from .session_log import latest_session_time
 
@@ -94,6 +94,34 @@ def _last(events, key):
     return next((e[key] for e in reversed(events) if isinstance(e.get(key), str) and e[key]), "")
 
 
+def _latest_job(events):
+    """A supervisor trace can contain several assignments, even for one repository."""
+    seen_report = False
+    for i in range(len(events) - 1, -1, -1):
+        name = events[i].get("event")
+        if name == "job.started":
+            return events[i:]
+        if name in ("job.finished", "job.failed"):
+            if seen_report:
+                return events[i + 1:]
+            seen_report = True
+    return events
+
+
+def experiment_state(state_dir, run):
+    """Only use a snapshot published for this run, even across a restart."""
+    if not state_dir or run.check or not JOB_ID_RE.fullmatch(run.research):
+        return None
+    try:
+        state = read_state(state_dir, run.research)
+    except (OSError, ValueError):
+        return None
+    if (not state or state.get("job_id") != run.research or state.get("run_id") != run.id
+            or (run.repo and state.get("repo") != run.repo)):
+        return None
+    return state
+
+
 def _check_kind(events, command, *, occupied=False):
     # A maintenance assignment and a periodic follow-up can have the same
     # work type. It is the command that distinguishes them.
@@ -133,6 +161,7 @@ class Run:
             self.updated = self.session
             recent = True
         self.active = not self.terminal and (slot is not None or recent)
+        self.job_events = events = _latest_job(events)
         self.status, self.color, self.mark = _run_status(events, active=self.active)
         self.blocker = _run_blocker(events)
         self.repo = slot.repo if slot else _last(events, "repo")
@@ -140,6 +169,15 @@ class Run:
         self.stage = _last(events, "stage")
         self.research = _last(events, "research_id")
         self.job_id = _last(events, "job_id")
+        # Older Autoresearch workers put the experiment ID on workflow events only.
+        if not self.research:
+            self.research = next((
+                e["job_id"] for e in reversed(events)
+                if e.get("event") == "workflow" and e.get("stage") in ("researching", "verifying")
+                and isinstance(e.get("job_id"), str) and JOB_ID_RE.fullmatch(e["job_id"])
+            ), "")
+            if self.research and self.job_id == self.research:
+                self.job_id = ""
         if slot and slot.ref.startswith("research:"):
             self.research = slot.ref[9:]
         if slot and slot.ref.startswith("mcp:"):

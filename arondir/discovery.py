@@ -1,4 +1,4 @@
-"""Discover Node/pnpm preparation inputs from a target checkout."""
+"""Discover Node/pnpm preparation inputs and validate proposed local checks."""
 
 import hashlib
 import json
@@ -9,6 +9,8 @@ from pathlib import Path
 
 import yaml
 
+from .autoresearch_store import command_contains_credentials, sanitize_diagnostic_text
+
 
 class PreparationBlocked(RuntimeError):
     """Preparation needs an environment change or an operator-provided runtime."""
@@ -16,6 +18,11 @@ class PreparationBlocked(RuntimeError):
 
 class ProjectMetadataError(PreparationBlocked):
     """The repository files themselves need correction before preparation can proceed."""
+
+    def __init__(self, message, *, evidence=None):
+        super().__init__(message)
+        # The public blocker stays generic. Only the local repair prompt receives the diagnostic.
+        self.evidence = sanitize_diagnostic_text(evidence, max_chars=3500) if evidence else ""
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,102 @@ _LOCAL_CHECKS = (
     "test:unit",
     "test",
 )
+
+# Never interpolate a workflow's shell or expressions. Even documented checks
+# have to be single invocations and run in the disposable offline sandbox.
+_INVOCATION = re.compile(
+    r"(?:\./)?[a-zA-Z0-9_][\w.+-]*(?:/[\w.+-]+)*(?: [\w.-][\w./:+,=-]*)*", re.ASCII,
+)
+_SCRIPT_CHECK = re.compile(r"(pnpm|npm|yarn|bun) (?:run )?([A-Za-z0-9][A-Za-z0-9_.:-]*)")
+# Projects with tests but no published instructions can also use conventional runners.
+_CONVENTIONAL_CHECK = re.compile(
+    r"(?:(?:uv run (?:--offline )?)?(?:python3? -m )?(?:pytest|unittest|ruff check|mypy|flake8)"
+    r"|cargo (?:test|check|clippy)|go (?:test|vet)|dotnet test|node --test|vitest run|jest|eslint"
+    r"|(?:make|just) (?:test|check|verify|validate|lint|typecheck|build|qa))(?: |$)"
+)
+_UNSAFE_ACTION = re.compile(
+    r"(?i)(?<![a-z0-9])(?:deploy|publish|release|push|migrate|migrations?|seed|credentials?|secrets?|"
+    r"login|upload|install|curl|wget|ssh|sudo|kubectl|terraform|docker|token|password)(?![a-z0-9])"
+)
+
+
+def _documented_checks(root):
+    """Find exact project invocations without evaluating CI or build file contents."""
+    try:
+        for step, directory in _workflow_steps(root):
+            run = step.get("run")
+            if directory in (".", "./") and isinstance(run, str):
+                yield run.strip()
+    except PreparationBlocked:
+        pass  # Optional discovery must not make unrelated, unreadable metadata mandatory.
+    for name in ("README.md", "CONTRIBUTING.md", "AGENTS.md", "Makefile", "justfile", "Justfile"):
+        try:
+            data = (_read(root, name) or b"").decode("utf-8", errors="replace")
+        except PreparationBlocked:
+            continue
+        if name.endswith(".md"):
+            for line in data.splitlines():
+                yield line.strip().removeprefix("$ ")
+                yield from re.findall(r"`([^`]+)`", line)
+        else:
+            runner = "make" if name == "Makefile" else "just"
+            for target in re.findall(r"^([\w.-]+)\s*:", data, re.MULTILINE):
+                yield f"{runner} {target}"
+
+
+def _local_executable(root, path):
+    try:
+        entry = _entry(root, Path(path))
+    except PreparationBlocked:
+        return False
+    return entry is not None and stat.S_ISREG(entry[1]) and bool(entry[1] & 0o111)
+
+
+def proposed_checks(checkout, proposals):
+    """Return bounded, non-shell verification commands in the agent's order."""
+    if not isinstance(proposals, list):
+        return []
+    scripts = None
+    documented = None
+    result = []
+    for command in proposals[:16]:
+        if (not isinstance(command, str) or not 1 <= len(command) <= 256
+                or not _INVOCATION.fullmatch(command) or command_contains_credentials(command)
+                or _UNSAFE_ACTION.search(command) or re.search(r"(?:^|[ /:=])\.\.(?:/|$| )|[=:]/", command)
+                or re.search(r" --?(?:help|version|fix|write|exec|watch|h|V)\b", command)):
+            continue
+        executable = command.partition(" ")[0]
+        if executable in {"true", "false", "echo", "printf", "exit", "sh", "bash", "git", "gh", "rm", "env"}:
+            continue
+        if match := _SCRIPT_CHECK.fullmatch(command):
+            if scripts is None:
+                try:
+                    manifest = json.loads(_read(checkout, "package.json") or b"{}")
+                except (PreparationBlocked, UnicodeError, ValueError, RecursionError):
+                    continue
+                scripts = _mapping(_mapping(manifest).get("scripts"))
+            runner, name = match.groups()
+            body = scripts.get(name)
+            if not isinstance(body, str) or not body.strip():
+                continue
+            hooks = (scripts.get(prefix + name, "") for prefix in ("", "pre", "post"))
+            if any(not isinstance(cmd, str) or command_contains_credentials(cmd)
+                   or _UNSAFE_ACTION.search(cmd) for cmd in hooks):
+                continue
+            # Always use run for custom names, which may collide with built-ins.
+            command = (f"pnpm {name}" if runner == "pnpm" and name in _LOCAL_CHECKS
+                       else f"{runner} run {name}")
+        elif "/" in executable:
+            if not _local_executable(checkout, executable):
+                continue
+        elif not _CONVENTIONAL_CHECK.match(command):
+            if documented is None:
+                documented = set(_documented_checks(checkout))
+            if command not in documented:
+                continue
+        if command not in result:
+            result.append(command)
+    return result
 
 
 def _entry(root, relative):
@@ -210,7 +313,12 @@ def _workflow_steps(root):
                     yield step, step.get("working-directory", default_directory)
 
 
-def _ci_inputs(root, scripts, *, infer_node, infer_pnpm):
+def _ci_inputs(root, manifest, *, infer_node, infer_pnpm):
+    scripts = {
+        name
+        for name, value in _mapping(manifest.get("scripts")).items()
+        if name in _LOCAL_CHECKS and isinstance(value, str) and value.strip()
+    }
     nodes, pnpms, checks = set(), set(), []
     for step, directory in _workflow_steps(root):
         uses = step.get("uses")
@@ -246,7 +354,28 @@ def _ci_inputs(root, scripts, *, infer_node, infer_pnpm):
         match = _CI_CHECK.fullmatch(run.strip())
         if match and match[1] in scripts and match[1] not in checks:
             checks.append(match[1])
-    return nodes, pnpms, tuple(checks)
+    if not checks:
+        if "test:unit" in scripts:
+            scripts.discard("test")
+        checks = [script for script in _LOCAL_CHECKS if script in scripts]
+    return nodes, pnpms, tuple(f"pnpm {script}" for script in checks)
+
+
+def _pnpm_manager(manager):
+    return isinstance(manager, str) and (manager == "pnpm" or manager.startswith("pnpm@"))
+
+
+def manifest_checks(checkout: Path) -> tuple[str, ...] | None:
+    """Keep checks from a broken pnpm project. None means pnpm was not required."""
+    try:
+        manifest = _mapping(json.loads(_read(checkout, "package.json") or b"{}"))
+    except (ProjectMetadataError, UnicodeError, ValueError, RecursionError):
+        manifest = {}
+    if not (_pnpm_manager(manifest.get("packageManager"))
+            or any((checkout / name).is_symlink() or (checkout / name).exists()
+                   for name in ("pnpm-lock.yaml", "pnpm-workspace.yaml"))):
+        return None
+    return _ci_inputs(checkout, manifest, infer_node=False, infer_pnpm=False)[2]
 
 
 def _package_manifest(checkout: Path) -> dict | None:
@@ -272,9 +401,7 @@ def discover(checkout: Path) -> Recipe | None:
         raise ProjectMetadataError("Add a root package.json for the pnpm project.")
 
     manager = manifest.get("packageManager")
-    uses_pnpm = isinstance(manager, str) and (
-        manager == "pnpm" or manager.startswith("pnpm@")
-    )
+    uses_pnpm = _pnpm_manager(manager)
     if lockfile is None:
         if not uses_pnpm and workspace is None:
             return None
@@ -290,14 +417,9 @@ def discover(checkout: Path) -> Recipe | None:
         )
 
     node = _node_file(checkout, ".node-version") or _node_file(checkout, ".nvmrc")
-    scripts = {
-        name
-        for name, value in _mapping(manifest.get("scripts")).items()
-        if name in _LOCAL_CHECKS and isinstance(value, str) and value.strip()
-    }
     nodes, pnpms, checks = _ci_inputs(
         checkout,
-        scripts,
+        manifest,
         infer_node=node is None,
         infer_pnpm=pnpm is None,
     )
@@ -320,15 +442,11 @@ def discover(checkout: Path) -> Recipe | None:
                 "Pin a numeric Node version in .node-version or .nvmrc."
             )
 
-    if not checks:
-        if "test:unit" in scripts:
-            scripts.discard("test")
-        checks = tuple(script for script in _LOCAL_CHECKS if script in scripts)
     return Recipe(
         node=node,
         pnpm=pnpm,
         lock_digest=hashlib.sha256(lockfile).hexdigest(),
-        checks=tuple(f"pnpm {script}" for script in checks),
+        checks=checks,
         registry_blocker=_registry_blocker(checkout),
     )
 

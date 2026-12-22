@@ -127,6 +127,19 @@ def latest_session_time(logs, run_id):
     return rows[0]["time"] if rows else None
 
 
+def verification_output(logs, run_id, repo, number, entry):
+    """Read only the private check entry referenced by this attempt."""
+    if type(entry) is not int or not 0 < entry < 2**63:
+        return ""
+    rows = _read_rows(
+        logs, run_id,
+        """SELECT body FROM entries WHERE id = ? AND repo = ? AND stage = 'verification'
+           AND kind = 'check' AND status = 'error' AND title = ?""",
+        (entry, repo, f"Verification check {number}"),
+    )
+    return rows[0]["body"] if rows else ""
+
+
 def read_session(logs, run_id, *, before=None, limit=40, research_id=None):
     """Keyset pagination stays stable while the worker appends new events."""
     if type(limit) is not int or not 1 <= limit <= MAX_ENTRIES:

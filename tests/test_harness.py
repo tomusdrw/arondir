@@ -242,6 +242,40 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(PreparationBlocked, "stay inside the verification checkout"):
                 harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
 
+    def test_repair_agent_can_use_project_binaries_without_staging_the_install(self):
+        self._require_sandbox()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, runtime = root / "repo", root / "runtime"
+            repo.mkdir()
+            (runtime / "bin").mkdir(parents=True)
+            (runtime / "store").mkdir()
+            (runtime / "bin/node").write_text("#!/bin/sh\necho v24.1.0\n")
+            (runtime / "bin/node").chmod(0o755)
+            install = runtime / "bin/pnpm"
+            install.write_text(
+                "#!/bin/sh\nset -eu\ntest \"$1\" = install\ntest \"$2\" = --offline\n"
+                "mkdir -p node_modules/.bin\ncp tool node_modules/.bin/fix\nchmod +x node_modules/.bin/fix\n"
+                "echo unexpected > source.txt\n"
+            )
+            install.chmod(0o755)
+            (repo / "tool").write_text("#!/bin/sh\nset -eu\ngrep -q original source.txt\necho fixed > source.txt\n")
+            (repo / "source.txt").write_text("original")
+            opencode = root / "opencode"
+            opencode.write_text(
+                "#!/bin/sh\nset -eu\ntest ! -w /project-runtime/store\n./node_modules/.bin/fix\n"
+                """printf '%s\\n' '{"type":"text","part":{"text":"repaired"}}' '{"type":"step_finish","part":{"reason":"stop"}}'\n"""
+            )
+            opencode.chmod(0o755)
+            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5,
+                                   data_dir=directory, rules_file=""), lambda *a, **k: None)
+            which = shutil.which
+            with patch("arondir.harness.shutil.which",
+                       side_effect=lambda name: str(opencode) if name == "opencode" else which(name)):
+                self.assertEqual(harness.ask("repairing", repo, "Repair", runtime=runtime), "repaired")
+            self.assertEqual((repo / "source.txt").read_text(), "fixed\n")
+            self.assertFalse(list((repo / "node_modules").glob("*")))
+
     def test_project_install_failure_is_distinct_from_a_check_failure(self):
         self._require_sandbox()
         with tempfile.TemporaryDirectory() as directory:
@@ -269,6 +303,23 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaisesRegex(ProjectMetadataError, "Update pnpm-lock.yaml") as invalid:
                 harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
             self.assertNotIn("private diagnostic", str(invalid.exception))
+
+            (runtime / "bin/pnpm").write_text(
+                "#!/bin/sh\necho 'Fixture not found in scripts/setup.js'\n"
+                "echo 'TOKEN=sensitive-test-value' >&2\nexit 2\n"
+            )
+            with self.assertRaises(ProjectMetadataError) as lifecycle:
+                harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
+            self.assertNotIn("setup.js", str(lifecycle.exception))
+            self.assertIn("Fixture not found in scripts/setup.js", lifecycle.exception.evidence)
+            self.assertNotIn("sensitive-test-value", lifecycle.exception.evidence)
+
+            for detail in ("bwrap: creating sandbox failed", "ERR_PNPM_TARBALL_INTEGRITY", "ENOSPC", "EACCES"):
+                with self.subTest(detail=detail):
+                    (runtime / "bin/pnpm").write_text(f"#!/bin/sh\necho '{detail}' >&2\nexit 1\n")
+                    with self.assertRaises(PreparationBlocked) as infra:
+                        harness.project_checks(checkout, runtime, (), None)
+                    self.assertNotIsInstance(infra.exception, ProjectMetadataError)
 
     def test_nonlocal_endpoint_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -358,6 +409,11 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(finished["status"], 0)
             self.assertEqual(finished["stdout_dropped_bytes"], 262144 + 10 - 65536)
             self.assertEqual(finished["stderr_dropped_bytes"], 131072 + 10 - 65536)
+            with self.assertRaises(HarnessError) as failed:
+                harness.check(checkout, "printf '%0262144dassertion failure' 0; echo 'script failed' >&2; exit 1")
+            self.assertIn("assertion failure\nscript failed", str(failed.exception))
+            self.assertLess(len(str(failed.exception)), 4100)
+            self.assertNotIn("assertion failure", trace.path.read_text())
 
     def test_verbose_check_still_times_out(self):
         self._require_sandbox()

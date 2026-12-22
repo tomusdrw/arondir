@@ -4,7 +4,8 @@ import re
 
 from .autoresearch_store import _valid_branch
 from .config import (
-    DEFAULT_REASONING_EFFORT, DEFAULT_RULES_FILE, MAX_WORKERS, MCP_SCOPES, MERGE_METHODS, REASONING_EFFORTS,
+    DEFAULT_REASONING_EFFORT, DEFAULT_REPAIR_ROUNDS, DEFAULT_RULES_FILE,
+    MAX_WORKERS, MCP_SCOPES, MERGE_METHODS, REASONING_EFFORTS,
 )
 from .sandbox import HarnessError, _endpoint
 
@@ -48,8 +49,10 @@ SCHEMA = _table(
     git_timeout=_field("integer", "Git and GitHub timeout in seconds. Defaults to 60 for the queue and 90 for targets."),
     workers=_field("integer", "Maximum independent jobs that arondir serve can run at once.", 1, maximum=MAX_WORKERS),
     monitor_limit=_field("integer", "Maximum assignments checked per monitoring pass.", 20),
+    max_repair_rounds=_field("integer", "Agent repair rounds after failed verification. Zero disables repairs.",
+                             DEFAULT_REPAIR_ROUNDS, minimum=0),
     retention_days=_field("integer", "How long to keep logs and completed experiments, in days.", 30),
-    auto_prepare=_field("boolean", "Prepare an offline environment for pnpm projects.", True),
+    auto_prepare=_field("boolean", "Discover offline checks and prepare pnpm environments.", True),
     project_cache_limit_mib=_field("integer", "Cache budget for completed projects, in MiB.", 10240),
     toolchains=_field("array", "Directory names under data_dir/toolchains, in PATH order.", [], uniqueItems=True),
     checks={"type": "object", "additionalProperties": _field(
@@ -60,7 +63,7 @@ SCHEMA = _table(
         implementation=_identity("Implement changes and maintain the resulting PRs."),
         pr_review=_identity("Review PRs and follow up on published reviews."),
         pr_maintenance=_identity("Maintain existing PRs in standalone assignments."),
-        autoresearch=_identity("Publish and monitor experiments."),
+        autoresearch=_identity("Publish experiments and maintain the resulting PRs."),
         specs=_identity("Read and update the private assignment queue."),
         propose_config=_identity("Propose shared review policy changes."),
         app={

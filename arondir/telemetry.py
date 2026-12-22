@@ -45,6 +45,7 @@ class Trace:
                 session = logs / f"session-{old.stem[4:]}.sqlite3"
                 session.unlink(missing_ok=True)
                 session.with_suffix(".sqlite3-journal").unlink(missing_ok=True)
+                (logs / f"diagnosis-{old.stem[4:]}.json").unlink(missing_ok=True)
                 old.unlink(missing_ok=True)
         self.run_id = uuid.uuid4().hex
         self.path = logs / f"run-{self.run_id}.jsonl"

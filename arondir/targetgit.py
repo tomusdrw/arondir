@@ -44,7 +44,7 @@ class TargetGit:
         self.remote = f"https://github.com/{repo}.git"
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None):
+    def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None, index_file=None):
         remote = not local_only and args[0] in {"ls-remote", "fetch", "push"}
         env = {k: v for k, v in github_env(self.app, remote=remote).items() if not k.startswith("GIT_")}
         env.update(
@@ -52,6 +52,8 @@ class TargetGit:
             GIT_TERMINAL_PROMPT="0",
         )
         argv = ["git"]
+        if index_file is not None:
+            env["GIT_INDEX_FILE"] = str(index_file)
         if git_dir is not None:
             argv.extend(["--git-dir", str(git_dir)])
         if work_tree is not None:
@@ -334,9 +336,9 @@ class TargetGit:
         self._work_git("reset", "--hard", resolved)
         self._work_git("clean", "-ffdx", "-e", "/.auto")
 
-    def _stage_work(self, *, skip_top=None) -> bytes:
+    def _stage_work(self, source, *, skip_top=None) -> bytes:
         # Validate work/ before wiping controller/ so validation failures leave controller/ intact.
-        self._validate_copy_source(self.work, skip_top=skip_top)
+        self._validate_copy_source(source, skip_top=skip_top)
         # Remove the controller worktree contents so deletions are carried across.
         for entry in self.control.iterdir():
             if entry.name == ".git":
@@ -345,35 +347,55 @@ class TargetGit:
                 shutil.rmtree(entry)
             else:
                 entry.unlink()
-        self._copy_validated(self.work, self.control, skip_top=skip_top)
+        self._copy_validated(source, self.control, skip_top=skip_top)
         self.git("add", "--all", "--", ".")
         return self.git("diff", "--cached", "--no-ext-diff", "--binary")[1]
 
     def stage(self):
-        return self._stage_work()
+        return self._stage_work(self.work)
 
-    def stage_autoresearch(self) -> bytes:
-        """Transfer clean winning files from work/ into controller/ without .git, .auto, or .pi*."""
-        top_git = self.work / ".git"
+    def stage_autoresearch(self, source=None) -> bytes:
+        """Stage a winner or its repaired copy without .git, .auto, or .pi*."""
+        source = self.work if source is None else source
+        top_git = source / ".git"
         if top_git.is_symlink() or (top_git.exists() and not top_git.is_dir()):
             raise TargetGitError("Nested Git metadata in repository work")
         return self._stage_work(
+            source,
             skip_top=lambda name: name.lower() == ".git" or name == ".auto" or name.startswith(".pi")
         )
 
-    def export_index(self, destination: Path):
+    def export_index(self, destination: Path, *, tree=None):
         """Export exactly the staged files, excluding even ignored files in the controller."""
         destination.mkdir(mode=0o700)
         try:
-            self.git("checkout-index", "--all", f"--prefix={destination.absolute()}/")
+            export = ("checkout-index", "--all", f"--prefix={destination.absolute()}/")
+            if tree is None:
+                self.git(*export)
+            else:
+                # Read the original baseline without touching staged repairs or a pending merge.
+                if not SHA.fullmatch(tree):
+                    raise TargetGitError("Invalid baseline tree")
+                with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                    index = Path(tmp).absolute() / "index"
+                    self.git("read-tree", tree, index_file=index)
+                    self.git(*export, index_file=index)
             self._validate_copy_source(destination)
         except BaseException:
             shutil.rmtree(destination)
             raise
 
-    def staged_paths(self):
+    def restore_setup_tree(self, tree):
+        """Restore the verified pre-search index while keeping the original commit as the parent."""
+        if not SHA.fullmatch(tree):
+            raise TargetGitError("Invalid setup tree")
+        self.git("read-tree", "--reset", "-u", tree)
+
+    def staged_paths(self, base=None):
         """Include both sides of renames when checking protected inputs."""
-        names = self.git("diff", "--cached", "--no-renames", "--name-only", "-z")[1]
+        if base is not None and not SHA.fullmatch(base):
+            raise TargetGitError("Invalid comparison tree")
+        names = self.git("diff", "--cached", "--no-renames", "--name-only", "-z", base or "HEAD")[1]
         return [os.fsdecode(name) for name in names.split(b"\0") if name]
 
     def changed_files(self):

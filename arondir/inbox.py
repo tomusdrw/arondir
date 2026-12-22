@@ -893,6 +893,7 @@ class InboxWorker:
         caps = {
             "schema_version": SCHEMA_VERSION,
             "enabled": bool(mcp_cfg.get("enabled", False)),
+            "run_diagnosis": True,
             "git_queue": bool(config.get("specs_url")),
             "allowed_repos": list(config.get("allowed_repos", [])),
             "supported_job_types": list(supported_job_types),

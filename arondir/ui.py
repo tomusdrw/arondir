@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -74,6 +75,7 @@ _ICONS: dict[str, str] = {
     "book": "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14",
     "send": "m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3",
     "chat": "M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4V6a2 2 0 0 1 2-2m3 6h8m-8 4h5",
+    "copy": "M8 8h13v13H8zM16 5V3H3v13h2",
     "file": "M6 3h8l5 5v13H5V3h1m8 0v6h5M9 13h6m-6 4h4",
     "pull": "M6 8v8m-3-11a3 3 0 1 0 6 0 3 3 0 0 0-6 0m0 14a3 3 0 1 0 6 0 3 3 0 0 0-6 0M18 16V9a4 4 0 0 0-4-4h-1m3-3-3 3 3 3m-1 11a3 3 0 1 0 6 0 3 3 0 0 0-6 0",
     "external": "M6 18 18 6M7 6h11v11",
@@ -90,6 +92,8 @@ _ICONS: dict[str, str] = {
     "refresh": "M20 5v5h-5m5 0a8 8 0 1 0-1 7",
     "pause": "M8 5v14M16 5v14",
     "terminal": "M3 4h18v16H3zM6 9l3 3-3 3m6 0h5",
+    "calendar": "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M7 3v4m10-4v4M3 10h18",
+    "hash": "M10 3 6 21M18 3l-4 18M4 9h17M3 15h17",
     "delayed": "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m9-5v5l3 2",
     "reviewing": "M3 11a8 8 0 1 0 16 0 8 8 0 0 0-16 0m14 6 5 5M8 11l2 2 4-4",
     "watching": "M2 12Q12 -3 22 12 12 27 2 12Zm7 0a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
@@ -145,6 +149,21 @@ def humanize_label(raw: object) -> str:
         else:
             formatted.append(lower)
     return " ".join(formatted)
+
+
+def format_duration_ms(duration_ms) -> str:
+    if duration_ms is None or isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
+        return "-"
+    if not math.isfinite(duration_ms) or duration_ms < 0:
+        return "-"
+    if duration_ms < 1000:
+        return f"{int(round(duration_ms))}ms"
+    secs = duration_ms / 1000.0
+    if secs < 60:
+        return f"{secs:.1f}s"
+    mins = int(secs // 60)
+    rem = int(secs % 60)
+    return f"{mins}m {rem}s"
 
 
 def format_time(
@@ -332,7 +351,9 @@ def render_page(
         else ""
     )
 
-    interactive = refresh_seconds or "<a data-refresh " in body_html or "<button data-refresh " in body_html
+    interactive = refresh_seconds or any(tag in body_html for tag in (
+        "<a data-refresh ", "<button data-refresh ", "<button data-copy-prompt ",
+    ))
     script = _REFRESH_SCRIPT if interactive else ""
     brand_href = "/" if nav_links else None
     brand_inner = '<img src="/logo.png" alt=""><span class="brand">Arondir</span>'

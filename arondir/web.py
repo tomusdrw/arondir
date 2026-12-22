@@ -665,6 +665,8 @@ def create_app(
             return _dashboard_error(route, exc.status, exc.message, logout_csrf=logout_csrf)
         except OSError:
             return PlainTextResponse("Internal Server Error", status_code=500)
+        if _cookie_secure(request):
+            extra = [(name, value + "; Secure" if name == "Set-Cookie" else value) for name, value in extra]
         return _dashboard_response(status, content_type, body, extra)
 
     # ---- Admin login / logout ----
@@ -1092,7 +1094,7 @@ def create_app(
         Route("/logo.png", logo, methods=["GET"]),
         Route("/", overview_endpoint, methods=["GET"]),
         Route("/monitoring", overview_endpoint, methods=["GET"]),
-        Route("/runs/{run_id:str}", dashboard_endpoint, methods=["GET"]),
+        Route("/runs/{run_id:str}", dashboard_endpoint, methods=["GET", "POST"] if inbox else ["GET"]),
     ]
 
     if inbox_ui_enabled:

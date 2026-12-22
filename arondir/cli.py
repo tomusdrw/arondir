@@ -47,6 +47,7 @@ from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker, _repo_all
 from .job_queue import QueueOrder, queue_lock
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
+from .run_diagnostics import schedule_failure
 from .telemetry import Alerts, Trace
 
 
@@ -357,6 +358,16 @@ def _report_running(inbox, config, command, active, *, starting=None):
     return _Dispatch.START
 
 
+def _finish_run(trace, config, success):
+    trace.emit("run.finished", success=success)
+    if not success:
+        try:
+            schedule_failure(config, trace.run_id)
+        except (OSError, ValueError) as error:
+            # Diagnosis is optional and cannot change the run result or leak evidence.
+            print(f"Could not queue run diagnosis ({type(error).__name__})", file=sys.stderr)
+
+
 def _execute_job(job, config, trace):
     """Keep the workflow, session log and alert context private to one assignment."""
     alerts = Alerts(Path(config["data_dir"]), config["email"], trace)
@@ -371,7 +382,7 @@ def _execute_job(job, config, trace):
         alerts.issue(job.key, "failed", f"{type(exc).__name__}. See the private run log for details.",
                      repo=job.meta.get("target_repo", ""))
     finally:
-        trace.emit("run.finished", success=success)
+        _finish_run(trace, config, success)
     return success
 
 
@@ -831,7 +842,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
                 if success and not trace.last_stage and not trace.executed_job:
                     trace.path.unlink(missing_ok=True)
                 else:
-                    trace.emit("run.finished", success=success)
+                    _finish_run(trace, config, success)
                 return 0 if success else 1
             try:
                 prune(root / "project-cache", config["project_cache_limit_mib"] * 1024**2, trace.emit)
@@ -845,7 +856,7 @@ def _run_pass(command, config, root, *, file=None, inbox_only=False, mcp_only=Fa
             except (OSError, ValueError) as exc:
                 print(f"Autoresearch state cleanup failed: {trace.clean(str(exc))} (run {trace.run_id})", file=sys.stderr)
                 trace.emit("autoresearch_state_prune_failed", **error_fields(exc))
-            trace.emit("run.finished", success=success)
+            _finish_run(trace, config, success)
             return 0 if success else 1
         finally:
             if status_inbox is not None:

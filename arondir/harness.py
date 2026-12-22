@@ -33,10 +33,17 @@ from .sandbox import (
 
 _MAX_RULES_BYTES = 16 * 1024
 _CHECK_TAIL_BYTES = 64 * 1024
-_READ_ONLY = {"review", "reviewing", "benchmark_review", "research_review"}
+_INSTALL_BLOCKER = re.compile(
+    r"(?i)(?:^|\n)bwrap:|\b(?:EACCES|EPERM|EROFS|ENOSPC|ENOMEM|EDQUOT|ENETUNREACH|EAI_AGAIN|"
+    r"ECONNREFUSED|ETIMEDOUT)\b|permission denied|no space left|read-only file system|"
+    r"ERR_PNPM_(?:FETCH|TARBALL_INTEGRITY|NO_OFFLINE|STORE|UNEXPECTED_STORE)|"
+    r"integrity check failed|unauthorized|authentication required|certificate verification failed"
+)
+
+_READ_ONLY = {"review", "reviewing", "benchmark_review", "research_review", "discovering_checks", "correcting_response"}
 _PRIVATE_STAGES = {"benchmark_setup", "benchmark_review", "research_review"}
 _REPORTS = {
-    "planning": "plan_path (the exact docs/plans/*.md path) and public_title",
+    "planning": "public_title and optional private plan text or a repository-relative plan_path",
     "implementing": "public_summary (a short public-safe summary of the actual changes)",
     "maintaining": "changed (boolean) and reason (a short public-safe explanation)",
 }
@@ -67,8 +74,8 @@ def ask_structured(harness, stage, checkout, prompt, **kwargs):
     # Never infer review IDs, replies or other actions from free text.
     if report.get("question"):
         return {"question": report["question"]}
-    if stage == "planning" and report.get("plan_path"):
-        return {"plan_path": report["plan_path"], "public_title": report.get("public_title")}
+    if stage == "planning" and report.get("public_title"):
+        return {key: report[key] for key in ("public_title", "plan", "plan_path") if key in report}
     if stage == "implementing" and report.get("public_summary"):
         return {"public_summary": report["public_summary"]}
     if stage == "maintaining" and type(report.get("changed")) is bool:
@@ -205,6 +212,19 @@ def _answer(stream, emit):
     return answer.finish()
 
 
+@contextlib.contextmanager
+def verification_checkout(checkout):
+    """Keep generated files and check side effects out of the proposed patch."""
+    with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
+        workspace = Path(directory) / "workspace"
+        try:
+            shutil.copytree(checkout, workspace, symlinks=True,
+                            ignore=Harness._verification_copy_filter(checkout), copy_function=shutil.copy)
+        except OSError:
+            raise PreparationBlocked("Could not copy the checkout. Check workspace permissions and storage.") from None
+        yield workspace
+
+
 class Harness:
     def __init__(self, config, emit, *, session=None):
         self.session = session
@@ -284,11 +304,12 @@ class Harness:
                        "grep": "allow", "edit": "allow", "write": "allow",
                        "bash": "allow", "shell": "allow",
                        "external_directory": "deny"}
-        review = stage in _READ_ONLY
-        if review:
+        readonly = stage in _READ_ONLY
+        if stage == "correcting_response":
+            permissions = {"*": "deny"}
+        elif readonly:
             permissions["edit"] = "deny"
             permissions["write"] = "deny"
-        project_mounts = self._project_mounts(runtime) if runtime is not None and not review else []
         attachment_mounts = self._attachment_mounts(attachments) if attachments is not None else []
         provider = {
             "npm": "@ai-sdk/openai-compatible",
@@ -299,7 +320,13 @@ class Harness:
         config = {"enabled_providers": ["arondir"], "provider": {"arondir": provider},
                   "permission": permissions, "autoupdate": False, "share": "disabled",
                   "instructions": [], "plugin": [], "lsp": False, "mcp": {}}
-        with tempfile.TemporaryDirectory(prefix="arondir-model-", dir="/tmp") as directory:
+        with contextlib.ExitStack() as stack:
+            project_mounts = []
+            if runtime is not None and stage == "repairing":
+                project_mounts = self._repair_mounts(stack, checkout, runtime)
+            elif runtime is not None and not readonly:
+                project_mounts = self._project_mounts(runtime)
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="arondir-model-", dir="/tmp"))
             private = Path(directory)
             config_path = private / "config.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -320,6 +347,8 @@ class Harness:
                     "--setenv", "OPENCODE_DISABLE_MODELS_FETCH", "1",
                     "--setenv", "OPENCODE_DISABLE_FREE_MODELS", "1",
                     "--setenv", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1",
+                    # Keep imports during agent-run tests from adding bytecode to the proposed change.
+                    "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
                     *project_mounts,
                     *attachment_mounts,
                 ]
@@ -333,7 +362,7 @@ class Harness:
                     answer = _OpenCodeAnswer(lambda event, **fields: self.emit(event, stage=stage, **fields),
                                              session=self.session, stage=stage)
                     self._run(stage, checkout, mounts, command, limit=4 * 1024 * 1024,
-                              readonly=review, on_line=answer.consume)
+                              readonly=readonly, on_line=answer.consume)
                 except HarnessError as exc:
                     if broker.diagnostics:
                         raise HarnessError(f"{exc}\n{broker.diagnostics[-1]}") from exc
@@ -364,21 +393,29 @@ class Harness:
     def _project_mounts(self, runtime):
         return project_runtime_mounts(runtime, self.toolchains)
 
+    def _repair_mounts(self, stack, checkout, runtime):
+        # Expose local tools without staging dependencies or install script side effects.
+        if (checkout / "node_modules").is_symlink():
+            return self._project_mounts(runtime)
+        try:
+            installed, mounts = stack.enter_context(self._verification_workspace(checkout, runtime, stage="repairing"))
+        except PreparationBlocked:
+            # A broken manifest or lockfile can itself be the reason for this repair.
+            return self._project_mounts(runtime)
+        modules = installed / "node_modules"
+        if not modules.is_symlink() and modules.is_dir():
+            mounts.extend(("--bind", str(modules), "/workspace/node_modules"))
+        return mounts
+
     @contextlib.contextmanager
-    def _verification_workspace(self, checkout: Path, runtime: Path | None):
+    def _verification_workspace(self, checkout, runtime, *, stage="project_setup"):
         mounts = self._project_mounts(runtime) if runtime else []
-        with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
-            workspace = Path(directory) / "workspace"
-            try:
-                shutil.copytree(checkout, workspace, symlinks=True,
-                                ignore=self._verification_copy_filter(checkout), copy_function=shutil.copy)
-            except OSError:
-                raise PreparationBlocked("Could not copy the verification workspace.") from None
+        with verification_checkout(checkout) as workspace:
             if runtime is None:
                 yield workspace, mounts
                 return
             try:
-                node_version = self._run("project_setup", workspace, mounts,
+                node_version = self._run(stage, workspace, mounts,
                                          [f"{_PROJECT_RUNTIME}/bin/node", "--version"], limit=65536).strip()
                 if not re.fullmatch(r"v\d+\.\d+\.\d+", node_version):
                     raise PreparationBlocked("Rebuild the prepared runtime with a Node release.")
@@ -389,27 +426,30 @@ class Harness:
             mounts.extend(("--setenv", "npm_config_use_node_version", node_version[1:]))
             try:
                 self._run(
-                    "project_setup", workspace, mounts,
+                    stage, workspace, mounts,
                     [f"{_PROJECT_RUNTIME}/bin/pnpm", "install", "--offline", "--frozen-lockfile",
                      f"--store-dir={_PROJECT_RUNTIME}/store", "--package-import-method=copy",
                      "--side-effects-cache-readonly"],
                     limit=65536,
                 )
             except HarnessError as exc:
-                # pnpm diagnostics can contain repository text or credentials.
+                # Only a failed project process is actionable by the coding agent.
+                # Keep sandbox failures and missing/untrusted dependencies with the operator.
                 output = str(exc)
+                status = re.match(rf"Sandbox {stage} exited with status (\d+)\b", output)
                 if "ERR_PNPM_NO_OFFLINE" in output:
                     detail = "Populate the prepared store with the packages and metadata from the candidate lockfile."
-                elif any(code in output for code in (
-                    "ERR_PNPM_OUTDATED_LOCKFILE", "ERR_PNPM_FROZEN_LOCKFILE", "ERR_PNPM_LOCKFILE",
-                )):
-                    raise ProjectMetadataError(
-                        "Update pnpm-lock.yaml to match the project manifests and pnpm settings."
-                    ) from None
-                elif output.startswith("Sandbox project_setup exceeded"):
+                elif output.startswith(f"Sandbox {stage} exceeded"):
                     detail = "Check the sandbox timeout and output limits."
+                elif status and 0 < int(status[1]) < 126 and not _INSTALL_BLOCKER.search(output):
+                    message = "Offline pnpm install failed. Check project manifests and install scripts."
+                    if any(code in output for code in (
+                        "ERR_PNPM_OUTDATED_LOCKFILE", "ERR_PNPM_FROZEN_LOCKFILE", "ERR_PNPM_LOCKFILE",
+                    )):
+                        message = "Update pnpm-lock.yaml to match the project manifests and pnpm settings."
+                    raise ProjectMetadataError(message, evidence=output) from None
                 else:
-                    detail = "Check the candidate lockfile, prepared store, and install scripts."
+                    detail = "Check the sandbox, prepared runtime and offline store."
                 raise PreparationBlocked(f"Offline pnpm install failed. {detail}") from None
             except OSError:
                 raise PreparationBlocked("Could not start offline pnpm install. Check the sandbox runtime.") from None
@@ -517,7 +557,12 @@ class Harness:
         stderr = output[process.stderr].decode("utf-8", errors="replace")
         if status:
             message = f"Sandbox {stage} exited with status {status}"
-            if stage in {"verification", "project_setup", "measurement"} or stderr.startswith("bwrap:"):
+            if stage in {"verification", "project_setup"} and stdout and stderr:
+                # Tools often put the assertion on stdout and a generic wrapper error on stderr.
+                out_tail = stdout[-max(2000, 3999 - len(stderr)):]
+                err_tail = stderr[-(3999 - len(out_tail)):]
+                message += f"\n{out_tail}\n{err_tail}"
+            elif stage in {"verification", "project_setup", "measurement"} or stderr.startswith("bwrap:"):
                 message += "\n" + (stderr or stdout)[-4000:]
             raise HarnessError(message)
         return stdout + stderr if stage == "verification" and stderr else stdout

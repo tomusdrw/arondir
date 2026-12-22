@@ -28,6 +28,14 @@ from .pi_harness import PiHarness
 from .targetgit import TargetGitError
 
 
+class _MaintenanceCancelled(Exception):
+    pass
+
+
+class _MaintenanceRevoked(Exception):
+    pass
+
+
 def _wf():
     from . import workflow
 
@@ -429,7 +437,7 @@ class AutoresearchWorkflowMixin:
                 snapshot["head"] = head
             if branch is not None:
                 snapshot["branch"] = branch
-            if stop_reason_default is not None and not snapshot.get("stop_reason"):
+            if stop_reason_default is not None and (status == "cancelled" or not snapshot.get("stop_reason")):
                 snapshot["stop_reason"] = stop_reason_default
             if finished_at is not None and not snapshot.get("finished_at"):
                 snapshot["finished_at"] = finished_at
@@ -438,6 +446,9 @@ class AutoresearchWorkflowMixin:
             # Keep the session with the experiments when a later pass checks the PR.
             if not snapshot.get("run_id"):
                 snapshot["run_id"] = self._run_id(job)
+        update = job.local.get("verified_update")
+        if update and update["head"] == snapshot.get("head"):
+            snapshot.update(update["evidence"])
         self._write_autoresearch_state(state_dir, job, job_id, snapshot)
 
     @contextmanager
@@ -445,11 +456,7 @@ class AutoresearchWorkflowMixin:
         wf = _wf()
         max_iterations, max_minutes, open_pr = self._autoresearch_limits(job)
         recipe = discover(checkout) if self.config.get("auto_prepare", True) else None
-        checks = self.config.get("checks", {})
-        commands = autoresearch_checks.required_checks(
-            checkout, checks.get(repo, checks.get("*")) or (), recipe.checks if recipe else (),
-            job.meta.get("checks_cmd"), () if baseline else job.local.get("baseline_checks", ()),
-        )
+        commands = self._verification_commands(job, repo, checkout, recipe, baseline=baseline)
         if open_pr and not commands:
             job_id = self._autoresearch_job_id(job)
             state_dir, _ = self._autoresearch_state_dirs()
@@ -554,6 +561,9 @@ class AutoresearchWorkflowMixin:
 
         if any(not path.isprintable() or "`" in path for path in paths):
             raise _wf().WorkflowError("Unsafe path in the proposed public description")
+        baseline = f"`{job.local['start'][:12]}`"
+        if job.local.get("setup_tree"):
+            baseline += " with the same project setup repair as the candidate"
         benefit = self._format_metric_number(abs(metric["baseline"] - metric["best"])) + unit
         movement = "decreased" if metric["direction"] == "lower" else "increased"
         files = ", ".join(f"`{path}`" for path in paths[:20])
@@ -564,7 +574,7 @@ class AutoresearchWorkflowMixin:
             "## Changes", change, "", f"Changed paths: {files}", "",
             "## Measurement", benchmark["method"], "",
             f"The median `{metric['name']}` {movement} by {benefit} in this workload.", "",
-            f"Arondir ran the same frozen benchmark on clean copies of `{job.local['start'][:12]}` "
+            f"At PR creation Arondir ran the same frozen benchmark on clean copies of {baseline} "
             "and the proposed tree in the offline sandbox, alternating execution order.",
             "Every candidate result beat every baseline result. The median gain exceeded both sample ranges.", "",
             f"- Metric: `{metric['name']}` ({metric['direction']} is better)",
@@ -622,7 +632,7 @@ class AutoresearchWorkflowMixin:
                 save_snapshot("researching", log=self._safe_parse_work_log(checkout) if resumed_from else None)
             direction = contract["metric"]["direction"]
             autoresearch_benchmark.write_scripts(checkout / ".auto", contract["scripts"])
-            commands = autoresearch_benchmark.prepare_checks(checkout, base_commands, job.meta.get("checks_cmd"))
+            commands = autoresearch_benchmark.prepare_checks(checkout, base_commands)
             prompt = self._autoresearch_prompt(
                 job, max_iterations, segment_minutes, commands=commands, resumed_from=resumed_from,
             )
@@ -767,15 +777,7 @@ class AutoresearchWorkflowMixin:
 
     def _prepare_baseline_runtime(self, job, target, repo, start, save_snapshot, *, log=None):
         try:
-            with self._autoresearch_environment(job, repo, target.control, baseline=True) as (runtime, base_commands):
-                if (
-                    runtime
-                    and self.harness is not None
-                    and hasattr(self.harness, "project_checks")
-                    and job.local.get("preparation_base") != start
-                ):
-                    self.harness.project_checks(target.control, runtime, (), None)
-                return runtime, base_commands
+            return self._prepare_project(job, repo, target, start, self._autoresearch_environment)
         except PreparationBlocked as error:
             terminal_resume = bool(
                 job.local.get("pi_started")
@@ -811,6 +813,8 @@ class AutoresearchWorkflowMixin:
             return None
         if job.local.get("start"):
             target.reset(job.local["start"])
+            if job.local.get("setup_tree"):
+                target.restore_setup_tree(job.local["setup_tree"])
         try:
             log = (
                 parse_experiment_log(target.work, default_direction=direction)
@@ -919,15 +923,14 @@ class AutoresearchWorkflowMixin:
         start = previous_start
         if not start or job.local.get("refresh_preparation_base"):
             start = target.fetch_branch(base)
-        target.reset(start)
+        checkout = target.prepare(start, fresh=job.local.get("repaired_base") != start)
         if start != previous_start:
+            job.local.pop("setup_tree", None)
             job.local["start"] = start
             job.save_local()
         runtime, base_commands = self._prepare_baseline_runtime(job, target, repo, start, save_snapshot)
         if job.local.pop("refresh_preparation_base", False):
             job.save_local()
-        job.local["baseline_checks"] = base_commands
-        job.local["preparation_base"] = start
         if open_pr and job.meta.get("public_title"):
             try:
                 checked_title = self._public(job, job.meta["public_title"])
@@ -946,7 +949,6 @@ class AutoresearchWorkflowMixin:
             job.update(status="cancelled", implementation_status="cancelled", blocker=None)
             self._event(job, "cancelled", stop_reason="cancelled", kept_count=0)
             return None
-        checkout = target.prepare(start, fresh=True)
         baseline_sha = target.init_disposable_git()
         job.local["baseline_commit"] = baseline_sha
         job.local["pi_started"] = True
@@ -970,49 +972,93 @@ class AutoresearchWorkflowMixin:
             direction=direction,
         )
 
+    def _verify_research_tree(self, job, target, repo, baseline, paths, required, cancelled):
+        """Check the exact proposed tree against the same reviewed inputs on every publication."""
+        contract = job.local["benchmark"]
+        with tempfile.TemporaryDirectory(dir=baseline.parent) as tmp:
+            candidate = Path(tmp) / "candidate"
+            target.export_index(candidate)
+            with self._autoresearch_environment(job, repo, candidate) as (runtime, commands):
+                if contract.get("runtime") != (str(runtime) if runtime else None):
+                    raise validation.Unmeasurable("The project runtime changed after the baseline.")
+                commands = list(dict.fromkeys((*required, *commands)))
+                assets = autoresearch_checks.candidate_checks(baseline, candidate, paths, commands, contract)
+                change = validation.review_candidate(self.harness, target, candidate, contract)
+                metric, samples = validation.compare(self.harness, baseline, candidate, runtime, contract, cancelled)
+                try:
+                    results = self._run_checks(job, candidate, runtime, commands)
+                except _wf().VerificationFailure as error:
+                    # Rebuild the HTTP probe for the next tree's actual public files.
+                    if assets:
+                        error.required = commands[:-1]
+                    raise
+                if [r["command"] for r in results] != commands:
+                    raise HarnessError("The sandbox did not run all required project checks.")
+                return change, {
+                    "metric": metric, "verification_samples": samples,
+                    "verification_summary": autoresearch_checks.summary(commands, assets),
+                }
+
+    def _verify_research_update(self, job, target, repo, required):
+        contract = job.local.get("benchmark") or {}
+        validation.reviewed_scope(contract)
+        if not contract.get("start") or contract["start"] != job.local.get("start"):
+            raise validation.Unmeasurable("The original research baseline is unavailable.")
+        tree = job.local.get("setup_tree") or contract["start"]
+
+        def cancelled():
+            self._assert_current(job)
+            return False
+
+        with tempfile.TemporaryDirectory(prefix="arondir-remeasure-", dir="/tmp") as tmp:
+            baseline = Path(tmp) / "baseline"
+            target.export_index(baseline, tree=tree)
+            _, evidence = self._verify_research_tree(
+                job, target, repo, baseline, target.staged_paths(tree), required, cancelled,
+            )
+            return evidence
+
     def _verify_and_publish_autoresearch(
         self, job, target, repo, branch, base, job_id, log, diff, stop_reason, save_snapshot, baseline,
     ):
         wf = _wf()
-        try:
-            self._private_content(job, diff.decode("utf-8", errors="replace"))
-        except wf.WorkflowError:
-            self._fail_autoresearch(
-                job,
-                save_snapshot,
-                stop_reason="error",
-                blocker="Diff contains private or local data",
-                log=log,
-                diagnostic_tail="Diff contains private or local data",
-            )
-            raise
 
-        job.update(status="in_progress", implementation_status="verifying", blocker=None)
-        save_snapshot("verifying", stop_reason=stop_reason, log=log)
-        self._event(job, "verifying", job_id=job_id)
-
-        contract = job.local["benchmark"]
-        paths = target.staged_paths()
         _, inbox_dir = self._autoresearch_state_dirs()
 
         def cancelled():
             return self._is_autoresearch_cancelled(job, inbox_dir, job_id)
 
+        def checkpoint():
+            if cancelled():
+                raise validation.Unmeasurable("Verification cancelled.")
+
+        def verify(patch, required):
+            # Setup repairs are part of the measured baseline, even if they differ from HEAD.
+            paths = target.staged_paths(job.local.get("setup_tree"))
+            if not patch or not paths:
+                return None
+            try:
+                self._private_content(job, patch.decode("utf-8", errors="replace"))
+            except wf.WorkflowError:
+                self._fail_autoresearch(
+                    job, save_snapshot, stop_reason="error", blocker="Diff contains private or local data",
+                    log=log, diagnostic_tail="Diff contains private or local data",
+                )
+                raise
+
+            job.update(status="in_progress", implementation_status="verifying", blocker=None)
+            save_snapshot("verifying", stop_reason=stop_reason, log=log)
+            self._event(job, "verifying", job_id=job_id)
+            return self._verify_research_tree(job, target, repo, baseline, paths, required, cancelled)
+
         try:
-            candidate = baseline.parent / "candidate"
-            target.export_index(candidate)
-            with self._autoresearch_environment(job, repo, candidate) as (runtime, commands):
-                if contract.get("runtime") != (str(runtime) if runtime else None):
-                    raise validation.Unmeasurable("The project runtime changed after the baseline.")
-                assets = autoresearch_checks.candidate_checks(baseline, candidate, paths, commands, contract)
-                change = validation.review_candidate(self.harness, target, candidate, contract)
-                metric, samples = validation.compare(self.harness, baseline, candidate, runtime, contract, cancelled)
-                log = {**log, "metric": metric, "verification_samples": samples}
-                save_snapshot("verifying", stop_reason=stop_reason, log=log)
-                results = self._run_checks(job, candidate, runtime, commands)
-                if [r["command"] for r in results] != commands:
-                    raise HarnessError("The sandbox did not run all required project checks.")
-                verification_summary = autoresearch_checks.summary(commands, assets)
+            _, verified = self._verify_staged(
+                job, target, diff, verify, research=True, checkpoint=checkpoint,
+                context="Preserve the winning optimization, frozen benchmark, application scope and checks.\n" + job.body,
+            )
+            checkpoint()
+        except wf.WorkflowError:
+            raise
         except (HarnessError, PreparationBlocked, TargetGitError, OSError, ValueError) as error:
             if cancelled():
                 self._cancel_research(job, save_snapshot, log)
@@ -1027,9 +1073,13 @@ class AutoresearchWorkflowMixin:
             )
             return
 
-        if cancelled():
-            self._cancel_research(job, save_snapshot, log)
+        if verified is None:
+            self._no_improvement(job, save_snapshot, log)
             return
+        change, evidence = verified
+        verification_summary = evidence["verification_summary"]
+        log = {**log, **evidence}
+        paths = target.staged_paths()
         if not branch:
             reason = "interrupted_finalized" if stop_reason == "interrupted_finalized" else "completed_no_pr"
             save_snapshot("completed", stop_reason=reason, finished_at=self._utc_now(), log=log, branch_val=None,
@@ -1083,6 +1133,11 @@ class AutoresearchWorkflowMixin:
             pr_url=job.meta.get("implementation_pr"),
             verification_summary=verification_summary,
         )
+
+    def _no_improvement(self, job, save_snapshot, log):
+        save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
+        job.update(status="completed", implementation_status="completed", blocker=None)
+        self._event(job, "completed", stop_reason="no_improvement")
 
     def _cancel_research(self, job, save_snapshot, log):
         save_snapshot("cancelled", stop_reason="cancelled", finished_at=self._utc_now(), log=log, branch_val=None)
@@ -1212,9 +1267,7 @@ class AutoresearchWorkflowMixin:
         if log["metric"]["best"] == log["metric"]["baseline"]:
             best_commit = None
         if not best_commit:
-            save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
-            job.update(status="completed", implementation_status="completed", blocker=None)
-            self._event(job, "completed", stop_reason="no_improvement")
+            self._no_improvement(job, save_snapshot, log)
             return
 
         with tempfile.TemporaryDirectory(prefix="arondir-verify-", dir="/tmp") as directory:
@@ -1230,131 +1283,57 @@ class AutoresearchWorkflowMixin:
                 )
                 raise
 
-            if not diff:
-                save_snapshot("completed", stop_reason="no_improvement", finished_at=self._utc_now(), log=log, branch_val=None)
-                job.update(status="completed", implementation_status="completed", blocker=None)
-                self._event(job, "completed", stop_reason="no_improvement")
-                return
-
             self._verify_and_publish_autoresearch(
                 job, target, repo, branch if open_pr else None, base, job_id, log, diff, stop_reason, save_snapshot, baseline,
             )
 
+    def _assert_autoresearch_maintenance(self, job):
+        _, inbox = self._autoresearch_state_dirs()
+        if self._is_autoresearch_cancelled(job, inbox, self._autoresearch_job_id(job)):
+            raise _MaintenanceCancelled
+        if self._is_mcp(job) and not self._mcp_authorized(job):
+            raise _MaintenanceRevoked
+
+    def _check_autoresearch_pull(self, job, pull):
+        """Only maintain the published experiment, including an interrupted push of its next revision."""
+        pending = job.local.get("pending") or {}
+        branch = job.local.get("branch")
+        known = {job.local.get("head")}
+        if pending.get("kind") == "push":
+            if pending.get("branch") != branch or pending.get("previous") not in known:
+                raise _wf().WorkflowError("Pending maintenance push differs from the owned experiment branch")
+            known.add(pending.get("head"))
+        head = pull.get("head") or {}
+        base = pull.get("base") or {}
+        repo = self._repo(job).casefold()
+        if (pull.get("state") != "open" or pull.get("html_url") != job.meta["implementation_pr"]
+                or not branch or head.get("ref") != branch or base.get("ref") != job.local.get("base")
+                or (head.get("repo") or {}).get("full_name", "").casefold() != repo
+                or (pull.get("user") or {}).get("login", "").casefold() != self.actor.casefold()
+                or self._pull_head(pull) not in known):
+            raise _wf().WorkflowError("Maintenance target is not the owned autoresearch branch")
+
     def _monitor_autoresearch_pr(self, job):
-        wf = _wf()
-        target_repo = self._repo(job)
-        self._login()
-        repo, number, _ = wf.public_source(job.meta["implementation_pr"], "pull")
-        if repo.casefold() != target_repo.casefold():
-            raise wf.WorkflowError("Implementation pull request is outside the target repository")
-        pull = self.github.pull(repo, number)
-        url = self._public(job, pull["html_url"])
-        job_id = self._autoresearch_job_id(job)
+        repo = self._repo(job)
         state_dir, _ = self._autoresearch_state_dirs()
-        if job.local.get("pending", {}).get("kind") == "merge":
-            if self._recover_merge(job, repo, number, pull):
-                merged_at = pull.get("merged_at") or job.meta.get("merged_at") or self._utc_now()
-                self._sync_autoresearch_pr_state(
-                    state_dir,
-                    job,
-                    job_id,
-                    repo,
-                    status="completed",
-                    pr_url=url,
-                    stop_reason_default="merged",
-                    finished_at=merged_at,
-                    merged_at=merged_at,
-                )
-                return
-        if pull.get("merged_at"):
-            job.local.pop("auto_merge_newly_enabled", None)
-            job.update(status="completed", implementation_status="merged", merged_at=pull["merged_at"], blocker=None)
-            self._sync_autoresearch_pr_state(
-                state_dir,
-                job,
-                job_id,
-                repo,
-                status="completed",
-                pr_url=url,
-                stop_reason_default="merged",
-                finished_at=pull["merged_at"],
-                merged_at=pull["merged_at"],
-            )
-            self._event(job, "merged", pull_request=url, merged_at=pull["merged_at"])
+        job_id = self._autoresearch_job_id(job)
+        try:
+            self._assert_current(job)
+            self._maintain(job)
+        except _MaintenanceCancelled:
+            job.update(status="cancelled", implementation_status="cancelled", blocker=None)
+            self._event(job, "cancelled", stop_reason="cancelled")
+        except _MaintenanceRevoked:
+            self._event(job, "waiting", reason="MCP session is no longer authorized")
             return
-        if pull["state"] != "open":
-            job.update(status="blocked", implementation_status="blocked", blocker="implementation PR closed without merge")
-            self._sync_autoresearch_pr_state(
-                state_dir,
-                job,
-                job_id,
-                repo,
-                status="blocked",
-                pr_url=url,
-                stop_reason_default="pr_closed",
-                finished_at=self._utc_now(),
-            )
-            self._event(job, "blocked", pull_request=url, reason="closed without merge")
-            return
-        head = self._pull_head(pull)
-        branch = (pull.get("head") or {}).get("ref") or job.local.get("branch")
-        if self._is_mcp(job) and self._wants_auto_merge(job):
-            observed = job.local.get("head_observed")
-            if not isinstance(observed, dict) or observed.get("sha") != head:
-                job.local["head_observed"] = {"sha": head, "at": self._now_ts()}
-            checks = self.github.checks(repo, head)
-            decision = self.github.decision(repo, number)
-            job.local["checks"] = [
-                {
-                    "name": item.get("name") or item.get("context"),
-                    "status": item.get("status"),
-                    "conclusion": item.get("conclusion") or item.get("state"),
-                }
-                for item in checks
-                if isinstance(item, dict)
-            ]
-            job.local["review_decision"] = decision.get("reviewDecision")
-            job.save_local()
-            merge_result = self._try_auto_merge(job, repo, number, pull, head, checks, decision)
-            if merge_result == "merged":
-                merged_at = job.meta.get("merged_at") or self._utc_now()
-                self._sync_autoresearch_pr_state(
-                    state_dir,
-                    job,
-                    job_id,
-                    repo,
-                    status="completed",
-                    pr_url=url,
-                    head=head,
-                    branch=branch,
-                    stop_reason_default="merged",
-                    finished_at=merged_at,
-                    merged_at=merged_at,
-                )
-                return
-            if merge_result == "blocked":
-                self._sync_autoresearch_pr_state(
-                    state_dir,
-                    job,
-                    job_id,
-                    repo,
-                    status="blocked",
-                    pr_url=url,
-                    head=head,
-                    branch=branch,
-                    stop_reason_default="merge_blocked",
-                    finished_at=self._utc_now(),
-                )
-                return
-        job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+
+        stage = job.meta.get("implementation_status")
+        status = {"merged": "completed", "cancelled": "cancelled", "blocked": "blocked"}.get(stage, "pr_open")
+        reason = "pr_closed" if job.meta.get("blocker") == "implementation PR closed without merge" else stage
         self._sync_autoresearch_pr_state(
-            state_dir,
-            job,
-            job_id,
-            repo,
-            status="pr_open",
-            pr_url=url,
-            head=head,
-            branch=branch,
+            state_dir, job, job_id, repo, status=status, pr_url=job.meta["implementation_pr"],
+            head=job.local.get("head"), branch=job.local.get("branch"),
+            stop_reason_default=reason if status != "pr_open" else None,
+            finished_at=(job.meta.get("merged_at") or self._utc_now()) if status != "pr_open" else None,
+            merged_at=job.meta.get("merged_at"),
         )
-        self._event(job, "pr_open", pull_request=url, branch=branch, head=head, next_condition="operator merge")

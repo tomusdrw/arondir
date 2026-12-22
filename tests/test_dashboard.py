@@ -22,7 +22,7 @@ def test_run_views(tmp_path):
     assert "No run events" in render(tmp_path, "/")
 
 
-def test_run_without_session_shows_latest_events_as_plain_log_lines(tmp_path):
+def test_run_without_session_keeps_plain_log_lines_in_latest_events(tmp_path):
     run_id = "a" * 32
     records = [
         {"event": "workflow", "stage": "verify", "time": "2026-12-19T16:39:59.883+01:00"},
@@ -38,7 +38,7 @@ def test_run_without_session_shows_latest_events_as_plain_log_lines(tmp_path):
     path = tmp_path / f"run-{run_id}.jsonl"
     path.write_text("".join(json.dumps(record) + "\n" for record in trace))
     page = render(tmp_path, f"/runs/{run_id}")
-    assert '<details class="diag-box" open>' in page
+    assert '<details class="diag-box"><summary>' in page
     assert 'Latest events <span class="ui-count">4</span>' in page
     assert "private" not in page and "<script>" not in page
     log = re.search(r'<pre [^>]*id="event-log"[^>]*>(.*?)</pre>', page, re.S)
@@ -178,6 +178,27 @@ def _exercise_refresh(tmp_path, initial, responses, actions, *, seconds=0):
     result = html.unescape(re.search(r"<body>(.*?)</body>", dom, re.S)[1])
     assert result.startswith("["), result[:500]
     return json.loads(result)
+
+
+def test_browser_copies_only_the_prompt_after_the_agent_reply_arrives(tmp_path):
+    result = _exercise_refresh(
+        tmp_path, '<div id="diagnosis">Waiting</div>',
+        ['<div id="diagnosis"><button data-copy-prompt><span>Copy prompt</span></button>'
+         '<p id="fix-prompt">Fix &lt;input&gt; and verify.</p></div>'],
+        """
+        const copied = [];
+        Object.defineProperty(navigator, "clipboard", {configurable: true,
+          value: {writeText: async text => copied.push(text)}});
+        while (!find("button")) await new Promise(resolve => setTimeout(resolve, 10));
+        await click("button span");
+        const label = find("button").textContent;
+        Object.defineProperty(navigator, "clipboard", {value: undefined});
+        document.execCommand = action => action === "copy" && copied.push(window.getSelection().toString());
+        await click("button");
+        return [label, ...copied, document.querySelector("main").dataset.refreshSeconds];
+        """, seconds=1,
+    )
+    assert result == ["Copied", "Fix <input> and verify.", "Fix <input> and verify.", None]
 
 
 def test_browser_keeps_focus_on_the_same_entry_when_the_run_finishes(tmp_path):

@@ -1,0 +1,268 @@
+"""Private verification evidence, the dashboard form, and the worker-side diagnosis queue."""
+
+import json
+import os
+import re
+from unittest.mock import Mock
+
+import pytest
+from starlette.testclient import TestClient
+
+from arondir import run_diagnostics
+from arondir.autoresearch_store import write_state
+from arondir.dashboard import render
+from arondir.dashboard_runs import Run, read_run
+from arondir.harness import HarnessError
+from arondir.inbox import InboxWorker
+from arondir.telemetry import Trace
+from arondir.web import create_app
+from arondir.workflow import VerificationFailure, Workflow
+
+REPO = "example/app"
+CHECK = "Verification check 1 failed with status 1"
+ORIGIN = {"Origin": "https://testserver"}
+
+
+def _failed_run(tmp_path):
+    trace = Trace(tmp_path, "run")
+    with trace.scope(repo=REPO):
+        trace.emit("job.started")
+        trace.emit("workflow", stage="verifying", job_id="b" * 32)
+        trace.emit("workflow", stage="verification", check_number=1, exit_status=1,
+                   error="untrusted-error", output="not-check-output")
+        trace.emit("job.finished", stage="failed", blocker=CHECK)
+    trace.emit("run.finished", success=False)
+    return trace
+
+
+def _snapshot(tmp_path, trace, **extra):
+    write_state(tmp_path / "autoresearch-state", "b" * 32, {
+        "run_id": trace.run_id, "repo": REPO, "status": "failed", "stop_reason": "verification_failed",
+        "diagnostic_tail": "Sandbox verification exited with status 1\n\033[33m[warn] app.tsx <input>\033[0m\n"
+                           "Prettier failed\npassword=my-password",
+        "retry_spec": "private instructions", **extra,
+    })
+
+
+def test_legacy_research_uses_only_the_matching_verification_snapshot(tmp_path):
+    trace = _failed_run(tmp_path)
+    logs = trace.path.parent
+
+    def page():
+        return render(logs, f"/runs/{trace.run_id}", state_dir=tmp_path / "autoresearch-state",
+                      autoresearch_nav=True, fragment=True)
+
+    for mismatch in ({"repo": "other/repo"}, {"run_id": "c" * 32}, {"stop_reason": "error"}, {"status": "running"}):
+        _snapshot(tmp_path, trace, **mismatch)
+        assert "Prettier" not in page() and "No check output was saved" in page()
+    _snapshot(tmp_path, trace)
+    html = page()
+    assert "app.tsx &lt;input&gt;" in html and "Prettier failed" in html
+    assert "No check output" not in html and "Sandbox verification exited" not in html
+    assert f'href="/autoresearch/{"b" * 32}"' in html and "Ask agent" not in html
+    assert not any(text in html for text in ("untrusted-error", "not-check-output", "private instructions",
+                                             "my-password", "\033"))
+    trace.emit("workflow", stage="verification", check_number=1, exit_status=0)
+    trace.emit("run.finished", success=False)
+    assert "Prettier" not in page()
+
+
+def test_workflow_records_private_redacted_output_and_matches_only_that_attempt(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_API_KEY", "sensitive-access-key")
+    trace = Trace(tmp_path, "run")
+    harness = Mock(session=trace.session)
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, trace.emit)
+    job = Mock(key="a" * 64, local={}, is_mcp=False)
+    with trace.scope(repo=REPO):
+        trace.session.record("verification", "tool", "Verification check 1", "other tool output", status="error")
+        for message in ("previous failure", "final failure"):
+            harness.check.side_effect = HarnessError(
+                f"Sandbox verification exited with status 1\n{message} sensitive-access-key"
+            )
+            with pytest.raises(VerificationFailure):
+                worker._run_checks(job, tmp_path, None, ["private command"])
+        trace.emit("job.failed", stage="implementing", error_type="VerificationFailure")
+    trace.emit("run.finished", success=False)
+    logs = trace.path.parent
+    events = read_run(logs, trace.run_id)
+    assert not any(value in trace.path.read_text() for value in ("failure", "sensitive-access-key", "private command"))
+    assert "sensitive-access-key" not in render(logs, f"/runs/{trace.run_id}", fragment=True)
+
+    def evidence():
+        return run_diagnostics.failure_for(logs, None, Run(logs, trace.run_id, events))
+
+    assert evidence().output == "final failure [redacted]"
+    check = events[-3]
+    assert check["verification_entry"] == 3
+    for changes in ({"verification_entry": 1}, {"verification_entry": True},
+                    {"verification_entry": 3, "check_number": 2}, {"verification_entry": 2**65}):
+        check.update(changes)
+        assert not evidence().output
+
+
+@pytest.fixture
+def env(tmp_path):
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    config = {"data_dir": str(tmp_path), "allowed_repos": [REPO], "mcp": {"enabled": True}}
+    worker.write_capabilities(config, ["implementation"])
+    trace = _failed_run(tmp_path)
+    _snapshot(tmp_path, trace)
+    app = create_app(logs_dir=worker.logs_dir, public_state_dir=worker.public_state_dir, inbox_dir=worker.inbox_dir,
+                     state_dir=tmp_path / "autoresearch-state", admin_password="password", allowed_hosts={"testserver"})
+    route = f"/runs/{trace.run_id}"
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        assert client.get(route).headers["location"].startswith("/login?")
+        assert client.post(route).headers["location"].startswith("/login?")
+        client.post("/login", data={"password": "password"})
+        response = client.get(route)
+        assert response.status_code == 200 and "Ask agent" in response.text
+        assert "Secure" in response.headers["set-cookie"]
+        token = re.search(r'name="_csrf" value="([^"]+)"', response.text)[1]
+        yield client, route, {"action": "diagnose", "_csrf": token}, config, trace
+
+
+def test_only_explicit_same_origin_request_can_trigger_one_local_diagnosis(env, tmp_path, monkeypatch):
+    client, route, data, config, trace = env
+    model = Mock(return_value={"assessment": "Prettier flagged <input>.", "prompt": "Format app.tsx and rerun check 1."})
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+    assert client.post(route, data=data, headers={"Origin": "https://other.invalid"}).status_code == 403
+    assert client.post(route, data={"action": "diagnose"}, headers=ORIGIN).status_code == 403
+    assert client.post(route, data={**data, "prompt": "other task"}, headers=ORIGIN).status_code == 400
+    assert not run_diagnostics.process_diagnosis(config)
+    for _ in range(2):
+        response = client.post(route, data=data, headers=ORIGIN)
+        assert response.status_code == 303 and response.headers["location"] == route + "#diagnosis"
+    pending = client.get(route).text
+    assert "reviewing the failure" in pending and 'data-refresh-seconds="2"' in pending
+    assert not model.called
+    request = tmp_path / "inbox" / "diagnoses" / f"{trace.run_id}.json"
+    assert re.fullmatch(r"[a-f0-9]{64}", json.loads(request.read_text()))
+    assert run_diagnostics.process_diagnosis(config)
+    assert not run_diagnostics.process_diagnosis(config)
+    model.assert_called_once()
+    messages = model.call_args.args[1]
+    evidence = json.loads(messages[1]["content"])
+    assert evidence["repo"] == REPO and "Prettier" in evidence["output"] and evidence["check"] == 1
+    assert not any(text in str(messages) for text in ("private instructions", "not-check-output", "my-password"))
+    assert not request.exists()
+    result = client.get(route)
+    assert "Prettier flagged &lt;input&gt;." in result.text and "Format app.tsx" in result.text
+    assert "Copy prompt" in result.text and "script-src 'sha256-" in result.headers["content-security-policy"]
+    assert 'data-refresh-seconds="' not in result.text and "Ask agent" not in result.text
+    assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+    assert not run_diagnostics.process_diagnosis(config)
+    assert "Prettier flagged" not in trace.path.read_text()
+    assert "Prettier flagged" not in str([f.read_text() for f in (tmp_path / "public-state").glob("*.json")])
+    _snapshot(tmp_path, trace, diagnostic_tail="changed")
+    assert "Prettier flagged" not in client.get(route).text
+    os.utime(trace.path, (1, 1))
+    Trace(tmp_path, "run")
+    assert not (tmp_path / "logs" / f"diagnosis-{trace.run_id}.json").exists()
+
+
+def test_model_failures_are_private_and_retryable(env, monkeypatch):
+    client, route, data, config, _ = env
+    model = Mock(side_effect=[RuntimeError("private response"), {"assessment": "missing prompt"},
+                              {"assessment": "Check the formatting.", "prompt": "Reformat and verify."}])
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+    for _ in range(2):
+        assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+        assert run_diagnostics.process_diagnosis(config)
+        html = client.get(route).text
+        assert "Try again" in html and "private response" not in html and "missing prompt" not in html
+    assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+    assert run_diagnostics.process_diagnosis(config)
+    assert "Reformat and verify." in client.get(route).text
+
+
+def test_worker_rechecks_active_policy_and_evidence(env, tmp_path, monkeypatch):
+    client, route, data, config, trace = env
+    model = Mock()
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+    for change in ({"allowed_repos": ["other/*"]}, {"mcp": {"enabled": True, "max_scopes": ["jobs:read"]}}):
+        assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+        assert run_diagnostics.process_diagnosis({**config, **change})
+    assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+    _snapshot(tmp_path, trace, diagnostic_tail="replaced")
+    assert run_diagnostics.process_diagnosis(config)
+    InboxWorker(tmp_path).write_capabilities({**config, "allowed_repos": []}, [])
+    assert "Ask agent" not in client.get(route).text
+    assert client.post(route, data=data, headers=ORIGIN).status_code == 409
+    model.assert_not_called()
+
+
+def test_expired_request_and_nonterminal_run_cannot_start_a_model(env, tmp_path, monkeypatch):
+    client, route, data, config, trace = env
+    model = Mock()
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+    assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+    marker = tmp_path / "inbox" / "diagnoses" / f"{trace.run_id}.json"
+    os.utime(marker, (1, 1))
+    assert "Try again" in client.get(route).text
+    assert run_diagnostics.process_diagnosis(config)
+    assert not marker.exists()
+    trace.emit("job.started", repo=REPO)
+    assert "Ask agent" not in client.get(route).text
+    assert client.post(route, data=data, headers=ORIGIN).status_code == 409
+    trace.emit("job.finished", stage="completed", repo=REPO)
+    trace.emit("run.finished", success=True)
+    assert client.post(route, data=data, headers=ORIGIN).status_code == 409
+    model.assert_not_called()
+
+
+def test_later_setup_failure_does_not_send_an_earlier_checks_output(tmp_path):
+    trace = Trace(tmp_path, "run")
+    with trace.scope(repo=REPO):
+        entry = trace.session.record("verification", "check", "Verification check 1", "old error", status="error")
+        trace.emit("workflow", stage="verification", check_number=1, exit_status=1, verification_entry=entry)
+        trace.emit("workflow", stage="implementing")
+        trace.emit("sandbox_finished", stage="project_setup", status=1)
+        trace.emit("job.failed", stage="implementing", error_type="VerificationFailure")
+    logs = trace.path.parent
+    run = Run(logs, trace.run_id, read_run(logs, trace.run_id))
+    failure = run_diagnostics.failure_for(logs, None, run)
+    assert not failure.check and not failure.output
+
+
+def test_worker_uses_only_evidence_visible_without_the_experiment_mount(env, tmp_path, monkeypatch):
+    from arondir.draft_agent import serve_drafts
+
+    _, route, _, config, _ = env
+    model = Mock(return_value={"assessment": "Only the exit code is known.", "prompt": "Reproduce check 1."})
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+    app = create_app(logs_dir=tmp_path / "logs", public_state_dir=tmp_path / "public-state", inbox_dir=tmp_path / "inbox")
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        page = client.get(route).text
+        assert "Prettier" not in page and "Ask agent" in page
+        data = {"action": "diagnose", "_csrf": client.cookies["arondir_csrf"]}
+        assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        serve_drafts(lambda: config, stop)
+        assert "Reproduce check 1." in client.get(route).text
+        assert json.loads(model.call_args.args[1][-1]["content"])["output"] == ""
+
+
+def test_automatic_assessment_keeps_the_final_check_when_repair_is_unavailable(tmp_path, monkeypatch):
+    trace = Trace(tmp_path, "run")
+    with trace.scope(repo=REPO):
+        entry = trace.session.record("verification", "check", "Verification check 1", "lint failed", status="error")
+        trace.emit("workflow", stage="verification", check_number=1, exit_status=1, verification_entry=entry)
+        for _ in range(125):
+            trace.emit("harness_event", stage="repairing", kind="step_start")
+        trace.emit("sandbox_finished", stage="repairing", status=127)
+        trace.emit("repair.finished", stage="repairing", repair_round=1, outcome="unavailable",
+                   check_number=1, exit_status=1, verification_entry=entry)
+        trace.emit("job.failed", error_type="VerificationFailure")
+    trace.emit("run.finished", success=False)
+    config = {"data_dir": str(tmp_path), "allowed_repos": [REPO], "mcp": {"enabled": True}}
+    model = Mock(return_value={"assessment": "Check the output.", "prompt": "Run the checks."})
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+    for change in ({"allowed_repos": []}, {"mcp": {"enabled": False}},
+                   {"mcp": {"enabled": True, "max_scopes": ["jobs:read"]}}):
+        run_diagnostics.schedule_failure({**config, **change}, trace.run_id)
+        assert not run_diagnostics.process_diagnosis(config)
+    run_diagnostics.schedule_failure(config, trace.run_id)
+    assert run_diagnostics.process_diagnosis(config)
+    assert json.loads(model.call_args.args[1][-1]["content"])["output"] == "lint failed"

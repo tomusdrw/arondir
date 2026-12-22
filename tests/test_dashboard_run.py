@@ -1,0 +1,186 @@
+"""Run details, including older workers with no session database."""
+
+import json
+
+from arondir.dashboard import render
+
+
+def _page(logs, events, **kwargs):
+    run_id = "9" * 32
+    (logs / f"run-{run_id}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    return render(logs, f"/runs/{run_id}", fragment=True, **kwargs)
+
+
+def test_failed_check_explains_the_result_above_a_collapsed_log(tmp_path):
+    events = [
+        {"event": "run.started", "time": "2026-12-19T13:00:00Z"},
+        *[{"event": "harness_event", "kind": "step_start"}] * 130,
+        {"event": "sandbox_finished", "stage": "implementing", "duration_ms": 94000, "status": 0},
+        {"event": "sandbox_finished", "stage": "project_setup", "duration_ms": 12, "status": 0},
+        {"event": "sandbox_finished", "stage": "project_setup", "duration_ms": 1300, "status": 0},
+        {"event": "sandbox_finished", "stage": "verification", "duration_ms": 68078, "status": 1},
+        {"event": "workflow", "stage": "verification", "check_number": 1, "exit_status": 1, "error": "private-data"},
+        {"event": "workflow", "stage": "failed"},
+        {"event": "job.finished", "repo": "team/app", "work_type": "implementation", "stage": "failed",
+         "blocker": "Verification check 1 failed with status 1", "output": "private-data"},
+        {"event": "alert.delivered"},
+        {"event": "run.finished", "success": False, "time": "2026-12-19T13:08:53Z", "elapsed_ms": 533955},
+    ]
+    page = _page(tmp_path, events)
+    summary, log = page.split('<details class="diag-box"><summary>')
+    assert "Verification failed on check 1" in summary and "locally" in summary
+    assert "8m 53s" in summary and "1m 8s" in summary and "1m 34s" in summary
+    assert "Started" not in summary and "Email" in summary and "Sent" in summary
+    assert summary.count("<strong>Project setup</strong>") == 1
+    assert summary.count("<strong>Verification check 1</strong>") == 1
+    assert summary.index("Implementation") < summary.index("Project setup") < summary.index("Verification check 1")
+    assert "120 worker events" not in summary and 'class="ui-count">120' in log
+    assert "private-data" not in page and "sandbox_finished" in log
+    assert '<details class="diag-box" open>' in _page(tmp_path, events, paused=True, open_target="event-log")
+
+
+def test_response_correction_is_distinct_from_code_repair(tmp_path):
+    events = [
+        {"event": event, "stage": stage, "status": 0}
+        for stage in ("discovering_checks", "correcting_response", "planning")
+        for event in ("workflow", "sandbox_started", "sandbox_finished")
+    ]
+    summary = _page(tmp_path, events + [
+        {"event": "job.finished", "repo": "team/app", "stage": "completed"},
+        {"event": "run.finished", "success": True},
+    ]).split("<details")[0]
+    assert summary.count("<strong>Correcting the agent’s reply</strong>") == 1
+    assert summary.index("Finding project checks") < summary.index("Correcting the agent’s reply") < summary.index("Planning")
+    assert "Repair round" not in summary
+
+
+def test_later_success_keeps_the_failed_attempt_in_the_timeline_only(tmp_path):
+    events = [
+        {"event": "run.started", "time": "2026-12-19T13:00:00Z"},
+        {"event": "workflow", "stage": "verification", "check_number": 2, "exit_status": 1},
+        {"event": "sandbox_finished", "stage": "implementing", "status": 0},
+        {"event": "workflow", "stage": "verification", "check_number": 2, "exit_status": 0},
+        {"event": "job.finished", "repo": "team/app", "stage": "pr_open", "pr": "https://github.com/team/app/pull/42",
+         "next": "CI or review"},
+        {"event": "run.finished", "success": True, "time": "2026-12-19T13:05:10Z"},
+    ]
+    summary = _page(tmp_path, events).split("<details")[0]
+    assert "Pull request is open" in summary and "CI or review" in summary
+    assert 'href="https://github.com/team/app/pull/42"' in summary
+    assert "Verification failed" not in summary and "5m 10s" in summary
+    assert summary.count("<strong>Verification check 2</strong>") == 2 and summary.count(">Retry<") == 1
+    assert summary.index("Failed") < summary.index("Implementation") < summary.index("Passed")
+
+
+def test_attention_without_a_blocker_uses_only_recorded_verification_metadata(tmp_path):
+    events = [
+        {"event": "workflow", "stage": "verification", "check_number": 3, "exit_status": 7},
+        {"event": "job.failed", "stage": "implementing", "error_type": "VerificationFailure",
+         "error": "private-data", "detail": "private-data"},
+        {"event": "run.finished", "success": False},
+    ]
+    page = _page(tmp_path, events)
+    assert "Verification failed on check 3" in page and "exit code 7" in page
+    assert "private-data" not in page
+    events[0].update(check_number=True, exit_status="private-data", duration_ms="private-data")
+    page = _page(tmp_path, events)
+    assert "private-data" not in page and "check True" not in page
+
+
+def test_repeated_check_in_the_same_job_explains_the_retry(tmp_path):
+    check = {"event": "workflow", "stage": "verification", "check_number": 1, "exit_status": 1}
+    finished = {"event": "job.finished", "stage": "failed", "blocker": "Verification check 1 failed with status 1"}
+    end = {"event": "run.finished", "success": False}
+    page = _page(tmp_path, [check, check, finished, end])
+    assert "Verification check 1 failed again" in page and ">Retry<" in page
+    page = _page(tmp_path, [check, {"event": "job.started"}, check, finished, end])
+    assert "failed again" not in page and ">Retry<" not in page
+
+
+def test_blocker_and_next_steps_are_escaped_and_untrusted_urls_never_become_links(tmp_path):
+    events = [
+        {"event": "job.finished", "repo": "team/app", "stage": "blocked", "pr": "javascript:alert(1)",
+         "blocker": "Needs <input>", "next": "<script>"},
+        {"event": "run.finished", "success": True},
+    ]
+    page = _page(tmp_path, events)
+    assert "Needs &lt;input&gt;" in page.split("<details")[0]
+    assert 'href="javascript:' not in page and "<script>" not in page
+    assert "Pull request is open" not in page
+    events[0].update(pr="https://github.com/other/app/pull/42")
+    assert 'href="https://github.com/other/app/' not in _page(tmp_path, events)
+
+
+def test_workflow_and_sandbox_represent_one_step_during_refresh(tmp_path):
+    from datetime import UTC, datetime
+
+    now = datetime.now(UTC).isoformat()
+    events = [
+        {"event": "workflow", "stage": "planning", "time": now},
+        {"event": "sandbox_started", "stage": "planning", "time": now},
+        {"event": "harness_event", "kind": "tool_use", "time": now},
+    ]
+    live = _page(tmp_path, events)
+    assert 'data-refresh-seconds="15"' in live and "Planning the changes" in live
+    assert live.count("<strong>Planning</strong>") == 1 and ">Running<" in live
+    events.extend([
+        {"event": "sandbox_finished", "stage": "planning", "status": "timeout", "duration_ms": 120000},
+        {"event": "run.finished", "success": False},
+    ])
+    finished = _page(tmp_path, events)
+    assert "Timed out" in finished and "2m 0s" in finished
+    assert "data-refresh-seconds" not in finished and ">Running<" not in finished
+
+
+def test_incomplete_run_never_claims_an_unfinished_step_passed(tmp_path):
+    page = _page(tmp_path, [
+        {"event": "workflow", "stage": "reviewing", "time": "2021-01-02T03:04:05Z"},
+        {"event": "sandbox_started", "stage": "reviewing", "time": "2021-01-02T03:04:05Z"},
+    ])
+    assert "No final result recorded" in page and "Code review" in page
+    assert ">Running<" not in page and ">Done<" not in page and ">Duration<" not in page
+
+
+def test_supervisor_does_not_link_or_explain_the_previous_job(tmp_path):
+    events = [
+        {"event": "job.started", "repo": "team/app"},
+        {"event": "workflow", "stage": "verification", "check_number": 2, "exit_status": 1},
+        {"event": "job.finished", "repo": "team/app", "pr": "https://github.com/team/app/pull/42",
+         "issue": "https://github.com/team/app/issues/99", "blocker": "First job failed"},
+        {"event": "alert.delivered"},
+        {"event": "job.started", "repo": "team/app"},
+        {"event": "job.finished", "repo": "team/app", "stage": "completed"},
+        {"event": "run.finished", "success": True},
+    ]
+    summary = _page(tmp_path, events).split("<details")[0]
+    assert 'href="https://github.com/team/app"' in summary
+    assert "First job" not in summary and "Verification" not in summary and "Email alert" not in summary
+    assert "pull/42" not in summary and "issues/99" not in summary and "#42" not in summary
+
+
+def test_repair_rounds_group_sandbox_processes_and_record_the_real_outcome(tmp_path):
+    check = {"event": "workflow", "stage": "verification", "check_number": 1}
+    events = [dict(check, exit_status=1)]
+    for attempt in (1, 2):
+        events.extend([
+            {"event": "workflow", "stage": "repairing", "repair_round": attempt},
+            *[{"event": "sandbox_finished", "stage": "repairing", "duration_ms": 1000, "status": 0}] * 3,
+            {"event": "repair.finished", "stage": "repairing", "repair_round": attempt,
+             "duration_ms": 3000, "outcome": "changed"},
+            dict(check, exit_status=int(attempt == 1)),
+        ])
+    summary = _page(tmp_path, events + [
+        {"event": "job.finished", "repo": "team/app", "stage": "pr_open", "verified_checks": 1},
+        {"event": "run.finished", "success": True},
+    ]).split("<details")[0]
+    assert "All checks passed after 2 repair rounds" in summary
+    assert summary.count("Edited files") == 2 and summary.count("3.0s") == 2
+    assert summary.index("Repair round 1") < summary.index("Retry") < summary.index("Repair round 2")
+    assert "Ask agent" not in summary and "Attention" not in summary
+    events[-2]["outcome"] = "unchanged"
+    failure = _page(tmp_path, events[:-1] + [
+        {"event": "job.finished", "stage": "failed", "blocker": "Verification check 1 failed with status 1"},
+        {"event": "run.finished", "success": False},
+    ])
+    assert "made no further changes" in failure and "No new fix" in failure
+    assert "All checks passed" not in failure

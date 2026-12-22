@@ -23,9 +23,13 @@ from .autoresearch_store import (
     request_cancel,
     sanitize_diagnostic_text,
 )
+from .dashboard_runs import experiment_state
 from .dashboard_session import session_panel
 from .session_log import read_session
-from .ui import PALETTE, escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill
+from .ui import (
+    PALETTE, escape, format_duration_ms, format_time, humanize_label, icon, page_heading, refresh_link,
+    section_heading, status_pill,
+)
 
 _AUTORESEARCH_JOB_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})")
 _AUTORESEARCH_CANCEL_ROUTE = re.compile(rf"/autoresearch/({JOB_ID_RE.pattern})/cancel")
@@ -106,16 +110,8 @@ def _format_metric_summary(metric: dict) -> str:
 
 
 def run_summary(state_dir, run):
-    """Only point to results published for this run, even across a restart."""
-    if not state_dir or run.check or not JOB_ID_RE.fullmatch(run.research):
-        return None
-    try:
-        state = read_state(state_dir, run.research)
-    except (OSError, ValueError):
-        return None
-    # Older session logs can lack the repository. Never use a mismatched snapshot.
-    if (not state or state.get("job_id") != run.research or state.get("run_id") != run.id
-            or (run.repo and state.get("repo") != run.repo)):
+    state = experiment_state(state_dir, run)
+    if not state:
         return None
     title = str(state.get("public_title") or state.get("goal_summary") or "")[:240]
     done, limit = state.get("iterations_completed"), state.get("max_iterations")
@@ -140,21 +136,6 @@ def _active_metric(job):
         f'<strong>{escape(best)}</strong> {escape(delta or "")}<span>{escape(start)}</span></div>'
         f'{_build_sparkline_svg(job["experiments"], metric)}</div>'
     )
-
-
-def _format_duration_ms(duration_ms) -> str:
-    if duration_ms is None or isinstance(duration_ms, bool) or not isinstance(duration_ms, (int, float)):
-        return "-"
-    if not math.isfinite(duration_ms) or duration_ms < 0:
-        return "-"
-    if duration_ms < 1000:
-        return f"{int(round(duration_ms))}ms"
-    secs = duration_ms / 1000.0
-    if secs < 60:
-        return f"{secs:.1f}s"
-    mins = int(secs // 60)
-    rem = int(secs % 60)
-    return f"{mins}m {rem}s"
 
 
 def _parse_iso_ts(raw) -> datetime | None:
@@ -267,7 +248,7 @@ def _benchmark_setup(job, rows, baseline):
             f'<span class="mono">#{escape(row["index"])}</span>'
             f'<div>{escape(row["description"] or reason)}'
             + (f'<pre class="diag">{escape(detail)}</pre>' if detail else "")
-            + f'</div><span>{escape(_format_duration_ms(row["duration_ms"]))}</span></div>'
+            + f'</div><span>{escape(format_duration_ms(row["duration_ms"]))}</span></div>'
         )
     opened = "" if baseline else " open"
     return (
@@ -1100,7 +1081,7 @@ class AutoresearchDashboardMixin:
             ):
                 pct = ((float(exp_val) - float(baseline)) / abs(float(baseline))) * 100.0
                 delta_cell = _format_delta_pct(pct) or "-"
-            dur_cell = _format_duration_ms(exp.get("duration_ms"))
+            dur_cell = format_duration_ms(exp.get("duration_ms"))
             commit_cell = str(exp.get("commit") or "-")
             desc_cell = str(exp.get("description") or "")
             exp_diag = str(exp.get("diagnostic") or "")
