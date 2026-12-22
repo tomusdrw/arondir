@@ -18,7 +18,7 @@ arondir = "arondir.cli:main"
 packages = ["arondir"]
 
 [tool.setuptools.package-data]
-arondir = ["logo.png", "ui.css", "refresh.js", "landscape-*.svg", "sadoc-LICENSE"]
+arondir = ["logo.png", "ui.css", "refresh.js", "landscape-*.svg", "sadoc-LICENSE", "default_rules/*.md"]
 
 [dependency-groups]
 dev = ["pytest>=8", "httpx>=0.27"]
