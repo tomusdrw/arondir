@@ -283,7 +283,7 @@ def test_explicit_app_review_can_publish_on_owner_pr(app_config, tmp_path, monke
     pull = {"state": "open", "user": {"login": "Worker"}, "requested_reviewers": [],
             "head": {"sha": "a" * 40}, "base": {"ref": "main", "sha": "b" * 40}}
     monkeypatch.setattr(GitHub, "pull", lambda *args: pull)
-    for method in ("reviews", "checks", "required_checks", "comments", "review_comments", "review_threads"):
+    for method in ("reviews", "checks", "required_checks", "comments", "review_comments", "review_threads", "closing_issues"):
         monkeypatch.setattr(GitHub, method, lambda *args: [])
     posts = []
 
@@ -514,6 +514,8 @@ def test_automatic_app_review_finds_user_request_and_recovers_lost_response(app_
             reviews.append({"user": {"login": "green-elf[bot]"}, "id": 77, "commit_id": data["commit_id"],
                             "body": data["body"], "state": "APPROVED", "html_url": url + "#pullrequestreview-77"})
             raise ConnectionError("review accepted but response lost")
+        elif argv[4] == "graphql":
+            result = {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}}
         else:
             assert "--include" in argv
             result = []
