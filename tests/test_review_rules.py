@@ -466,3 +466,44 @@ def test_global_review_toml_warns_on_review_table(tmp_path):
     assert resolved.repo_instructions == ""
     by_id = {rule.id: rule for rule in resolved.rules}
     assert by_id["duplication"].severity == "blocking"
+
+
+def test_unknown_frontmatter_keys_warn_and_prompt_omits_filter_metadata(tmp_path):
+    from arondir.review_rules import render_pass_rules, resolve_review_rules
+
+    rules_dir = tmp_path / "reviews"
+    rules_dir.mkdir()
+    (rules_dir / "typo.md").write_text(
+        "---\nid: custom-typo\nseverty: blocking\n---\nCheck custom invariant.\n",
+        encoding="utf-8",
+    )
+
+    git, base, head = _git_fixture(
+        tmp_path,
+        {
+            ".arondir/reviews/repo-typo.md": (
+                "---\nid: repo-typo\nlocked: true\nrequire_issues: true\npaths:\n  - 'src/**'\n---\n"
+                "Check repo invariant.\n"
+            ),
+            "src/app.py": "x = 1\n",
+        },
+        {"src/app.py": "x = 2\n"},
+    )
+
+    resolved = resolve_review_rules(
+        git, base, head, rules_dir=str(rules_dir), rules_dir_explicit=True, has_closing_issues=False,
+    )
+
+    warnings_by_rule = {
+        payload.get("rule_id"): payload.get("reason", "")
+        for name, payload in resolved.warnings
+        if name == "review_rules_warning"
+    }
+    assert "severty" in warnings_by_rule.get("custom-typo", "")
+    assert "require_issues" in warnings_by_rule.get("repo-typo", "")
+    assert "locked" not in warnings_by_rule.get("repo-typo", "")
+
+    trusted_json, untrusted_json, _ = render_pass_rules(resolved.rules)
+    for item in (*json.loads(trusted_json), *json.loads(untrusted_json)):
+        for noise_key in ("paths", "exclude", "pass", "requires_issues", "source"):
+            assert noise_key not in item

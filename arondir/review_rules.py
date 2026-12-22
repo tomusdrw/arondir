@@ -41,6 +41,9 @@ _SCOPES = {"diff", "pr"}
 _GLOBAL_TOML_KEYS = {"enabled", "severity", "pass", "locked", "paths", "exclude"}
 _REPO_TOML_KEYS = {"enabled", "severity", "pass", "paths", "exclude"}
 _REPO_COLLISION_KEYS = ("enabled", "severity", "pass_name", "paths", "exclude")
+_MD_FRONTMATTER_KEYS = {
+    "id", "title", "enabled", "severity", "scope", "pass", "paths", "exclude", "requires_issues", "locked",
+}
 
 
 @dataclass
@@ -197,7 +200,13 @@ def _validate_rule_field(key: str, value, *, allow_locked: bool) -> tuple[str, o
     return None
 
 
-def _parse_rule_markdown(text: str, *, allow_locked: bool) -> tuple[str, dict, str]:
+def _parse_rule_markdown(
+    text: str,
+    *,
+    allow_locked: bool,
+    warnings: list[tuple[str, dict]] | None = None,
+    source: str = "",
+) -> tuple[str, dict, str]:
     if not isinstance(text, str) or "\0" in text:
         raise ValueError("Rule markdown must be valid text without NUL bytes")
     normalized = text.replace("\r\n", "\n")
@@ -213,6 +222,12 @@ def _parse_rule_markdown(text: str, *, allow_locked: bool) -> tuple[str, dict, s
     body_text = body.strip()
     if not body_text:
         raise ValueError("Rule body must not be empty")
+    unknown_keys = sorted(str(k) for k in meta.keys() - _MD_FRONTMATTER_KEYS)
+    if unknown_keys and warnings is not None:
+        warnings.append((
+            "review_rules_warning",
+            {"path": source, "rule_id": rule_id, "reason": f"unsupported frontmatter keys: {unknown_keys}"},
+        ))
     fields: dict[str, object] = {}
     for key in ("title", "enabled", "severity", "scope", "pass", "paths", "exclude", "requires_issues", "locked"):
         if key not in meta:
@@ -556,7 +571,9 @@ def resolve_review_rules(
         entry_path = str(Path(rules_dir).expanduser() / name)
         try:
             text = raw.decode("utf-8")
-            rule_id, fields, body = _parse_rule_markdown(text, allow_locked=True)
+            rule_id, fields, body = _parse_rule_markdown(
+                text, allow_locked=True, warnings=warnings, source=entry_path,
+            )
         except (UnicodeDecodeError, ValueError) as exc:
             warnings.append(("review_rules_warning", {"path": entry_path, "reason": str(exc)}))
             continue
@@ -588,7 +605,9 @@ def resolve_review_rules(
     repo_toml_text, repo_md_texts = _load_repo_arondir_blobs(target, base, warnings)
     for name, text in repo_md_texts:
         try:
-            rule_id, fields, body = _parse_rule_markdown(text, allow_locked=False)
+            rule_id, fields, body = _parse_rule_markdown(
+                text, allow_locked=False, warnings=warnings, source=name,
+            )
         except ValueError as exc:
             warnings.append(("review_rules_warning", {"path": name, "reason": str(exc)}))
             continue
@@ -707,11 +726,6 @@ def render_pass_rules(
                 "title": rule.title,
                 "severity": rule.severity,
                 "scope": rule.scope,
-                "pass": rule.pass_name,
-                "paths": rule.paths,
-                "exclude": rule.exclude,
-                "requires_issues": rule.requires_issues,
-                "source": rule.source,
                 "body": rule.body,
             })
             if rule.repo_addendum:
@@ -720,7 +734,6 @@ def render_pass_rules(
                     "title": rule.title,
                     "severity": rule.severity,
                     "scope": rule.scope,
-                    "source": f"{_ARONDIR_DOCS}{rule.id}.md",
                     "kind": "addendum",
                     "addendum": rule.repo_addendum,
                 })
@@ -730,10 +743,6 @@ def render_pass_rules(
                 "title": rule.title,
                 "severity": rule.severity,
                 "scope": rule.scope,
-                "pass": rule.pass_name,
-                "paths": rule.paths,
-                "exclude": rule.exclude,
-                "source": rule.source,
                 "body": rule.body,
             })
 
