@@ -1,9 +1,32 @@
 """Tests for same-repository closing issue discovery and bounding."""
 import json
+import re
+import time
 
 import pytest
 
 from arondir.github import GitHub, GitHubError, parse_closing_issue_numbers
+
+
+def _issue_node(repo: str, number: int, *, body: str = "", labels=(), comments=(), state: str = "OPEN", url: str | None = None):
+    return {
+        "number": number,
+        "url": url or f"https://github.com/{repo}/issues/{number}",
+        "title": f"Issue {number}",
+        "body": body or f"Body {number}",
+        "state": state,
+        "updatedAt": "2026-12-21T08:00:00Z",
+        "repository": {"nameWithOwner": repo},
+        "labels": {"nodes": [{"name": name} for name in labels]},
+        "comments": {"nodes": list(comments)},
+    }
+
+
+def _extract_batch_aliases(query: str) -> dict[str, int]:
+    return {
+        alias: int(num)
+        for alias, num in re.findall(r"\b(i\d+)\s*:\s*issue\(number:\s*(\d+)\)", query)
+    }
 
 
 def test_parse_closing_issue_numbers_handles_variants_and_ignores_fences_and_other_repos():
@@ -28,90 +51,84 @@ Fixes https://github.com/org/repo/pull/14
     assert parse_closing_issue_numbers("org/repo", title, body, None) == [1, 2, 3, 4]
 
 
-def test_closing_issues_merges_graphql_and_keywords_same_repo_only(monkeypatch):
+def test_parse_closing_issue_numbers_handles_adversarial_long_backtick_and_fence_runs_linearly():
+    adversarial_inline_backticks = "Note: " + ("`" * 50_000) + " Fixes #123"
+    adversarial_unclosed_fence = ("`" * 50_000) + "\nFixes #999\n"
+    adversarial_fences = ("```x " * 10_000) + "\nFixes #456\n"
+    adversarial_tildes = ("~~~x " * 10_000) + "\nCloses #789\n"
+
+    start = time.monotonic()
+    assert parse_closing_issue_numbers("org/repo", adversarial_inline_backticks) == [123]
+    assert parse_closing_issue_numbers("org/repo", adversarial_unclosed_fence) == []
+    assert parse_closing_issue_numbers("org/repo", adversarial_fences) == [456]
+    assert parse_closing_issue_numbers("org/repo", adversarial_tildes) == [789]
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.5
+
+
+def test_closing_issues_merges_graphql_and_batched_keywords_same_repo_only(monkeypatch):
     gh = GitHub()
-    issue_calls = []
-    comment_calls = []
+    graphql_calls = []
+
+    def fail_rest(*args, **kwargs):
+        raise AssertionError("Supplemental closing-issue lookups must use batched GraphQL, not REST N+1")
 
     def fake_api(path, payload=None, **kwargs):
         assert path == "graphql"
-        assert payload["variables"] == {"owner": "org", "name": "repo", "number": 77}
-        return {
-            "data": {
-                "repository": {
-                    "pullRequest": {
-                        "closingIssuesReferences": {
-                            "nodes": [
-                                {
-                                    "number": 10,
-                                    "url": "https://github.com/org/repo/issues/10",
-                                    "title": "Issue 10",
-                                    "body": "Body 10",
-                                    "state": "OPEN",
-                                    "updatedAt": "2026-12-20T10:00:00Z",
-                                    "repository": {"nameWithOwner": "ORG/Repo"},
-                                    "labels": {"nodes": [{"name": "bug"}]},
-                                    "comments": {
-                                        "nodes": [
-                                            {
-                                                "id": "c1",
-                                                "author": {"login": "alice"},
-                                                "body": "First note",
-                                                "createdAt": "2026-12-20T10:05:00Z",
-                                            }
-                                        ]
-                                    },
-                                },
-                                {
-                                    "number": 20,
-                                    "url": "https://github.com/other/repo/issues/20",
-                                    "title": "Other repo issue",
-                                    "body": "Cross-repo secret",
-                                    "state": "OPEN",
-                                    "updatedAt": "2026-12-20T10:00:00Z",
-                                    "repository": {"nameWithOwner": "other/repo"},
-                                    "labels": {"nodes": []},
-                                    "comments": {"nodes": []},
-                                },
-                            ]
+        graphql_calls.append(payload)
+        query = payload["query"]
+        if "closingIssuesReferences" in query:
+            assert payload["variables"] == {"owner": "org", "name": "repo", "number": 77}
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "closingIssuesReferences": {
+                                "nodes": [
+                                    _issue_node(
+                                        "ORG/Repo",
+                                        10,
+                                        labels=["bug"],
+                                        comments=[{
+                                            "id": "c1",
+                                            "author": {"login": "alice"},
+                                            "body": "First note",
+                                            "createdAt": "2026-12-20T10:05:00Z",
+                                        }],
+                                    ),
+                                    _issue_node("other/repo", 20, body="Cross-repo secret"),
+                                ]
+                            }
                         }
                     }
                 }
             }
-        }
-
-    def fake_issue(repo, number):
-        issue_calls.append((repo, number))
-        if number == 999:
-            raise GitHubError("GitHub GET failed (issue, HTTP 404)")
-        if number == 998:
-            raise GitHubError("GitHub GET failed (issue, HTTP 410)")
-        if number == 55:
-            return {"number": 55, "title": "Actually a PR", "pull_request": {}}
-        return {
-            "number": number,
-            "html_url": f"https://github.com/{repo}/issues/{number}",
-            "title": f"Issue {number}",
-            "state": "open",
-            "updated_at": "2026-12-21T08:00:00Z",
-            "labels": [{"name": "enhancement"}],
-            "body": f"Body {number}",
-        }
-
-    def fake_comments(repo, number):
-        comment_calls.append((repo, number))
-        return [
-            {
-                "id": number * 100 + 1,
-                "user": {"login": "bob"},
-                "body": f"Comment on {number}",
-                "created_at": "2026-12-21T09:00:00Z",
-            }
-        ]
+        aliases = _extract_batch_aliases(query)
+        assert list(aliases.values()) == [11, 12, 55, 999, 998]
+        assert "comments(first: 20)" in query
+        repo_data = {}
+        errors = []
+        for alias, num in aliases.items():
+            if num in (55, 999, 998):
+                repo_data[alias] = None
+                errors.append({"type": "NOT_FOUND", "path": ["repository", alias], "message": f"Missing {num}"})
+            else:
+                repo_data[alias] = _issue_node(
+                    "org/repo",
+                    num,
+                    labels=["enhancement"],
+                    comments=[{
+                        "id": f"c{num}",
+                        "author": {"login": "bob"},
+                        "body": f"Comment on {num}",
+                        "createdAt": "2026-12-21T09:00:00Z",
+                    }],
+                )
+        return {"data": {"repository": repo_data}, "errors": errors}
 
     monkeypatch.setattr(gh, "api", fake_api)
-    monkeypatch.setattr(gh, "issue", fake_issue)
-    monkeypatch.setattr(gh, "comments", fake_comments)
+    monkeypatch.setattr(gh, "issue", fail_rest)
+    monkeypatch.setattr(gh, "comments", fail_rest)
 
     pull = {
         "title": "Fix #10",
@@ -119,15 +136,8 @@ def test_closing_issues_merges_graphql_and_keywords_same_repo_only(monkeypatch):
     }
     issues = gh.closing_issues("org/repo", 77, pull)
 
+    assert len(graphql_calls) == 2
     assert [item["number"] for item in issues] == [10, 11, 12]
-    assert issue_calls == [
-        ("org/repo", 11),
-        ("org/repo", 12),
-        ("org/repo", 55),
-        ("org/repo", 999),
-        ("org/repo", 998),
-    ]
-    assert comment_calls == [("org/repo", 11), ("org/repo", 12)]
 
     expected_keys = {"number", "url", "title", "state", "updated_at", "labels", "body", "comments"}
     for item in issues:
@@ -141,26 +151,20 @@ def test_closing_issues_merges_graphql_and_keywords_same_repo_only(monkeypatch):
 def test_closing_issues_caps_at_5_issues_and_24kib_preserving_newest_comments(monkeypatch):
     gh = GitHub()
 
-    monkeypatch.setattr(
-        gh,
-        "api",
-        lambda *a, **k: {
-            "data": {
-                "repository": {
-                    "pullRequest": {
-                        "closingIssuesReferences": {
-                            "nodes": [
-                                {
-                                    "number": 1,
-                                    "url": "https://github.com/org/repo/issues/1",
-                                    "title": "Issue 1",
-                                    "body": "x" * (30 * 1024),
-                                    "state": "OPEN",
-                                    "updatedAt": "2026-12-20T10:00:00Z",
-                                    "repository": {"nameWithOwner": "org/repo"},
-                                    "labels": {"nodes": []},
-                                    "comments": {
-                                        "nodes": [
+    def fake_api(path, payload=None, **kwargs):
+        query = payload["query"]
+        if "closingIssuesReferences" in query:
+            return {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "closingIssuesReferences": {
+                                "nodes": [
+                                    _issue_node(
+                                        "org/repo",
+                                        1,
+                                        body="x" * (30 * 1024),
+                                        comments=[
                                             {
                                                 "id": f"c{idx}",
                                                 "author": {"login": "dev"},
@@ -168,44 +172,38 @@ def test_closing_issues_caps_at_5_issues_and_24kib_preserving_newest_comments(mo
                                                 "createdAt": f"2026-12-20T10:0{idx}:00Z",
                                             }
                                             for idx in range(4)
-                                        ]
-                                    },
-                                }
-                            ]
+                                        ],
+                                    )
+                                ]
+                            }
                         }
                     }
                 }
             }
-        },
-    )
-
-    fetched = []
-
-    def fake_issue(repo, number):
-        fetched.append(number)
+        aliases = _extract_batch_aliases(query)
         return {
-            "number": number,
-            "html_url": f"https://github.com/{repo}/issues/{number}",
-            "title": f"Issue {number}",
-            "state": "open",
-            "updated_at": "2026-12-21T08:00:00Z",
-            "labels": [],
-            "body": f"Short body {number}",
+            "data": {
+                "repository": {
+                    alias: _issue_node(
+                        "org/repo",
+                        num,
+                        body=f"Short body {num}",
+                        comments=[
+                            {
+                                "id": f"{num}-{idx}",
+                                "author": {"login": "dev"},
+                                "body": f"issue-{num}-comment-{idx}-" + ("y" * 2000),
+                                "createdAt": f"2026-12-21T09:0{idx}:00Z",
+                            }
+                            for idx in range(3)
+                        ],
+                    )
+                    for alias, num in aliases.items()
+                }
+            }
         }
 
-    def fake_comments(repo, number):
-        return [
-            {
-                "id": number * 10 + idx,
-                "user": {"login": "dev"},
-                "body": f"issue-{number}-comment-{idx}-" + ("y" * 2000),
-                "created_at": f"2026-12-21T09:0{idx}:00Z",
-            }
-            for idx in range(3)
-        ]
-
-    monkeypatch.setattr(gh, "issue", fake_issue)
-    monkeypatch.setattr(gh, "comments", fake_comments)
+    monkeypatch.setattr(gh, "api", fake_api)
 
     pull = {
         "title": "Fixes #1",
@@ -215,7 +213,6 @@ def test_closing_issues_caps_at_5_issues_and_24kib_preserving_newest_comments(mo
 
     assert len(issues) == 5
     assert [item["number"] for item in issues] == [1, 2, 3, 4, 5]
-    assert fetched == [2, 3, 4, 5]
     assert len(json.dumps(issues).encode("utf-8")) <= 24 * 1024
     assert issues[0]["body"].endswith("\n...[truncated]")
     assert "[truncated]" in issues[0]["body"]
@@ -242,19 +239,7 @@ def test_closing_issues_trims_oldest_comments_before_newest_within_budget(monkey
                 "repository": {
                     "pullRequest": {
                         "closingIssuesReferences": {
-                            "nodes": [
-                                {
-                                    "number": 10,
-                                    "url": "https://github.com/org/repo/issues/10",
-                                    "title": "Issue 10",
-                                    "body": "Keep full body",
-                                    "state": "OPEN",
-                                    "updatedAt": "2026-12-20T10:00:00Z",
-                                    "repository": {"nameWithOwner": "org/repo"},
-                                    "labels": {"nodes": []},
-                                    "comments": {"nodes": comments},
-                                }
-                            ]
+                            "nodes": [_issue_node("org/repo", 10, body="Keep full body", comments=comments)]
                         }
                     }
                 }
@@ -271,26 +256,32 @@ def test_closing_issues_trims_oldest_comments_before_newest_within_budget(monkey
     assert kept_ids == ["c3", "c4", "c5", "c6", "c7"]
 
 
-def test_closing_issues_skips_transferred_issues_and_propagates_non_404_errors(monkeypatch):
+def test_closing_issues_skips_transferred_issues_and_propagates_non_not_found_errors(monkeypatch):
     gh = GitHub()
-    monkeypatch.setattr(
-        gh,
-        "api",
-        lambda *a, **k: {"data": {"repository": {"pullRequest": None}}},
-    )
 
-    def fake_issue(repo, number):
-        if number == 15:
+    def fake_api(path, payload=None, **kwargs):
+        query = payload["query"]
+        if "closingIssuesReferences" in query:
+            return {"data": {"repository": {"pullRequest": None}}}
+        aliases = _extract_batch_aliases(query)
+        if 15 in aliases.values():
             return {
-                "number": 15,
-                "html_url": "https://github.com/other/repo/issues/15",
-                "title": "Transferred",
-                "state": "open",
+                "data": {
+                    "repository": {
+                        "i0": _issue_node(
+                            "other/repo",
+                            15,
+                            url="https://github.com/other/repo/issues/15",
+                        )
+                    }
+                }
             }
-        raise GitHubError("GitHub GET failed (issue, HTTP 500)")
+        return {
+            "data": {"repository": {"i0": None}},
+            "errors": [{"type": "INTERNAL", "path": ["repository", "i0"], "message": "HTTP 500"}],
+        }
 
-    monkeypatch.setattr(gh, "issue", fake_issue)
-    monkeypatch.setattr(gh, "comments", lambda *a: [])
+    monkeypatch.setattr(gh, "api", fake_api)
 
     assert gh.closing_issues("org/repo", 1, {"body": "Fixes #15"}) == []
 
@@ -298,23 +289,34 @@ def test_closing_issues_skips_transferred_issues_and_propagates_non_404_errors(m
         gh.closing_issues("org/repo", 1, {"body": "Fixes #16"})
 
 
-def test_closing_issues_caps_supplemental_rest_lookups_at_20(monkeypatch):
+def test_closing_issues_batches_at_most_20_candidates_and_bounds_comments_to_20(monkeypatch):
     gh = GitHub()
+    batch_queries = []
+
+    def fake_api(path, payload=None, **kwargs):
+        query = payload["query"]
+        if "closingIssuesReferences" in query:
+            return {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}}
+        batch_queries.append(query)
+        aliases = _extract_batch_aliases(query)
+        return {
+            "data": {"repository": {alias: None for alias in aliases}},
+            "errors": [
+                {"type": "NOT_FOUND", "path": ["repository", alias], "message": "not found"}
+                for alias in aliases
+            ],
+        }
+
+    monkeypatch.setattr(gh, "api", fake_api)
     monkeypatch.setattr(
         gh,
-        "api",
-        lambda *a, **k: {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}},
+        "comments",
+        lambda *a, **k: (_ for _ in ()).throw(GitHubError("Issue has over 2000 comments")),
     )
-    issue_calls = []
-
-    def fake_issue(repo, number):
-        issue_calls.append(number)
-        raise GitHubError("GitHub GET failed (issue, HTTP 404)")
-
-    monkeypatch.setattr(gh, "issue", fake_issue)
-    monkeypatch.setattr(gh, "comments", lambda *a: [])
 
     body = "\n".join(f"Fixes #{idx}" for idx in range(1, 31))
     assert gh.closing_issues("org/repo", 1, {"title": "Many fixes", "body": body}) == []
-    assert len(issue_calls) == 20
-    assert issue_calls == list(range(1, 21))
+    assert len(batch_queries) == 1
+    aliases = _extract_batch_aliases(batch_queries[0])
+    assert list(aliases.values()) == list(range(1, 21))
+    assert "comments(first: 20)" in batch_queries[0]

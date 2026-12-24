@@ -40,7 +40,6 @@ _SEVERITIES = {"blocking", "advisory"}
 _SCOPES = {"diff", "pr"}
 _GLOBAL_TOML_KEYS = {"enabled", "severity", "pass", "locked", "paths", "exclude"}
 _REPO_TOML_KEYS = {"enabled", "severity", "pass", "paths", "exclude"}
-_REPO_COLLISION_KEYS = ("enabled", "severity", "pass_name", "paths", "exclude")
 _MD_FRONTMATTER_KEYS = {
     "id", "title", "enabled", "severity", "scope", "pass", "paths", "exclude", "requires_issues", "locked",
 }
@@ -616,7 +615,6 @@ def resolve_review_rules(
             if existing.locked:
                 warnings.append(("review_rule_locked_override_ignored", {"rule_id": rule_id}))
                 continue
-            _apply_fields(existing, fields, allowed_attrs=_REPO_COLLISION_KEYS)
             existing.repo_addendum = f"{existing.repo_addendum}\n\n{body}" if existing.repo_addendum else body
         elif existing is not None:
             _apply_fields(existing, fields)

@@ -882,3 +882,78 @@ def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
     assert "[closing-issues] Missing flag handling" in payload["body"]
 
 
+@pytest.mark.parametrize("raw_verdict", ["COMMENT", "APPROVE"])
+def test_explicit_blocking_rule_id_without_severity_retains_blocking_across_verdicts(tmp_path, raw_verdict):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": raw_verdict,
+        "body": "Null dereference on empty payload.",
+        "findings": [
+            {
+                "rule_id": "defects",
+                "path": "app.py",
+                "line": 1,
+                "body": "Empty payload causes AttributeError in caller.",
+            }
+        ],
+    }))
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert payload["comments"] == [
+        {
+            "path": "app.py",
+            "line": 1,
+            "side": "RIGHT",
+            "body": "**[blocking · defects]** Empty payload causes AttributeError in caller.",
+        }
+    ]
+
+
+def test_multi_pass_terminal_requires_explicit_true_from_every_pass(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[rules.alternatives]\npass = "design"\n',
+            "app.py": "x = 1\n",
+        },
+        {"app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({"verdict": "COMMENT", "body": "Default pass note.", "terminal": True})
+        return json.dumps({"verdict": "COMMENT", "body": "Design pass note without terminal."})
+
+    harness, prompts = _make_review_harness(ask)
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 2
+    assert github.review.call_args.args[2]["event"] == "COMMENT"
+    final_update = job.update.call_args_list[-1].kwargs
+    assert final_update["status"] == "in_progress"
+    assert final_update["implementation_status"] == "review_followup"
+
+

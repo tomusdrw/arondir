@@ -20,15 +20,100 @@ _REVIEW_REPO_BATCH = 20
 _REVIEW_PAGE_SIZE = 100
 _REVIEW_PAGE_LIMIT = 20
 _MAX_CLOSING_ISSUE_CANDIDATES = 20
-_CLOSING_FENCE_RE = re.compile(r"(`{3,}|~{3,})[\s\S]*?\1")
-_UNCLOSED_FENCE_RE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*)?$")
-_INLINE_CODE_RE = re.compile(r"(`+)[^\n`]*?\1")
+_MAX_CLOSING_TEXT_CHARS = 128 * 1024
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$")
 _CLOSING_KEYWORD_RE = re.compile(
     r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[:\s]+"
     r"(?:(?P<ref_repo>[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9_.-]+)#(?P<repo_num>[1-9][0-9]*)"
     r"|#(?P<local_num>[1-9][0-9]*)"
     r"|https://github\.com/(?P<url_repo>[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9_.-]+)/issues/(?P<url_num>[1-9][0-9]*))"
 )
+
+
+def _strip_inline_code_line(line: str) -> str:
+    """Linear-time O(N) removal of inline backtick spans and inline ~~~...~~~ spans on one line."""
+    tokens: list[tuple[int, int, str, int]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        ch = line[i]
+        if ch == "`" or ch == "~":
+            j = i + 1
+            while j < n and line[j] == ch:
+                j += 1
+            run_len = j - i
+            if ch == "`" or run_len >= 3:
+                tokens.append((i, j, ch, run_len))
+            i = j
+        else:
+            i += 1
+    if not tokens:
+        return line
+
+    next_match: dict[int, int] = {}
+    last_by_key: dict[tuple[str, int], int] = {}
+    for idx in range(len(tokens) - 1, -1, -1):
+        key = (tokens[idx][2], tokens[idx][3])
+        if key in last_by_key:
+            next_match[idx] = last_by_key[key]
+        last_by_key[key] = idx
+
+    out: list[str] = []
+    pos = 0
+    idx = 0
+    while idx < len(tokens):
+        start, end, _, _ = tokens[idx]
+        closer = next_match.get(idx)
+        if closer is not None:
+            if start > pos:
+                out.append(line[pos:start])
+            out.append("\x00")
+            pos = tokens[closer][1]
+            idx = closer + 1
+        else:
+            idx += 1
+    if pos < n:
+        out.append(line[pos:])
+    return "".join(out)
+
+
+def _strip_markdown_code(text: str, *, max_chars: int = _MAX_CLOSING_TEXT_CHARS) -> str:
+    """Linear-time O(N) removal of fenced and inline Markdown code from bounded text."""
+    bounded = text[:max_chars]
+    out_lines: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for raw_line in bounded.splitlines(keepends=True):
+        stripped_nl = raw_line.rstrip("\r\n")
+        if fence_char:
+            close_match = _FENCE_OPEN_RE.match(stripped_nl)
+            if (
+                close_match
+                and close_match.group(1)[0] == fence_char
+                and len(close_match.group(1)) >= fence_len
+                and not close_match.group(2).strip()
+            ):
+                fence_char = ""
+                fence_len = 0
+                out_lines.append("\x00\n")
+            continue
+        open_match = _FENCE_OPEN_RE.match(stripped_nl)
+        if open_match:
+            marker = open_match.group(1)
+            rest = open_match.group(2)
+            # A backtick info string cannot contain backticks in CommonMark; treat inline `...` on that line normally.
+            if marker[0] == "~" and marker in rest:
+                out_lines.append(_strip_inline_code_line(raw_line))
+                continue
+            if marker[0] == "`" and "`" in rest:
+                out_lines.append(_strip_inline_code_line(raw_line))
+                continue
+            fence_char = marker[0]
+            fence_len = len(marker)
+            out_lines.append("\x00\n")
+            continue
+        out_lines.append(_strip_inline_code_line(raw_line))
+    return "".join(out_lines)
 
 
 def parse_closing_issue_numbers(repo: str, *texts: str | None) -> list[int]:
@@ -39,9 +124,7 @@ def parse_closing_issue_numbers(repo: str, *texts: str | None) -> list[int]:
     for text in texts:
         if not isinstance(text, str) or not text:
             continue
-        cleaned = _CLOSING_FENCE_RE.sub("\x00", text)
-        cleaned = _UNCLOSED_FENCE_RE.sub("\x00", cleaned)
-        cleaned = _INLINE_CODE_RE.sub("\x00", cleaned)
+        cleaned = _strip_markdown_code(text)
         for match in _CLOSING_KEYWORD_RE.finditer(cleaned):
             ref_repo = match.group("ref_repo")
             url_repo = match.group("url_repo")
@@ -774,38 +857,70 @@ class GitHub:
             if len(collected) >= 5:
                 break
         if len(collected) < 5 and isinstance(pull, dict):
-            attempts = 0
+            candidates = []
             for num in parse_closing_issue_numbers(repo, pull.get("title"), pull.get("body")):
                 if num in seen:
                     continue
                 seen.add(num)
-                if attempts >= _MAX_CLOSING_ISSUE_CANDIDATES:
+                candidates.append(num)
+                if len(candidates) >= _MAX_CLOSING_ISSUE_CANDIDATES:
                     break
-                attempts += 1
-                try:
-                    issue_data = self.issue(repo, num)
-                except GitHubError as error:
-                    if "HTTP 404" in str(error) or "HTTP 410" in str(error):
+            if candidates:
+                aliases = {f"i{idx}": num for idx, num in enumerate(candidates)}
+                selections = "\n".join(
+                    f"""            {alias}: issue(number: {num}) {{
+              number url title body state updatedAt
+              repository {{ nameWithOwner }}
+              labels(first: 20) {{ nodes {{ name }} }}
+              comments(first: 20) {{ nodes {{ id author {{ login }} body createdAt }} }}
+            }}"""
+                    for alias, num in aliases.items()
+                )
+                batch_query = (
+                    "query($owner: String!, $name: String!) {\n"
+                    "          repository(owner: $owner, name: $name) {\n"
+                    f"{selections}\n"
+                    "          }\n"
+                    "        }"
+                )
+                batch_response = self.api("graphql", {
+                    "query": batch_query,
+                    "variables": {"owner": owner, "name": name},
+                })
+                batch_errors = (batch_response or {}).get("errors") or []
+                for err in batch_errors:
+                    path = err.get("path") if isinstance(err, dict) else None
+                    err_type = err.get("type") if isinstance(err, dict) else None
+                    is_alias_not_found = (
+                        err_type == "NOT_FOUND"
+                        and isinstance(path, list)
+                        and len(path) == 2
+                        and path[0] == "repository"
+                        and path[1] in aliases
+                    )
+                    if not is_alias_not_found:
+                        message = err.get("message") if isinstance(err, dict) else str(err)
+                        raise GitHubError(f"GitHub GraphQL error fetching closing issues: {message}")
+                repo_node = ((batch_response or {}).get("data") or {}).get("repository") or {}
+                for alias, num in aliases.items():
+                    node = repo_node.get(alias)
+                    if not isinstance(node, dict):
                         continue
-                    raise
-                if not isinstance(issue_data, dict) or "pull_request" in issue_data:
-                    continue
-                issue_repo = (issue_data.get("repository") or {}).get("full_name") or ""
-                if issue_repo and issue_repo.casefold() != repo_cf:
-                    continue
-                html_url = issue_data.get("html_url") or ""
-                if html_url:
-                    matched = SOURCE.match(html_url)
-                    if matched and matched["repo"].casefold() != repo_cf:
+                    node_repo = (node.get("repository") or {}).get("nameWithOwner") or ""
+                    if node_repo.casefold() != repo_cf:
                         continue
-                raw_comments = self.comments(repo, num)
-                collected.append(_normalize_closing_issue(
-                    repo,
-                    num,
-                    issue_data,
-                    issue_data.get("labels"),
-                    raw_comments,
-                ))
-                if len(collected) >= 5:
-                    break
+                    node_url = node.get("url") or ""
+                    if node_url:
+                        matched = SOURCE.match(node_url)
+                        if matched and (matched["kind"] != "issues" or matched["repo"].casefold() != repo_cf):
+                            continue
+                    collected.append(_normalize_closing_issue(
+                        repo,
+                        num,
+                        node,
+                        (node.get("labels") or {}).get("nodes"),
+                        (node.get("comments") or {}).get("nodes"),
+                    ))
+                    if len(collected) >= 5:
+                        break
         return _bound_closing_issues(collected)

@@ -174,7 +174,7 @@ Read strictly from Git tree objects at `base` (`git ls-tree` + `git cat-file`), 
   - Same Markdown+frontmatter format (`locked` ignored).
   - **Trust-boundary collision rule:**
     - If a repo `.md` defines a **new** `id` not present in built-in/global rules, it creates a new untrusted repository rule (whose `severity` may be `blocking` or `advisory`).
-    - If a repo `.md` uses the **same `id`** as a built-in or global rule, it **never replaces** the trusted rule's prompt body. Instead, if the rule is not `locked`, its body is attached as an **untrusted repository addendum** associated with that `id`, and its non-locked metadata overrides (`enabled`, `severity`, `pass`, `paths`, `exclude`) apply unless overridden by `.arondir/review.toml`.
+    - If a repo `.md` uses the **same `id`** as a built-in or global rule, it **never replaces** the trusted rule's prompt body or metadata. Instead, if the rule is not `locked`, its body is attached strictly as an **untrusted repository addendum** associated with that `id`; metadata adjustments (`enabled`, `severity`, `pass`, `paths`, `exclude`) belong exclusively in `.arondir/review.toml`.
     - If a rule is marked `locked = true` in the global layer, ALL repository overrides (`enabled`, `severity`, `pass`, `paths`, `exclude`, and addenda) for that `id` are ignored, and a diagnostic event `review_rule_locked_override_ignored` is emitted.
 - **Legacy repository files (backward compatibility):**
   - `AGENTS.md` (root + nested along changed paths), `CLAUDE.md`, `.github/copilot-instructions.md`, `.coderabbit.yaml`/`.coderabbit.yml`, `.coderabbit/instructions/*.md` continue to be loaded from `base` via `review_rules.py`, placed in the untrusted guidance section as `advisory` criteria for `"default"` pass.

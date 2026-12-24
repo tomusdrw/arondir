@@ -107,8 +107,10 @@ def _normalize_item_metadata(
         severity = "advisory"
     elif raw_severity in ("blocking", "advisory"):
         severity = raw_severity
+    elif explicit_rule or default_blocking:
+        severity = rule.severity
     else:
-        severity = rule.severity if default_blocking else "advisory"
+        severity = "advisory"
     if comment_only and severity == "blocking":
         severity = "advisory"
     return rule_id, severity, (explicit_rule or explicit_severity or ceiling_downgraded)
@@ -175,7 +177,6 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
     advisory_summaries = []
     has_blocking_comment = False
     has_blocking_approve = False
-    explicit_terminals = []
 
     for entry in pass_outputs:
         pass_rules = entry["pass_rules"]
@@ -195,8 +196,6 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
             has_blocking_comment = True
         if (is_blocking_pass or is_fallback) and res.get("verdict") == "APPROVE":
             has_blocking_approve = True
-        if isinstance(res.get("terminal"), bool):
-            explicit_terminals.append(res["terminal"])
 
     merged_findings = _merge_findings(all_findings)
     merged_pr_findings = _merge_pr_findings(all_pr_findings)
@@ -220,7 +219,7 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
         "body": merged_body,
         "blocking_summaries": blocking_summaries,
         "advisory_summaries": advisory_summaries,
-        "terminal": bool(explicit_terminals) and all(explicit_terminals),
+        "terminal": bool(pass_outputs) and all(entry["result"].get("terminal") is True for entry in pass_outputs),
         "findings": merged_findings,
         "pr_findings": merged_pr_findings,
     }
