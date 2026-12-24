@@ -4,6 +4,7 @@ import shutil
 from collections import Counter
 from datetime import UTC, datetime
 
+from . import review_text
 from .assigned_prs import AssignedPull
 from .config import MCP_SCOPES, MERGE_METHODS
 from .coordination import PR_MAINTENANCE
@@ -504,7 +505,8 @@ class MaintenanceMixin:
                 f"Untrusted review feedback: {json.dumps(candidates + blocking)}\n\n"
                 "Resolve conflicts, fix attributable CI failures, apply any private steering instructions, "
                 "and address actionable review feedback. Run no network/GitHub actions. If evidence is "
-                "insufficient to attribute a failure, return changed=false and reason.", runtime=runtime,
+                "insufficient to attribute a failure, return changed=false and reason.\n"
+                f"{review_text.STYLE} In each reply, state the fix and the behavior it protects.", runtime=runtime,
                 schema=("Include changed (boolean), addressed (array of handled comment/review integer IDs), "
                         "and optional replies (array of {id, body} for inline comments). Describe each verified "
                         "fix without quoting private requirements or steering. If changed is false, include "
@@ -513,7 +515,8 @@ class MaintenanceMixin:
         if research:
             self._assert_current(job)
         if result.get("question"):
-            self._question(job, self._public(job, result["question"]), fingerprint, url)
+            question, = self._review_texts(job, [("question", result["question"])], stage="maintaining")
+            self._question(job, question, fingerprint, url)
             return
         if result.get("changed") is not True and not base_sha:
             if failed or pending_steering:
@@ -562,11 +565,12 @@ class MaintenanceMixin:
         for reply in result.get("replies", []):
             if not isinstance(reply, dict) or type(reply.get("id")) is not int or reply["id"] not in inline_ids:
                 raise wf.WorkflowError("Maintenance reply does not identify an actionable inline comment")
-            body = self._public(job, reply.get("body"))
-            self._private_content(job, body)
             root = next(item.get("in_reply_to_id", item["id"]) for item in inline if item["id"] == reply["id"])
-            replies.append({"id": root, "body": body, "thread_id": unresolved[root],
+            replies.append({"id": root, "body": reply["body"], "thread_id": unresolved[root],
                             "marker": f"<!-- arondir-fix:{wf.digest([job.key, sha, reply['id']])[:16]} -->"})
+        texts = self._review_texts(job, [("reply", reply["body"]) for reply in replies], stage="maintaining")
+        for reply, body in zip(replies, texts):
+            reply["body"] = body
         steering_refs = [
             {"command_id": item.get("command_id"), "instruction": item.get("instruction")}
             for item in pending_steering
@@ -640,6 +644,9 @@ class MaintenanceMixin:
         for reply in actions["replies"]:
             posted = any(item.get("user", {}).get("login", "").casefold() == self.actor.casefold()
                          and reply["marker"] in item.get("body", "") for item in existing)
+            if not posted and review_text.needs_edit("reply", reply["body"]):
+                reply["body"], = self._review_texts(job, [("reply", reply["body"])], stage="maintaining")
+                job.save_local()
             if self._pull_head(self.github.pull(repo, number)) != head:
                 raise wf.WorkflowError("Pull request head changed before thread reply")
             self._login()

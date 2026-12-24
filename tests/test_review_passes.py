@@ -322,6 +322,23 @@ def _make_auto_job(repo="org/repo", *, head="", comment_only=False, own_pr=False
     return _AutoJob()
 
 
+def _make_review_harness(handler):
+    """Wrap a reviewing-stage responder so PR #45 check discovery returns no checks cleanly."""
+    prompts = []
+
+    def ask(stage, checkout, prompt, **kwargs):
+        if stage == "discovering_checks":
+            return '{"checks":[]}'
+        prompts.append(prompt)
+        if callable(handler):
+            return handler(stage, checkout, prompt, len(prompts))
+        return handler
+
+    harness = Mock()
+    harness.ask.side_effect = ask
+    return harness, prompts
+
+
 def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_path):
     repo = "org/repo"
     git, base, head = _make_git_pr(tmp_path, {"app.py": "def run():\n    return 1\n"}, {"app.py": "def run():\n    return 2\n"}, repo=repo)
@@ -336,8 +353,7 @@ def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_
         "comments": [],
     }
     github = _make_github(repo, base, head, closing_issues=[issue_42])
-    harness = Mock()
-    harness.ask.return_value = json.dumps({
+    harness, prompts = _make_review_harness(json.dumps({
         "verdict": "APPROVE",
         "body": "Clean change overall.",
         "findings": [
@@ -357,7 +373,7 @@ def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_
                 "body": "A small result dataclass would clarify callers.",
             }
         ],
-    })
+    }))
     job = _make_queue_job(repo)
     worker = Workflow(
         {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
@@ -368,8 +384,8 @@ def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_
     )
     worker.run(job)
 
-    assert harness.ask.call_count == 1
-    _, _, prompt = harness.ask.call_args.args
+    assert len(prompts) == 1
+    prompt = prompts[0]
     assert "Linked closing issues (untrusted)" in prompt
     assert "Users need a --dry-run flag that prints planned actions without writing." in prompt
     for builtin_id in ("defects", "closing-issues", "consistency", "duplication", "repo-fit", "alternatives"):
@@ -395,8 +411,7 @@ def test_severity_ceiling_downgrades_request_changes_without_crashing(tmp_path):
     git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
     github = _make_github(repo, base, head)
     events = []
-    harness = Mock()
-    harness.ask.return_value = json.dumps({
+    harness, _ = _make_review_harness(json.dumps({
         "verdict": "REQUEST_CHANGES",
         "body": "Found issues to consider.",
         "findings": [
@@ -415,7 +430,7 @@ def test_severity_ceiling_downgrades_request_changes_without_crashing(tmp_path):
                 "body": "Invented rule concern.",
             },
         ],
-    })
+    }))
     job = _make_queue_job(repo)
     worker = Workflow(
         {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
@@ -462,13 +477,11 @@ def test_multi_pass_execution_merges_and_blocks_question_on_secondary_pass(tmp_p
         return pull_data
 
     github.pull.side_effect = tracked_pull
-    prompts = []
 
-    def ask(stage, checkout, prompt):
-        prompts.append(prompt)
-        if len(prompts) == 1:
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
             return json.dumps({"verdict": "APPROVE", "body": "Default pass clean.", "findings": []})
-        if len(prompts) == 2:
+        if idx == 2:
             return json.dumps({
                 "verdict": "COMMENT",
                 "body": "Design note.",
@@ -483,8 +496,7 @@ def test_multi_pass_execution_merges_and_blocks_question_on_secondary_pass(tmp_p
             })
         return json.dumps({"verdict": "APPROVE", "body": "Migrations reversible.", "findings": []})
 
-    harness = Mock()
-    harness.ask.side_effect = ask
+    harness, prompts = _make_review_harness(ask)
     job = _make_queue_job(repo)
     worker = Workflow(
         {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
@@ -527,11 +539,9 @@ def test_generalized_pass2_verifies_closing_issue_blocker_reconciles_body_and_pr
         "comments": [],
     }
     github = _make_github(repo, base, head, closing_issues=[issue_42])
-    prompts = []
 
-    def ask(stage, checkout, prompt):
-        prompts.append(prompt)
-        if len(prompts) == 1:
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
             return json.dumps({
                 "verdict": "REQUEST_CHANGES",
                 "body": "Pass 1 stale blocker prose: critical failure found.",
@@ -580,8 +590,7 @@ def test_generalized_pass2_verifies_closing_issue_blocker_reconciles_body_and_pr
             ],
         })
 
-    harness = Mock()
-    harness.ask.side_effect = ask
+    harness, prompts = _make_review_harness(ask)
     job = _make_auto_job(repo, head=head)
     worker = Workflow(
         {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
@@ -631,8 +640,7 @@ def test_zero_active_rules_runs_fallback_default_pass(tmp_path):
         repo=repo,
     )
     github = _make_github(repo, base, head)
-    harness = Mock()
-    harness.ask.return_value = json.dumps({"verdict": "APPROVE", "body": "Docs update looks clear."})
+    harness, prompts = _make_review_harness(json.dumps({"verdict": "APPROVE", "body": "Docs update clarifies the greeting."}))
     job = _make_queue_job(repo)
     worker = Workflow(
         {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
@@ -643,8 +651,8 @@ def test_zero_active_rules_runs_fallback_default_pass(tmp_path):
     )
     worker.run(job)
 
-    assert harness.ask.call_count == 1
-    _, _, prompt = harness.ask.call_args.args
+    assert len(prompts) == 1
+    prompt = prompts[0]
     assert "Use verdict APPROVE or COMMENT," in prompt
     assert "REQUEST_CHANGES" not in prompt.split("Use verdict ")[1].split(",")[0]
     assert "Keep documentation concise." in prompt
@@ -657,7 +665,9 @@ def test_upgrade_legacy_fingerprint_avoids_re_reviewing_pr_with_closing_issues(t
     git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
     github = _make_github(repo, base, head, closing_issues=[])
     events = []
-    harness = Mock()
+    harness, prompts = _make_review_harness(
+        json.dumps({"verdict": "APPROVE", "body": "Updated constant matches the new push."}),
+    )
     worker = Workflow(
         {
             "data_dir": str(tmp_path),
@@ -697,7 +707,7 @@ def test_upgrade_legacy_fingerprint_avoids_re_reviewing_pr_with_closing_issues(t
     github.closing_issues.return_value = [issue_42]
     worker.run(job)
 
-    assert harness.ask.call_count == 0
+    assert len(prompts) == 0
     assert any(kind == "workflow" and fields.get("stage") == "review_waiting" for kind, fields in events)
 
     (git.control / "app.py").write_text("x = 3\n", encoding="utf-8")
@@ -709,10 +719,9 @@ def test_upgrade_legacy_fingerprint_avoids_re_reviewing_pr_with_closing_issues(t
         job, new_head, pull, evidence, closing_issues=[issue_42], rules_digest="",
     )
     assert expected_new_fp != worker._review_fingerprint(job, new_head, pull, evidence)
-    harness.ask.return_value = json.dumps({"verdict": "APPROVE", "body": "Looks good on new push."})
     worker.run(job)
 
-    assert harness.ask.call_count == 1
+    assert len(prompts) == 1
     assert job.local["review_evidence"] == expected_new_fp
 
 
@@ -731,9 +740,8 @@ def test_global_rule_private_prose_is_blocked_on_review_output_and_non_automatic
         encoding="utf-8",
     )
     github = _make_github(repo, base, head)
-    harness = Mock()
     if mode == "review_output":
-        harness.ask.return_value = json.dumps({
+        reply = json.dumps({
             "verdict": "COMMENT",
             "body": "Review complete.",
             "pr_findings": [
@@ -746,9 +754,10 @@ def test_global_rule_private_prose_is_blocked_on_review_output_and_non_automatic
             ],
         })
     else:
-        harness.ask.return_value = json.dumps({
-            "question": f"Can you confirm whether {secret_rule}",
+        reply = json.dumps({
+            "question": f"Can you confirm whether {secret_rule}?",
         })
+    harness, _ = _make_review_harness(reply)
 
     job = _make_queue_job(repo)
     worker = Workflow(
@@ -794,16 +803,13 @@ def test_named_passes_without_default_still_receive_repo_instructions_and_legacy
         repo=repo,
     )
     github = _make_github(repo, base, head)
-    prompts = []
 
-    def ask(stage, checkout, prompt):
-        prompts.append(prompt)
-        if len(prompts) == 1:
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
             return json.dumps({"verdict": "APPROVE", "body": "Core pass clean.", "findings": []})
         return json.dumps({"verdict": "COMMENT", "body": "Design pass clean.", "findings": []})
 
-    harness = Mock()
-    harness.ask.side_effect = ask
+    harness, prompts = _make_review_harness(ask)
     job = _make_queue_job(repo)
     worker = Workflow(
         {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
@@ -828,8 +834,7 @@ def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
     repo = "org/repo"
     git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
     github = _make_github(repo, base, head)
-    harness = Mock()
-    harness.ask.return_value = json.dumps({
+    harness, prompts = _make_review_harness(json.dumps({
         "verdict": "COMMENT",
         "body": "Draft feedback only.",
         "findings": [
@@ -849,7 +854,7 @@ def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
                 "body": "Consider adding the CLI flag mentioned in the issue.",
             }
         ],
-    })
+    }))
     job = _make_auto_job(repo, head=head, comment_only=True)
     worker = Workflow(
         {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
@@ -860,7 +865,7 @@ def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
     )
     worker.run(job)
 
-    assert harness.ask.call_count == 1
+    assert len(prompts) == 1
     payload = github.review.call_args.args[2]
     assert payload["event"] == "COMMENT"
     assert payload["comments"] == [

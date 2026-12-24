@@ -53,6 +53,7 @@ jobs:
           docker run --rm --cap-drop ALL --security-opt no-new-privileges \
             --security-opt "seccomp=$RUNNER_TEMP/arondir-seccomp.json" --security-opt systempaths=unconfined --security-opt apparmor=arondir-worker \
             --env ARONDIR_REQUIRE_SANDBOX_TESTS=1 --env ARONDIR_REQUIRE_OPENCODE_TESTS=1 \
+            --env ARONDIR_REQUIRE_PACKAGED_PYTHON=1 \
             --mount type=bind,source="$PWD/tests",target=/tests,readonly \
             --entrypoint python arondir:ci -m unittest discover -s /tests -p test_harness.py
           docker run --rm --cap-drop ALL --security-opt no-new-privileges \

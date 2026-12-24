@@ -58,7 +58,8 @@ toolchains = []
 # Supply the PEM via ARONDIR_GITHUB_APP_PRIVATE_KEY or set a worker-only file.
 # private_key_file = "github-app.pem"  # Relative to this TOML file
 
-# Implementation jobs use these overrides in place of discovered checks.
+# Implementations and PR reviews use these commands in place of discovered checks.
+# Repository names are case-insensitive. A named entry takes precedence over "*".
 # Autoresearch combines these with discovery, the root build script and checks_cmd.
 [checks]
 "example-org/widget" = ["python3 -m unittest discover -s tests"]

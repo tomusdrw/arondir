@@ -55,6 +55,11 @@ endpoint = "http://127.0.0.1:8000/v1"
     private_plan = "Check greeting.txt for a newline after the greeting."
     monkeypatch.setattr("arondir.workflow.prepare_runtime", lambda *args: runtime)
     class Model:
+        def reason(self, stage, prompt, data):
+            assert stage == "review_wording" and data["drafts"][0]["kind"] == "description"
+            assert private_plan not in json.dumps(data)
+            return {"texts": ["The greeting file now contains a single line of plain text."]}
+
         def project_checks(self, checkout, selected, commands, on_check):
             assert prepared and selected == runtime
             if commands:
@@ -90,7 +95,7 @@ endpoint = "http://127.0.0.1:8000/v1"
                     assert (private_plan in prompt) == prepared
                 if repair:
                     (checkout / "greeting.txt").write_text("Hi")
-                    return json.dumps({"public_summary": "Includes a plain text greeting."})
+                    return json.dumps({"public_summary": "Includes a plain text greeting. Tests were not run."})
                 if prepared:
                     lock = checkout / "pnpm-lock.yaml"
                     if stage == "implementing":
@@ -155,6 +160,9 @@ endpoint = "http://127.0.0.1:8000/v1"
             return self.published[0] if self.published else None
         def create_pull(self, repo, payload):
             assert private_plan not in json.dumps(payload)
+            if repair:
+                assert payload["body"].startswith("The greeting file now contains a single line of plain text.")
+                assert "Tests were not run" not in payload["body"]
             self.published.append({"html_url": "https://github.com/example/project/pull/3",
                                    "user": {"login": "example-bot"},
                                    "number": 3, "head": {"ref": payload["head"], "repo": {"full_name": repo},
@@ -202,8 +210,10 @@ endpoint = "http://127.0.0.1:8000/v1"
 
 def test_thread_reply_recovery_resolves_only_after_published_fix(tmp_path):
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     head = "f" * 40
+    final = "Empty names now fall back to the repository name."
     class Forge:
         posted = False
         resolved = False
@@ -215,6 +225,7 @@ def test_thread_reply_recovery_resolves_only_after_published_fix(tmp_path):
         def review_comments(self, repo, number):
             return [{"user": {"login": "worker"}, "body": "<!-- fix -->"}] if self.posted else []
         def reply(self, *args):
+            assert args[-1] == final + "\n\n<!-- fix -->"
             self.replies += 1
             self.posted = True
             raise ConnectionError("response lost")
@@ -224,18 +235,21 @@ def test_thread_reply_recovery_resolves_only_after_published_fix(tmp_path):
             assert thread_id == "T" and self.posted
             self.resolved = True
     forge = Forge()
+    harness = Mock()
+    harness.reason.return_value = {"texts": [final]}
     worker = Workflow({"owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["example/*"]},
-                      None, lambda *a, **kw: None, github=forge)
+                      harness, lambda *a, **kw: None, github=forge)
     actions = {"head": head, "addressed": [17], "replies": [
-        {"id": 17, "thread_id": "T", "body": "Fixed in the updated branch.", "marker": "<!-- fix -->"},
+        {"id": 17, "thread_id": "T", "body": final + " Tests were not run locally.", "marker": "<!-- fix -->"},
     ]}
-    job = SimpleNamespace(meta={}, local={"maintenance_actions": actions}, save_local=lambda: None)
+    job = SimpleNamespace(key="job", body="", meta={}, local={"maintenance_actions": actions}, save_local=lambda: None)
     worker._resume_maintenance_actions(job, "example/project", 1, "e" * 40)
     assert not forge.posted
     import pytest
     with pytest.raises(ConnectionError):
         worker._resume_maintenance_actions(job, "example/project", 1, head)
     worker._resume_maintenance_actions(job, "example/project", 1, head)
+    harness.reason.assert_called_once()
     assert forge.replies == 1 and forge.resolved
     assert job.local["addressed"] == [17]
 

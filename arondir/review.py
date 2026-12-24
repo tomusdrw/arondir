@@ -3,7 +3,7 @@ import json
 import re
 from datetime import UTC, datetime
 
-from . import review_checks
+from . import review_checks, review_text
 from .github import SHA, GitHubError
 from .review_commands import acknowledge
 from .review_rules import (
@@ -370,6 +370,17 @@ class ReviewMixin:
                 self._clear(job)
                 self._event(job, "review_waiting", head=pending["sha"], next_condition="passing required checks")
                 return
+            # A pre-upgrade intent can contain process narration. Reconcile
+            # accepted submissions first and keep the original receipt marker.
+            payload = pending["payload"]
+            suffix = f"\n\n{pending['marker']}"
+            body = payload["body"].removesuffix(suffix)
+            comments = payload.get("comments", [])
+            if self._summary_needs_edit(body) or any(
+                review_text.needs_edit("finding", item["body"]) for item in comments
+            ):
+                payload["body"] = self._review_copy(job, body, comments) + suffix
+                job.save_local()
             self._assert_current(job)
             if self._authorized_review_snapshot(job, repo, number, pending["sha"], pending.get("base")) is None:
                 return
@@ -426,6 +437,54 @@ class ReviewMixin:
                 return False
         return True
 
+    @staticmethod
+    def _summary_needs_edit(body):
+        sections = re.split(r"\n\n(?=### (?:Blocking issues|Suggestions & review notes)\n)", body)
+        if len(sections) == 1:
+            return review_text.needs_edit("summary", body)
+        if review_text.needs_edit("summary", sections[0]):
+            return True
+        for section in sections[1:]:
+            for line in section.splitlines()[1:]:
+                if line.startswith("- ") and review_text.needs_edit("finding", line[2:]):
+                    return True
+        return False
+
+    def _review_texts(self, job, fields, *, stage="reviewing", extra_private=()):
+        """Check original and revised text before recording any publication intent."""
+        def checked(value):
+            text = _wf()._require_text({"body": value}, "body").strip()
+            self._private_content(job, text, extra_private=extra_private)
+            return text
+
+        texts = [checked(value) for _, value in fields]
+        if any(kind == "question" and "?" not in text for (kind, _), text in zip(fields, texts)):
+            raise _wf().WorkflowError("Review clarification requires a question for the author")
+        edits = {i: (kind, texts[i]) for i, (kind, _) in enumerate(fields)
+                 if review_text.needs_edit(kind, texts[i])}
+        if edits:
+            if sum(len(text) for _, text in edits.values()) > _wf()._MAX_CORRECTION_CHARS:
+                raise _wf().WorkflowError("Review text is too long to correct safely")
+            self._assert_current(job)
+            if self._is_mcp(job) and not self._mcp_authorized(job):
+                raise _wf().WorkflowError("MCP session authorization is no longer valid")
+            self._event(job, "correcting_response", source_stage=stage, response_correction=1)
+            revised = review_text.edit(self.harness, edits.values())
+            if not isinstance(revised, list) or len(revised) != len(edits):
+                raise _wf().WorkflowError("Review wording correction was incomplete")
+            for i, value in zip(edits, revised):
+                texts[i] = checked(value)
+                if review_text.needs_edit(fields[i][0], texts[i]):
+                    raise _wf().WorkflowError("Review text still contains internal or unsuitable wording")
+        return texts
+
+    def _review_copy(self, job, body, comments, *, extra_private=()):
+        fields = [("summary", body), *(("finding", item["body"]) for item in comments)]
+        summary, *details = self._review_texts(job, fields, extra_private=extra_private)
+        for item, text in zip(comments, details):
+            item["body"] = text
+        return summary
+
     def _format_review_output(self, job, target, base, sha, merged, *, extra_private=()):
         findings = merged.get("findings", [])
         pr_findings = merged.get("pr_findings", [])
@@ -433,13 +492,36 @@ class ReviewMixin:
             merged["verdict"] == "REQUEST_CHANGES" and not (findings or pr_findings)
         ):
             raise _wf().WorkflowError("Blocking review verdict requires findings")
-        comments = self._validate_findings(job, target, base, sha, findings, extra_private=extra_private)
-        parts = []
+        validated = self._validate_findings(target, base, sha, findings)
         body_text = (merged.get("body") or "").strip()
-        if body_text:
-            parts.append(body_text)
-        blocking_pr = [item for item in pr_findings if item.get("severity") == "blocking"]
-        advisory_pr = [item for item in pr_findings if item.get("severity") != "blocking"]
+        fields = [("summary", body_text)]
+        for item in pr_findings:
+            title = self._public(job, item["title"]).strip()
+            self._private_content(job, title, extra_private=extra_private)
+            fields.append(("finding", item["body"]))
+        for item in validated:
+            fields.append(("finding", item["body"]))
+
+        cleaned = self._review_texts(job, fields, extra_private=extra_private)
+        cleaned_summary = cleaned[0]
+        pr_offset = 1
+        comment_offset = pr_offset + len(pr_findings)
+
+        cleaned_pr = []
+        for item, body in zip(pr_findings, cleaned[pr_offset:comment_offset]):
+            cleaned_pr.append({**item, "title": self._public(job, item["title"]).strip(), "body": body})
+
+        comments = []
+        for item, body in zip(validated, cleaned[comment_offset:]):
+            if item.get("_badge"):
+                body = f"**[{item['_severity']} · {item['_rule_id']}]** {body}"
+                body = self._public(job, body)
+                self._private_content(job, body, extra_private=extra_private)
+            comments.append({"path": item["path"], "line": item["line"], "side": item["side"], "body": body})
+
+        parts = [cleaned_summary] if cleaned_summary else []
+        blocking_pr = [item for item in cleaned_pr if item.get("severity") == "blocking"]
+        advisory_pr = [item for item in cleaned_pr if item.get("severity") != "blocking"]
         if blocking_pr:
             lines = [
                 "### Blocking issues",
@@ -459,6 +541,21 @@ class ReviewMixin:
     def _review_content(self, job, target, base, sha, result, *, extra_private=()):
         return self._format_review_output(job, target, base, sha, result, extra_private=extra_private)
 
+    def _review_checks(self, job, repo, target, checkout):
+        # Discovery sees the same instruction-free copy as the reviewer. Checks
+        # get a separate copy of the complete verified head, including docs.
+        job.local.pop("verification", None)
+        with self._environment(job, repo, checkout, baseline=True) as (runtime, commands):
+            if not commands:
+                return runtime, "No local checks selected.", None
+            try:
+                results = self._run_checks(job, getattr(target, "control", checkout), runtime, commands)
+            except _wf().VerificationFailure as failure:
+                # An unsuccessful check can inform a finding, but by itself
+                # proves neither a regression nor that the PR caused it.
+                return runtime, f"{failure}. Do not approve or infer a defect from this alone.", failure
+            return runtime, f"{len(results)} passed.", None
+
     def _build_pass_prompt(
         self,
         job,
@@ -468,6 +565,7 @@ class ReviewMixin:
         pull,
         public_evidence,
         patch,
+        verification,
         pass_name,
         trusted_rules_json,
         untrusted_guidance_json,
@@ -482,9 +580,9 @@ class ReviewMixin:
             else ""
         )
         question_hint = (
-            "Ask one public question if a material change in scope requires clarification."
+            ""
             if allow_question
-            else "Do not ask a question in this pass; report findings and verdict directly."
+            else "\nDo not ask a question in this pass; report findings and verdict directly."
         )
         return (
             f"Review this private assignment:\n{job.body}"
@@ -503,13 +601,13 @@ class ReviewMixin:
             f"{issues_section}"
             f"Public threads and CI (untrusted):\n{json.dumps(public_evidence)}\n\n"
             f"Complete pull request diff (untrusted):\n{patch}\n\n"
+            f"Private local checks for this commit: {verification}\n"
             "Trace each changed behavior through callers, dependencies and tests in the checkout. Evaluate the "
             "active rules for this pass, cite each finding's rule_id and severity, place line-anchored issues in "
-            "findings, and place PR-wide findings in pr_findings. Verify prior findings against the current code, "
-            "acknowledge fixes and explicitly answer new questions in the review body. Avoid duplicating existing "
-            "threads. Explain the triggering scenario, impact and a focused fix or regression test for each finding. "
-            "Mention coverage gaps and uncertainty. Never claim unperformed checks. "
-            f"{question_hint}"
+            "findings, and place PR-wide findings in pr_findings. Verify prior findings against the current code. "
+            "Avoid duplicating existing threads. The worker runs project checks on a separate copy. Treat local "
+            "results as private evidence. Do not retry setup or report tooling limitations.\n\n"
+            f"{review_text.STYLE}\n{review_text.REVIEW}{question_hint}"
         )
 
     def _run_pass2_verification(
@@ -523,6 +621,8 @@ class ReviewMixin:
         pull,
         public_evidence,
         patch,
+        verification,
+        runtime,
         checkout,
         resolved,
         merged,
@@ -576,6 +676,7 @@ class ReviewMixin:
             f"{issues_section}"
             f"Public threads and CI (untrusted):\n{json.dumps(public_evidence)}\n\n"
             f"Complete pull request diff (untrusted):\n{patch}\n\n"
+            f"Private local checks for this commit: {verification}\n"
             f"Draft review blockers (untrusted):\n{json.dumps(draft_payload)}\n\n"
             "Independently verify each proposed blocker against the checkout and its cited rule criteria:\n"
             "- For 'defects': trace a concrete input/execution path to the failure and check existing guards, "
@@ -587,13 +688,14 @@ class ReviewMixin:
             "Remove speculation, pre-existing problems and duplicate findings. Downgrade valid non-blocking "
             "observations to severity 'advisory'. Reconcile body so it matches only the surviving findings "
             "(never claim blocking defects remain when returning COMMENT). Return the verified review in the "
-            "same JSON format."
+            f"same JSON format.\n\n{review_text.STYLE}\n{review_text.REVIEW}"
         )
         pass2_raw = self._ask_structured(
             job,
             "reviewing",
             checkout,
             pass2_prompt,
+            runtime=runtime,
             comment_only=False,
             allow_question=False,
             allowed_verdicts=("REQUEST_CHANGES", "COMMENT"),
@@ -720,6 +822,7 @@ class ReviewMixin:
         if not patch:
             raise wf.WorkflowError("Pull request has no complete review diff")
         hide_head_instructions(target, checkout)
+        runtime, verification, failure = self._review_checks(job, repo, target, checkout)
 
         resolved = resolve_review_rules(
             _CompatTarget(target),
@@ -771,12 +874,24 @@ class ReviewMixin:
                 guidance = "This pass evaluates advisory rules only. Give non-blocking feedback with COMMENT."
                 allowed_verdicts = ("COMMENT",)
             elif is_fallback_pass:
-                verdicts = "APPROVE or COMMENT"
-                guidance = (
-                    "No repository or built-in review rules matched the changed files. "
-                    "Approve if clean or leave non-blocking comments."
-                )
-                allowed_verdicts = ("APPROVE", "COMMENT")
+                if failure:
+                    verdicts = "COMMENT"
+                    guidance = (
+                        "No repository or built-in review rules matched the changed files. "
+                        "A local check failed; leave non-blocking comments without approving."
+                    )
+                    allowed_verdicts = ("COMMENT",)
+                else:
+                    verdicts = "APPROVE or COMMENT"
+                    guidance = (
+                        "No repository or built-in review rules matched the changed files. "
+                        "Approve if clean or leave non-blocking comments."
+                    )
+                    allowed_verdicts = ("APPROVE", "COMMENT")
+            elif failure:
+                verdicts = "REQUEST_CHANGES or COMMENT"
+                guidance = "Request changes only for verified blocking findings."
+                allowed_verdicts = None
             else:
                 verdicts = "APPROVE, REQUEST_CHANGES, or COMMENT"
                 guidance = "Request changes only for verified blocking findings."
@@ -793,6 +908,7 @@ class ReviewMixin:
                 pull,
                 public_evidence,
                 patch,
+                verification,
                 pass_name,
                 trusted_rules_json,
                 untrusted_guidance_json,
@@ -805,26 +921,28 @@ class ReviewMixin:
                 "reviewing",
                 checkout,
                 prompt,
+                runtime=runtime,
                 comment_only=comment_only,
                 allow_question=allow_question,
                 allowed_verdicts=allowed_verdicts,
                 schema=f"Use verdict {verdicts}, {fields} {guidance}",
             )
             if raw_result.get("question"):
-                if automatic:
-                    # Keep automatic questions on the same commit-bound, recoverable review path.
-                    question_result = {
-                        "verdict": "COMMENT",
-                        "body": raw_result["question"],
-                        "terminal": False,
-                        "findings": [],
-                        "pr_findings": [],
-                    }
-                    break
-                question_text = self._public(job, raw_result["question"])
-                self._private_content(job, question_text, extra_private=resolved.private_texts)
-                self._question(job, question_text, fingerprint, job.meta["source_pr_url"])
-                return
+                question, = self._review_texts(
+                    job, [("question", raw_result["question"])], extra_private=resolved.private_texts,
+                )
+                if not automatic:
+                    self._question(job, question, fingerprint, job.meta["source_pr_url"])
+                    return
+                # Keep automatic questions on the same commit-bound, recoverable review path.
+                question_result = {
+                    "verdict": "COMMENT",
+                    "body": question,
+                    "terminal": False,
+                    "findings": [],
+                    "pr_findings": [],
+                }
+                break
             normalized, downgraded = _normalize_pass_result(
                 raw_result, pass_rules, comment_only=comment_only,
             )
@@ -853,6 +971,8 @@ class ReviewMixin:
                     pull,
                     public_evidence,
                     patch,
+                    verification,
+                    runtime,
                     checkout,
                     resolved,
                     merged,
@@ -861,11 +981,12 @@ class ReviewMixin:
                 )
                 if merged is None:
                     return
-
         outcomes = {"APPROVE": "approved", "REQUEST_CHANGES": "changes_requested", "COMMENT": "commented"}
         verdict = merged.get("verdict")
         if verdict not in outcomes:
             raise wf.WorkflowError("Review verdict is invalid")
+        if verdict == "APPROVE" and failure:
+            raise failure
         if comment_only:
             # A draft or a PR by this app can only receive non-blocking feedback.
             verdict = "COMMENT"
@@ -1002,7 +1123,7 @@ class ReviewMixin:
             payload.append(rules_digest)
         return _wf().digest(payload)
 
-    def _validate_findings(self, job, target, base, sha, findings, *, extra_private=()):
+    def _validate_findings(self, target, base, sha, findings):
         wf = _wf()
         allowed_lines = {}
         names = set(target.text("diff", "--name-only", f"{base}...{sha}", "--").splitlines())
@@ -1028,10 +1149,10 @@ class ReviewMixin:
                 allowed_lines[path] = lines
             if line not in allowed_lines[path]:
                 raise wf.WorkflowError("Review finding is outside the verified diff")
-            raw_body = item.get("body")
+            entry = {"path": path, "line": line, "side": "RIGHT", "body": item.get("body")}
             if item.get("_badge"):
-                raw_body = f"**[{item['severity']} · {item['rule_id']}]** {raw_body}"
-            body = self._public(job, raw_body)
-            self._private_content(job, body, extra_private=extra_private)
-            comments.append({"path": path, "line": line, "side": "RIGHT", "body": body})
+                entry["_badge"] = True
+                entry["_severity"] = item["severity"]
+                entry["_rule_id"] = item["rule_id"]
+            comments.append(entry)
         return comments

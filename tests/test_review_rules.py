@@ -46,7 +46,14 @@ def _review(tmp_path, base_files, changes):
                local={"review_trigger": "Follow up on the retry question"},
                meta={"work_type": "pr_review", "source_pr_url": f"https://github.com/{repo}/pull/7", "target_repo": repo})
     harness = Mock()
-    harness.ask.return_value = json.dumps({"verdict": "COMMENT", "body": "One observation.", "terminal": True})
+
+    def ask(stage, checkout, prompt):
+        if stage == "discovering_checks":
+            assert not list(checkout.rglob("AGENTS.md"))
+            return '{"checks":[]}'
+        return json.dumps({"verdict": "COMMENT", "body": "One observation.", "terminal": True})
+
+    harness.ask.side_effect = ask
     worker = Workflow({"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
                       harness, lambda *a, **k: None, github=github, git_factory=lambda *a: git)
     worker.run(job)

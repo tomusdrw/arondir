@@ -3,7 +3,26 @@ import json
 
 import pytest
 
-from arondir.discovery import PreparationBlocked, ProjectMetadataError, Recipe, discover
+from arondir.discovery import PreparationBlocked, ProjectMetadataError, Recipe, discover, pytest_checks
+
+
+@pytest.mark.parametrize("manifest", [
+    '[dependency-groups]\ndev = ["pytest>=8", "httpx"]',
+    '[project.optional-dependencies]\ntest = ["pytest", "pytest-cov"]',
+    '[tool.pytest.ini_options]\naddopts = "-q"',
+])
+def test_review_discovers_only_a_fixed_pytest_command(tmp_path, manifest):
+    (tmp_path / "pyproject.toml").write_text(manifest)
+    assert pytest_checks(tmp_path) == ("python3 -m pytest -q",)
+
+
+@pytest.mark.parametrize("manifest", [
+    'invalid', '[project]\ndependencies = ["pytest-plugin"]',
+    '[project.scripts]\npytest = "unsafe:main"', '[dependency-groups]\ndev = ["pytest && deploy"]',
+])
+def test_review_skips_unrelated_or_invalid_python_metadata(tmp_path, manifest):
+    (tmp_path / "pyproject.toml").write_text(manifest)
+    assert not pytest_checks(tmp_path)
 
 
 def write_package(checkout, **fields):

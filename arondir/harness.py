@@ -322,8 +322,8 @@ class Harness:
                   "instructions": [], "plugin": [], "lsp": False, "mcp": {}}
         with contextlib.ExitStack() as stack:
             project_mounts = []
-            if runtime is not None and stage == "repairing":
-                project_mounts = self._repair_mounts(stack, checkout, runtime)
+            if runtime is not None and stage in {"repairing", "review", "reviewing"}:
+                project_mounts = self._dependency_mounts(stack, checkout, runtime, stage)
             elif runtime is not None and not readonly:
                 project_mounts = self._project_mounts(runtime)
             directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="arondir-model-", dir="/tmp"))
@@ -393,18 +393,24 @@ class Harness:
     def _project_mounts(self, runtime):
         return project_runtime_mounts(runtime, self.toolchains)
 
-    def _repair_mounts(self, stack, checkout, runtime):
+    def _dependency_mounts(self, stack, checkout, runtime, stage):
         # Expose local tools without staging dependencies or install script side effects.
-        if (checkout / "node_modules").is_symlink():
+        destination = checkout / "node_modules"
+        if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
             return self._project_mounts(runtime)
         try:
-            installed, mounts = stack.enter_context(self._verification_workspace(checkout, runtime, stage="repairing"))
+            installed, mounts = stack.enter_context(self._verification_workspace(checkout, runtime, stage=stage))
         except PreparationBlocked:
-            # A broken manifest or lockfile can itself be the reason for this repair.
+            # A broken manifest or lockfile can itself be under review or repair.
             return self._project_mounts(runtime)
         modules = installed / "node_modules"
         if not modules.is_symlink() and modules.is_dir():
-            mounts.extend(("--bind", str(modules), "/workspace/node_modules"))
+            readonly = stage in _READ_ONLY
+            if readonly and not destination.exists():
+                # Bubblewrap cannot create the mount point on a read-only bind.
+                destination.mkdir()
+                stack.callback(destination.rmdir)
+            mounts.extend(("--ro-bind" if readonly else "--bind", str(modules), "/workspace/node_modules"))
         return mounts
 
     @contextlib.contextmanager
@@ -466,7 +472,7 @@ class Harness:
             return self._run("measurement", workspace, mounts, ["/bin/bash", ".auto/measure.sh"],
                              limit=1024 * 1024)
 
-    def project_checks(self, checkout: Path, runtime: Path, commands, on_check):
+    def project_checks(self, checkout: Path, runtime: Path | None, commands, on_check):
         with self._verification_workspace(checkout, runtime) as (workspace, mounts):
             for number, command in enumerate(commands, 1):
                 on_check(number, command, lambda command=command: self._run(
