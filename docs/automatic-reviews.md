@@ -73,6 +73,20 @@ Removing a repository from `auto_review_repos`, disabling `publish_checks` or re
 
 [Shared configuration](../arondir/review_config.py) is read on each scan and checked again before submission. A failed read pauses automatic reviews. Policy proposals use a separate record in `config-proposals/` containing the original base, generated branch and publishing actor. Look up this record by the stable owner, destination and proposal content. Restore the original actor to resume an interrupted proposal. A closed PR allows a new proposal under another identity. Keep credentials, proposal records and review payloads out of the dashboard projection.
 
+## Review rules, closing issues, and passes
+
+[The rule engine](../arondir/review_rules.py) merges three layers before planning review passes:
+
+1. **Built-in rules** packaged in `arondir/default_rules/`: `defects` (`blocking`), `closing-issues` (`blocking`, `requires_issues: true`), `consistency` (`advisory`), `duplication` (`advisory`), `repo-fit` (`advisory`), and `alternatives` (`advisory`).
+2. **Global host rules** under `reviews.rules_dir` (default `"reviews"`, resolved relative to `config.toml`'s parent directory; empty disables it; kept host-local and excluded from shared `config_repo`). Regular `<rules_dir>/*.md` files (YAML frontmatter, excluding `README.md`) and `<rules_dir>/review.toml` (`[rules.<id>]`) can add or override rules and set `locked = true`. `global_rules_digest` folds a SHA-256 digest of these files into the review fingerprint so edits apply on the next normal PR trigger without mass-invalidating watches.
+3. **Repository rules** read strictly from the verified `base` commit: `.arondir/review.toml` (`[review].instructions`, `[rules.<id>]`) and `.arondir/reviews/*.md`, alongside `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.coderabbit.yaml`/`.coderabbit.yml`, and `.coderabbit/instructions/*.md`. Untrusted repository files cannot set `locked`, cannot override a `locked = true` built-in or global rule (`review_rule_locked_override_ignored`), and attach colliding trusted IDs as an untrusted `repo_addendum` instead of replacing the trusted body.
+
+Enabled rules matching changed paths (and `requires_issues` when closing issues exist) are grouped by `pass` (`default` first, then sorted named passes). `reviews.max_passes` (`1`–`6`, default `4`) caps pass count by folding overflow into `default` (`review_passes_capped`). Each pass renders trusted (`32 KiB`) and untrusted (`24 KiB`) payloads separately, limits advisory-only passes to `COMMENT`, allows clarification questions only in `default`, and merges `findings`, `pr_findings`, summaries, and verdicts deterministically (`REQUEST_CHANGES` when any blocking finding remains).
+
+[`GitHub.closing_issues`](../arondir/github.py) fetches up to 5 same-repository linked issues via GraphQL `closingIssuesReferences` (falling back to closing keywords in the PR title and body), bounded to `24 KiB` of JSON. Issue context is included in the review fingerprint and sent only to passes with `closing-issues` or `requires_issues: true` rules.
+
+When automatic mode (non-comment-only) returns `REQUEST_CHANGES`, Pass 2 rechecks the live snapshot and consent, then runs a separate read-only session over all proposed blocking `findings` and `pr_findings` against the checkout and their cited rule criteria (`defects`, `closing-issues` with linked issues, or custom blocking rules). Unconfirmed blockers are removed or downgraded to `advisory`, while surviving advisory findings remain in the merged review.
+
 ## Testing locally
 
 Run `uv run --frozen pytest -q tests/test_review*.py tests/test_dashboard_reviews.py tests/test_workflow.py`. The [watcher scenarios](../tests/test_review_watch.py) rebuild the worker on each poll and keep its files. Use `supervised=True` to exercise failure handling and retry timers. The signed webhook scenario covers the dashboard, consent and inline submission together. [Policy tests](../tests/test_review_config.py) simulate lost responses during branch creation, commit and PR creation.

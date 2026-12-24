@@ -187,6 +187,8 @@ class ConfigEditor:
                     raise ValueError(f"{key} must match the deployment")
             if draft["rules_file"] and draft["rules_file"] != self.bootstrap["rules_file"]:
                 raise ValueError("rules_file must match the host path or be empty")
+            if draft["reviews"]["rules_dir"] and draft["reviews"]["rules_dir"] != self.bootstrap["reviews"]["rules_dir"]:
+                raise ValueError("reviews.rules_dir must match the host path or be empty")
             for key in ("pi_bin", "extension_path"):
                 if draft["autoresearch"][key] != self.bootstrap["autoresearch"][key]:
                     raise ValueError(f"autoresearch.{key} must match the deployment")

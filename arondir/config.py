@@ -226,5 +226,5 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     if autoresearch["default_max_minutes"] > autoresearch["max_minutes_limit"]:
         raise ValueError("autoresearch.default_max_minutes must not exceed autoresearch.max_minutes_limit")
     config["mcp"] = _validate_mcp(config.setdefault("mcp", {}))
-    config["reviews"] = validate_reviews(config)
+    config["reviews"] = validate_reviews(config, config_dir=path.parent)
     return config

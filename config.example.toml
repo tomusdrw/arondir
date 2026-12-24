@@ -81,6 +81,8 @@ auto_review_drafts = false  # Enable feedback on drafts and review again when re
 # The app acknowledges accepted commands with reactions (Issues write access).
 publish_checks = false  # Show checks for requested and automatic app reviews (Checks write access).
 # instructions = "Pay particular attention to migrations and backward compatibility."
+# rules_dir = "reviews"  # Host directory for modular review rules; relative to this file. Empty disables it.
+# max_passes = 4  # Maximum review passes (1..6) before overflow passes merge into default.
 # Optional shared policy, read from a trusted GitHub branch on each poll.
 # config_repo = "example-org/arondir-policy"
 # config_branch = "main"

@@ -388,3 +388,38 @@ def test_never_upload_local_secrets_or_invalid_remote_policy(tmp_path):
     with pytest.raises(ValueError):
         review_config.propose_reviews(config, source, file)
     assert source.writes == []
+
+
+def test_review_rules_dir_and_max_passes_defaults_and_resolution(tmp_path):
+    cfg = config_for(tmp_path)
+    assert cfg["reviews"]["rules_dir"] == str(tmp_path / "reviews")
+    assert cfg["reviews"]["max_passes"] == 4
+    assert cfg["_review_rules_dir_explicit"] is False
+
+    custom = config_for(tmp_path, '[reviews]\nrules_dir = "custom-rules"\nmax_passes = 6\n')
+    assert custom["reviews"]["rules_dir"] == str(tmp_path / "custom-rules")
+    assert custom["reviews"]["max_passes"] == 6
+    assert custom["_review_rules_dir_explicit"] is True
+
+    disabled = config_for(tmp_path, '[reviews]\nrules_dir = "  "\n')
+    assert disabled["reviews"]["rules_dir"] == ""
+    assert disabled["_review_rules_dir_explicit"] is False
+
+
+@pytest.mark.parametrize("snippet", [
+    '[reviews]\nrules_dir = 123\n',
+    '[reviews]\nrules_dir = "bad\\u0000path"\n',
+    '[reviews]\nmax_passes = 0\n',
+    '[reviews]\nmax_passes = 7\n',
+    '[reviews]\nmax_passes = true\n',
+])
+def test_review_rules_dir_and_max_passes_validation(tmp_path, snippet):
+    with pytest.raises(ValueError, match="reviews"):
+        config_for(tmp_path, snippet)
+
+
+def test_shared_review_policy_cannot_set_rules_dir_or_max_passes(tmp_path):
+    cfg = config_for(tmp_path)
+    for snippet in ('[reviews]\nrules_dir = "/etc"\n', '[reviews]\nmax_passes = 6\n'):
+        with pytest.raises(ValueError, match="Shared policy"):
+            review_config._apply_shared(cfg, cfg["reviews"], snippet)

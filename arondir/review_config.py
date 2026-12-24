@@ -1,6 +1,7 @@
 """Automatic review policy, with an optional operator-controlled GitHub source."""
 import base64
 import hashlib
+import os
 import re
 import tomllib
 import uuid
@@ -13,16 +14,20 @@ from .github_auth import app_for
 
 _MAX_CONFIG_BYTES = 64 * 1024
 _SHARED_KEYS = {"enabled", "delay_seconds", "trusted_repos", "instructions"}
+DEFAULT_REVIEW_RULES_DIR = "reviews"
+DEFAULT_MAX_PASSES = 4
+MAX_REVIEW_PASSES = 6
 
 
 def _exact_repo(value):
     return isinstance(value, str) and REPO.fullmatch(value) and value.split("/")[1] not in {".", ".."}
 
 
-def validate_reviews(config: dict) -> dict:
+def validate_reviews(config: dict, *, config_dir: Path | None = None) -> dict:
     settings = config.get("reviews", {})
     defaults = {
         "enabled": False, "poll_seconds": 30, "delay_seconds": 1800, "instructions": "",
+        "rules_dir": DEFAULT_REVIEW_RULES_DIR, "max_passes": DEFAULT_MAX_PASSES,
         "trusted_repos": [], "auto_review_repos": [], "publish_checks": False,
         "auto_review_owner": True, "auto_review_self": True, "auto_review_bots": False, "auto_review_drafts": False,
         "config_repo": "", "config_branch": "main", "config_path": "arondir.toml",
@@ -36,9 +41,19 @@ def validate_reviews(config: dict) -> dict:
     for key, minimum in (("poll_seconds", 1), ("delay_seconds", 0)):
         if type(settings[key]) is not int or not minimum <= settings[key] <= 86400:
             raise ValueError(f"reviews.{key} must be an integer between {minimum} and 86400")
+    if type(settings["max_passes"]) is not int or not 1 <= settings["max_passes"] <= MAX_REVIEW_PASSES:
+        raise ValueError(f"reviews.max_passes must be an integer between 1 and {MAX_REVIEW_PASSES}")
     instructions = settings["instructions"]
     if not isinstance(instructions, str) or len(instructions.encode()) > 16384 or "\0" in instructions:
         raise ValueError("reviews.instructions must be text of at most 16 KiB")
+    raw_rules_dir = settings["rules_dir"]
+    if not isinstance(raw_rules_dir, str) or "\0" in raw_rules_dir:
+        raise ValueError("reviews.rules_dir must be a path string")
+    if config_dir is not None:
+        config["_review_rules_dir_explicit"] = bool(raw_rules_dir.strip()) and raw_rules_dir != DEFAULT_REVIEW_RULES_DIR
+        settings["rules_dir"] = str(config_dir / os.path.expanduser(raw_rules_dir)) if raw_rules_dir.strip() else ""
+    elif not raw_rules_dir.strip():
+        settings["rules_dir"] = ""
     for key in ("trusted_repos", "auto_review_repos"):
         settings[key] = exact_repos(settings[key], config["allowed_repos"], f"reviews.{key}")
     github = config.get("github", {})

@@ -7,6 +7,7 @@ from .config import (
     DEFAULT_REASONING_EFFORT, DEFAULT_REPAIR_ROUNDS, DEFAULT_RULES_FILE,
     MAX_WORKERS, MCP_SCOPES, MERGE_METHODS, REASONING_EFFORTS,
 )
+from .review_config import DEFAULT_MAX_PASSES, DEFAULT_REVIEW_RULES_DIR, MAX_REVIEW_PASSES
 from .sandbox import HarnessError, _endpoint
 
 
@@ -98,6 +99,11 @@ SCHEMA = _table(
             "Requires a GitHub App with Checks write access.", False,
         ),
         instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
+        rules_dir=_field("string", "Host directory for modular review rules. Empty disables it.", DEFAULT_REVIEW_RULES_DIR),
+        max_passes=_field(
+            "integer", "Maximum review passes before overflow passes merge into default.", DEFAULT_MAX_PASSES,
+            maximum=MAX_REVIEW_PASSES,
+        ),
         config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
         config_branch=_field("string", "Trusted branch for the review policy.", "main"),
         config_path=_field("string", "Relative TOML path for the review policy.", "arondir.toml"),

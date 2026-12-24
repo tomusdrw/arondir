@@ -1,0 +1,959 @@
+"""Tests for Task 4 extended structured review contract in arondir.workflow."""
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from arondir.workflow import ResponseError, Workflow, WorkflowError, _validate_response
+
+
+def test_validate_review_accepts_pr_findings_blocking_without_inline_findings():
+    data = {
+        "verdict": "REQUEST_CHANGES",
+        "body": "Missing issue AC.",
+        "findings": [],
+        "pr_findings": [
+            {
+                "rule_id": "closing-issues",
+                "severity": "blocking",
+                "title": "Missing AC #2",
+                "body": "Issue #5 requires CLI flag.",
+            }
+        ],
+    }
+    assert _validate_response("reviewing", data) == data
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {"verdict": "REQUEST_CHANGES", "body": "Missing issue AC.", "findings": [], "pr_findings": []},
+        )
+
+
+def test_validate_review_rejects_question_and_disallowed_verdict_when_restricted():
+    with pytest.raises(ResponseError):
+        _validate_response("reviewing", {"question": "Should we?"}, allow_question=False)
+
+    with pytest.raises(ResponseError):
+        _validate_response("reviewing", {"verdict": "APPROVE", "body": "LGTM"}, allowed_verdicts=("COMMENT",))
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {
+                "verdict": "REQUEST_CHANGES",
+                "body": "Fix bug.",
+                "findings": [{"path": "app.py", "line": 1, "body": "Bug"}],
+            },
+            allowed_verdicts=("COMMENT",),
+        )
+
+    assert _validate_response(
+        "reviewing",
+        {"verdict": "COMMENT", "body": "Advisory note."},
+        allowed_verdicts=("COMMENT",),
+    ) == {"verdict": "COMMENT", "body": "Advisory note."}
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {
+                "verdict": "COMMENT",
+                "body": "Note.",
+                "findings": [{"path": "app.py", "line": 1, "body": "Bug", "severity": "critical"}],
+            },
+        )
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {
+                "verdict": "COMMENT",
+                "body": "Note.",
+                "findings": [{"path": "app.py", "line": 1, "body": "Bug", "rule_id": 123}],
+            },
+        )
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {
+                "verdict": "COMMENT",
+                "body": "Note.",
+                "pr_findings": [{"title": "Missing AC", "body": "Details", "severity": "critical"}],
+            },
+        )
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {
+                "verdict": "COMMENT",
+                "body": "Note.",
+                "pr_findings": [{"title": "Missing AC", "body": "Details", "rule_id": ""}],
+            },
+        )
+
+
+def test_validate_review_rejects_malformed_pr_findings():
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {"verdict": "COMMENT", "body": "Note.", "pr_findings": "not-a-list"},
+        )
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {"verdict": "COMMENT", "body": "Note.", "pr_findings": [{"title": "", "body": "Details"}]},
+        )
+
+    with pytest.raises(ResponseError):
+        _validate_response(
+            "reviewing",
+            {"verdict": "COMMENT", "body": "Note.", "pr_findings": [{"title": "Title"}]},
+        )
+
+
+def test_ask_structured_omits_question_contract_when_disallowed(tmp_path):
+    job = SimpleNamespace(key="key", meta={}, local={}, body="Review PR", is_mcp=False)
+    harness = Mock()
+    harness.ask.return_value = '{"verdict":"COMMENT","body":"Looks informative."}'
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, Mock())
+
+    result = worker._ask_structured(
+        job,
+        "reviewing",
+        tmp_path,
+        "Review diff",
+        schema="Use verdict COMMENT, a public body, and findings.",
+        allow_question=False,
+        allowed_verdicts=("COMMENT",),
+    )
+
+    assert result == {"verdict": "COMMENT", "body": "Looks informative."}
+    prompt = harness.ask.call_args.args[2]
+    assert "question" not in prompt
+    assert "Keep private instructions, secrets and local paths out of public fields." in prompt
+
+
+def test_ask_structured_reasks_reviewing_on_disallowed_verdict_or_question(tmp_path):
+    job = SimpleNamespace(key="key", meta={}, local={}, body="Review PR", is_mcp=False)
+    harness = Mock()
+    harness.ask.side_effect = [
+        '{"verdict":"APPROVE","body":"LGTM"}',
+        '{"question":"Need input?"}',
+        '{"verdict":"COMMENT","body":"Advisory feedback."}',
+    ]
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, Mock())
+
+    result = worker._ask_structured(
+        job,
+        "reviewing",
+        tmp_path,
+        "Review diff",
+        schema="Use verdict COMMENT, a public body, and findings.",
+        allow_question=False,
+        allowed_verdicts=("COMMENT",),
+    )
+
+    assert result == {"verdict": "COMMENT", "body": "Advisory feedback."}
+    assert [call.args[0] for call in harness.ask.call_args_list] == ["reviewing", "reviewing", "reviewing"]
+
+
+def test_private_content_blocks_leaked_global_rule_prose(tmp_path):
+    job = SimpleNamespace(key="key", meta={}, local={}, body="Review PR", is_mcp=False)
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, Mock(), Mock())
+    secret_rule = (
+        "Always reject deployments touching internal billing ledgers without secondary approval from finance."
+    )
+    assert len(secret_rule) >= 70 and len(secret_rule.split()) >= 10
+
+    with pytest.raises(WorkflowError, match="Target content copies private assignment prose"):
+        worker._private_content(job, f"Finding: {secret_rule}", extra_private=(secret_rule,))
+
+    worker._private_content(job, "Normal public review summary.", extra_private=(secret_rule, None, ""))
+
+
+def _make_git_pr(tmp_path, base_files, changes, *, repo="org/repo"):
+    from arondir.targetgit import TargetGit
+
+    git = TargetGit(tmp_path / "target", repo, "worker")
+    git.init()
+
+    def commit(files):
+        for name, value in files.items():
+            path = git.control / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(value, tuple):
+                path.symlink_to(value[0])
+            else:
+                path.write_text(value, encoding="utf-8")
+        git.git("add", "--all")
+        git.git("commit", "-m", "fixture")
+        return git.text("rev-parse", "HEAD")
+
+    base = commit(base_files)
+    head = commit(changes)
+    git.fetch_branch = Mock(return_value=base)
+    git.fetch_pull = Mock()
+    return git, base, head
+
+
+def _make_github(repo, base, head, *, closing_issues=()):
+    github = Mock()
+    github.login.return_value = "worker"
+    github.pull.return_value = {
+        "number": 7,
+        "state": "open",
+        "draft": False,
+        "title": "Add feature",
+        "body": "Fixes #42",
+        "user": {"login": "contributor"},
+        "requested_reviewers": [{"login": "worker"}],
+        "base": {"ref": "main", "sha": base},
+        "head": {"sha": head},
+    }
+    for method in ("reviews", "comments", "review_comments", "checks", "review_threads", "required_checks"):
+        getattr(github, method).return_value = []
+    github.closing_issues.return_value = list(closing_issues)
+
+    def submit_review(r, n, payload):
+        state = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}[payload["event"]]
+        return {
+            "id": 1,
+            "user": {"login": "worker"},
+            "state": state,
+            "commit_id": payload["commit_id"],
+            "body": payload["body"],
+            "submitted_at": "2026-12-22T10:00:00Z",
+            "html_url": f"https://github.com/{repo}/pull/7#pullrequestreview-1",
+        }
+
+    github.review.side_effect = submit_review
+    return github
+
+
+def _make_queue_job(repo="org/repo"):
+    return Mock(
+        key="a" * 64,
+        is_mcp=False,
+        body="Review the pull request.",
+        source="queue",
+        record={},
+        local={"review_trigger": "initial"},
+        meta={
+            "work_type": "pr_review",
+            "source_pr_url": f"https://github.com/{repo}/pull/7",
+            "target_repo": repo,
+        },
+    )
+
+
+def _make_auto_job(repo="org/repo", *, head="", comment_only=False, own_pr=False):
+    row = {
+        "id": 7,
+        "repo": repo,
+        "number": 7,
+        "author": "contributor",
+        "handled": {},
+        "local": {
+            "review_event": {
+                "request": "req-1",
+                "head": head,
+                "own_pr": own_pr,
+                "draft": False,
+                "command": None,
+            }
+        },
+        "meta": {
+            "work_type": "pr_review",
+            "source_pr_url": f"https://github.com/{repo}/pull/7",
+            "target_repo": repo,
+        },
+    }
+    watch = SimpleNamespace(
+        checks_enabled=lambda *a: False,
+        slug="",
+        save=lambda: None,
+        owner="worker",
+    )
+
+    class _AutoJob:
+        source = "github_review"
+        key = "b" * 64
+        is_mcp = False
+        body = "Review this pull request."
+        auto_review = True
+        path = None
+
+        def __init__(self):
+            self.watch = watch
+            self.row = row
+            self.local = row["local"]
+            self.meta = row["meta"]
+
+        @property
+        def own_pr(self):
+            return own_pr
+
+        @property
+        def comment_only(self):
+            return comment_only
+
+        def save_local(self):
+            pass
+
+        def capture_discussion(self, thread, inline, reviews):
+            pass
+
+        def permission(self, pull):
+            return None
+
+        def assert_current(self):
+            pass
+
+        def update(self, **fields):
+            self.meta.update(fields)
+            if fields.get("review_url"):
+                self.row["handled"] = self.local["review_event"]
+
+    return _AutoJob()
+
+
+def _make_review_harness(handler):
+    """Wrap a reviewing-stage responder so PR #45 check discovery returns no checks cleanly."""
+    prompts = []
+
+    def ask(stage, checkout, prompt, **kwargs):
+        if stage == "discovering_checks":
+            return '{"checks":[]}'
+        prompts.append(prompt)
+        if callable(handler):
+            return handler(stage, checkout, prompt, len(prompts))
+        return handler
+
+    harness = Mock()
+    harness.ask.side_effect = ask
+    return harness, prompts
+
+
+def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "def run():\n    return 1\n"}, {"app.py": "def run():\n    return 2\n"}, repo=repo)
+    issue_42 = {
+        "number": 42,
+        "url": f"https://github.com/{repo}/issues/42",
+        "title": "Add --dry-run flag",
+        "state": "OPEN",
+        "updated_at": "2026-12-22T09:00:00Z",
+        "labels": ["enhancement"],
+        "body": "Users need a --dry-run flag that prints planned actions without writing.",
+        "comments": [],
+    }
+    github = _make_github(repo, base, head, closing_issues=[issue_42])
+    harness, prompts = _make_review_harness(json.dumps({
+        "verdict": "APPROVE",
+        "body": "Clean change overall.",
+        "findings": [
+            {
+                "rule_id": "duplication",
+                "severity": "advisory",
+                "path": "app.py",
+                "line": 2,
+                "body": "Reuse existing helper.",
+            }
+        ],
+        "pr_findings": [
+            {
+                "rule_id": "alternatives",
+                "severity": "advisory",
+                "title": "Consider returning a dataclass",
+                "body": "A small result dataclass would clarify callers.",
+            }
+        ],
+    }))
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 1
+    prompt = prompts[0]
+    assert "Linked closing issues (untrusted)" in prompt
+    assert "Users need a --dry-run flag that prints planned actions without writing." in prompt
+    for builtin_id in ("defects", "closing-issues", "consistency", "duplication", "repo-fit", "alternatives"):
+        assert builtin_id in prompt
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "APPROVE"
+    assert payload["comments"] == [
+        {
+            "path": "app.py",
+            "line": 2,
+            "side": "RIGHT",
+            "body": "**[advisory · duplication]** Reuse existing helper.",
+        }
+    ]
+    assert "### Suggestions & review notes" in payload["body"]
+    assert "[alternatives]" in payload["body"]
+    assert "Consider returning a dataclass" in payload["body"]
+
+
+def test_severity_ceiling_downgrades_request_changes_without_crashing(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    events = []
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": "REQUEST_CHANGES",
+        "body": "Found issues to consider.",
+        "findings": [
+            {
+                "rule_id": "duplication",
+                "severity": "blocking",
+                "path": "app.py",
+                "line": 1,
+                "body": "Duplicated constant.",
+            },
+            {
+                "rule_id": "made-up",
+                "severity": "blocking",
+                "path": "app.py",
+                "line": 1,
+                "body": "Invented rule concern.",
+            },
+        ],
+    }))
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda kind, **fields: events.append((kind, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "COMMENT"
+    assert len(payload["comments"]) == 2
+    assert payload["comments"][0]["body"].startswith("**[advisory · duplication]** ")
+    assert payload["comments"][1]["body"].startswith("**[advisory · made-up]** ")
+    assert any(kind == "workflow" and fields.get("stage") == "review_verdict_downgraded" for kind, fields in events)
+
+
+def test_multi_pass_execution_merges_and_blocks_question_on_secondary_pass(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[rules.alternatives]\npass = "design"\n',
+            ".arondir/reviews/migrations.md": (
+                "---\nid: migrations\nseverity: blocking\npass: migrations\npaths:\n  - 'migrations/**'\n---\n"
+                "Ensure migrations are reversible.\n"
+            ),
+            "migrations/001.sql": "CREATE TABLE t (id INT);\n",
+            "app.py": "x = 1\n",
+        },
+        {
+            "migrations/001.sql": "ALTER TABLE t ADD COLUMN y INT;\n",
+            "app.py": "x = 2\n",
+        },
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    pull_reads = []
+    pull_data = github.pull.return_value
+
+    def tracked_pull(r, n):
+        pull_reads.append((r, n))
+        return pull_data
+
+    github.pull.side_effect = tracked_pull
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({"verdict": "APPROVE", "body": "Default pass clean.", "findings": []})
+        if idx == 2:
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Design note.",
+                "pr_findings": [
+                    {
+                        "rule_id": "alternatives",
+                        "severity": "advisory",
+                        "title": "Consider enum type",
+                        "body": "An enum clarifies column values.",
+                    }
+                ],
+            })
+        return json.dumps({"verdict": "APPROVE", "body": "Migrations reversible.", "findings": []})
+
+    harness, prompts = _make_review_harness(ask)
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 3
+    # Initial pull read + 1 snapshot check before pass 2 + 1 before pass 3 + 1 in _submit_review (+1 recheck)
+    assert len(pull_reads) >= 4
+    assert '"question"' in prompts[0]
+    assert '"question"' not in prompts[1]
+    assert '"question"' not in prompts[2]
+    assert "Use verdict COMMENT," in prompts[1]
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "APPROVE"
+    assert "### Suggestions & review notes" in payload["body"]
+    assert "[alternatives]" in payload["body"]
+    assert "Consider enum type" in payload["body"]
+
+
+@pytest.mark.parametrize("confirm_closing_issue", [False, True])
+def test_generalized_pass2_verifies_closing_issue_blocker_reconciles_body_and_preserves_advisory(
+    tmp_path, confirm_closing_issue,
+):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    issue_42 = {
+        "number": 42,
+        "url": f"https://github.com/{repo}/issues/42",
+        "title": "Add --dry-run flag",
+        "state": "OPEN",
+        "updated_at": "2026-12-22T09:00:00Z",
+        "labels": [],
+        "body": "Must support --dry-run flag.",
+        "comments": [],
+    }
+    github = _make_github(repo, base, head, closing_issues=[issue_42])
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({
+                "verdict": "REQUEST_CHANGES",
+                "body": "Pass 1 stale blocker prose: critical failure found.",
+                "findings": [
+                    {
+                        "rule_id": "defects",
+                        "severity": "blocking",
+                        "path": "app.py",
+                        "line": 1,
+                        "body": "Potential overflow.",
+                    }
+                ],
+                "pr_findings": [
+                    {
+                        "rule_id": "closing-issues",
+                        "severity": "blocking",
+                        "title": "Missing --dry-run flag",
+                        "body": "Issue #42 requires --dry-run.",
+                    },
+                    {
+                        "rule_id": "alternatives",
+                        "severity": "advisory",
+                        "title": "Use argparse subcommands",
+                        "body": "Subcommands may scale better.",
+                    },
+                ],
+            })
+        if not confirm_closing_issue:
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "No blocking issues confirmed.",
+                "findings": [],
+                "pr_findings": [],
+            })
+        return json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "body": "Confirmed missing --dry-run requirement from Issue #42.",
+            "findings": [],
+            "pr_findings": [
+                {
+                    "rule_id": "closing-issues",
+                    "severity": "blocking",
+                    "title": "Missing --dry-run flag",
+                    "body": "Issue #42 explicitly requires --dry-run and diff omits it.",
+                }
+            ],
+        })
+
+    harness, prompts = _make_review_harness(ask)
+    job = _make_auto_job(repo, head=head)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 2
+    assert '"question"' not in prompts[1]
+    assert "Must support --dry-run flag." in prompts[1]
+    assert "Use argparse subcommands" not in prompts[1]
+
+    payload = github.review.call_args.args[2]
+    if not confirm_closing_issue:
+        assert payload["event"] == "COMMENT"
+        assert "No blocking issues confirmed." in payload["body"]
+        assert "Pass 1 stale blocker prose" not in payload["body"]
+        assert payload["comments"] == []
+    else:
+        assert payload["event"] == "REQUEST_CHANGES"
+        assert "### Blocking issues" in payload["body"]
+        assert "[closing-issues]" in payload["body"]
+        assert "Missing --dry-run flag" in payload["body"]
+        assert payload["comments"] == []
+    assert "### Suggestions & review notes" in payload["body"]
+    assert "[alternatives]" in payload["body"]
+    assert "Use argparse subcommands" in payload["body"]
+
+
+def test_zero_active_rules_runs_fallback_default_pass(tmp_path):
+    repo = "org/repo"
+    disable_all = "\n".join(
+        f"[rules.{rid}]\nenabled = false\n"
+        for rid in ("defects", "closing-issues", "consistency", "duplication", "repo-fit", "alternatives")
+    )
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": disable_all,
+            "AGENTS.md": "Keep documentation concise.",
+            "docs/readme.md": "Hello\n",
+        },
+        {"docs/readme.md": "Hello world\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    harness, prompts = _make_review_harness(json.dumps({"verdict": "APPROVE", "body": "Docs update clarifies the greeting."}))
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 1
+    prompt = prompts[0]
+    assert "Use verdict APPROVE or COMMENT," in prompt
+    assert "REQUEST_CHANGES" not in prompt.split("Use verdict ")[1].split(",")[0]
+    assert "Keep documentation concise." in prompt
+    assert "Review the pull request." in prompt
+    assert github.review.call_args.args[2]["event"] == "APPROVE"
+
+
+def test_upgrade_legacy_fingerprint_avoids_re_reviewing_pr_with_closing_issues(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head, closing_issues=[])
+    events = []
+    harness, prompts = _make_review_harness(
+        json.dumps({"verdict": "APPROVE", "body": "Updated constant matches the new push."}),
+    )
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "reviews": {"rules_dir": str(tmp_path / "missing-rules-dir"), "max_passes": 4},
+        },
+        harness,
+        lambda kind, **fields: events.append((kind, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    job = _make_auto_job(repo, head=head)
+    pull = github.pull(repo, 7)
+    evidence = {
+        "checks": [],
+        "thread": [],
+        "inline": [],
+        "prior_reviews": [],
+        "required_checks": [],
+        "thread_state": [],
+    }
+    legacy_fp = worker._review_fingerprint(job, head, pull, evidence)
+    job.local["review_evidence"] = legacy_fp
+    job.row["handled"] = dict(job.local["review_event"])
+
+    issue_42 = {
+        "number": 42,
+        "url": f"https://github.com/{repo}/issues/42",
+        "title": "Add --dry-run flag",
+        "state": "OPEN",
+        "updated_at": "2026-12-22T09:00:00Z",
+        "labels": [],
+        "body": "Need --dry-run flag.",
+        "comments": [],
+    }
+    github.closing_issues.return_value = [issue_42]
+    worker.run(job)
+
+    assert len(prompts) == 0
+    assert any(kind == "workflow" and fields.get("stage") == "review_waiting" for kind, fields in events)
+
+    (git.control / "app.py").write_text("x = 3\n", encoding="utf-8")
+    git.git("commit", "-am", "second push")
+    new_head = git.text("rev-parse", "HEAD")
+    pull["head"]["sha"] = new_head
+    job.local["review_event"]["head"] = new_head
+    expected_new_fp = worker._review_fingerprint(
+        job, new_head, pull, evidence, closing_issues=[issue_42], rules_digest="",
+    )
+    assert expected_new_fp != worker._review_fingerprint(job, new_head, pull, evidence)
+    worker.run(job)
+
+    assert len(prompts) == 1
+    assert job.local["review_evidence"] == expected_new_fp
+
+
+@pytest.mark.parametrize("mode", ["review_output", "manual_question"])
+def test_global_rule_private_prose_is_blocked_on_review_output_and_non_automatic_question(tmp_path, mode):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    rules_dir = tmp_path / "global-rules"
+    rules_dir.mkdir()
+    secret_rule = (
+        "Always reject deployments touching internal billing ledgers without secondary approval from finance."
+    )
+    assert len(secret_rule) >= 70 and len(secret_rule.split()) >= 10
+    (rules_dir / "billing.md").write_text(
+        f"---\nid: billing\nseverity: advisory\n---\n{secret_rule}\n",
+        encoding="utf-8",
+    )
+    github = _make_github(repo, base, head)
+    if mode == "review_output":
+        reply = json.dumps({
+            "verdict": "COMMENT",
+            "body": "Review complete.",
+            "pr_findings": [
+                {
+                    "rule_id": "billing",
+                    "severity": "advisory",
+                    "title": "Billing policy",
+                    "body": f"Policy says: {secret_rule}",
+                }
+            ],
+        })
+    else:
+        reply = json.dumps({
+            "question": f"Can you confirm whether {secret_rule}?",
+        })
+    harness, _ = _make_review_harness(reply)
+
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "reviews": {"rules_dir": str(rules_dir), "max_passes": 4},
+        },
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    with pytest.raises(WorkflowError, match="Target content copies private assignment prose"):
+        worker.run(job)
+
+    github.review.assert_not_called()
+    github.comment.assert_not_called()
+    assert "pending" not in job.local
+
+
+def test_named_passes_without_default_still_receive_repo_instructions_and_legacy_guidance_on_pass0(tmp_path):
+    repo = "org/repo"
+    repo_toml = (
+        '[review]\n'
+        'instructions = "Always verify public API backwards compatibility."\n\n'
+        '[rules.defects]\npass = "core"\n\n'
+        '[rules.closing-issues]\nenabled = false\n\n'
+        '[rules.consistency]\npass = "core"\n\n'
+        '[rules.duplication]\npass = "core"\n\n'
+        '[rules.repo-fit]\npass = "design"\n\n'
+        '[rules.alternatives]\npass = "design"\n'
+    )
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": repo_toml,
+            "AGENTS.md": "Preserve deterministic ordering in outputs.",
+            "app.py": "x = 1\n",
+        },
+        {"app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({"verdict": "APPROVE", "body": "Core pass clean.", "findings": []})
+        return json.dumps({"verdict": "COMMENT", "body": "Design pass clean.", "findings": []})
+
+    harness, prompts = _make_review_harness(ask)
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 2
+    assert "Review pass: core" in prompts[0]
+    assert "Always verify public API backwards compatibility." in prompts[0]
+    assert "Preserve deterministic ordering in outputs." in prompts[0]
+    assert '"question"' not in prompts[0]
+    assert "Review pass: design" in prompts[1]
+    assert "Always verify public API backwards compatibility." not in prompts[1]
+    assert "Preserve deterministic ordering in outputs." not in prompts[1]
+
+
+def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    harness, prompts = _make_review_harness(json.dumps({
+        "verdict": "COMMENT",
+        "body": "Draft feedback only.",
+        "findings": [
+            {
+                "rule_id": "defects",
+                "severity": "blocking",
+                "path": "app.py",
+                "line": 1,
+                "body": "Check edge case before marking ready.",
+            }
+        ],
+        "pr_findings": [
+            {
+                "rule_id": "closing-issues",
+                "severity": "blocking",
+                "title": "Missing flag handling",
+                "body": "Consider adding the CLI flag mentioned in the issue.",
+            }
+        ],
+    }))
+    job = _make_auto_job(repo, head=head, comment_only=True)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 1
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "COMMENT"
+    assert payload["comments"] == [
+        {
+            "path": "app.py",
+            "line": 1,
+            "side": "RIGHT",
+            "body": "**[advisory · defects]** Check edge case before marking ready.",
+        }
+    ]
+    assert "**[blocking" not in payload["comments"][0]["body"]
+    assert "### Blocking issues" not in payload["body"]
+    assert "### Suggestions & review notes" in payload["body"]
+    assert "[closing-issues] Missing flag handling" in payload["body"]
+
+
+@pytest.mark.parametrize("raw_verdict", ["COMMENT", "APPROVE"])
+def test_explicit_blocking_rule_id_without_severity_retains_blocking_across_verdicts(tmp_path, raw_verdict):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": raw_verdict,
+        "body": "Null dereference on empty payload.",
+        "findings": [
+            {
+                "rule_id": "defects",
+                "path": "app.py",
+                "line": 1,
+                "body": "Empty payload causes AttributeError in caller.",
+            }
+        ],
+    }))
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert payload["comments"] == [
+        {
+            "path": "app.py",
+            "line": 1,
+            "side": "RIGHT",
+            "body": "**[blocking · defects]** Empty payload causes AttributeError in caller.",
+        }
+    ]
+
+
+def test_multi_pass_terminal_requires_explicit_true_from_every_pass(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[rules.alternatives]\npass = "design"\n',
+            "app.py": "x = 1\n",
+        },
+        {"app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({"verdict": "COMMENT", "body": "Default pass note.", "terminal": True})
+        return json.dumps({"verdict": "COMMENT", "body": "Design pass note without terminal."})
+
+    harness, prompts = _make_review_harness(ask)
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 2
+    assert github.review.call_args.args[2]["event"] == "COMMENT"
+    final_update = job.update.call_args_list[-1].kwargs
+    assert final_update["status"] == "in_progress"
+    assert final_update["implementation_status"] == "review_followup"
+
+

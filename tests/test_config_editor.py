@@ -435,6 +435,17 @@ def test_deployment_paths_cannot_be_redirected_by_a_draft(editor):
         editor.validate(draft + '[autoresearch]\npi_bin = "/tmp/other"\n')
 
 
+def test_review_rules_dir_cannot_be_redirected_by_a_draft(editor):
+    draft = editor.active_text
+    assert editor.validate(draft + '[reviews]\nrules_dir = "reviews"\n')["reviews"]["rules_dir"] == str(
+        editor.path.parent / "reviews"
+    )
+    assert editor.validate(draft + '[reviews]\nrules_dir = ""\n')["reviews"]["rules_dir"] == ""
+    with pytest.raises(EditorError, match=r"reviews\.rules_dir") as exc_info:
+        editor.validate(draft + '[reviews]\nrules_dir = "/etc/reviews"\n')
+    assert exc_info.value.status == 422
+
+
 def test_mirror_failure_after_push_is_recoverable(editor, monkeypatch):
     draft = editor.read()
     draft["text"] += "# approved\n"
