@@ -1,0 +1,23 @@
+[rules.defects]
+pass = "default"
+severity = "blocking"
+
+[rules.closing-issues]
+pass = "default"
+severity = "blocking"
+
+[rules.alternatives]
+pass = "design"
+severity = "advisory"
+
+[rules.repo-fit]
+pass = "design"
+severity = "advisory"
+
+[rules.consistency]
+pass = "craftsmanship"
+severity = "advisory"
+
+[rules.duplication]
+pass = "craftsmanship"
+severity = "advisory"

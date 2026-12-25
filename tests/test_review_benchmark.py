@@ -1,0 +1,475 @@
+"""Tests for the offline Typeberry PR review benchmark runner and dataset."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+
+from arondir.review_benchmark import (
+    OfflineTargetGit,
+    ReplayGitHub,
+    _build_bench_config,
+    _classify_error,
+    compare_runs,
+    compute_deterministic_metrics,
+    run_case,
+    score_run_with_judge,
+)
+from arondir.review_rules import plan_review_passes, resolve_review_rules
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_DATASET_PATH = _REPO_ROOT / "benchmarks" / "typeberry_reviews" / "dataset.json"
+_HUMAN_LIKE_DIR = _REPO_ROOT / "benchmarks" / "typeberry_reviews" / "profiles" / "human_like"
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _make_temp_mirror(tmp_path: Path) -> tuple[Path, dict]:
+    """Create a tiny bare mirror with base -> review_head -> post_review_future commits."""
+    work = tmp_path / "seed"
+    work.mkdir()
+    _git(work, "init", "-b", "main")
+    _git(work, "config", "user.name", "Test")
+    _git(work, "config", "user.email", "test@example.invalid")
+
+    (work / "src").mkdir()
+    (work / "src" / "calc.ts").write_text("export function add(a: number, b: number) {\n  return a + b;\n}\n")
+    (work / "src" / "calc.test.ts").write_text("export const ok = true;\n")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "base")
+    base_sha = _git(work, "rev-parse", "HEAD")
+
+    (work / "src" / "calc.ts").write_text(
+        "export function add(a: number, b: number) {\n"
+        "  const total = a + b;\n"
+        "  console.log(total);\n"
+        "  return total;\n"
+        "}\n"
+    )
+    (work / "src" / "calc.test.ts").write_text("export const ok = true;\nexport const tested = 1;\n")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "pr head")
+    head_sha = _git(work, "rev-parse", "HEAD")
+
+    # Future post-review commit that MUST NOT leak into the benchmark checkout.
+    (work / "LEAK_POST_REVIEW.txt").write_text("human review fix already applied\n")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "post-review fix")
+
+    mirror = tmp_path / "mirror.git"
+    subprocess.run(["git", "clone", "--bare", str(work), str(mirror)], check=True, capture_output=True)
+
+    case = {
+        "pr_number": 999,
+        "repo": "FluffyLabs/typeberry",
+        "title": "Add logging to add()",
+        "body": "Adds total calculation.",
+        "author": "alice",
+        "base_ref": "main",
+        "base_sha": base_sha,
+        "review_head_sha": head_sha,
+        "is_clean_control": False,
+        "closing_issues": [],
+        "ground_truth": [
+            {
+                "id": "pr999-1",
+                "reviewer": "tomusdrw",
+                "path": "src/calc.ts",
+                "line": 3,
+                "category": "scope_yagni",
+                "severity_hint": "advisory",
+                "actionable": True,
+                "had_suggestion_block": True,
+                "summary": "Remove leftover console.log debug statement from add().",
+                "original_body": "Please remove this leftover console.log statement before merging.",
+            }
+        ],
+    }
+    return mirror, case
+
+
+def test_dataset_schema_and_invariants():
+    dataset = json.loads(_DATASET_PATH.read_text(encoding="utf-8"))
+    assert dataset["schema_version"] == 1
+    assert dataset["repo"] == "FluffyLabs/typeberry"
+    assert len(dataset["cases"]) == 18
+
+    positives = [c for c in dataset["cases"] if not c["is_clean_control"]]
+    cleans = [c for c in dataset["cases"] if c["is_clean_control"]]
+    assert len(positives) == 15
+    assert len(cleans) == 3
+    assert {c["pr_number"] for c in cleans} == {895, 936, 958}
+
+    for case in dataset["cases"]:
+        assert _SHA_RE.fullmatch(case["base_sha"])
+        assert _SHA_RE.fullmatch(case["review_head_sha"])
+        assert case["base_sha"] != case["review_head_sha"]
+        if case["is_clean_control"]:
+            assert case["ground_truth"] == []
+        else:
+            assert len(case["ground_truth"]) >= 1
+            for gt in case["ground_truth"]:
+                assert gt["category"]
+                assert gt["severity_hint"] in {"blocking", "advisory"}
+                assert gt["summary"]
+                assert gt["original_body"]
+
+    pr836 = next(c for c in dataset["cases"] if c["pr_number"] == 836)
+    assert any(issue["number"] == 804 for issue in pr836["closing_issues"])
+
+    stats = dataset["corpus_stats"]
+    assert stats["total_prs"] == 823
+    assert stats["human_inline_threads"] == 1734
+    assert stats["coderabbit_overlap"]["shared_prs"] == 137
+
+
+def test_offline_target_git_and_replay_github_prevent_leakage(tmp_path):
+    mirror, case = _make_temp_mirror(tmp_path)
+    target = OfflineTargetGit(
+        tmp_path / "target",
+        case["repo"],
+        "arondir-bench",
+        mirror=mirror,
+        base_sha=case["base_sha"],
+        head_sha=case["review_head_sha"],
+    )
+    target.fetch_pull(case["pr_number"], case["review_head_sha"])
+    target.fetch_branch("main")
+    checkout = target.prepare(case["review_head_sha"], fresh=True)
+    assert not (checkout / "LEAK_POST_REVIEW.txt").exists()
+    assert "console.log(total)" in (checkout / "src" / "calc.ts").read_text()
+
+    gh = ReplayGitHub(case)
+    assert gh.reviews(case["repo"], case["pr_number"]) == []
+    assert gh.comments(case["repo"], case["pr_number"]) == []
+    assert gh.review_comments(case["repo"], case["pr_number"]) == []
+    assert gh.review_threads(case["repo"], case["pr_number"]) == []
+    payload = {
+        "event": "COMMENT",
+        "commit_id": case["review_head_sha"],
+        "body": "Looks fine.",
+        "comments": [],
+    }
+    resp = gh.review(case["repo"], case["pr_number"], payload)
+    assert resp["state"] == "COMMENTED"
+    assert gh.submitted_payload == payload
+
+
+def test_human_like_profile_loads_cleanly_and_plans_three_passes(tmp_path):
+    mirror, case = _make_temp_mirror(tmp_path)
+    target = OfflineTargetGit(
+        tmp_path / "target",
+        case["repo"],
+        "arondir-bench",
+        mirror=mirror,
+        base_sha=case["base_sha"],
+        head_sha=case["review_head_sha"],
+    )
+    target.fetch_pull(case["pr_number"], case["review_head_sha"])
+    target.fetch_branch("main")
+
+    resolved = resolve_review_rules(
+        target,
+        case["base_sha"],
+        case["review_head_sha"],
+        rules_dir=str(_HUMAN_LIKE_DIR),
+        rules_dir_explicit=True,
+        has_closing_issues=False,
+    )
+    assert resolved.warnings == []
+    passes, capped = plan_review_passes(resolved.rules, max_passes=3)
+    assert capped is False
+    assert [name for name, _ in passes] == ["default", "craftsmanship", "design"]
+    by_pass = {name: [r.id for r in rules] for name, rules in passes}
+    assert by_pass["default"] == ["defects"]
+    assert "typeberry-idioms" in by_pass["craftsmanship"]
+    assert "test-quality" in by_pass["craftsmanship"]
+    assert "api-encapsulation" in by_pass["design"]
+
+
+def test_default_bench_config_leaves_rules_file_empty(tmp_path):
+    cfg = _build_bench_config(
+        tmp_path,
+        repo="FluffyLabs/typeberry",
+        owner="arondir-bench",
+        endpoint="http://127.0.0.1:8080/v1",
+        model="local",
+        reasoning_effort="medium",
+        timeout=60,
+        rules_dir="",
+        max_passes=4,
+        instructions="",
+        rules_file="",
+    )
+    assert cfg["rules_file"] == ""
+
+
+def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
+    mirror, case = _make_temp_mirror(tmp_path)
+
+    # Dry run checks rule plans and absence of historical comment leakage.
+    dry = run_case(
+        case,
+        mirror=mirror,
+        rules_dir=str(_HUMAN_LIKE_DIR),
+        max_passes=3,
+        dry_run=True,
+    )
+    assert dry["status"] == "dry_run_ok"
+    assert dry["rule_warnings"] == []
+    assert [p["pass_name"] for p in dry["passes"]] == ["default", "craftsmanship", "design"]
+
+    # Fake harness triggering Pass 1 blocker -> Pass 2 downgrade to COMMENT while preserving advisory.
+    calls = []
+
+    class FakeHarness:
+        def __init__(self, cfg, emit):
+            assert cfg["rules_file"] == ""
+            self.emit = emit
+
+        def ask(self, stage, checkout, prompt, **kwargs):
+            calls.append(prompt)
+            self.emit("harness_event", kind="step_finish", usage={"input": 100, "output": 40, "reasoning": 20})
+            if "Review pass: default" in prompt:
+                return json.dumps({
+                    "verdict": "REQUEST_CHANGES",
+                    "body": "Debug log may leak values.",
+                    "terminal": False,
+                    "findings": [{
+                        "rule_id": "defects",
+                        "severity": "blocking",
+                        "path": "src/calc.ts",
+                        "line": 3,
+                        "body": "Leftover console.log prints inputs in production.",
+                    }],
+                    "pr_findings": [],
+                })
+            if "Review pass: craftsmanship" in prompt:
+                return json.dumps({
+                    "verdict": "COMMENT",
+                    "body": "Minor cleanup suggested.",
+                    "terminal": False,
+                    "findings": [{
+                        "rule_id": "typeberry-idioms",
+                        "severity": "advisory",
+                        "path": "src/calc.ts",
+                        "line": 3,
+                        "body": "Remove leftover console.log debug statement.",
+                    }],
+                    "pr_findings": [],
+                })
+            if "Review pass: design" in prompt:
+                return json.dumps({
+                    "verdict": "COMMENT",
+                    "body": "Boundaries look fine.",
+                    "terminal": False,
+                    "findings": [],
+                    "pr_findings": [],
+                })
+            # Pass 2 verification downgrades blocker to advisory COMMENT
+            assert "verification pass" in prompt.lower()
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "No blocking defects remain; remove the debug log.",
+                "terminal": False,
+                "findings": [{
+                    "rule_id": "defects",
+                    "severity": "advisory",
+                    "path": "src/calc.ts",
+                    "line": 3,
+                    "body": "Leftover console.log is noisy but non-blocking.",
+                }],
+                "pr_findings": [],
+            })
+
+    res = run_case(
+        case,
+        mirror=mirror,
+        rules_dir=str(_HUMAN_LIKE_DIR),
+        max_passes=3,
+        harness_factory=FakeHarness,
+    )
+    assert res["status"] == "ok"
+    assert res["pass2_ran"] is True
+    assert res["pass2_blockers_before"] == 1
+    assert res["pass2_blockers_after"] == 0
+    assert res["verdict"] == "COMMENT"
+    assert len(calls) == 4
+    assert res["usage"] == {"input": 400, "output": 160, "reasoning": 80}
+    assert {f["rule_id"] for f in res["findings"]} == {"defects", "typeberry-idioms"}
+
+
+def test_run_case_captures_invalid_diff_line_error(tmp_path):
+    mirror, case = _make_temp_mirror(tmp_path)
+
+    class BadLineHarness:
+        def __init__(self, cfg, emit):
+            pass
+
+        def ask(self, stage, checkout, prompt, **kwargs):
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Check line 999.",
+                "terminal": False,
+                "findings": [{
+                    "rule_id": "defects",
+                    "severity": "advisory",
+                    "path": "src/calc.ts",
+                    "line": 999,
+                    "body": "Out of diff line.",
+                }],
+                "pr_findings": [],
+            })
+
+    res = run_case(case, mirror=mirror, harness_factory=BadLineHarness)
+    assert res["status"] == "error"
+    assert res["error_kind"] == "diff_line_error"
+    assert _classify_error("WorkflowError: Review finding is outside the verified diff") == "diff_line_error"
+
+
+def test_metrics_judge_and_compare(tmp_path):
+    _, case = _make_temp_mirror(tmp_path)
+    clean_case = {
+        "pr_number": 1000,
+        "repo": "FluffyLabs/typeberry",
+        "title": "Clean PR",
+        "is_clean_control": True,
+        "ground_truth": [],
+    }
+    dataset = {"cases": [case, clean_case]}
+    results = [
+        {
+            "pr_number": 999,
+            "is_clean_control": False,
+            "status": "ok",
+            "error_kind": None,
+            "error": None,
+            "duration_seconds": 12.0,
+            "verdict": "COMMENT",
+            "body": "Remove console.log.",
+            "findings": [
+                {"path": "src/calc.ts", "line": 3, "rule_id": "typeberry-idioms", "severity": "advisory", "body": "Remove console.log."},
+                {"path": "src/calc.ts", "line": 2, "rule_id": "defects", "severity": "advisory", "body": "Check overflow."},
+            ],
+            "pr_findings": [],
+            "pass2_ran": False,
+            "pass2_blockers_before": 0,
+            "pass2_blockers_after": 0,
+            "usage": {"input": 100, "output": 50, "reasoning": 10},
+        },
+        {
+            "pr_number": 1000,
+            "is_clean_control": True,
+            "status": "ok",
+            "error_kind": None,
+            "error": None,
+            "duration_seconds": 8.0,
+            "verdict": "APPROVE",
+            "body": "Clean.",
+            "findings": [],
+            "pr_findings": [],
+            "pass2_ran": False,
+            "pass2_blockers_before": 0,
+            "pass2_blockers_after": 0,
+            "usage": {"input": 50, "output": 20, "reasoning": 5},
+        },
+    ]
+    metrics = compute_deterministic_metrics(dataset, results)
+    assert metrics["completed"] == 2
+    assert metrics["file_recall"] == 1.0
+    assert metrics["line_proximity_recall_15"] == 1.0
+    assert metrics["clean_zero_blocking_rate"] == 1.0
+    assert metrics["clean_avg_findings"] == 0.0
+
+    class FakeJudgeHarness:
+        def reason(self, stage, instructions, data):
+            assert stage == "benchmark_judge"
+            return {
+                "ground_truth_matches": [
+                    {"id": "pr999-1", "status": "matched", "matched_indices": [0], "reason": "Exact match."}
+                ],
+                "finding_labels": [
+                    {"index": 0, "label": "matches_human", "reason": "Matches console.log remark."},
+                    {"index": 1, "label": "valid_extra", "reason": "Reasonable overflow note."},
+                ],
+            }
+
+    run_doc = {"results": results, "metrics": metrics, "judge_metrics": None}
+    scored = score_run_with_judge(dataset, run_doc, harness=FakeJudgeHarness())
+    jm = scored["judge_metrics"]
+    assert jm["weighted_recall"] == 1.0
+    assert jm["precision"] == 1.0
+    assert jm["human_alignment_precision"] == 0.5
+    assert jm["recall_by_category"]["scope_yagni"]["weighted_recall"] == 1.0
+
+    table = compare_runs([("baseline", scored), ("human_like", scored)])
+    assert "| Metric | baseline | human_like |" in table
+    assert "Recall: scope_yagni" in table
+
+
+def test_cli_incremental_save_resume_and_compare_common_only(tmp_path, monkeypatch):
+    from arondir import review_benchmark
+
+    mirror, case1 = _make_temp_mirror(tmp_path)
+    case2 = {**case1, "pr_number": 1000, "is_clean_control": True, "ground_truth": []}
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(json.dumps({"schema_version": 1, "repo": "FluffyLabs/typeberry", "cases": [case1, case2]}))
+    out_path = tmp_path / "out.json"
+    calls = []
+
+    def fake_run_case(case, **kwargs):
+        calls.append(case["pr_number"])
+        # Verify incremental checkpoint for prior case already exists on disk before case 2 finishes.
+        if len(calls) == 2:
+            saved = json.loads(out_path.read_text(encoding="utf-8"))
+            assert [r["pr_number"] for r in saved["results"]] == [case1["pr_number"]]
+        return {
+            "pr_number": case["pr_number"],
+            "is_clean_control": case["is_clean_control"],
+            "status": "ok",
+            "error_kind": None,
+            "error": None,
+            "duration_seconds": 1.0,
+            "verdict": "COMMENT",
+            "body": "ok",
+            "findings": [],
+            "pr_findings": [],
+            "pass2_ran": False,
+            "pass2_blockers_before": 0,
+            "pass2_blockers_after": 0,
+            "usage": {"input": 10, "output": 5, "reasoning": 0},
+        }
+
+    monkeypatch.setattr(review_benchmark, "run_case", fake_run_case)
+    assert review_benchmark.main([
+        "run", "--dataset", str(dataset_path), "--mirror", str(mirror), "--out", str(out_path),
+    ]) == 0
+    assert calls == [999, 1000]
+
+    calls.clear()
+    assert review_benchmark.main([
+        "run", "--dataset", str(dataset_path), "--mirror", str(mirror), "--out", str(out_path), "--resume",
+    ]) == 0
+    assert calls == []
+
+    # Compare mismatched subsets using --common-only with --dataset.
+    subset_doc = {
+        **json.loads(out_path.read_text(encoding="utf-8")),
+        "results": [r for r in json.loads(out_path.read_text(encoding="utf-8"))["results"] if r["pr_number"] == 999],
+    }
+    subset_table = compare_runs(
+        [("full", json.loads(out_path.read_text(encoding="utf-8"))), ("sub", subset_doc)],
+        common_only=True,
+        dataset=json.loads(dataset_path.read_text(encoding="utf-8")),
+    )
+    assert "| Completed / Total | 1/1 | 1/1 |" in subset_table
