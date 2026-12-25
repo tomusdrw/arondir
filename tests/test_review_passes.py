@@ -957,3 +957,158 @@ def test_multi_pass_terminal_requires_explicit_true_from_every_pass(tmp_path):
     assert final_update["implementation_status"] == "review_followup"
 
 
+def test_multi_pass_validates_summary_paragraphs_independently(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": (
+                '[rules.alternatives]\npass = "design"\n'
+                '[rules.duplication]\npass = "craft"\n'
+            ),
+            "app.py": "x = 1\n",
+        },
+        {"app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    p1 = ("Default summary covers updated value handling cleanly. " * 9).strip()[:450]
+    p2 = ("Design summary notes simpler data flow option for caller. " * 9).strip()[:450]
+    p3 = ("Craft summary records helper reuse opportunity in app. " * 9).strip()[:450]
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({"verdict": "APPROVE", "body": p1, "findings": []})
+        if idx == 2:
+            return json.dumps({"verdict": "COMMENT", "body": p2, "findings": []})
+        return json.dumps({"verdict": "COMMENT", "body": p3, "findings": []})
+
+    harness, prompts = _make_review_harness(ask)
+    harness.reason.side_effect = AssertionError("review_wording must not run for clean per-pass summaries")
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 3
+    assert "Keep body to one brief sentence" in prompts[1]
+    assert "Keep body to one brief sentence" in prompts[2]
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "APPROVE"
+    assert len(payload["body"]) > 1300
+    harness.reason.assert_not_called()
+
+
+def test_length_only_summary_falls_back_cleanly_while_process_narration_still_blocks(tmp_path):
+    from arondir.sandbox import HarnessError
+
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    long_clean = ("Value handling now rejects negative integers up front with a clear error message. " * 9).strip()[:647]
+    events = []
+
+    def ask(stage, checkout, prompt, idx):
+        return json.dumps({"verdict": "APPROVE", "body": long_clean, "findings": []})
+
+    harness, _ = _make_review_harness(ask)
+    harness.reason.side_effect = HarnessError("Could not obtain a complete local model reply during review_wording.")
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda event, **fields: events.append((event, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "APPROVE"
+    assert payload["body"].startswith(long_clean.strip())
+    assert any(
+        event == "workflow" and fields.get("stage") == "review_wording_fallback" and fields.get("reason") == "edit_failed"
+        for event, fields in events
+    )
+
+    # Unsuitable process narration must still fail hard when review_wording fails.
+    github2 = _make_github(repo, base, head)
+    harness2, _ = _make_review_harness(lambda *a: json.dumps({
+        "verdict": "COMMENT",
+        "body": "I could not run pytest locally. " + long_clean,
+        "findings": [],
+    }))
+    harness2.reason.side_effect = HarnessError("editor unavailable")
+    worker2 = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness2,
+        lambda *a, **k: None,
+        github=github2,
+        git_factory=lambda *a: git,
+    )
+    with pytest.raises(HarnessError):
+        worker2.run(_make_queue_job(repo))
+    assert github2.review.call_count == 0
+
+
+def test_merge_findings_collapses_same_line_advisories_and_preserves_blocking():
+    from arondir.review import _merge_findings
+
+    merged = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "consistency", "severity": "advisory", "body": "Generic note that is slightly longer.", "_badge": False},
+        {"path": "a.ts", "line": 10, "rule_id": "api-encapsulation", "severity": "advisory", "body": "Keep helper private.", "_badge": True},
+        {"path": "a.ts", "line": 10, "rule_id": "defects", "severity": "blocking", "body": "Overflow bug.", "_badge": True},
+    ])
+    assert [(m["rule_id"], m["severity"]) for m in merged] == [
+        ("api-encapsulation", "advisory"),
+        ("defects", "blocking"),
+    ]
+    assert merged[0]["_badge"] is True
+
+
+def test_out_of_diff_finding_demotes_to_pr_findings(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    events = []
+
+    def ask(stage, checkout, prompt, idx):
+        return json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "body": "Blocking issue outside hunk line.",
+            "findings": [
+                {"path": "app.py", "line": 99, "rule_id": "defects", "severity": "blocking", "body": "Off-line blocker."},
+                {"path": "other.py", "line": 12, "rule_id": "alternatives", "severity": "advisory", "body": "Unchanged file note."},
+            ],
+            "pr_findings": [],
+        })
+
+    harness, _ = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda event, **fields: events.append((event, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert payload["comments"] == []
+    assert "### Blocking issues" in payload["body"]
+    assert "app.py:99" in payload["body"]
+    assert "### Suggestions & review notes" in payload["body"]
+    assert "other.py:12" in payload["body"]
+    assert any(
+        event == "workflow" and fields.get("stage") == "review_finding_demoted_to_pr" and fields.get("count") == 2
+        for event, fields in events
+    )
+
+
+

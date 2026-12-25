@@ -4,7 +4,7 @@ title: Alternative approaches
 enabled: true
 severity: advisory
 scope: diff
-pass: design
+pass: craftsmanship
 paths:
   - "**"
 exclude: []

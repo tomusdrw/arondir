@@ -22,10 +22,9 @@ During replay, `OfflineTargetGit` fetches only those two commits from a local ba
 ## Profiles
 
 - **Baseline** (no `--rules-dir`): Arondir's 6 built-in rules in a single default pass (+ Pass 2 verification).
-- **`profiles/human_like/`**: 3 focused passes (`max_passes = 3`):
-  - `default` (blocking): `defects`, `closing-issues`
-  - `design` (advisory): `alternatives`, `repo-fit`, `api-encapsulation`
-  - `craftsmanship` (advisory): `duplication`, `consistency`, `typeberry-idioms`, `test-quality`
+- **`profiles/human_like/`**: 2 focused passes (`max_passes = 2`):
+  - `default` (blocking): `defects` (Typeberry override), `closing-issues`
+  - `craftsmanship` (advisory): `alternatives`, `repo-fit`, `api-encapsulation`, `duplication`, `consistency`, `typeberry-idioms`, `test-quality`
 
 ## Commands
 
@@ -41,7 +40,7 @@ uv run python -m arondir.review_benchmark run \
   --dataset benchmarks/typeberry_reviews/dataset.json \
   --mirror ~/.cache/arondir-bench/typeberry.git \
   --rules-dir benchmarks/typeberry_reviews/profiles/human_like \
-  --max-passes 3 \
+  --max-passes 2 \
   --dry-run \
   --out /tmp/dry-run.json
 
@@ -51,7 +50,7 @@ uv run python -m arondir.review_benchmark run \
   --mirror ~/.cache/arondir-bench/typeberry.git \
   --cases 833,746,1027,895 \
   --reasoning-effort low \
-  --timeout 240 \
+  --timeout 600 \
   --judge \
   --out /tmp/pilot-baseline.json
 
@@ -61,9 +60,9 @@ uv run python -m arondir.review_benchmark run \
   --mirror ~/.cache/arondir-bench/typeberry.git \
   --cases 833,746,1027,895 \
   --rules-dir benchmarks/typeberry_reviews/profiles/human_like \
-  --max-passes 3 \
+  --max-passes 2 \
   --reasoning-effort low \
-  --timeout 240 \
+  --timeout 600 \
   --judge \
   --out /tmp/pilot-human-like.json
 

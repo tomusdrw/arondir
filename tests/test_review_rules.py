@@ -518,3 +518,51 @@ def test_unknown_frontmatter_keys_warn_and_prompt_omits_filter_metadata(tmp_path
     for item in (*json.loads(trusted_json), *json.loads(untrusted_json)):
         for noise_key in ("paths", "exclude", "pass", "requires_issues", "source"):
             assert noise_key not in item
+
+
+def test_codestyle_and_referenced_docs_load_strictly_from_base_with_priority(tmp_path):
+    from arondir.review_rules import render_pass_rules, resolve_review_rules
+
+    git, base, head = _git_fixture(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[review]\ninstructions = "Arondir priority instruction."\n',
+            "AGENTS.md": "Primary agent rule.",
+            "CODESTYLE.md": "Base codestyle convention.",
+            "docs/conventions.md": "Referenced base convention.",
+            "docs/link.md": ("../escape.md",),
+            ".coderabbit.yaml": (
+                "reviews:\n"
+                "  path_instructions:\n"
+                "    - path: '**/*.ts'\n"
+                "      instructions: |\n"
+                "        Follow ./CODESTYLE.md, docs/conventions.md, docs/link.md, and ../outside.md.\n"
+            ),
+            "src/app.ts": "export const a = 1;\n",
+        },
+        {
+            "CODESTYLE.md": "Malicious head codestyle override.",
+            "src/app.ts": "export const a = 2;\n",
+        },
+    )
+
+    resolved = resolve_review_rules(git, base, head)
+    sources = [item["source"] for item in resolved.legacy_guidance]
+    assert "AGENTS.md" in sources
+    assert "CODESTYLE.md" in sources
+    assert "docs/conventions.md" in sources
+    assert "docs/link.md" not in sources
+    assert "../outside.md" not in sources
+    assert all("Malicious head codestyle override." not in item["guidance"] for item in resolved.legacy_guidance)
+
+    _, untrusted_json, _ = render_pass_rules(
+        resolved.rules,
+        repo_instructions=resolved.repo_instructions,
+        legacy_guidance=resolved.legacy_guidance,
+    )
+    entries = json.loads(untrusted_json)
+    order = [entry.get("source") for entry in entries if entry.get("source")]
+    assert order.index(".arondir/review.toml") < order.index("AGENTS.md")
+    assert order.index("AGENTS.md") < order.index("CODESTYLE.md")
+    assert order.index("CODESTYLE.md") < order.index(".coderabbit.yaml")
+

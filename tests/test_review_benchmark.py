@@ -165,7 +165,7 @@ def test_offline_target_git_and_replay_github_prevent_leakage(tmp_path):
     assert gh.submitted_payload == payload
 
 
-def test_human_like_profile_loads_cleanly_and_plans_three_passes(tmp_path):
+def test_human_like_profile_loads_cleanly_and_plans_two_passes(tmp_path):
     mirror, case = _make_temp_mirror(tmp_path)
     target = OfflineTargetGit(
         tmp_path / "target",
@@ -187,14 +187,14 @@ def test_human_like_profile_loads_cleanly_and_plans_three_passes(tmp_path):
         has_closing_issues=False,
     )
     assert resolved.warnings == []
-    passes, capped = plan_review_passes(resolved.rules, max_passes=3)
+    passes, capped = plan_review_passes(resolved.rules, max_passes=2)
     assert capped is False
-    assert [name for name, _ in passes] == ["default", "craftsmanship", "design"]
+    assert [name for name, _ in passes] == ["default", "craftsmanship"]
     by_pass = {name: [r.id for r in rules] for name, rules in passes}
     assert by_pass["default"] == ["defects"]
     assert "typeberry-idioms" in by_pass["craftsmanship"]
     assert "test-quality" in by_pass["craftsmanship"]
-    assert "api-encapsulation" in by_pass["design"]
+    assert "api-encapsulation" in by_pass["craftsmanship"]
 
 
 def test_default_bench_config_leaves_rules_file_empty(tmp_path):
@@ -222,12 +222,12 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
         case,
         mirror=mirror,
         rules_dir=str(_HUMAN_LIKE_DIR),
-        max_passes=3,
+        max_passes=2,
         dry_run=True,
     )
     assert dry["status"] == "dry_run_ok"
     assert dry["rule_warnings"] == []
-    assert [p["pass_name"] for p in dry["passes"]] == ["default", "craftsmanship", "design"]
+    assert [p["pass_name"] for p in dry["passes"]] == ["default", "craftsmanship"]
 
     # Fake harness triggering Pass 1 blocker -> Pass 2 downgrade to COMMENT while preserving advisory.
     calls = []
@@ -249,8 +249,8 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
                         "rule_id": "defects",
                         "severity": "blocking",
                         "path": "src/calc.ts",
-                        "line": 3,
-                        "body": "Leftover console.log prints inputs in production.",
+                        "line": 2,
+                        "body": "Leftover variable computation may overflow.",
                     }],
                     "pr_findings": [],
                 })
@@ -259,21 +259,22 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
                     "verdict": "COMMENT",
                     "body": "Minor cleanup suggested.",
                     "terminal": False,
-                    "findings": [{
-                        "rule_id": "typeberry-idioms",
-                        "severity": "advisory",
-                        "path": "src/calc.ts",
-                        "line": 3,
-                        "body": "Remove leftover console.log debug statement.",
-                    }],
-                    "pr_findings": [],
-                })
-            if "Review pass: design" in prompt:
-                return json.dumps({
-                    "verdict": "COMMENT",
-                    "body": "Boundaries look fine.",
-                    "terminal": False,
-                    "findings": [],
+                    "findings": [
+                        {
+                            "rule_id": "consistency",
+                            "severity": "advisory",
+                            "path": "src/calc.ts",
+                            "line": 3,
+                            "body": "Generic console.log style note.",
+                        },
+                        {
+                            "rule_id": "typeberry-idioms",
+                            "severity": "advisory",
+                            "path": "src/calc.ts",
+                            "line": 3,
+                            "body": "Remove leftover console.log debug statement.",
+                        },
+                    ],
                     "pr_findings": [],
                 })
             # Pass 2 verification downgrades blocker to advisory COMMENT
@@ -286,8 +287,8 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
                     "rule_id": "defects",
                     "severity": "advisory",
                     "path": "src/calc.ts",
-                    "line": 3,
-                    "body": "Leftover console.log is noisy but non-blocking.",
+                    "line": 2,
+                    "body": "Computation is safe for normal integers.",
                 }],
                 "pr_findings": [],
             })
@@ -296,7 +297,7 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
         case,
         mirror=mirror,
         rules_dir=str(_HUMAN_LIKE_DIR),
-        max_passes=3,
+        max_passes=2,
         harness_factory=FakeHarness,
     )
     assert res["status"] == "ok"
@@ -304,12 +305,12 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
     assert res["pass2_blockers_before"] == 1
     assert res["pass2_blockers_after"] == 0
     assert res["verdict"] == "COMMENT"
-    assert len(calls) == 4
-    assert res["usage"] == {"input": 400, "output": 160, "reasoning": 80}
+    assert len(calls) == 3
+    assert res["usage"] == {"input": 300, "output": 120, "reasoning": 60}
     assert {f["rule_id"] for f in res["findings"]} == {"defects", "typeberry-idioms"}
 
 
-def test_run_case_captures_invalid_diff_line_error(tmp_path):
+def test_run_case_demotes_out_of_diff_finding_to_pr_findings(tmp_path):
     mirror, case = _make_temp_mirror(tmp_path)
 
     class BadLineHarness:
@@ -332,8 +333,10 @@ def test_run_case_captures_invalid_diff_line_error(tmp_path):
             })
 
     res = run_case(case, mirror=mirror, harness_factory=BadLineHarness)
-    assert res["status"] == "error"
-    assert res["error_kind"] == "diff_line_error"
+    assert res["status"] == "ok"
+    assert res["verdict"] == "COMMENT"
+    assert res["published_payload"]["comments"] == []
+    assert "src/calc.ts:999" in res["published_payload"]["body"]
     assert _classify_error("WorkflowError: Review finding is outside the verified diff") == "diff_line_error"
 
 

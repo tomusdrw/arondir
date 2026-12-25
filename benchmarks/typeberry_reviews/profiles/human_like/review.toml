@@ -7,11 +7,11 @@ pass = "default"
 severity = "blocking"
 
 [rules.alternatives]
-pass = "design"
+pass = "craftsmanship"
 severity = "advisory"
 
 [rules.repo-fit]
-pass = "design"
+pass = "craftsmanship"
 severity = "advisory"
 
 [rules.consistency]

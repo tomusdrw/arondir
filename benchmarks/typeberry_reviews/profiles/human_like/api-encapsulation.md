@@ -4,7 +4,7 @@ title: API encapsulation and boundaries
 enabled: true
 severity: advisory
 scope: diff
-pass: design
+pass: craftsmanship
 paths:
   - "**/*.ts"
 exclude:
