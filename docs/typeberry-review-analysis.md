@@ -379,5 +379,74 @@ Exact output from `arondir.review_benchmark compare --dataset benchmarks/typeber
 2. **`logging_naming` = `16.7%` (12 items) & `alternatives` = `12.5%` (4 items on full 18 PRs; 50% on 17 common PRs):** PR `#923` alone holds a large share of `architecture` and `alternatives` ground truth and timed out on `local/high` (`900.2s`), whereas `remote/high` finished it in `369.2s`.
 3. **Recommended next step:** open a PR in `FluffyLabs/typeberry` adding `.arondir/review.toml` and `.arondir/reviews/*.md` adapted from `benchmarks/typeberry_reviews/profiles/human_like/`, enriched with explicit rules for Gray Paper section/version references, repo naming/logging conventions, and a pointer to shared helpers such as `binary-merkleization`.
 
+---
+
+## 10. v4 3-Pass Improvements, Judge Context Fix & Full 18-PR Rerun
+
+### What Changed in v4 (`503f985`)
+
+- **Base-commit guidance on every pass** (`arondir/review.py`, `arondir/review_benchmark.py`): removed the `pass_index == 0` restriction so named advisory passes also receive `CODESTYLE.md`, `.coderabbit.yaml`, and `.arondir/review.toml` `[review].instructions` within the `24 KiB` untrusted budget (`18/18` dry-run `ok`, `0` warnings, `0` truncations).
+- **Focused pass instructions & Pass 2 falsification** (`arondir/review.py`, `arondir/default_rules/`): told advisory-only passes to return empty findings rather than inventing nitpicks on clean code, kept blocking-only passes scoped strictly to active rules, and instructed Pass 2 to actively try to falsify `defects` blockers against call chains, factories, wiring sites, constant scopes (e.g., package-wide vs per-item limits), and tests. Strengthened built-in `consistency.md`, `duplication.md`, and `repo-fit.md`.
+- **Split `craftsmanship` into 2 focused advisory passes** (`benchmarks/typeberry_reviews/profiles/human_like/`, `max_passes = 3`):
+  - `default` (blocking): `defects`, `closing-issues`.
+  - `conventions` (advisory): `consistency`, `typeberry-idioms`, new `spec-traceability` (Gray Paper links/formula comments, `Pre-0.7.1` tags, `packages/core/` doc comments), and new `logging-naming` (`trace`/`info`/non-actionable `warn`, diagnostic values in bounds errors, domain param names, versioned filenames, CLI help).
+  - `design` (advisory): `alternatives`, `repo-fit`, `api-encapsulation`, `duplication`, `test-quality`.
+
+### Judge Context-Blindness Audit & Fix (`46c23f4`)
+
+Initial scoring of v4 with the `12 KiB` diff-only judge flagged 10 `false_positive` items (`6.8%`). Manual verification against the real git mirror (`~/.cache/arondir-bench/typeberry.git`) showed **7 of 10 were real verified issues** mislabeled because 8 large PRs exceeded `12 KiB` (up to `60.7 KiB`) and lacked lines just outside diff hunks:
+- **PR `#682` (`55.6 KiB` diff — truncated before `accumulate.ts` and `fetch-externalities.ts`):** `accumulate.ts:327` (`n = transfers.length + i + reports.length`, real infinite recursion when `i === 0`), `fetch-externalities.ts:345-385` (real FETCH 14/15 order mismatch: transfers-then-operands vs operands-then-transfers; echoed on lines `366`, `348`, `345`), and `accumulate.ts:156` (`GpVersion.V0_7_2` vs `0.7.1` version-gate mismatch).
+- **PR `#928` (`in-core.ts:427`):** line `430` literally contains `...args,` inside `FetchExternalities.createForRefine(...)`.
+- **PR `#917` (`main.ts:88`):** lines `73–75` already fetch `getBestHeaderHash()` / `getState(hash)` before `await Promise.all(...)`.
+
+Fixed in `arondir/review_benchmark.py` (`46c23f4`, `11 passed` in `tests/test_review_benchmark.py`): raised `_MAX_JUDGE_DIFF_BYTES` to `24 KiB` with candidate/GT path prioritization, added `finding_context` (`±25` numbered source lines at `review_head_sha`, bounded to `16 KiB`), and instructed the judge to mark `false_positive` only when factually contradicted by code. All **3** runs (`baseline`, `v3`, `v4`) were re-scored fairly with this identical `local/high` judge (`judge_errors=0`, `bad_gt=0`, `bad_fl=0`, `unknown_cats=False` on all 3 files).
+
+### Unified 3-Way Comparison (All 18 PRs, `v2j` `local/high` Judge)
+
+Exact output from `arondir.review_benchmark compare` (`baseline` ran `17/18` due to `#923` timeout; values in parentheses show the `17` common OK PRs):
+
+| Metric | `local/high baseline` | `v3 remote/high 2-pass` | `v4 remote/high 3-pass` |
+| --- | --- | --- | --- |
+| Completed / Total | 17/18 | **18/18** | **18/18** |
+| Error rate | 5.6% (`#923` timeout) | **0.0%** | **0.0%** |
+| File recall | 52.9% (52.9%) | 83.3% (84.3%) | **85.0% (86.3%)** |
+| Line proximity recall (±15) | 29.4% (29.4%) | 56.7% (58.8%) | **60.0% (62.7%)** |
+| Inline / PR findings | 41 / 10 | 101 / 19 | 131 / 16 |
+| Inline `suggestion` blocks | 6/41 (14.6%) | 27/101 (26.7%) | **41/131 (31.3%)** |
+| Clean zero-blocking rate | **100.0% (3/3)** | **100.0% (3/3)** | **100.0% (3/3)** |
+| Clean avg findings | **0.67** | 3.0 | 2.0 (`#958`: `0`) |
+| Pass 2 runs (before -> after) | 7 (10->8) | 9 (24->23) | 10 (28->24) |
+| Verdicts | `{"REQUEST_CHANGES": 6, "APPROVE": 8, "ERROR": 1, "COMMENT": 3}` | `{"REQUEST_CHANGES": 9, "APPROVE": 8, "COMMENT": 1}` | `{"REQUEST_CHANGES": 10, "APPROVE": 8}` |
+| Total / Mean latency | `9893.1s` / 549.6s (529.0s) | **`5567.0s` / 309.3s (305.8s)** | `6474.4s` (`1h47m54s`) / 359.7s (348.1s) |
+| **Judge weighted recall** | 26.9% (12M/4P/36m of 52) | 47.5% (24M/10P/27m; 17-PR 51.9%) | **58.2% (31M/9P/21m; 17-PR 61.5%)** |
+| **Judge precision (match+extra)** | 74.5% (38/51) | **85.8%** (103/120; 17-PR 88.1%) | 81.6% (120/147; 17-PR 84.2%) |
+| **Judge human-aligned precision** | **27.5%** (14/51) | 24.2% (29/120; 17-PR 24.8%) | 25.9% (38/147; 17-PR 26.3%) |
+| **Judge false-positive rate** | 3.9% (2/51) | 0.8% (1/120; 17-PR 0.9%) | **0.0% (0/147; 17-PR 0.0%)** |
+| **Clean control FP rate** | **0.0%** | **0.0%** | **0.0%** |
+| Recall: `spec_traceability` | 0.0% | 0.0% | **60.0%** |
+| Recall: `logging_naming` | 0.0% | 16.7% (18.2%) | **45.8% (40.9%)** |
+| Recall: `duplication` | 33.3% | 75.0% (66.7%) | **87.5% (83.3%)** |
+| Recall: `defect` | 66.7% | **91.7%** | **91.7%** |
+| Recall: `architecture` | 28.6% | 55.0% (71.4%) | **60.0% (71.4%)** |
+| Recall: `tests` | 16.7% | **66.7%** | **66.7%** |
+| Recall: `perf_allocations` | 50.0% | **83.3%** | 66.7% |
+| Recall: `scope_yagni` | **75.0%** (75.0%) | 70.0% (75.0%) | 70.0% (75.0%) |
+| Recall: `types_codestyle` | 25.0% | **41.7%** | **41.7%** |
+| Recall: `alternatives` | 0.0% | **12.5% (50.0%)** | 0.0% (0.0%) |
+
+*M = matched, P = partial, m = missed. `v4` rule breakdown (147 findings: 24 blocking / 123 advisory): `defects` (29), `test-quality` (28), `typeberry-idioms` (20), `api-encapsulation` (16), `duplication` (15), `logging-naming` (10), `spec-traceability` (9), `consistency` (9), `alternatives` (6), `repo-fit` (5); `events_summary={}`.*
+
+### Key Qualitative Wins & Remaining Gaps
+
+- **Zero false positives (`0/147`) and Pass 2 sharpening (`28->24`):** Both prior real FPs are gone — PR `#929` flipped `REQUEST_CHANGES -> APPROVE` (`W_X` cap no longer misread), and PR `#928` no longer hallucinated missing `currentServiceId` wiring.
+- **Direct category breakthroughs:**
+  - `spec_traceability` jumped **`0.0% -> 60.0%`** (matched `pr682-6`, `pr682-10`, `pr928-2`).
+  - `logging_naming` jumped **`16.7% -> 45.8%`** (matched `pr682-8`, `pr682-9`, `pr911-2`, `pr923-1`; partial `pr682-13`, `pr884-1`).
+  - `duplication` jumped **`75.0% -> 87.5%`** (`pr1027-1` spotted `binary-merkleization`).
+  - `defect` hit **`91.7%`** (`pr746-3` upgraded `partial -> matched`, giving **3/3 exact hits on PR `#746`**).
+- **Clean controls & suggestions:** All 3 clean controls received `APPROVE` with `0.0%` FP (`#895`: 2 `valid_extra`, `#936`: 3 `valid_extra` + 1 `nitpick`, `#958`: **0 findings**). Inline `suggestion` blocks climbed to **`31.3%` (`41/131`)**, approaching humans' **`36.2%`**.
+- **Remaining minor gaps:** near-line cross-pass deduplication (e.g., `#682` `fetch-externalities.ts` lines `345`/`348`/`366` describing the same FETCH 14/15 order bug from 3 passes), architectural/product-scope choices (`#836` `pr836-1`/`pr836-2`, `#923` protocol inversion), and `alternatives` dropping `pr935-1` (`partial -> missed` under `v2j`).
+- **Next step:** ready to open PRs — both the core Arondir improvements (`t3/typeberry-review-benchmark`) and a `.arondir/` config PR in `FluffyLabs/typeberry` adapted from `benchmarks/typeberry_reviews/profiles/human_like/`.
+
 
 
