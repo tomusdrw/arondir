@@ -249,5 +249,62 @@ Exact output from `arondir.review_benchmark compare --dataset benchmarks/typeber
 3. **Model depth & judge stability at `reasoning_effort=low`:**
    - `swift-q4kxl` at `low` still missed `sumU64` overflow (`#746`) and `binary-merkleization` unification (`#1027`).
    - Using the same local `swift-q4kxl` model as judge introduced scoring variance: it labeled the exact same real regression `// this.dataCache.set(key, data);` (`serialized-state.ts:115`) as **`valid_extra`** in v1 and **`false_positive`** in v2 (claiming it was "almost certainly intentional temporary debug code"), inflating v2 `human_like`'s reported `false_positive_rate` to `33.3%`.
-   - *Next fix:* run future A/B comparisons with `--reasoning-effort high` (or `nemochonk-nano` / `remote`) and use a stronger, fixed judge model across runs.
+   - *Next fix:* run future A/B comparisons with `--reasoning-effort high` (or `nemochonk-nano` / `remote`) and use a stronger, fixed judge model across runs. *(Done in Section 8 below.)*
+
+---
+
+## 8. v3 Reliability Fixes & Cross-Model High-Reasoning Benchmark
+
+Commit `077956f` (`1485 passed, 2 skipped, 25 subtests passed`) closed the remaining v2 reliability and judging gaps without loosening any security invariant:
+
+- **Strict JSON-only contract** (`arondir/workflow.py`, `arondir/review_text.py`): explicitly requires one raw JSON object starting with `{` and ending with `}` (no prose before/after) and escaping newlines/quotes inside JSON strings containing ````suggestion` blocks. `local_model.json_object()` and `workflow.structured()` remain strictly unambiguous.
+- **Cross-pass `blocking` + `advisory` deduplication** (`arondir/review.py`): suppresses redundant `advisory` findings on a `(path, line)` already carrying a `blocking` finding from another pass (including Pass 2 confirmed blockers), while preserving single-pass distinct findings and advisory notes on other lines.
+- **Stabilized benchmark judge** (`arondir/review_benchmark.py`): defaults judge calls to `--reasoning-effort high`, attaches a bounded PR diff excerpt (`<= 12 KiB`) when `--mirror` is supplied, and explicitly defines verified regressions/accidental edits (e.g., commented-out cache writes) as `valid_extra` rather than `false_positive`.
+
+### Unified-Judge Comparison (`#746`, `#1027`, `#833`, `#895`, Judge: `local/high` + Diff Excerpt)
+
+Exact output from `arondir.review_benchmark compare --dataset benchmarks/typeberry_reviews/dataset.json`:
+
+| Metric | `v2_baseline` (1-pass, `low`) | `v3_local_high_human_like` (`Swift-Qwen4-35B-A3B`) | `v3_remote_high_human_like` (`Muse-Glimmer-1.5-30B`) |
+| --- | --- | --- | --- |
+| Completed / Total | 3/4 | **4/4** | **4/4** |
+| Error rate | 25.0% | **0.0%** | **0.0%** |
+| File recall | 50.0% | 85.7% | **100.0%** |
+| Line proximity recall (±15) | 25.0% | 42.9% | **85.7%** |
+| Inline / PR findings | 1 / 2 | 8 / 3 | 14 / 3 |
+| Clean zero-blocking rate | 100.0% | 100.0% | 100.0% |
+| Clean avg findings | 1.0 | 2.0 | **1.0** |
+| Pass 2 runs (before -> after) | 0 (0->0) | 1 (3->2) | 1 (2->2) |
+| Verdicts | `{"ERROR": 1, "APPROVE": 2, "COMMENT": 1}` | `{"REQUEST_CHANGES": 1, "APPROVE": 2, "COMMENT": 1}` | `{"REQUEST_CHANGES": 1, "APPROVE": 3}` |
+| Mean latency (s) | 417.8s | 402.6s | **200.5s** |
+| **Judge weighted recall** | 25.0% | **64.3%** | **64.3%** |
+| **Judge precision (match+extra)** | 66.7% | **81.8%** | 64.7% |
+| **Judge human-aligned precision** | 33.3% | **36.4%** | 23.5% |
+| **Judge false-positive rate** | **0.0%** | **0.0%** | **0.0%** |
+| **Clean control FP rate** | **0.0%** | **0.0%** | **0.0%** |
+| Recall: `architecture` | 100.0% | **100.0%** | **100.0%** |
+| Recall: `defect` | — | **100.0%** | 83.3% |
+| Recall: `perf_allocations` | 0.0% | **50.0%** | **50.0%** |
+| Recall: `types_codestyle` | 0.0% | 0.0% | **50.0%** |
+| Recall: `duplication` | 0.0% | 0.0% | 0.0% |
+
+### Key Verified Results
+
+- **Reliability reached 100% (8/8 PR runs completed):** `0` timeouts, `0` `json_error`, `0` `review_wording` crashes, `0` diff-line crashes across both `local/high` (`26m51s` total) and `remote/high` (`13m22s` total).
+- **Weighted recall jumped from `10%` (v1 baseline) → `25%` (v2 baseline) → `64.3%` (both v3 `human_like` runs) with `0.0%` false-positive rate across all 31 scored findings.**
+- **PR `#746` breakthrough (U64 overflow + `sumU64`):**
+  - `local/high` hit **all 3 human overflow lines (`81`, `112`, `156`)** and cited `sumU64` from `@typeberry/numbers` (referencing `verify-post-signature.ts`), while Pass 2 pruned blockers `3 -> 2` and cross-pass dedupe eliminated the duplicate advisory on `serialized-state.ts:115`.
+  - `remote/high` hit overflow lines `81` and `112` (Pass 2 confirmed `2 -> 2`) and went one step deeper by noting that `sumU64` wraps modulo `2^64` and should not be used blindly without clamping/saturation semantics.
+- **PR `#833`:** both models caught `convertInMemoryStateToDictionary` encapsulation (`state-entries.ts:120`, `remote/high` with a ````suggestion` block) and flagged `getEntries()` return type / wrapper allocation (`state-entries.ts:73`).
+- **PR `#1027`:** `remote/high` emitted 5 focused notes in `192.6s` (including hoisting `Bytes.zero(HASH_SIZE)` citing `block-verifier.ts:17` and `trie.ts:21`, simplifying `Math.log2` with a ````suggestion` block, `static amalgamateWorkReport` threading, and empty-exports test gap). **Both models missed** unifying `exports-root.ts` with `N` in `binary-merkleization` (cross-package search gap).
+- **PR `#895` (clean control):** both models returned non-blocking verdicts (`local/high`: `COMMENT`, `remote/high`: `APPROVE` in `71.7s`), `0.0%` FP, and caught the real adjacent `json.record` array ambiguity (`remote/high` with a ready-to-apply ````suggestion`).
+
+### Practical Recommendation
+
+1. **Always run with `reasoning_effort = "high"`** — on `Swift-Qwen4-35B-A3B`, `high` was not only far more accurate than `low` (`0%` vs `25%` error rate, `64.3%` vs `10.0%` weighted recall), it was also **41% faster** (`402.6s` vs `677.9s` mean per PR) because it stopped looping.
+2. **Model choice:**
+   - Use **`remote` (`Muse-Glimmer-1.5-30B` on Mac Studio)** when you want **2× faster turnaround (`~3.3 min/PR`)**, highest file/line localization (`100%` / `85.7%`), cleaner `APPROVE` posture, and deeper inline suggestions.
+   - Use **`local` (`Swift-Qwen4-35B-A3B`)** when you want **highest signal-to-noise precision (`81.8%`)** and **100% defect recall** on local loopback hardware.
+3. **Next high-leverage step:** port `benchmarks/typeberry_reviews/profiles/human_like/` into `FluffyLabs/typeberry` as `.arondir/review.toml` + `.arondir/reviews/*.md` (adding a brief hint pointing at `binary-merkleization` / existing math helpers) and run the full **18-PR** benchmark (including PR `#836` + closing issue `#804` and all 3 clean controls).
+
 
