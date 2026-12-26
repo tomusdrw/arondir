@@ -300,7 +300,8 @@ def test_process_diagnosis_calls_real_request_json_with_low_reasoning_and_retrie
 
     class Model(BaseHTTPRequestHandler):
         def do_POST(self):
-            seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            length = min(max(int(self.headers.get("Content-Length", "0")), 0), 65_536)
+            seen.append(json.loads(self.rfile.read(length)))
             self.send_response(200)
             self.end_headers()
             self.wfile.write(replies.pop(0))

@@ -524,17 +524,20 @@ def test_public_review_progress_shows_only_confirmed_results_and_current_work(ca
         observed.append(item)
 
     case.during_review = observe
-    case.poll()
+    case.poll(run_id="f" * 32)
+    assert observed[0]["run_id"] == "f" * 32
     assert "review_outcome" not in observed[0] and "review_round" not in observed[0]
     case.github.data["head"]["sha"] = "c" * 40
     case.poll(1)
     assert case.state()["requests"][0]["review_after"] == 91
     case.poll(91)
+    assert "run_id" not in observed[1]
     assert observed[1]["review_round"] == 1
     assert observed[1]["review_outcome"] == "approved"
     assert observed[1]["review_url"].endswith("pullrequestreview-1")
     item, = case.state()["requests"]
     assert item["review_round"] == 2 and item["status"] == "watching"
+    assert "run_id" not in item
     assert "review_after" not in item
     case.command("ignore")
     case.poll(92)

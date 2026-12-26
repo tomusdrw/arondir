@@ -77,8 +77,13 @@ def run_title(inbox, allowed, run):
 def run_source_url(inbox, allowed, run) -> str:
     """Return a projected PR or issue URL when the job file confirms this exact run."""
     row = _run_job_row(inbox, allowed, run)
-    value = (row.get("pr_url") or row.get("source_issue_url") or "") if row else ""
-    return value if isinstance(value, str) else ""
+    if not row:
+        return ""
+    for key in ("pr_url", "source_issue_url"):
+        url = source_for_url(run.repo, row.get(key))[0]
+        if url:
+            return url
+    return ""
 
 
 class Queue:

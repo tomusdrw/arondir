@@ -26,6 +26,7 @@ REVIEW = (
 )
 
 _LIMITS = {"summary": 600, "finding": 1000, "question": 400, "reply": 600, "description": 1600}
+_MAX_SCAN_CHARS = 32_768
 _MARKUP = str.maketrans("", "", "*_\x60")
 
 # Match standalone results even when appended to a substantive paragraph.
@@ -59,6 +60,10 @@ _PROCESS = re.compile(
 
 
 def _edit_reasons(kind: str, text: str, *, include_length: bool = True) -> list[str]:
+    if not isinstance(text, str):
+        return ["empty_or_invalid_chars"]
+    if len(text) > _MAX_SCAN_CHARS:
+        return ["exceeds_max_chars", "exceeds_scan_limit"] if include_length else ["exceeds_scan_limit"]
     reasons = []
     if include_length and len(text) > _LIMITS[kind]:
         reasons.append("exceeds_max_chars")

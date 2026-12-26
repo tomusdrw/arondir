@@ -233,9 +233,23 @@ def _notify_autoresearch_complete_if_needed(job, repo, stage, outcome, url, obse
                 snapshot = read_state(state_dir, state_job_id)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 trace.emit("autoresearch.state_read_failed", error=str(exc))
-    item_url = url or (snapshot.get("pr_url") if snapshot else "") or job.meta.get("source_issue_url", "")
+    item_url = ""
+    for candidate in (url, snapshot.get("pr_url") if snapshot else "", job.meta.get("source_issue_url", "")):
+        if validated := source_for_url(repo, candidate)[0]:
+            item_url = validated
+            break
     summary = _autoresearch_completion_summary(stage, outcome, snapshot, observed)
     alerts.notify_autoresearch_complete(notif_job_id, repo, summary, url=item_url, state_job_id=state_job_id)
+
+
+def _job_source_url(repo, meta) -> str:
+    if not isinstance(repo, str) or not isinstance(meta, dict):
+        return ""
+    for key in ("implementation_pr", "source_pr_url", "source_issue_url"):
+        url = source_for_url(repo, meta.get(key))[0]
+        if url:
+            return url
+    return ""
 
 
 def process_job(job, action, trace, alerts, config=None, *, notify=True):
@@ -250,7 +264,7 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
         scope_fields["issue"] = issue_url
 
     def report_fault(kind, detail, *, cause=None):
-        url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url")
+        url = _job_source_url(repo, job.meta)
         alerts.issue(job.key, kind, detail, repo=repo, url=url, cause=cause,
                      research_id=scope_fields.get("research_id", ""))
 
@@ -327,8 +341,7 @@ def _job_status(job, config):
     repo = job.meta.get("target_repo")
     work_type = job.meta.get("work_type", "implementation")
     allowed_repo = repo if _repo_allowed(repo, config["allowed_repos"]) and REPO_NAME.fullmatch(repo) else None
-    raw_url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url")
-    url = source_for_url(allowed_repo, raw_url)[0] if allowed_repo else ""
+    url = _job_source_url(allowed_repo, job.meta) if allowed_repo else ""
     status = {
         "work_type": work_type if work_type in WORK_TYPES else None,
         "repo": allowed_repo,
@@ -392,9 +405,10 @@ def _execute_job(job, config, trace):
         success = process_job(job, action, trace, alerts, config, notify=trace.command == "run")
     except Exception as exc:
         trace.emit("run.failed", **error_fields(exc))
-        url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url") or ""
+        repo = job.meta.get("target_repo", "")
+        url = _job_source_url(repo, job.meta)
         alerts.issue(job.key, "failed", f"{type(exc).__name__}. See the private run log for details.",
-                     repo=job.meta.get("target_repo", ""), url=url)
+                     repo=repo, url=url)
     finally:
         _finish_run(trace, config, success)
     return success

@@ -255,26 +255,24 @@ def test_review_fallback_uses_ledger_or_unique_active_review_from_reviews_json(t
     reviews_path.write_text(json.dumps({
         **base_state,
         "requests": [
-            {"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing"},
-            {"id": "b" * 32, "repo": "other/repo", "number": 99, "status": "reviewing"},
+            {"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing", "run_id": active_run},
+            {"id": "b" * 32, "repo": "other/repo", "number": 99, "status": "reviewing", "run_id": active_run},
         ],
     }))
     active_page = render(worker.logs_dir, f"/runs/{active_run}", inbox_client=inbox, fragment=True)
     assert 'href="https://github.com/tomusdrw/arondir/pull/51"' in active_page
     assert "pull/99" not in active_page
 
-    # Ambiguous concurrent reviews in the same repo must not guess a PR number.
-    reviews_path.write_text(json.dumps({
-        **base_state,
-        "requests": [
-            {"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing"},
-            {"id": "c" * 32, "repo": "tomusdrw/arondir", "number": 52, "status": "reviewing"},
-        ],
-    }))
-    ambiguous_page = render(worker.logs_dir, f"/runs/{active_run}", inbox_client=inbox, fragment=True)
-    assert "pull/51" not in ambiguous_page and "pull/52" not in ambiguous_page
+    # Active reviewing items without a matching run_id must not guess a PR number.
+    for requests in (
+        [{"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing"}],
+        [{"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing", "run_id": "9" * 32}],
+    ):
+        reviews_path.write_text(json.dumps({**base_state, "requests": requests}))
+        uncorrelated_page = render(worker.logs_dir, f"/runs/{active_run}", inbox_client=inbox, fragment=True)
+        assert "pull/51" not in uncorrelated_page
 
-    # Mismatched repo in reviews.json is ignored even for a single reviewing PR.
+    # Mismatched repo in reviews.json is ignored even for a matching run_id.
     assert Run(worker.logs_dir, active_run, [
         {"event": "job.started", "work_type": "pr_review", "repo": "tomusdrw/arondir", "time": timestamp()}
     ]).source_url == ""
@@ -307,6 +305,17 @@ def test_mcp_job_fallback_uses_matching_job_projection(tmp_path):
     }))
     page = render(worker.logs_dir, f"/runs/{run_id}", inbox_client=inbox, fragment=True)
     assert 'href="https://github.com/acme/app/pull/42"' in page and "PR #42" in page
+
+    # Malformed, cross-repo, or non-string pr_url must not mask a valid source_issue_url.
+    issue_url = "https://github.com/acme/app/issues/17"
+    for bad_pr in ("javascript:alert(1)", "https://github.com/other/app/pull/42", 123):
+        job_file.write_text(json.dumps({
+            "job_id": job_id, "target_repo": "acme/app", "title": "Fix widget",
+            "pr_url": bad_pr, "source_issue_url": issue_url, "run_ids": [run_id],
+        }))
+        fallback_page = render(worker.logs_dir, f"/runs/{run_id}", inbox_client=inbox, fragment=True)
+        assert f'href="{issue_url}"' in fallback_page and "Issue #17" in fallback_page
+        assert "pull/42" not in fallback_page
 
 
 def test_pr_link_takes_precedence_over_source_issue_on_failure_and_completion(tmp_path):

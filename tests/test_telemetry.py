@@ -283,3 +283,34 @@ def test_email_metadata_table_includes_pull_request_row_and_execute_job_passes_u
     assert not cli._execute_job(job, {"data_dir": str(tmp_path), "email": {}}, Trace(tmp_path, "run"))
     assert issued[0][1]["url"] == pr_url
 
+    # Cross-repo URLs are rejected when repo is set; valid URLs are canonicalized.
+    alerts.issue("job-cross", "failed", "ResponseError", repo="example/widget",
+                 url="https://github.com/other/repo/pull/99")
+    cross_html = sent[1].get_body(("html",)).get_content()
+    cross_plain = sent[1].get_body(("plain",)).get_content()
+    assert "other/repo/pull/99" not in cross_html and "other/repo/pull/99" not in cross_plain
+    assert "Pull request" not in cross_html
+
+    alerts.issue("job-canon", "failed", "ResponseError", repo="example/widget",
+                 url="https://github.com/example/widget/pull/51#issuecomment-12")
+    canon_html = sent[2].get_body(("html",)).get_content()
+    assert 'href="https://github.com/example/widget/pull/51"' in canon_html
+    assert "#issuecomment-12" not in canon_html
+
+    # Malformed or cross-repo PR URLs fall back to valid source_issue_url in _job_status and _execute_job.
+    issue_url = "https://github.com/example/widget/issues/14"
+    bad_job = SimpleNamespace(
+        key="job-fallback",
+        meta={
+            "target_repo": "example/widget",
+            "work_type": "implementation",
+            "implementation_pr": "https://github.com/other/repo/pull/99",
+            "source_pr_url": "javascript:alert(1)",
+            "source_issue_url": issue_url,
+        },
+    )
+    assert cli._job_status(bad_job, {"allowed_repos": ["example/widget"]})["url"] == issue_url
+    issued.clear()
+    assert not cli._execute_job(bad_job, {"data_dir": str(tmp_path), "email": {}}, Trace(tmp_path, "run"))
+    assert issued[0][1]["url"] == issue_url
+

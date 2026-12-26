@@ -304,6 +304,7 @@ def run_review_pr(state: dict, run) -> str:
         matches = [
             item for item in state["requests"]
             if isinstance(item, dict) and item.get("status") == "reviewing"
+            and item.get("run_id") == run.id
             and _repo(item.get("repo")) and item["repo"].casefold() == run.repo.casefold()
             and type(item.get("number")) is int and item["number"] > 0
         ]

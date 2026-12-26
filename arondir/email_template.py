@@ -17,19 +17,26 @@ class AlertLinks:
 
     def __init__(self, *, repo: str, url: str, origin: str, run_id: str, research_id: str = ""):
         self.repository = ""
-        if REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}:
+        if isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}:
             self.repository = f"https://github.com/{repo}"
         self.github = ""
+        self.github_repo = ""
         self.github_label = ""
         self.github_kind = ""
         self.github_ref = ""
-        if target := SOURCE.fullmatch(url):
-            item = "pull request" if target["kind"] == "pull" else "issue"
-            self.github = url
-            self.github_kind = "Pull request" if target["kind"] == "pull" else "Issue"
-            self.github_ref = f'#{target["number"]}'
-            self.github_label = f'Open {item} #{target["number"]} on GitHub'
-        self.job_id = research_id if JOB_ID_RE.fullmatch(research_id) else ""
+        if isinstance(url, str) and (target := SOURCE.fullmatch(url.strip().rstrip("/"))):
+            target_repo = target["repo"]
+            if (
+                target_repo.split("/")[1] not in {".", ".."}
+                and (not repo or (isinstance(repo, str) and target_repo.casefold() == repo.casefold()))
+            ):
+                item = "pull request" if target["kind"] == "pull" else "issue"
+                self.github = f'https://github.com/{target_repo}/{target["kind"]}/{target["number"]}'
+                self.github_repo = target_repo
+                self.github_kind = "Pull request" if target["kind"] == "pull" else "Issue"
+                self.github_ref = f'#{target["number"]}'
+                self.github_label = f'Open {item} #{target["number"]} on GitHub'
+        self.job_id = research_id if isinstance(research_id, str) and JOB_ID_RE.fullmatch(research_id) else ""
         self.job = f"{origin}/autoresearch/{self.job_id}" if origin and self.job_id else ""
         self.run = f"{origin}/runs/{run_id}" if origin else ""
         self.log = f"{self.run}?paused=1&open=event-log#event-log" if self.run else ""
@@ -89,7 +96,7 @@ def render_alert(kind, detail, source, repo, links: AlertLinks, run_id, log_name
     source_rows = [("Repository", repo, repo, links.repository, False)]
     if links.github:
         source_rows.append((
-            links.github_kind, links.github, f"{repo} {links.github_ref}".strip() if repo else links.github_ref,
+            links.github_kind, links.github, f"{links.github_repo} {links.github_ref}".strip(),
             links.github, False,
         ))
     for label, value, display, href, is_mono in (
