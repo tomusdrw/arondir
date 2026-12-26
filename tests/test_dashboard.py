@@ -784,9 +784,9 @@ def test_autoresearch_form_post_csrf_origin_and_redirect(tmp_path, monkeypatch):
         )
         assert st_no_origin == 403
 
-        # Invalid numeric field -> 400
-        bad_num = dict(form_fields, max_iterations="not-a-number")
-        st_bad_num, _, _, _ = request(
+        # Invalid numeric field -> 400 inline on the same form with preserved values and opened advanced options
+        bad_num = dict(form_fields, max_iterations="not-a-number", metric_name="latency <ms>")
+        st_bad_num, hdrs_bad_num, _, body_bad_num = request(
             "POST",
             "/autoresearch/new",
             body=urlencode(bad_num).encode(),
@@ -797,6 +797,16 @@ def test_autoresearch_form_post_csrf_origin_and_redirect(tmp_path, monkeypatch):
             },
         )
         assert st_bad_num == 400
+        assert "text/html" in (hdrs_bad_num.get("Content-Type") or "")
+        bad_html = body_bad_num.decode("utf-8")
+        assert 'class="banner error" role="alert"' in bad_html
+        assert 'action="/autoresearch/new"' in bad_html
+        assert "Speed up query planner" in bad_html
+        assert 'value="not-a-number"' in bad_html
+        assert 'value="latency &lt;ms&gt;"' in bad_html
+        assert '<details class="ui-advanced" open>' in bad_html
+        assert '<option value="false" selected>No (local only)</option>' in bad_html
+        assert "data-refresh-seconds=" not in bad_html
 
         # Valid POST -> 303 redirect and creates inbox/job-<id>.json
         st_ok, hdrs_ok, _, _ = request(
@@ -1379,8 +1389,8 @@ def test_autoresearch_retry_routes_csrf_and_privacy(tmp_path, monkeypatch):
         assert enqueued_html["checks_cmd"] == "pytest -q --private"
         assert enqueued_html["max_iterations"] == 7
 
-        # HTML POST on active job -> 409 with strict CSP
-        st_html_conflict, hdrs_conflict, _, _ = request(
+        # HTML POST on active job -> 409 inline on detail page with strict CSP and no refresh
+        st_html_conflict, hdrs_conflict, _, body_conflict = request(
             "POST",
             f"/autoresearch/{active_id}/retry",
             body=urlencode({"_csrf": csrf}).encode("utf-8"),
@@ -1391,7 +1401,13 @@ def test_autoresearch_retry_routes_csrf_and_privacy(tmp_path, monkeypatch):
             },
         )
         assert st_html_conflict == 409
+        assert "text/html" in (hdrs_conflict.get("Content-Type") or "")
         assert hdrs_conflict.get("Content-Security-Policy") == strict_csp
+        conflict_html = body_conflict.decode("utf-8")
+        assert 'class="banner error" role="alert"' in conflict_html
+        assert "Cannot retry an active job" in conflict_html
+        assert "Experiments" in conflict_html
+        assert "data-refresh-seconds=" not in conflict_html
 
         # JSON POST /api/autoresearch/jobs/<id>/retry -> 201
         st_api_retry, _, _, body_api_retry = request(
@@ -2057,3 +2073,140 @@ def test_browser_overview_refresh_keeps_cancel_on_the_same_task_after_reorder(tm
                 form.elements.ref.value, form.elements._csrf.value];
     """)
     assert result == ["mcp:job-second", True, "mcp:job-first", "fresh"]
+
+
+def test_browser_config_poll_preserves_edits_updates_status_and_respects_folded_toggle(tmp_path):
+    from arondir.dashboard_config import _render
+
+    info_pending = dict(config_repo="acme/conf", config_branch="main", config_path="config.toml",
+                        github=True, pending=True, initial=False, saved=True, active="old", digest="new")
+    info_active = dict(info_pending, pending=False, active="new", digest="new")
+    draft = {"revision": "a" * 64, "text": "version = 1"}
+    git_latest = {"revision": "b" * 64, "text": "version = 2"}
+    t1 = dict(id=1, message="Earlier Q", error=None, result=dict(reply="Earlier A", text=""))
+    t2_wait = dict(id=2, message="Live Q", error=None, result=None)
+    t2_done = dict(id=2, message="Live Q", error=None, result=dict(reply="Live A", text=""))
+    initial = _render(
+        "csrf", draft, info_pending, dict(latest=2, folded_through=1, turns=[t1, t2_wait], has_earlier=False),
+        notice="Configuration saved to Git. Applying to the worker after its current pass.",
+    )
+    polled = _render(
+        "csrf", git_latest, info_active, dict(latest=2, folded_through=1, turns=[t1, t2_done], has_earlier=False),
+        notice="Configuration saved and active.",
+    )
+    reloaded = _render(
+        "csrf", git_latest, info_active, dict(latest=2, folded_through=1, turns=[t1, t2_done], has_earlier=False),
+    )
+    result = _exercise_refresh(tmp_path, initial, [polled, reloaded], """
+        const editor = find("#config-text");
+        const msg = find("#config-message");
+        editor.value = "version = 99";
+        msg.value = "Follow-up";
+        const folded = find("#config-folded-1");
+        const foldedBefore = folded.open;
+        while (find("main").hasAttribute("data-refresh-seconds")) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        const afterPoll = [
+          find(".banner.token").textContent,
+          find("#config-messages article p:last-child").textContent,
+          find("#config-save").disabled,
+          find("#config-send").disabled,
+          editor.value,
+          find('[name="revision"]').value,
+          msg.value,
+          find("#config-folded-1").open,
+        ];
+        find("#config-folded-1 summary").click();
+        const toggledOpen = find("#config-folded-1").open;
+        await click("#config-editor a[data-reload-draft]");
+        return [foldedBefore, afterPoll, toggledOpen, editor.value, find('[name="revision"]').value,
+                find("#config-folded-1").open];
+    """, seconds=1)
+    assert result == [
+        False,
+        ["Configuration saved and active.", "Live A", False, False, "version = 99", "a" * 64, "Follow-up", False],
+        True,
+        "version = 2",
+        "b" * 64,
+        True,
+    ]
+
+
+def test_browser_single_task_chat_transitions_from_waiting_to_editable_draft(tmp_path):
+    from arondir.dashboard_chat import _editor
+
+    caps = {"autoresearch": {}}
+    waiting = dict(
+        conversation_id="c" * 32, job_type="implementation", target_repo="acme/app", pr_url=None,
+        revision=2, status="waiting", draft="Original draft", options={},
+        messages=[{"role": "user", "content": "Refine this"}],
+    )
+    ready = dict(
+        waiting, revision=3, status="draft", draft="Updated draft",
+        messages=[*waiting["messages"], {"role": "assistant", "content": "Updated it."}],
+    )
+    result = _exercise_refresh(tmp_path, _editor(waiting, caps, "csrf"), [_editor(ready, caps, "csrf")], """
+        const draftBox = find("#draft");
+        const initialReadonly = draftBox.readOnly;
+        draftBox.focus();
+        draftBox.select();
+        while (find("main").hasAttribute("data-refresh-seconds")) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        return [
+          initialReadonly,
+          find("#draft").readOnly,
+          find("#draft").getAttribute("name"),
+          find("#draft").value,
+          find('button[value="save"]').disabled,
+          find('button[value="submit"]').disabled,
+          !!find("#message"),
+        ];
+    """, seconds=1)
+    assert result == [True, False, "draft", "Updated draft", False, False, True]
+
+
+def test_browser_scoped_check_keeps_url_and_non_reload_check_preserves_draft(tmp_path):
+    from arondir.dashboard_config import _render
+
+    info_pending = dict(config_repo="acme/conf", config_branch="main", config_path="config.toml",
+                        github=True, pending=True, initial=False, saved=True, active="old", digest="new")
+    draft = {"revision": "a" * 64, "text": "version = 1"}
+    turn_wait = dict(id=2, message="Live Q", error=None, result=None)
+    turn_done = dict(id=2, message="Live Q", error=None, result=dict(reply="Done", text=""))
+    initial = _render(
+        "csrf", draft, info_pending, dict(latest=2, folded_through=0, turns=[turn_wait], has_earlier=False),
+        notice="Configuration saved to Git. Applying to the worker after its current pass.",
+        notice_action=ui.refresh_link("/config?saved=1", "Check status"),
+    )
+    scoped_reply = _render(
+        "csrf", draft, info_pending, dict(latest=2, folded_through=0, turns=[turn_done], has_earlier=False),
+        notice="Configuration saved to Git. Applying to the worker after its current pass.",
+        notice_action=ui.refresh_link("/config?saved=1", "Check status"),
+    )
+    status_checked = _render(
+        "csrf", {"revision": "b" * 64, "text": "version = 2"}, info_pending,
+        dict(latest=2, folded_through=0, turns=[turn_done], has_earlier=False),
+        notice="Configuration saved to Git. Applying to the worker after its current pass.",
+        notice_action=ui.refresh_link("/config?saved=1", "Check status"),
+    )
+    result = _exercise_refresh(tmp_path, initial, [scoped_reply, status_checked], """
+        history.replaceState(null, "", location.pathname + "?turn=2&until=9999999999");
+        const beforeSearch = location.search;
+        const editor = find("#config-text");
+        editor.value = "version = 42";
+        await click('#config-messages button[value="latest"]');
+        const afterScopedSearch = location.search;
+        const scopedAnswer = find("#config-messages article p:last-child").textContent;
+        await click('.config-banner a[data-refresh]');
+        const warningBanner = document.querySelector(".banner.notice");
+        return [
+          afterScopedSearch === beforeSearch,
+          scopedAnswer,
+          editor.value,
+          find('[name="revision"]').value,
+          !!warningBanner && warningBanner.textContent.includes("cancelled"),
+        ];
+    """)
+    assert result == [True, "Done", "version = 42", "a" * 64, False]

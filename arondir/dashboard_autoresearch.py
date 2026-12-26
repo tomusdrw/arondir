@@ -836,18 +836,26 @@ class AutoresearchDashboardMixin:
             logout_csrf=logout_csrf,
         )
 
-    def _render_autoresearch_new(self, csrf_token: str, *, logout_csrf: str = "") -> str:
+    def _render_autoresearch_new(
+        self, csrf_token: str, *, logout_csrf: str = "", fields: dict[str, str] | None = None, error: str = "",
+    ) -> str:
         meta = self._meta_public(self._load_meta(strict=False))
+        values = fields or {}
         allowed_repos = meta["allowed_repos"]
         has_wildcard = any("*" in repo for repo in allowed_repos)
+        repo_val = values.get("repo", "")
         if allowed_repos and not has_wildcard:
-            options = "".join(f'<option value="{escape(r)}">{escape(r)}</option>' for r in allowed_repos)
+            options = "".join(
+                f'<option value="{escape(r)}"{" selected" if r == repo_val else ""}>{escape(r)}</option>'
+                for r in allowed_repos
+            )
             repo_input = f'<select id="f-repo" name="repo" required>{options}</select>'
             repo_help = ""
         else:
             datalist = "".join(f'<option value="{escape(r)}">' for r in allowed_repos)
             repo_input = (
-                '<input id="f-repo" name="repo" type="text" list="allowed-repos" required placeholder="owner/repo">'
+                f'<input id="f-repo" name="repo" type="text" list="allowed-repos" required placeholder="owner/repo"'
+                f' value="{escape(repo_val)}">'
                 f'<datalist id="allowed-repos">{datalist}</datalist>'
             )
             allowed_hint = ", ".join(allowed_repos) if allowed_repos else "none configured"
@@ -858,8 +866,27 @@ class AutoresearchDashboardMixin:
             disabled_notice = (
                 '<div class="banner notice">Autoresearch submissions are currently disabled in operator metadata.</div>'
             )
-        open_pr_yes = " selected" if meta["default_open_pr"] else ""
-        open_pr_no = "" if meta["default_open_pr"] else " selected"
+        error_banner = f'<div class="banner error" role="alert">{escape(error)}</div>' if error else ""
+        default_open_pr = "true" if meta["default_open_pr"] else "false"
+        selected_open_pr = values.get("open_pr", "").strip().lower() or default_open_pr
+        if selected_open_pr not in {"true", "false"}:
+            selected_open_pr = default_open_pr
+        open_pr_yes = " selected" if selected_open_pr == "true" else ""
+        open_pr_no = " selected" if selected_open_pr == "false" else ""
+        selected_dir = values.get("metric_direction", "").strip().lower()
+        dir_auto = " selected" if selected_dir not in {"lower", "higher"} else ""
+        dir_lower = " selected" if selected_dir == "lower" else ""
+        dir_higher = " selected" if selected_dir == "higher" else ""
+        advanced_open = (
+            any(values.get(k, "").strip() for k in (
+                "base_branch", "public_title", "metric_direction", "metric_name",
+                "metric_unit", "measure_cmd", "checks_cmd",
+            ))
+            or selected_open_pr != default_open_pr
+        )
+        advanced_attr = " open" if advanced_open else ""
+        iters_val = values.get("max_iterations", "") if "max_iterations" in values else str(meta["default_max_iterations"])
+        mins_val = values.get("max_minutes", "") if "max_minutes" in values else str(meta["default_max_minutes"])
         chevron = icon("down", cls="ui-icon ui-chevron")
 
         heading = page_heading(
@@ -868,42 +895,50 @@ class AutoresearchDashboardMixin:
             meta_html="<span>Define a measurable optimization goal and budget</span>",
         )
         body = (
-            f"{heading}{disabled_notice}"
+            f"{heading}{error_banner}{disabled_notice}"
             f'<div class="ui-card ui-card-pad">'
             f'<form method="post" action="/autoresearch/new">'
             f'<input type="hidden" name="_csrf" value="{escape(csrf_token)}">'
             f'<div class="form-grid">'
             f'<div class="field field-full"><label for="f-repo">Repository</label>{repo_input}{repo_help}</div>'
             f'<div class="field field-full"><label for="f-goal">Goal</label>'
-            f'<textarea id="f-goal" name="goal" required placeholder="Describe what to optimize and constraints..."></textarea></div>'
+            f'<textarea id="f-goal" name="goal" required placeholder="Describe what to optimize and constraints...">'
+            f'{escape(values.get("goal", ""))}</textarea></div>'
             f'<div class="field"><label for="f-iters">Max iterations</label>'
             f'<input id="f-iters" name="max_iterations" type="number" min="1" max="{meta["max_iterations_limit"]}" '
-            f'value="{meta["default_max_iterations"]}"></div>'
+            f'value="{escape(iters_val)}"></div>'
             f'<div class="field"><label for="f-mins">Max minutes</label>'
             f'<input id="f-mins" name="max_minutes" type="number" min="1" max="{meta["max_minutes_limit"]}" '
-            f'value="{meta["default_max_minutes"]}"></div>'
+            f'value="{escape(mins_val)}"></div>'
             f'</div>'
-            f'<details class="ui-advanced"><summary>Advanced options (branch, PR, metric &amp; commands){chevron}</summary>'
+            f'<details class="ui-advanced"{advanced_attr}><summary>Advanced options (branch, PR, metric &amp; commands){chevron}</summary>'
             f'<div class="ui-advanced-body"><div class="form-grid">'
             f'<div class="field"><label for="f-branch">Base branch (optional)</label>'
-            f'<input id="f-branch" name="base_branch" type="text" placeholder="default branch"></div>'
+            f'<input id="f-branch" name="base_branch" type="text" placeholder="default branch" '
+            f'value="{escape(values.get("base_branch", ""))}"></div>'
             f'<div class="field"><label for="f-openpr">Open PR on improvement</label>'
             f'<select id="f-openpr" name="open_pr">'
             f'<option value="true"{open_pr_yes}>Yes (open PR)</option>'
             f'<option value="false"{open_pr_no}>No (local only)</option></select></div>'
             f'<div class="field field-full"><label for="f-title">Public PR title (optional)</label>'
-            f'<input id="f-title" name="public_title" type="text" placeholder="Autoresearch optimization summary"></div>'
+            f'<input id="f-title" name="public_title" type="text" placeholder="Autoresearch optimization summary" '
+            f'value="{escape(values.get("public_title", ""))}"></div>'
             f'<div class="field"><label for="f-dir">Metric direction</label>'
-            f'<select id="f-dir" name="metric_direction"><option value="">Auto</option>'
-            f'<option value="lower">Lower is better</option><option value="higher">Higher is better</option></select></div>'
+            f'<select id="f-dir" name="metric_direction"><option value=""{dir_auto}>Auto</option>'
+            f'<option value="lower"{dir_lower}>Lower is better</option>'
+            f'<option value="higher"{dir_higher}>Higher is better</option></select></div>'
             f'<div class="field"><label for="f-mname">Metric name (optional)</label>'
-            f'<input id="f-mname" name="metric_name" type="text" placeholder="e.g. latency"></div>'
+            f'<input id="f-mname" name="metric_name" type="text" placeholder="e.g. latency" '
+            f'value="{escape(values.get("metric_name", ""))}"></div>'
             f'<div class="field"><label for="f-munit">Metric unit (optional)</label>'
-            f'<input id="f-munit" name="metric_unit" type="text" placeholder="e.g. ms"></div>'
+            f'<input id="f-munit" name="metric_unit" type="text" placeholder="e.g. ms" '
+            f'value="{escape(values.get("metric_unit", ""))}"></div>'
             f'<div class="field"><label for="f-measure">Measure command (optional)</label>'
-            f'<input id="f-measure" name="measure_cmd" type="text"></div>'
+            f'<input id="f-measure" name="measure_cmd" type="text" '
+            f'value="{escape(values.get("measure_cmd", ""))}"></div>'
             f'<div class="field field-full"><label for="f-checks">Checks command (optional)</label>'
-            f'<input id="f-checks" name="checks_cmd" type="text"></div>'
+            f'<input id="f-checks" name="checks_cmd" type="text" '
+            f'value="{escape(values.get("checks_cmd", ""))}"></div>'
             f'</div></div></details>'
             f'<div class="actions"><button type="submit">Start Autoresearch Job</button>'
             f'<a class="btn ui-btn-secondary" href="/autoresearch">Cancel</a></div>'
@@ -918,6 +953,7 @@ class AutoresearchDashboardMixin:
 
     def _render_autoresearch_detail(
         self, job: dict, csrf_token: str, *, logout_csrf: str = "", fragment: bool = False,
+        error: str = "", allow_refresh: bool = True,
     ) -> str:
         jid = str(job.get("job_id") or "")
         status = str(job.get("status") or "unknown")
@@ -1110,14 +1146,15 @@ class AutoresearchDashboardMixin:
         else:
             table_html = '<div class="ui-card"><p class="ui-empty">No experiments recorded yet.</p></div>'
 
+        error_banner = f'<div class="banner error" role="alert">{escape(error)}</div>' if error else ""
         body = (
-            f"{heading}{cards}{setup_panel}{session}"
+            f"{heading}{error_banner}{cards}{setup_panel}{session}"
             f'<section>{section_heading("Metric trend")}{sparkline}</section>'
             f'<section>{section_heading("Experiments", count=len(exp_rows))}{table_html}</section>'
             f"{diag_section}"
             f'<section>{section_heading("Summary")}{details_panel}</section>'
         )
-        refresh = 5 if status in _ACTIVE_STATUSES else 0
+        refresh = 5 if allow_refresh and status in _ACTIVE_STATUSES else 0
         return self._page_shell(
             f"Autoresearch {jid[:8]}",
             body,
@@ -1242,14 +1279,17 @@ class AutoresearchDashboardMixin:
         except ValueError as exc:
             raise _HttpError(400, str(exc)) from exc
 
-    def _handle_autoresearch_post(self, route: str, headers, rfile) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+    def _handle_autoresearch_post(
+        self, route: str, headers, rfile, *, logout_csrf: str = "",
+    ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if not self.autoresearch_enabled or not self.write_enabled:
             raise _HttpError(404, "Not found")
 
         if route == "/autoresearch/new":
             form = self._parse_html_form_post(headers, rfile)
-            meta = self._load_meta(strict=True)
+            fields = {k: (v[0] if v else "") for k, v in form.items()}
             try:
+                meta = self._load_meta(strict=True)
                 payload = {
                     "repo": (form.get("repo") or [""])[0],
                     "goal": (form.get("goal") or [""])[0],
@@ -1265,8 +1305,15 @@ class AutoresearchDashboardMixin:
                     "metric_direction": (form.get("metric_direction") or [None])[0],
                 }
                 record = enqueue_job(self.inbox_dir, payload, meta)
-            except ValueError as exc:
-                raise _HttpError(400, str(exc)) from exc
+            except (_HttpError, ValueError) as exc:
+                if isinstance(exc, _HttpError) and exc.status != 400:
+                    raise
+                message = exc.message if isinstance(exc, _HttpError) else str(exc)
+                csrf_token, cookie_hdr = self._resolve_page_csrf(headers)
+                page = self._render_autoresearch_new(
+                    csrf_token, logout_csrf=logout_csrf, fields=fields, error=message,
+                )
+                return 400, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie_hdr)]
             return 303, "text/html; charset=utf-8", b"", [("Location", f"/autoresearch/{record['job_id']}")]
 
         if m := _AUTORESEARCH_CANCEL_ROUTE.fullmatch(route):
@@ -1282,7 +1329,17 @@ class AutoresearchDashboardMixin:
         if m := _AUTORESEARCH_RETRY_ROUTE.fullmatch(route):
             job_id = m[1]
             self._parse_html_form_post(headers, rfile)
-            record = self._retry_job(job_id)
+            try:
+                record = self._retry_job(job_id)
+            except _HttpError as exc:
+                if exc.status not in {400, 409}:
+                    raise
+                job = self._load_job(job_id)
+                csrf_token, cookie_hdr = self._resolve_page_csrf(headers)
+                page = self._render_autoresearch_detail(
+                    job, csrf_token, logout_csrf=logout_csrf, error=exc.message, allow_refresh=False,
+                )
+                return exc.status, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie_hdr)]
             return 303, "text/html; charset=utf-8", b"", [("Location", f"/autoresearch/{record['job_id']}")]
 
         if route == "/api/autoresearch/jobs":

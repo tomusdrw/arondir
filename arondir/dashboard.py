@@ -293,6 +293,7 @@ def render(
     state_dir=None,
     query=None,
     diagnosis_token="",
+    error: str = "",
 ):
     selected = _RUN_ROUTE.fullmatch(route)
     refresh_seconds = 15
@@ -314,7 +315,7 @@ def render(
         run = Run(logs, selected[1], run_events, slot=slot, command=command)
         active = run.active
         session = run_session(logs, selected[1], active=active, paused=paused, before=before, open_target=open_target)
-        if paused or before or run.terminal or (not active and run.status == "Attention"):
+        if error or paused or before or run.terminal or (not active and run.status == "Attention"):
             refresh_seconds = 0
         elif session:
             refresh_seconds = 2 if active else 0
@@ -322,11 +323,11 @@ def render(
         task_title = dashboard_queue.run_title(inbox_client, allowed, run) if inbox_client else ""
         failure = run_diagnostics.failure_for(logs, state_dir, run)
         advice = run_diagnostics.diagnosis(inbox_client, caps, run, failure)
-        if advice.get("status") == "pending" and not paused and not before:
+        if not error and advice.get("status") == "pending" and not paused and not before:
             refresh_seconds = 2
         heading = run_overview(
             run, run_events, title=task_title, experiment=run_summary(state_dir, run) if autoresearch_nav else None,
-            has_session=bool(session), failure=failure, advice=advice, token=diagnosis_token,
+            has_session=bool(session), failure=failure, advice=advice, token=diagnosis_token, error=error,
         )
         log = _event_log(
             run_events, has_session=bool(session), refreshing=active and bool(refresh_seconds),
@@ -463,7 +464,9 @@ class DashboardApp(AutoresearchDashboardMixin):
 
         return self._handle_autoresearch_get(route, headers, logout_csrf=logout_csrf, fragment=fragment)
 
-    def handle_post(self, route: str, headers, rfile) -> tuple[int, str, bytes, list[tuple[str, str]]]:
+    def handle_post(
+        self, route: str, headers, rfile, *, logout_csrf: str = "",
+    ) -> tuple[int, str, bytes, list[tuple[str, str]]]:
         if self.inbox_client and (match := _RUN_ROUTE.fullmatch(route)):
             form = self._parse_html_form_post(headers, rfile)
             if set(form) != {"_csrf", "action"} or form["action"] != ["diagnose"]:
@@ -471,9 +474,25 @@ class DashboardApp(AutoresearchDashboardMixin):
             try:
                 run_diagnostics.enqueue(self.inbox_client, self.state_dir, match[1])
             except ValueError as exc:
-                raise _HttpError(409, str(exc)) from exc
+                token, cookie = self._resolve_page_csrf(headers)
+                page = render(
+                    self.logs_dir,
+                    route,
+                    run_index=self.run_index,
+                    inbox_client=self.inbox_client,
+                    state_dir=self.state_dir,
+                    autoresearch_nav=self.autoresearch_enabled,
+                    nav_links=self.nav_links,
+                    show_logout=self._show_logout,
+                    logout_csrf=logout_csrf,
+                    diagnosis_token=token,
+                    error=str(exc),
+                )
+                if page is None:
+                    raise _HttpError(409, str(exc)) from exc
+                return 409, "text/html; charset=utf-8", page.encode("utf-8"), [("Set-Cookie", cookie)]
             return 303, "text/plain", b"", [("Location", f"{route}#diagnosis")]
-        return self._handle_autoresearch_post(route, headers, rfile)
+        return self._handle_autoresearch_post(route, headers, rfile, logout_csrf=logout_csrf)
 
 
 def main():

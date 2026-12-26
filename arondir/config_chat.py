@@ -21,6 +21,9 @@ CREATE INDEX IF NOT EXISTS idx_editor_chat_scope ON editor_chat(scope,id);
 CREATE TABLE IF NOT EXISTS editor_revisions (
     scope TEXT NOT NULL, revision TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(scope,revision)
 );
+CREATE TABLE IF NOT EXISTS editor_chat_state (
+    scope TEXT PRIMARY KEY, folded_through INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -89,6 +92,17 @@ class EditorChat:
                 "WHERE scope=? ORDER BY rowid DESC LIMIT -1 OFFSET 64)", (self.scope,),
             )
 
+    def mark_saved(self):
+        """Fold turns completed before a successful save without deleting history."""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO editor_chat_state(scope, folded_through) "
+                "VALUES(?, coalesce((SELECT MAX(id) FROM editor_chat WHERE scope=? "
+                "AND (result IS NOT NULL OR error IS NOT NULL)), 0)) "
+                "ON CONFLICT(scope) DO UPDATE SET folded_through = excluded.folded_through",
+                (self.scope, self.scope),
+            )
+
     def read(self, known="", before=0):
         scope = self.scope
         with self._connect() as conn:
@@ -98,7 +112,12 @@ class EditorChat:
                 "WHERE scope=? ORDER BY id DESC LIMIT 1",
                 (scope,),
             ).fetchone()
-            version = f"{last['id']}.{last['finished']}" if last else "empty"
+            state = conn.execute(
+                "SELECT folded_through FROM editor_chat_state WHERE scope=?",
+                (scope,),
+            ).fetchone()
+            folded_through = state["folded_through"] if state else 0
+            version = f"{last['id']}.{last['finished']}.{folded_through}" if last else "empty"
             if not before and version == known:
                 return {"unchanged": True}
             end = last["id"] if last else 0
@@ -117,7 +136,7 @@ class EditorChat:
                 turn["changes"] = _changed_lines(result.get("latest", row["draft"]), result["text"])
             turns.append(turn)
         return {"version": version, "latest": last["id"] if last else 0,
-                "has_earlier": len(rows) > CHAT_PAGE_SIZE, "turns": turns}
+                "has_earlier": len(rows) > CHAT_PAGE_SIZE, "folded_through": folded_through, "turns": turns}
 
     def submit(self, editor, body, *, merge_target=None):
         scope = self.scope
@@ -153,7 +172,8 @@ class EditorChat:
                     )
                 if body.get("clear") is True:
                     conn.execute("DELETE FROM editor_chat WHERE scope=?", (scope,))
-                    return {"turns": []}
+                    conn.execute("DELETE FROM editor_chat_state WHERE scope=?", (scope,))
+                    return {"turns": [], "latest": 0, "has_earlier": False, "folded_through": 0}
                 message = body.get("message")
                 messages = self._messages(conn) + [{"role": "user", "content": message}]
                 complete = editor.prepare_chat({**body, "messages": messages})

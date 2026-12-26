@@ -451,7 +451,9 @@ def create_app(
                 status = 200
             else:
                 body, refresh = await run_in_threadpool(
-                    dashboard_chat.render, inbox, cid, token, show_research=dashboard_app.autoresearch_enabled,
+                    dashboard_chat.render, inbox, cid, token,
+                    show_research=dashboard_app.autoresearch_enabled,
+                    saved=request.query_params.get("saved") == "1",
                 )
                 status = 200
         except Exception as exc:
@@ -596,23 +598,32 @@ def create_app(
         if redirect is not None:
             return redirect
         headers = _to_header_message(request)
+        status, error = 200, ""
         try:
             if request.method == "POST":
                 raw = await _dashboard_post_body(request, headers)
                 form = dashboard_app._parse_html_form_post(headers, io.BytesIO(raw))
-                dashboard_reviews.enqueue(public_state_dir, inbox_dir, form)
-                return RedirectResponse("/reviews?queued=1", status_code=303, headers={"Cache-Control": "no-store"})
+                try:
+                    dashboard_reviews.enqueue(public_state_dir, inbox_dir, form)
+                except _HttpError as exc:
+                    if exc.status != 409:
+                        raise
+                    status, error = exc.status, exc.message
+                else:
+                    return RedirectResponse("/reviews?queued=1", status_code=303, headers={"Cache-Control": "no-store"})
 
             token, cookie = dashboard_app._resolve_page_csrf(headers)
             body = await run_in_threadpool(
                 dashboard_reviews.render, public_state_dir, token, task_navigation=dashboard_app.task_navigation,
-                queued=request.query_params.get("queued") == "1",
+                queued=not error and request.query_params.get("queued") == "1",
                 webhook_enabled=bool(webhook_secret),
+                error=error,
             )
             response = _html_page(
                 title="Reviews",
                 fragment=_is_refresh(request),
                 body_html=body,
+                status_code=status,
                 nav_links=nav,
                 active_href="/",
                 show_logout=admin_secret is not None,
@@ -660,7 +671,9 @@ def create_app(
                 )
             else:
                 raw_body = await _dashboard_post_body(request, headers_msg)
-                status, content_type, body, extra = dashboard_app.handle_post(route, headers_msg, io.BytesIO(raw_body))
+                status, content_type, body, extra = dashboard_app.handle_post(
+                    route, headers_msg, io.BytesIO(raw_body), logout_csrf=logout_csrf,
+                )
         except _HttpError as exc:
             return _dashboard_error(route, exc.status, exc.message, logout_csrf=logout_csrf)
         except OSError:
@@ -895,6 +908,7 @@ def create_app(
         csrf_token: str,
         logout_csrf: str = "",
         created_token: dict[str, Any] | None = None,
+        revoked: bool = False,
         error: str | None = None,
         status_code: int = 200,
         fragment: bool = False,
@@ -910,6 +924,8 @@ def create_app(
         banners: list[str] = []
         if error:
             banners.append(f'<div class="banner error" role="alert">{escape(error)}</div>')
+        elif revoked:
+            banners.append('<div class="banner token" role="status">Session revoked.</div>')
         if created_token:
             repos_display = ", ".join(created_token["repos"]) if created_token.get("repos") else "All allowed repos"
             banners.append(
@@ -1036,7 +1052,11 @@ def create_app(
         if request.method == "GET":
             cookie_val, is_new_cookie = _get_or_create_csrf_cookie(request)
             csrf_token = _make_sessions_csrf(cookie_val)
-            resp = _render_sessions_page(csrf_token=csrf_token, logout_csrf=logout_csrf, fragment=_is_refresh(request))
+            resp = _render_sessions_page(
+                csrf_token=csrf_token, logout_csrf=logout_csrf,
+                revoked=request.query_params.get("revoked") == "1",
+                fragment=_is_refresh(request),
+            )
             if is_new_cookie:
                 _set_csrf_cookie(resp, request, cookie_val)
             return resp
@@ -1081,7 +1101,7 @@ def create_app(
         if action == "revoke":
             session_id = str(form.get("session_id") or "").strip()
             auth_provider.revoke_session(session_id)
-            return RedirectResponse("/mcp/sessions", status_code=303, headers={"Cache-Control": "no-store"})
+            return RedirectResponse("/mcp/sessions?revoked=1", status_code=303, headers={"Cache-Control": "no-store"})
 
         return _render_sessions_page(
             csrf_token=csrf_token, logout_csrf=logout_csrf, error="Unsupported session action.", status_code=400,

@@ -10,7 +10,7 @@ from starlette.responses import RedirectResponse
 from .config_editor import EditorError
 from .config_schema import SCHEMA
 from .config_socket import request_editor
-from .ui import escape, icon, page_heading, refresh_link, settings_heading, status_pill
+from .ui import count_badge, escape, icon, refresh_link, settings_heading, status_pill
 
 
 def _reference():
@@ -123,6 +123,26 @@ def _merge_review(turn, draft):
     )
 
 
+def _turn_article(turn, draft, merge):
+    if turn["error"]:
+        reply = f'<p class="banner error" role="alert">{escape(turn["error"])}</p>'
+    elif turn["result"]:
+        reply = f'<p>{escape(turn["result"]["reply"])}</p>'
+        if turn is not merge:
+            reply += _proposal(turn, draft)
+    else:
+        reply = (
+            '<div class="config-pending" role="status">'
+            f'{status_pill("Waiting for the agent", "open", icon_name="delayed")}'
+            '<button data-refresh name="action" value="latest" class="ui-btn-secondary btn-sm">Check reply</button>'
+            '</div>'
+        )
+    return (
+        f'<article data-key="{escape(turn["id"])}"><p class="config-question">{escape(turn["message"])}</p>'
+        f'{reply}</article>'
+    )
+
+
 def _conversation(history, draft, merge):
     turns = history["turns"]
     if not turns:
@@ -131,25 +151,32 @@ def _conversation(history, draft, merge):
             for index, message in enumerate(_STARTERS)
         )
         return f'<div id="config-starters"><strong>Try asking</strong>{starters}</div>'
+    latest = history.get("latest", 0)
+    has_earlier = history.get("has_earlier", False)
+    folded_through = history.get("folded_through", 0)
     parts = []
-    if history["latest"] > turns[-1]["id"]:
+    if latest > turns[-1]["id"]:
         parts.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
+    active = []
+    folded = []
     for turn in reversed(turns):
-        if turn["error"]:
-            reply = f'<p class="banner error" role="alert">{escape(turn["error"])}</p>'
-        elif turn["result"]:
-            reply = f'<p>{escape(turn["result"]["reply"])}</p>'
-            if turn is not merge:
-                reply += _proposal(turn, draft)
+        finished = bool(turn["result"] or turn["error"])
+        if turn["id"] <= folded_through and turn is not merge and finished:
+            folded.append(turn)
         else:
-            reply = '<button data-refresh name="action" value="latest" class="ui-btn-secondary">Check reply</button>'
+            active.append(turn)
+    parts.extend(_turn_article(turn, draft, merge) for turn in active)
+    earlier = (f'<button data-refresh name="action" value="before-{turns[0]["id"]}" class="ui-btn-text">'
+               'Earlier messages</button>') if has_earlier else ""
+    if folded:
+        folded_html = "".join(_turn_article(turn, draft, merge) for turn in folded)
         parts.append(
-            f'<article data-key="{escape(turn["id"])}"><p class="config-question">{escape(turn["message"])}</p>'
-            f'{reply}</article>'
+            f'<details class="config-folded" id="config-folded-{int(folded_through)}">'
+            f'<summary>Previous conversation {count_badge(len(folded))}{_CHEVRON}</summary>'
+            f'<div class="config-folded-body">{folded_html}{earlier}</div></details>'
         )
-    if history["has_earlier"]:
-        parts.append(f'<button data-refresh name="action" value="before-{turns[0]["id"]}" class="ui-btn-text">'
-                     'Earlier messages</button>')
+    elif earlier:
+        parts.append(earlier)
     return "".join(parts)
 
 
@@ -173,16 +200,22 @@ def _heading(info, mcp):
     )
 
 
-def _render(csrf, draft, info, history, *, mcp=False, message="", notice="", error=None, validated=False):
+def _render(
+    csrf, draft, info, history, *, mcp=False, message="", notice="", notice_action="",
+    error=None, validated=False, merging_pending=None,
+):
     text = draft["text"]
     merge = None
     if history["turns"]:
         turn = history["turns"][-1]
         if "latest" in (turn["result"] or {}) and _matches(turn, draft):
             merge = turn
+    chat_busy = any(not (t["result"] or t["error"]) for t in history["turns"])
     conflict = error and error.get("turn")
-    reviewing = merge is not None or bool(conflict)
-    if reviewing:
+    reviewing = merge is not None or bool(conflict) or merging_pending is not None
+    if merging_pending is not None:
+        help_text = "This is your original draft. Waiting for the merged draft to review."
+    elif reviewing:
         help_text = "This is your original draft. Review the merge above before saving."
     elif info["initial"]:
         help_text = "Creates the file in Git and applies it to the worker."
@@ -192,11 +225,24 @@ def _render(csrf, draft, info, history, *, mcp=False, message="", notice="", err
         help_text = "Saved in Git. The worker is using a different version."
     else:
         help_text = "Saves to Git and updates the worker after its current pass."
-    banner = f'<div class="banner token" role="status">{escape(notice)}</div>' if notice else ""
+    if notice and notice_action:
+        banner = f'<div class="banner token config-banner" role="status"><span>{escape(notice)}</span>{notice_action}</div>'
+    elif notice:
+        banner = f'<div class="banner token" role="status">{escape(notice)}</div>'
+    else:
+        banner = ""
     if validated:
         banner = (f'<div class="ui-card ui-settings config-validation"><details open>'
                   f'<summary>{icon("check")}Valid draft · Preview{_CHEVRON}</summary>{_preview(text)}</details></div>')
-    if conflict:
+    if merging_pending is not None:
+        auto = " This updates automatically." if merging_pending["polling"] else ""
+        check = "" if merging_pending["polling"] else refresh_link(f'/config?merge={int(merging_pending["turn_id"])}', "Check merge")
+        banner = (
+            '<div class="banner notice config-conflict" role="status">'
+            f'<div><strong>Merging your edits.</strong>'
+            f'<div>The agent is preparing a draft for review.{auto}</div></div>{check}</div>'
+        )
+    elif conflict:
         banner = (
             '<div class="banner notice config-conflict" role="alert">'
             '<div><strong>A newer version was saved.</strong>'
@@ -217,26 +263,33 @@ def _render(csrf, draft, info, history, *, mcp=False, message="", notice="", err
                   if error.get("status") == 422 else "")
         preview = _preview(text, line) if line else ""
         banner = f'<div class="banner error" role="alert">{location}{escape(error["error"])} {repair}{preview}</div>'
-    if merge and not conflict:
+    if merge and not conflict and merging_pending is None:
         banner += _merge_review(merge, draft)
     disabled = " disabled" if info["pending"] or reviewing else ""
+    send_disabled = " disabled" if chat_busy else ""
+    if merging_pending is not None:
+        send_help = "Waiting for the merge to finish…"
+    elif chat_busy:
+        send_help = "Waiting for the agent to reply…"
+    else:
+        send_help = "Uses the active local model"
     clear = ('<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text">Clear</button>'
              if history["turns"] else "")
     eol = "crlf" if "\r\n" in text else "lf"
     return _heading(info, mcp) + f"""
 <form id="config-editor" method="post" action="/config" autocomplete="off">
   <input type="hidden" name="_csrf" value="{escape(csrf)}">
-  <input type="hidden" name="revision" value="{escape(draft["revision"])}">
-  <input type="hidden" name="eol" value="{eol}">
+  <input type="hidden" name="revision" value="{escape(draft["revision"])}" data-preserve-poll>
+  <input type="hidden" name="eol" value="{eol}" data-preserve-poll>
   {banner}
   <div class="config-layout">
     <div class="ui-card config-panel">
       <div class="config-toolbar">
         <h2>{icon("file")}<label for="config-text">{escape(info["config_path"])}</label></h2>
-        {refresh_link("/config", "Reload file", title="Discard edits and reload from Git")}
+        {refresh_link("/config", "Reload file", title="Discard edits and reload from Git", reload_draft=True)}
       </div>
       <textarea id="config-text" name="text" aria-label="Configuration TOML" wrap="off" spellcheck="false"
-        autocapitalize="off" aria-describedby="config-help">
+        autocapitalize="off" aria-describedby="config-help" data-preserve-poll>
 {escape(text)}</textarea>
       <div class="config-footer">
         <p class="help" id="config-help">{escape(help_text)}</p>
@@ -256,8 +309,8 @@ def _render(csrf, draft, info, history, *, mcp=False, message="", notice="", err
           placeholder="What should change?">
 {escape(message)}</textarea>
         <div class="config-send">
-          <span class="help">Uses the active local model</span>
-          <button id="config-send" name="action" value="ask" class="btn-sm">{icon("send")}Send</button>
+          <span class="help">{escape(send_help)}</span>
+          <button id="config-send" name="action" value="ask" class="btn-sm"{send_disabled}>{icon("send")}Send</button>
         </div>
       </div>
     </div>
@@ -276,19 +329,9 @@ def _render(csrf, draft, info, history, *, mcp=False, message="", notice="", err
 
 
 def _wait_for(query):
-    # Only the read-only progress view refreshes. A failed request never schedules a retry.
+    # Only read-only GET views poll. A failed request never schedules a retry.
     url = f"/config?{query}&until={int(time.time()) + 900}"
     return RedirectResponse(url, status_code=303, headers={"Cache-Control": "no-store"})
-
-
-def _progress(render, title, detail, until):
-    pending = 0 < until - time.time() <= 900
-    hint = "This page updates automatically." if pending else refresh_link("", "Check again")
-    return render(
-        page_heading(title, back=("/config", "Configuration"))
-        + f'<div class="ui-card ui-card-pad" role="status">{escape(detail)}<p class="help">{hint}</p></div>',
-        refresh_seconds=3 if pending else 0,
-    )
 
 
 async def page(socket, csrf, form, query, render, *, mcp=False):
@@ -300,13 +343,18 @@ async def page(socket, csrf, form, query, render, *, mcp=False):
         return result
 
     draft = None
+    info = None
     history = None
     validated = False
-    message = notice = ""
+    message = notice = notice_action = ""
     error = None
+    refresh_seconds = 0
+    can_poll = False
+    merging_pending = None
     try:
         if form is None:
             until = int(query.get("until", 0))
+            can_poll = 0 < until - time.time() <= 900
             if "turn" in query or "merge" in query:
                 merging = "merge" in query
                 turn_id = int(query["merge" if merging else "turn"])
@@ -315,18 +363,27 @@ async def page(socket, csrf, form, query, render, *, mcp=False):
                 if not turns or turns[-1]["id"] != turn_id or not turns[-1]["revision"]:
                     raise EditorError(404, "This draft is no longer available.")
                 turn = turns[-1]
-                if not (turn["result"] or turn["error"]):
-                    if merging:
-                        return _progress(render, "Merging your edits", "The agent is preparing a draft for review.", until)
-                    return _progress(render, "Waiting for the agent", turn["message"], until)
                 draft = {"text": turn["draft"], "revision": turn["revision"]}
-                if merging and turn["error"]:
+                if not (turn["result"] or turn["error"]):
+                    refresh_seconds = 3 if can_poll else 0
+                    if merging:
+                        merging_pending = {"turn_id": turn_id, "polling": bool(refresh_seconds)}
+                elif merging and turn["error"]:
                     error = {"status": 200, "merge_failed": True, "error": turn["error"]}
             else:
-                if "applying" in query and (await call("status"))["pending"]:
-                    return _progress(render, "Applying configuration", "Saved in Git. Waiting for the current pass to finish.", until)
                 saved = await call("read")
                 draft = {"text": saved["text"], "revision": saved["revision"]}
+                if "saved" in query or "applying" in query:
+                    info = await call("inspect", **draft)
+                    if info["pending"]:
+                        refresh_seconds = 3 if can_poll else 0
+                        notice = "Configuration saved to Git. Applying to the worker after its current pass."
+                        if not refresh_seconds:
+                            notice_action = refresh_link("/config?saved=1", "Check status")
+                    elif info["saved"] and info["active"] == info["digest"]:
+                        notice = "Configuration saved and active."
+                    else:
+                        notice = "Configuration saved to Git."
         else:
             text = form["text"].replace("\r\n", "\n")
             if form.get("eol") == "crlf":
@@ -339,7 +396,12 @@ async def page(socket, csrf, form, query, render, *, mcp=False):
             if action == "save_apply":
                 status, result = await request_editor(socket, "save_apply", draft)
                 if status == 200:
-                    return _wait_for("applying=1")
+                    if result.get("pending"):
+                        return _wait_for("saved=1")
+                    chat = await call("conversation")
+                    if any(not (t["result"] or t["error"]) for t in chat["turns"]):
+                        return _wait_for("saved=1")
+                    return RedirectResponse("/config?saved=1", status_code=303, headers={"Cache-Control": "no-store"})
                 error = {"status": status, **result}
             elif action == "check":
                 await call("inspect", **draft, validate=True)
@@ -377,7 +439,8 @@ async def page(socket, csrf, form, query, render, *, mcp=False):
                       + f'<div class="banner error" role="alert">{escape(error["error"])}</div>',
                       status_code=error["status"])
     try:
-        info = await call("inspect", **draft)
+        if info is None:
+            info = await call("inspect", **draft)
         if history is None:
             history = await call("conversation")
     except EditorError as exc:
@@ -385,5 +448,11 @@ async def page(socket, csrf, form, query, render, *, mcp=False):
         return render(settings_heading("/config", both=mcp, error=True, meta_html=refresh_link("/config", "Reload file"))
                       + f'<div class="banner error" role="alert">{escape(exc)}</div>'
                       + f'<pre class="diag">{escape(draft["text"])}</pre>', status_code=exc.status)
-    return render(_render(csrf, draft, info, history, mcp=mcp, message=message, notice=notice, error=error, validated=validated),
-                  status_code=error["status"] if error else 200)
+    if form is None and can_poll and (info["pending"] or any(not (t["result"] or t["error"]) for t in history["turns"])):
+        refresh_seconds = 3
+    return render(
+        _render(csrf, draft, info, history, mcp=mcp, message=message, notice=notice, notice_action=notice_action,
+                error=error, validated=validated, merging_pending=merging_pending),
+        status_code=error["status"] if error else 200,
+        refresh_seconds=refresh_seconds,
+    )

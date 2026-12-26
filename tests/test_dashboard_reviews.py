@@ -233,10 +233,17 @@ def test_rejects_stale_requests_scope_changes_and_config_revocation(client, tmp_
     ]:
         response = client.post("/reviews", data={"_csrf": token, **command}, headers=ORIGIN)
         assert response.status_code in {400, 409}
+        if response.status_code == 409:
+            assert "text/html" in response.headers["content-type"]
+            assert 'class="banner error" role="alert"' in response.text
+            assert "Review ledger" in response.text or "Needs approval" in response.text
     (tmp_path / "public-state" / "reviews.json").write_text('{"enabled":false}')
     assert 'value="trust"' not in client.get("/reviews").text
     response = client.post("/reviews", data={"_csrf": token, "action": "trust", "id": PENDING}, headers=ORIGIN)
     assert response.status_code == 409
+    assert "text/html" in response.headers["content-type"]
+    assert 'class="banner error" role="alert"' in response.text
+    assert "Automatic reviews are off" in response.text
     assert not (tmp_path / "inbox" / "reviews").exists()
 
 

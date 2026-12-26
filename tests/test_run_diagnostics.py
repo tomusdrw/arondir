@@ -188,7 +188,12 @@ def test_worker_rechecks_active_policy_and_evidence(env, tmp_path, monkeypatch):
     assert run_diagnostics.process_diagnosis(config)
     InboxWorker(tmp_path).write_capabilities({**config, "allowed_repos": []}, [])
     assert "Ask agent" not in client.get(route).text
-    assert client.post(route, data=data, headers=ORIGIN).status_code == 409
+    conflict = client.post(route, data=data, headers=ORIGIN)
+    assert conflict.status_code == 409
+    assert "text/html" in conflict.headers["content-type"]
+    assert 'class="banner error" role="alert"' in conflict.text
+    assert "data-refresh-seconds=" not in conflict.text
+    assert "Run details" in conflict.text
     model.assert_not_called()
 
 

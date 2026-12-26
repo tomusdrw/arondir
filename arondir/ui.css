@@ -1554,7 +1554,22 @@ thead th:last-child { border-radius: 0 13px 0 0; }
   font-weight: 600;
   font-size: 13px;
 }
-.chat-compose, .chat-turn + .chat-actions { border-top: 1px solid var(--rule); }
+.chat-compose, .chat-turn + .chat-actions, .chat-proposal + .chat-actions { border-top: 1px solid var(--rule); }
+.chat-actions button:disabled {
+  color: var(--quiet);
+  border-color: var(--rule);
+  background: var(--surface-subtle);
+  opacity: .7;
+  cursor: default;
+}
+.chat-editor textarea[readonly],
+.chat-editor input:disabled,
+.chat-editor select:disabled,
+.chat-editor textarea:disabled {
+  background: var(--surface-subtle);
+  color: var(--quiet);
+  cursor: default;
+}
 .chat-editor .form-grid { margin-bottom: 14px; }
 .chat-editor .chat-note { margin: 18px 0 0; }
 .chat-editor .field:last-child { margin-bottom: 0; }
@@ -1616,7 +1631,8 @@ main .chat-job code { font-size: 12px; }
 }
 .config-footer .help { flex: 1 1 160px; margin: 0; }
 .config-footer .section-actions { flex-wrap: wrap; gap: 6px; }
-.config-footer button:disabled {
+.config-footer button:disabled,
+.config-send button:disabled {
   color: var(--quiet);
   border-color: var(--rule);
   background: var(--surface-subtle);
@@ -1642,6 +1658,44 @@ main .chat-job code { font-size: 12px; }
   padding: 10px 12px;
   border-radius: 10px;
 }
+.config-pending {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.config-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.config-banner .ui-refresh { margin-left: 0; padding-block: 0; min-height: 0; }
+.config-folded {
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+}
+article + .config-folded { margin-top: 16px; }
+.config-folded > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--quiet);
+}
+.config-folded > summary > .ui-chevron { margin-left: auto; }
+.config-folded[open] > summary {
+  border-bottom: 1px solid var(--rule);
+  border-radius: 10px 10px 0 0;
+  color: var(--ink);
+}
+.config-folded-body { padding: 14px 12px; }
 #config-starters { display: grid; gap: 10px; }
 #config-starters strong { font-size: 13px; color: var(--quiet); }
 #config-starters button { text-align: left; justify-content: flex-start; line-height: 1.45; }
@@ -1719,7 +1773,7 @@ main .chat-job code { font-size: 12px; }
 #config-reference small { display: block; margin-top: 3px; color: var(--quiet); }
 main:has(.config-layout) .ui-meta-strip { max-width: 60%; overflow-wrap: anywhere; }
 main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
-#config-messages:has(.config-proposal) { min-height: 368px; }
+#config-messages:has(> article .config-proposal, .config-folded[open] .config-proposal) { min-height: 368px; }
 @media (max-width: 820px) {
   .config-layout { grid-template-columns: minmax(0, 1fr); }
   #config-messages { flex: auto; min-height: 0; max-height: 420px; }

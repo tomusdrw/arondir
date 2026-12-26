@@ -175,7 +175,10 @@ def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
         raise ValueError("Missing or invalid draft revision.")
     revision = int(form["revision"])
     if action == "stop":
-        chats.stop(cid, revision)
+        try:
+            chats.stop(cid, revision)
+        except Conflict:
+            pass
     elif action == "retry":
         if message:
             raise ValueError("Send or clear the unsent message before retrying.")
@@ -191,7 +194,7 @@ def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
         change(cid, revision, draft=form.get("draft"), options=_options(form))
     else:
         raise ValueError("Unknown conversation action.")
-    return f"/chat/{cid}"
+    return f"/chat/{cid}?saved=1" if action == "save" else f"/chat/{cid}"
 
 
 def error_page(exc: Exception, cid: str | None, *, kind=None) -> tuple[str, int]:
@@ -307,13 +310,14 @@ def _recent(chats):
     )
 
 
-def _edit_options(chat, caps):
+def _edit_options(chat, caps, *, disabled=False):
     opts = chat["options"]
     kind = chat["job_type"]
+    dis_attr = " disabled" if disabled else ""
 
     def field(name, label, *, limit=None, long=False):
         value = escape(opts.get(name, ""))
-        attrs = f'id="{name}" name="{name}"'
+        attrs = f'id="{name}" name="{name}"{dis_attr}'
         if long:
             control = f'<textarea {attrs} rows="2">{value}</textarea>'
         else:
@@ -329,7 +333,7 @@ def _edit_options(chat, caps):
         )
         return (
             f'<div class="field"><label for="{name}">{label}</label>'
-            f'<select id="{name}" name="{name}">{items}</select></div>'
+            f'<select id="{name}" name="{name}"{dis_attr}>{items}</select></div>'
         )
 
     if kind == REVIEW:
@@ -408,45 +412,54 @@ def _transcript(chat):
     return "".join(rows)
 
 
-def _waiting(chat, token):
+def _waiting_bar():
     return (
-        f'<div class="ui-card">{_transcript(chat)}'
-        '<form method="post" class="ui-card-pad chat-actions">'
-        + _hidden(token, chat["revision"])
-        + f'<span role="status">{status_pill("Waiting for Arondir", "open", icon_name="delayed")}</span>'
-        '<button class="ui-btn-secondary" name="action" value="stop">Stop waiting</button></form></div>'
+        '<div class="ui-card-pad chat-actions">'
+        f'<span role="status">{status_pill("Waiting for Arondir", "open", icon_name="delayed")}</span>'
+        '<button class="ui-btn-secondary" name="action" value="stop">Stop waiting</button></div>'
     )
 
 
 def _editor(chat, caps, token, *, message=""):
     task = _task(chat["job_type"])
-    if chat["status"] == "waiting":
-        return section_heading("Conversation") + _waiting(chat, token)
-    note = {
-        "implementation": "Arondir can open a pull request for this change.",
-        PR_MAINTENANCE: "Arondir can push fixes to this PR. Auto-merge is off.",
-        REVIEW: "Only a published review is sent to GitHub.",
-        AUTORESEARCH: "The worker stops when it reaches either limit.",
-    }.get(chat["job_type"], "Only the draft and settings go to the worker.")
+    waiting = chat["status"] == "waiting"
+    if waiting:
+        conversation_footer = _waiting_bar()
+        draft_pill = status_pill("Updating", "open")
+        draft_attrs = 'id="draft" rows="10" readonly'
+        note = "Waiting for Arondir’s reply. Select Stop waiting to edit or start now."
+        disabled_attr = " disabled"
+    else:
+        conversation_footer = (
+            '<div class="ui-card-pad chat-compose"><div class="field"><label for="message">Message to Arondir</label>'
+            '<textarea id="message" name="message" placeholder="Answer a question or suggest a change.">'
+            f'{escape(message)}</textarea></div>'
+            '<div class="chat-actions"><span class="help">The agent sees your draft edits.</span>'
+            f'<button name="action" value="reply" class="ui-btn-secondary">{icon("send")}Send</button></div>'
+            '</div>'
+        )
+        draft_pill = status_pill("Draft", "muted")
+        draft_attrs = 'name="draft" id="draft" rows="10"'
+        note = {
+            "implementation": "Arondir can open a pull request for this change.",
+            PR_MAINTENANCE: "Arondir can push fixes to this PR. Auto-merge is off.",
+            REVIEW: "Only a published review is sent to GitHub.",
+            AUTORESEARCH: "The worker stops when it reaches either limit.",
+        }.get(chat["job_type"], "Only the draft and settings go to the worker.")
+        disabled_attr = ""
     return (
         '<form class="chat-layout" method="post" enctype="multipart/form-data">'
         + _hidden(token, chat["revision"])
         + '<div>' + section_heading("Conversation")
-        + f'<div class="ui-card">{_transcript(chat)}'
-        '<div class="ui-card-pad chat-compose"><div class="field"><label for="message">Message to Arondir</label>'
-        '<textarea id="message" name="message" placeholder="Answer a question or suggest a change.">'
-        f'{escape(message)}</textarea></div>'
-        '<div class="chat-actions"><span class="help">The agent sees your draft edits.</span>'
-        f'<button name="action" value="reply" class="ui-btn-secondary">{icon("send")}Send</button></div>'
-        '</div></div></div><div>'
-        + section_heading("Task draft", action_html=status_pill("Draft", "muted"))
+        + f'<div class="ui-card">{_transcript(chat)}{conversation_footer}</div></div><div>'
+        + section_heading("Task draft", action_html=draft_pill)
         + '<div class="ui-card ui-card-pad chat-editor">'
         f'<div class="field"><label for="draft">{escape(task.draft_label)}</label>'
-        f'<textarea name="draft" id="draft" rows="10">{escape(chat["draft"])}</textarea></div>'
-        + _edit_options(chat, caps)
+        f'<textarea {draft_attrs}>{escape(chat["draft"])}</textarea></div>'
+        + _edit_options(chat, caps, disabled=waiting)
         + f'<p class="help chat-note">{escape(note)}</p><div class="actions chat-actions">'
-        '<button type="submit" class="ui-btn-secondary" name="action" value="save">Save draft</button>'
-        f'<button type="submit" name="action" value="submit">{escape(task.submit_label)}{icon("arrow")}</button>'
+        f'<button type="submit" class="ui-btn-secondary" name="action" value="save"{disabled_attr}>Save draft</button>'
+        f'<button type="submit" name="action" value="submit"{disabled_attr}>{escape(task.submit_label)}{icon("arrow")}</button>'
         '</div></div></div></form>'
     )
 
@@ -553,17 +566,18 @@ def _task_row(task, index, *, show_research=False):
 
 
 def _conversation(chat, token, *, message=""):
-    if chat["status"] == "waiting":
-        return _waiting(chat, token)
-    tasks = chat["tasks"] if chat["status"] == "draft" else []
+    waiting = chat["status"] == "waiting"
+    tasks = chat["tasks"] if chat["status"] in {"draft", "waiting"} else []
     proposal = ""
     if tasks:
         label = "Start task" if len(tasks) == 1 else f"Start {len(tasks)} tasks"
+        hint = "Waiting for Arondir’s update." if waiting else "You can ask for changes below. Auto-merge is off."
+        disabled_attr = " disabled" if waiting else ""
         proposal = (
             '<div class="chat-proposal">' + section_heading("Proposed tasks", count=len(tasks))
             + "".join(_task_row(t, i) for i, t in enumerate(tasks, 1))
-            + '<div class="chat-actions"><span class="help">You can ask for changes below. Auto-merge is off.</span>'
-            f'<button type="submit" name="action" value="submit">{label}{icon("arrow")}</button></div></div>'
+            + f'<div class="chat-actions"><span class="help">{hint}</span>'
+            f'<button type="submit" name="action" value="submit"{disabled_attr}>{label}{icon("arrow")}</button></div></div>'
         )
     if chat["status"] == "submitted":
         count = len(chat["batches"][-1]["tasks"])
@@ -572,14 +586,19 @@ def _conversation(chat, token, *, message=""):
             f'<div class="chat-receipt" role="status">{icon("check")}{label}'
             f'<a href="#started">View progress {icon("down")}</a></div>'
         )
-    secondary = ' class="ui-btn-secondary"' if tasks else ""
+    if waiting:
+        footer = _waiting_bar()
+    else:
+        secondary = ' class="ui-btn-secondary"' if tasks else ""
+        footer = (
+            '<div class="ui-card-pad chat-compose"><div class="field"><label for="message">Message to Arondir</label>'
+            '<textarea id="message" name="message" rows="2" placeholder="Reply or ask for a change.">'
+            f'{escape(message)}</textarea></div>'
+            f'<button name="action" value="reply"{secondary}>{icon("send")}Send</button></div>'
+        )
     return (
         '<form class="ui-card chat-thread" method="post" enctype="multipart/form-data">'
-        + _hidden(token, chat["revision"]) + _transcript(chat) + proposal
-        + '<div class="ui-card-pad chat-compose"><div class="field"><label for="message">Message to Arondir</label>'
-        '<textarea id="message" name="message" rows="2" placeholder="Reply or ask for a change.">'
-        f'{escape(message)}</textarea></div>'
-        f'<button name="action" value="reply"{secondary}>{icon("send")}Send</button></div></form>'
+        + _hidden(token, chat["revision"]) + _transcript(chat) + proposal + footer + '</form>'
     )
 
 
@@ -599,7 +618,9 @@ def _started(chat, show_research):
     return '<div class="chat-history" id="started" data-refresh-scope>' + "".join(sections) + '</div>' if sections else ""
 
 
-def render(inbox: InboxClient, cid: str | None, token: str, *, show_research: bool) -> tuple[str, int]:
+def render(
+    inbox: InboxClient, cid: str | None, token: str, *, show_research: bool, saved: bool = False,
+) -> tuple[str, int]:
     chats = Conversations(inbox, "dashboard")
     caps = inbox.capabilities()
     if cid is None:
@@ -609,9 +630,11 @@ def render(inbox: InboxClient, cid: str | None, token: str, *, show_research: bo
             body += _recent(chats)
         return body, 0
     chat = chats.get(cid, include_jobs=True)
+    notice = ('<div class="banner token" role="status">Draft saved.</div>'
+              if saved and chat["status"] != "submitted" else "")
     if "tasks" in chat:
         heading = page_heading("Conversation", back=("/chat", "All conversations"))
-        body = heading + '<section>' + _conversation(chat, token) + '</section>' + _started(chat, show_research)
+        body = heading + notice + '<section>' + _conversation(chat, token) + '</section>' + _started(chat, show_research)
         return body, 3 if chat["status"] == "waiting" else 0
     task = _task(chat["job_type"])
     target = chat["target_repo"]
@@ -621,4 +644,4 @@ def render(inbox: InboxClient, cid: str | None, token: str, *, show_research: bo
     heading = page_heading(task.label, meta_html=meta, back=("/chat", "All conversations"))
     if chat["status"] == "submitted":
         return heading + _job(chats, chat, show_research), 0
-    return heading + _editor(chat, caps, token), 3 if chat["status"] == "waiting" else 0
+    return heading + notice + _editor(chat, caps, token), 3 if chat["status"] == "waiting" else 0

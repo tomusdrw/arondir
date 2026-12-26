@@ -347,6 +347,7 @@ class ConfigEditor:
             # Queue exactly the validated text while this save still holds the write lock.
             if apply and text != self.active_text:
                 self._queue(draft, text)
+            self.chat.mark_saved()
             return {"revision": self._revision(text), "head": head,
                     "digest": hashlib.sha256(text.encode()).hexdigest(), **self.status()}
 

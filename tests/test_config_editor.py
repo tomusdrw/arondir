@@ -699,15 +699,19 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         try:
             assert re.fullmatch(r"/config\?turn=\d+&until=\d+", url)
             progress = client.get(url)
-            assert 'data-refresh-seconds="3"' in progress.text and "<textarea" not in progress.text
+            assert 'data-refresh-seconds="3"' in progress.text and 'id="config-text"' in progress.text
+            assert "Waiting for the agent" in progress.text and re.search(r'id="config-send"[^>]*disabled', progress.text)
+            assert re.search(r'id="config-text"[^>]*data-preserve-poll', progress.text)
+            assert "data-reload-draft" in progress.text
             content = client.get(url, headers={"X-Arondir-Refresh": "1"})
-            assert content.text.startswith('<main data-refresh-seconds="3">') and "<textarea" not in content.text
+            assert content.text.startswith('<main data-refresh-seconds="3">') and 'id="config-text"' in content.text
             assert 'data-refresh-seconds=' not in client.get(url.split("&")[0]).text
         finally:
             release.set()
         assert ready.wait(5)
         result = client.get(url)
         assert result.status_code == 200 and 'data-refresh-seconds=' not in result.text
+        assert not re.search(r'id="config-send"[^>]*disabled', result.text)
         content = client.get(url, headers={"X-Arondir-Refresh": "1"})
         assert content.text.startswith("<main>") and content.text in result.text
         refresh_headers = headers | {"X-Arondir-Refresh": "1"}
@@ -734,14 +738,18 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         assert head(editor) == base and not editor.pending
         applying = client.post("/config", data=saving, headers=headers)
         assert applying.status_code == 303 and editor.pending
+        assert re.fullmatch(r"/config\?saved=1&until=\d+", applying.headers["location"])
         assert editor.read()["text"] == proposed and editor.active["timeout"] == 110
         progress = client.get(applying.headers["location"])
-        assert "Applying configuration" in progress.text and 'data-refresh-seconds="3"' in progress.text
-        assert "<textarea" not in progress.text
+        assert "Configuration saved to Git." in progress.text and 'data-refresh-seconds="3"' in progress.text
+        assert 'id="config-text"' in progress.text and re.search(r'id="config-save"[^>]*disabled', progress.text)
+        assert '<details class="config-folded" id="config-folded-1">' in progress.text
         assert client.post("/config", data=saving, headers=headers).status_code == 409
         editor.activate()
         active = client.get(applying.headers["location"])
-        assert 'data-refresh-seconds=' not in active.text and "Active" in active.text
+        assert 'data-refresh-seconds=' not in active.text and "Configuration saved and active." in active.text
+        assert not re.search(r'id="config-save"[^>]*disabled', active.text)
+        assert '<details class="config-folded" id="config-folded-1">' in active.text
         assert editor.active["timeout"] == 120
         publish(tmp_path / "writer", CONFIG_PATH, proposed + "# external\n")
         old_draft = client.get(url)
@@ -1068,3 +1076,125 @@ def test_task_chat_follows_activated_model_and_permissions(editor, monkeypatch):
         stop.set()
         supervisor.join(timeout=3)
     assert not supervisor.is_alive()
+
+
+def test_config_save_folds_completed_chat_turns_keeps_new_and_inflight_and_resets_on_clear(
+    editor, tmp_path, monkeypatch,
+):
+    release = threading.Event()
+    started = threading.Event()
+    calls = 0
+
+    def respond(config, messages):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            started.set()
+            assert release.wait(5)
+        return f"Reply {calls}", None
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        page = client.get("/config")
+        form = _fields(page)
+        # First turn before save
+        sent = client.post("/config", data=form | {"text": editor.active_text, "message": "First question", "action": "ask"},
+                           headers=headers)
+        assert sent.status_code == 303
+        first = _finished_turn(client)
+        # Save without activation needed (identical to active text)
+        saved_resp = client.post("/config", data=form | {"text": editor.active_text, "action": "save_apply"}, headers=headers)
+        assert saved_resp.status_code == 303 and saved_resp.headers["location"] == "/config?saved=1"
+        saved_page = client.get("/config?saved=1")
+        assert 'data-refresh-seconds=' not in saved_page.text
+        assert "Configuration saved and active." in saved_page.text
+        assert f'<details class="config-folded" id="config-folded-{first["id"]}">' in saved_page.text
+        # Second turn after save stays unfolded above Previous conversation
+        after_first = _fields(saved_page)
+        sent2 = client.post("/config", data=after_first | {"text": editor.active_text, "message": "Second question", "action": "ask"},
+                            headers=headers)
+        assert sent2.status_code == 303
+        second = _finished_turn(client)
+        mixed = client.get("/config")
+        assert mixed.text.index("Second question") < mixed.text.index(f'id="config-folded-{first["id"]}"')
+        assert mixed.text.index(f'id="config-folded-{first["id"]}"') < mixed.text.index("First question")
+        # Third turn stays in-flight while saving; save folds only finished turns (through second)
+        after_second = _fields(mixed)
+        sent3 = client.post("/config", data=after_second | {"text": editor.active_text, "message": "Third inflight", "action": "ask"},
+                            headers=headers)
+        assert sent3.status_code == 303
+        assert started.wait(5)
+        try:
+            saved_during = client.post("/config", data=after_second | {"text": editor.active_text, "action": "save_apply"},
+                                       headers=headers)
+            assert saved_during.status_code == 303
+            assert re.fullmatch(r"/config\?saved=1&until=\d+", saved_during.headers["location"])
+            during_page = client.get(saved_during.headers["location"])
+            assert 'data-refresh-seconds="3"' in during_page.text
+            assert f'<details class="config-folded" id="config-folded-{second["id"]}">' in during_page.text
+            assert during_page.text.index("Third inflight") < during_page.text.index(f'id="config-folded-{second["id"]}"')
+            assert "Waiting for the agent" in during_page.text
+            # Also check /config?turn=3&until=... shows both inline waiting and folded prior turns
+            turn_page = client.get(sent3.headers["location"])
+            assert 'id="config-text"' in turn_page.text and 'data-refresh-seconds="3"' in turn_page.text
+            assert turn_page.text.index("Third inflight") < turn_page.text.index(f'id="config-folded-{second["id"]}"')
+        finally:
+            release.set()
+        _finished_turn(client)
+        assert 'data-refresh-seconds=' not in client.get(saved_during.headers["location"]).text
+        # Save requiring activation + finished chat turn still polls until editor.activate()
+        new_text = editor.active_text.replace("timeout = 110", "timeout = 125")
+        pending_save = client.post("/config", data=_fields(during_page) | {"text": new_text, "action": "save_apply"},
+                                   headers=headers)
+        assert pending_save.status_code == 303
+        assert re.fullmatch(r"/config\?saved=1&until=\d+", pending_save.headers["location"])
+        assert 'data-refresh-seconds="3"' in client.get(pending_save.headers["location"]).text
+        editor.activate()
+        assert 'data-refresh-seconds=' not in client.get(pending_save.headers["location"]).text
+        # Clear resets folded_through marker as well
+        cleared = client.post("/config", data=_fields(client.get("/config")) | {"text": editor.active_text, "action": "clear"},
+                              headers=headers)
+        assert cleared.status_code == 200
+        state = client.get("/api/config/conversation").json()
+        assert state["turns"] == [] and state["folded_through"] == 0 and state["latest"] == 0
+
+
+def test_pending_merge_stays_on_editor_and_transitions_to_review(editor, tmp_path, monkeypatch):
+    base = editor.active_text
+    latest = base.replace("timeout = 110", "timeout = 150")
+    draft = base + "monitor_limit = 7\n"
+    merged = latest + "monitor_limit = 7\n"
+    started, release = threading.Event(), threading.Event()
+
+    def respond(config, messages):
+        started.set()
+        assert release.wait(5)
+        return "Merged cleanly.", merged
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        form = _fields(client.get("/config")) | {"text": draft, "action": "save_apply"}
+        publish(tmp_path / "writer", CONFIG_PATH, latest)
+        conflict = client.post("/config", data=form, headers=headers)
+        assert conflict.status_code == 409
+        assert started.wait(5)
+        try:
+            review = client.post("/config", data=form | {"action": "review-1"}, headers=headers)
+            assert review.status_code == 303
+            pending = client.get(review.headers["location"])
+            assert pending.status_code == 200 and 'data-refresh-seconds="3"' in pending.text
+            assert 'id="config-text"' in pending.text and "monitor_limit = 7" in pending.text
+            assert "Merging your edits." in pending.text and "This updates automatically." in pending.text
+            assert re.search(r'id="config-save"[^>]*disabled', pending.text)
+            assert re.search(r'id="config-send"[^>]*disabled', pending.text)
+            assert _fields(pending)["revision"] == form["revision"]
+        finally:
+            release.set()
+        _finished_turn(client)
+        ready = client.get(review.headers["location"])
+        assert 'data-refresh-seconds=' not in ready.text
+        assert "Review merged changes" in ready.text and "<ins>+monitor_limit = 7</ins>" in ready.text
