@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socketserver
+import ssl
 import stat
 import threading
 import time
@@ -142,21 +143,37 @@ class _ModelRequest(BaseHTTPRequestHandler):
         if not 0 < size <= 32 * 1024 * 1024 or self.headers.get("Transfer-Encoding"):
             self.send_error(413)
             return
+        from .models import resolve_api_key
+
         scheme, host, port, path = self.server.endpoint
         client_type = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         timeout = max(0.01, self.server.deadline - time.monotonic())
-        client = client_type(host, port=port, timeout=timeout)
+        client = (
+            client_type(host, port=port, timeout=timeout, context=ssl.create_default_context())
+            if scheme == "https"
+            else client_type(host, port=port, timeout=timeout)
+        )
         try:
             payload = json.loads(self.rfile.read(size))
             if (time.monotonic() >= self.server.deadline or not isinstance(payload, dict) or
-                    payload.get("model") != self.server.model):
+                    payload.get("model") != self.server.sandbox_model):
                 self.send_error(400)
                 return
+            try:
+                api_key = resolve_api_key(self.server.api_key_env)
+            except HarnessError as exc:
+                self.server.diagnostics.append(str(exc))
+                self.send_error(502)
+                return
+            payload["model"] = self.server.model
             apply_reasoning(payload, self.server.reasoning_effort)
-            client.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            if api_key is not None:
+                headers["Authorization"] = f"Bearer {api_key}"
+            client.request("POST", path, json.dumps(payload), headers)
             with client.getresponse() as upstream:
                 if upstream.status >= 300:
-                    self.server.diagnostics.append(f"Local model endpoint returned HTTP {upstream.status}")
+                    self.server.diagnostics.append(f"Model endpoint returned HTTP {upstream.status}")
                 self.send_response(upstream.status)
                 self.send_header("Content-Type", upstream.getheader("Content-Type", "application/json"))
                 self.end_headers()
@@ -168,11 +185,11 @@ class _ModelRequest(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
         except ConnectionRefusedError:
-            self.server.diagnostics.append("Local model endpoint refused the connection")
+            self.server.diagnostics.append("Model endpoint refused the connection")
         except TimeoutError:
-            self.server.diagnostics.append("Local model endpoint request timed out")
+            self.server.diagnostics.append("Model endpoint request timed out")
         except (OSError, ValueError, http.client.HTTPException):
-            self.server.diagnostics.append("Local model endpoint request or response could not be read")
+            self.server.diagnostics.append("Model endpoint request or response could not be read")
         finally:
             client.close()
 
@@ -205,10 +222,21 @@ class _ModelSocket(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 @contextlib.contextmanager
-def _model_socket(path, endpoint, model, timeout, *, reasoning_effort=DEFAULT_REASONING_EFFORT):
+def _model_socket(
+    path,
+    endpoint,
+    model,
+    timeout,
+    *,
+    reasoning_effort=DEFAULT_REASONING_EFFORT,
+    api_key_env=None,
+    sandbox_model=None,
+):
     with _ModelSocket(str(path), _ModelRequest) as server:
         server.endpoint = endpoint
         server.model = model
+        server.sandbox_model = sandbox_model or model
+        server.api_key_env = api_key_env
         server.reasoning_effort = reasoning_effort
         server.deadline = time.monotonic() + timeout
         server.diagnostics = deque(maxlen=8)
