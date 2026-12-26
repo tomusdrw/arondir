@@ -12,8 +12,13 @@ from arondir import cli
 
 def configuration(tmp_path):
     p = tmp_path / "worker.toml"
-    p.write_text(f'data_dir = "{tmp_path / "state"}"\nowner = "example-bot"\n'
-                 'allowed_repos = ["example/*"]\nmodel = "test"\nendpoint = "http://localhost:8000/v1"\n')
+    p.write_text(
+        f'data_dir = "{tmp_path / "state"}"\nowner = "example-bot"\n'
+        'allowed_repos = ["example/*"]\n'
+        'endpoints = { default = { url = "http://localhost:8000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "test" } }\n'
+        'routing = { default = "default" }\n'
+    )
     return p
 
 

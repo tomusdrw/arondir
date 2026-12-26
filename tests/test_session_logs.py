@@ -17,6 +17,7 @@ from arondir.harness import Harness, HarnessError, _OpenCodeAnswer
 from arondir.pi_harness import PiHarness, _PiActivity
 from arondir.session_log import read_session
 from arondir.telemetry import Trace
+from model_fixtures import model_config
 from arondir.web import create_app
 
 
@@ -52,7 +53,7 @@ out.write(b'\xa9"}}\n{"type":"step_finish","part":{"reason":"stop"}}')
         if fields.get("tool") == "read":
             ack.touch()
 
-    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=8, rules_file=""), emit)
+    harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=8, rules_file=""), emit)
     assert harness.ask("planning", tmp_path, "test") == "café"
     assert [row["kind"] for event, row in events if event == "harness_event"] == [
         "step_start", "tool_use", "text", "step_finish",
@@ -65,8 +66,8 @@ def test_pi_progress_is_visible_without_putting_transcripts_in_job_logs(tmp_path
     monkeypatch.setenv("MODEL_TOKEN", "opaque-value")
     trace = Trace(tmp_path, "run")
     emit = QueueEvents(trace, None)
-    config = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=8, data_dir=str(tmp_path),
-                  owner="bot", allowed_repos=["acme/*"])
+    config = model_config("http://127.0.0.1/v1", "test", timeout=8, data_dir=str(tmp_path),
+                          owner="bot", allowed_repos=["acme/*"])
     _, workflow = components(config, emit)
     pi = PiHarness(config, workflow.harness, emit)
     state = {}
@@ -189,7 +190,7 @@ def test_opencode_outputs_are_redacted_and_replace_neither_answer_nor_trace(tmp_
 
 def test_autoresearch_records_each_measurement_once_as_it_arrives(tmp_path):
     trace = Trace(tmp_path, "run")
-    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    cfg = model_config("http://127.0.0.1/v1", "test", timeout=10)
     pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
     work = tmp_path / "work"
     (work / ".auto").mkdir(parents=True)
@@ -209,7 +210,7 @@ def test_autoresearch_records_each_measurement_once_as_it_arrives(tmp_path):
 
 def test_experiments_follow_byte_offsets_when_the_log_window_moves(tmp_path, monkeypatch):
     trace = Trace(tmp_path, "run")
-    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    cfg = model_config("http://127.0.0.1/v1", "test", timeout=10)
     pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
     work = tmp_path / "work"
     (work / ".auto").mkdir(parents=True)
@@ -249,7 +250,7 @@ def test_experiments_follow_byte_offsets_when_the_log_window_moves(tmp_path, mon
 @pytest.fixture
 def pi_log(tmp_path):
     trace = Trace(tmp_path, "run")
-    config = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    config = model_config("http://127.0.0.1/v1", "test", timeout=10)
     pi = PiHarness(config, Harness(config, trace.emit, session=trace.session), trace.emit)
     work = tmp_path / "work"
     (work / ".auto").mkdir(parents=True)
@@ -746,7 +747,7 @@ def test_incompatible_session_database_leaves_the_run_timeline_readable(tmp_path
 
 def test_pi_treats_excessive_json_nesting_as_a_malformed_event(tmp_path):
     trace = Trace(tmp_path, "run")
-    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    cfg = model_config("http://127.0.0.1/v1", "test", timeout=10)
     pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
     pi._handle_rpc_line(b"[" * 5000 + b"]" * 5000, None, {})
     assert json.loads(trace.path.read_text())["kind"] == "malformed"
@@ -772,7 +773,7 @@ print('invalid event containing a private value')
     monkeypatch.setattr("arondir.harness.build_base_bwrap", lambda *a, **k: ([sys.executable, str(script)], []))
     monkeypatch.setattr("arondir.harness.shutil.which", lambda name: "/unused")
     trace = Trace(tmp_path, "run")
-    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5, rules_file=""),
+    harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=5, rules_file=""),
                       trace.emit, session=trace.session)
     with pytest.raises(HarnessError, match="malformed"):
         harness.ask("reviewing", tmp_path, "test")
@@ -784,7 +785,7 @@ print('invalid event containing a private value')
 def test_pi_deltas_do_not_reveal_raw_thinking_partial_secrets_or_file_edits(tmp_path, monkeypatch):
     monkeypatch.setenv("MODEL_TOKEN", "opaque_value_12345")
     trace = Trace(tmp_path, "run")
-    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    cfg = model_config("http://127.0.0.1/v1", "test", timeout=10)
     pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
     state = {}
     for kind, delta in [
@@ -802,7 +803,7 @@ def test_pi_deltas_do_not_reveal_raw_thinking_partial_secrets_or_file_edits(tmp_
 def test_pi_final_messages_and_tool_rows_keep_partial_credentials_redacted(tmp_path, monkeypatch):
     monkeypatch.setenv("MODEL_TOKEN", "opaque_value_12345")
     trace = Trace(tmp_path, "run")
-    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    cfg = model_config("http://127.0.0.1/v1", "test", timeout=10)
     pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit)
     state = {}
 
@@ -839,7 +840,7 @@ def test_secret_prefixes_are_scrubbed_inside_messages_commands_and_tool_output(t
 
 def test_pi_text_end_flushes_a_fast_burst_without_waiting_for_the_turn(tmp_path):
     trace = Trace(tmp_path, "run")
-    cfg = dict(endpoint="http://127.0.0.1/v1", model="test", timeout=10)
+    cfg = model_config("http://127.0.0.1/v1", "test", timeout=10)
     pi = PiHarness(cfg, Harness(cfg, trace.emit, session=trace.session), trace.emit, clock=lambda: 1)
     state = {}
     for update in [

@@ -138,8 +138,12 @@ def test_issue_or_bad_webhook_cannot_enqueue_work(tmp_path):
 
 def config_file(root):
     path = root / "worker.toml"
-    path.write_text(f'data_dir = "{root / "state"}"\nowner = "worker"\nallowed_repos = ["acme/*"]\n'
-                    'model = "test"\nendpoint = "http://localhost:8000/v1"\n[reviews]\nenabled = true\n')
+    path.write_text(
+        f'data_dir = "{root / "state"}"\nowner = "worker"\nallowed_repos = ["acme/*"]\n'
+        'endpoints = { default = { url = "http://localhost:8000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "test" } }\n'
+        'routing = { default = "default" }\n[reviews]\nenabled = true\n'
+    )
     return path
 
 

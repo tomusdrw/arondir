@@ -285,7 +285,12 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
 
     def _model_context(self, profile):
         ctx = getattr(self.harness, "model_context", None)
-        return ctx(profile) if callable(ctx) else nullcontext()
+        if not callable(ctx):
+            return nullcontext()
+        manager = ctx(profile)
+        if not (hasattr(manager, "__enter__") and hasattr(manager, "__exit__")):
+            return nullcontext()
+        return manager
 
     @property
     def github(self):

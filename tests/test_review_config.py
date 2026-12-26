@@ -14,8 +14,9 @@ def config_for(tmp_path, settings=""):
         f'data_dir = "{tmp_path / "state"}"\n'
         'owner = "worker"\n'
         'allowed_repos = ["Org/*", "team/app"]\n'
-        'model = "local"\n'
-        'endpoint = "http://localhost:9000/v1"\n'
+        'endpoints = { default = { url = "http://localhost:9000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "local" } }\n'
+        'routing = { default = "default" }\n'
         + settings,
         encoding="utf-8",
     )

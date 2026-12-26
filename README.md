@@ -15,7 +15,7 @@ Arondir implements externally written specs. Two companion tools cover dependenc
 
 ## Install
 
-The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply a local OpenAI-compatible chat completions endpoint on loopback, GitHub credentials and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
+The container image includes OpenCode, `pi` with `pi-autoresearch`, the GitHub CLI (`gh`), Git, Python and bubblewrap. Supply one or more OpenAI-compatible chat completions endpoints (local loopback servers and/or remote HTTPS providers such as OpenRouter), GitHub credentials and the build tools needed by your target repositories. For Docker host requirements, see the [Nori deployment guide](deploy/README.md).
 
 | Source install requirement | How Arondir uses it |
 | --- | --- |
@@ -41,9 +41,46 @@ gh api --hostname github.com user --jq .login  # must match owner
 
 Edit the [example configuration](config.example.toml) for your login, repository allowlist, private specs remote, model endpoint and verification commands. The default config path is `~/.config/arondir/config.toml`. Override it with `ARONDIR_CONFIG` or `arondir --config FILE …`. Use a dedicated private data directory and one active controller per worker identity. Stop earlier schedules that implement or maintain assignments for that identity before enabling Arondir. An external spec writer can keep running.
 
-#### Choose the reasoning effort
+#### Configure endpoints, model profiles, and task routing
 
-The top-level `reasoning_effort` setting applies to OpenCode, Pi, task conversations, configuration suggestions and tool-free interpretation. Arondir requests `"high"` by default. Choose `"medium"` or `"low"` to reduce the requested effort, or `"default"` to omit the parameter. The configured model and endpoint determine whether the setting takes effect. Higher effort may increase response time.
+Define one or more OpenAI-compatible endpoints under `[endpoints.<name>]`, bind named model labels under `[models.<label>]` (with `endpoint`, `model`, `reasoning_effort`, and optional per-model `timeout`), and assign labels to tasks under `[routing]`:
+
+```toml
+[endpoints.local]
+url = "http://127.0.0.1:8080/v1"
+
+[endpoints.openrouter]
+url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+
+[models.local-coder]
+endpoint = "local"
+model = "qwen3-coder"
+reasoning_effort = "high"
+
+[models.or-fast]
+endpoint = "openrouter"
+model = "anthropic/claude-haiku-4.5"
+reasoning_effort = "low"
+timeout = 180
+
+[models.or-smart]
+endpoint = "openrouter"
+model = "anthropic/claude-sonnet-4.6"
+reasoning_effort = "high"
+timeout = 300
+
+[routing]
+default = "local-coder"
+implementation = "local-coder"
+autoresearch = "local-coder"
+pr_review = "or-fast"
+pr_review_verify = "or-smart"
+```
+
+- **Endpoints & credentials:** Loopback endpoints accept `http` or `https`; non-loopback endpoints require `https`. Set `api_key_env` to the host environment variable name holding the Bearer token (never store the secret in TOML). Sandboxes remain completely networkless—the host-side Unix socket relay attaches the Bearer header and rewrites slash/colon model IDs transparently. When `ARONDIR_CONFIG_SYNC=1` is enabled, `[endpoints.*]` stays pinned to the host bootstrap while `[models.*]` and `[routing]` remain editable from the dashboard Config editor.
+- **Reasoning effort & timeouts:** Each `[models.<label>]` defaults to `reasoning_effort = "high"` (`"low"`, `"medium"`, `"high"`, or `"default"` to omit the parameter). An optional per-model `timeout` caps model calls and stages only; non-model verification checks keep the top-level `timeout`.
+- **Automatic migration:** Existing configs with top-level `endpoint`, `model`, and optional `reasoning_effort` are automatically migrated into `[endpoints.default]`, `[models.default]`, and `[routing]` on startup (both on the host file and in Git when `ARONDIR_CONFIG_SYNC=1` runs `arondir serve`).
 
 Arondir accepts a complete JSON object, including one enclosed in a Markdown code fence. Invalid agent reports can receive up to two corrections. Corrections cannot rerun edits or supply new review IDs and replies. An unreadable benchmark review gets one fresh read-only assessment of the original evidence. An explicit rejection stands. The controller still checks permissions, Git state, benchmark values and command results.
 
@@ -382,7 +419,7 @@ locked: true
 Verify every new or modified handler checks authentication and ownership before reading or mutating records.
 ```
 
-To customize reviews per repository, commit `.arondir/review.toml` and optional `.arondir/reviews/*.md` files on the target base branch. In `.arondir/review.toml`, `[rules.<id>]` adjusts metadata (`enabled`, `severity`, `pass`, `paths`, `exclude`) on unlocked built-in or global rules, while a colliding `.arondir/reviews/<id>.md` file attaches as an untrusted addendum rather than replacing the trusted rule body:
+To customize reviews per repository, commit `.arondir/review.toml` and optional `.arondir/reviews/*.md` files on the target base branch. In `.arondir/review.toml`, `[rules.<id>]` adjusts metadata (`enabled`, `severity`, `pass`, `model`, `paths`, `exclude`) on unlocked built-in or global rules (and rule frontmatter in global or repository `*.md` files also supports `model: <label>`). Rules assigned different `model` labels are automatically split into separate `(pass, model)` passes within `reviews.max_passes`; unknown labels emit a warning and fall back to the `pr_review` default model. A colliding `.arondir/reviews/<id>.md` file attaches as an untrusted addendum rather than replacing the trusted rule body:
 
 ```toml
 # .arondir/review.toml
@@ -394,6 +431,7 @@ enabled = false
 
 [rules.defects]
 pass = "core"
+model = "or-smart"
 ```
 
 Arondir also continues to read [AGENTS.md](https://agents.md/) (root and directories containing changed code), root `CLAUDE.md`, `.github/copilot-instructions.md`, [CodeRabbit path instructions](https://docs.coderabbit.ai/pr-reviews/review-instructions) in root `.coderabbit.yaml` or `.coderabbit.yml`, and [instruction documents](https://docs.coderabbit.ai/configuration/documents) under root `.coderabbit/instructions/`. Supported patterns include `*`, `**`, `?`, bracket classes and a single brace list. Custom checks, nested package configurations and full Minimatch syntax are outside this subset.

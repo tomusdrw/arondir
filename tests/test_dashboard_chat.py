@@ -13,6 +13,7 @@ from arondir import cli, dashboard_chat, draft_agent
 from arondir.coordination import Store, WORK_TYPES
 from arondir.inbox import InboxWorker
 from arondir.web import FORM_CSP_HEADER, create_app
+from model_fixtures import model_config
 
 ORIGIN = {"Origin": "https://testserver"}
 
@@ -21,10 +22,10 @@ ORIGIN = {"Origin": "https://testserver"}
 def env(tmp_path):
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()
-    config = {
-        "owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["acme/*"],
-        "mcp": {"enabled": True}, "autoresearch": {"max_iterations_limit": 50},
-    }
+    config = model_config(
+        owner="worker", data_dir=str(tmp_path), allowed_repos=["acme/*"],
+        mcp={"enabled": True}, autoresearch={"max_iterations_limit": 50},
+    )
     worker.write_capabilities(config, sorted(WORK_TYPES))
     app = create_app(
         logs_dir=worker.logs_dir, public_state_dir=worker.public_state_dir, inbox_dir=worker.inbox_dir,
@@ -185,7 +186,9 @@ def test_model_http_failure_is_actionable_without_recording_the_body(env, capsys
             self.wfile.write(b"private provider response")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), BusyModel) as model:
-        config.update(model="test", endpoint=f"http://127.0.0.1:{model.server_port}/v1", timeout=5)
+        config["endpoints"]["default"]["url"] = f"http://127.0.0.1:{model.server_port}/v1"
+        config["models"]["default"]["model"] = "test"
+        config["timeout"] = 5
         server = threading.Thread(target=model.handle_request, daemon=True)
         server.start()
         response = client.post("/chat", headers=ORIGIN, data={
@@ -330,7 +333,9 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
 
     monkeypatch.setattr(cli, "_run_pass", busy_worker)
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
-        config.update(model="test", endpoint=f"http://127.0.0.1:{model.server_port}/v1", timeout=5)
+        config["endpoints"]["default"]["url"] = f"http://127.0.0.1:{model.server_port}/v1"
+        config["models"]["default"]["model"] = "test"
+        config["timeout"] = 5
         server = threading.Thread(target=model.serve_forever, args=(0.05,), daemon=True)
         supervisor = threading.Thread(target=cli.serve, args=(config, worker.data_dir), kwargs={"stop_event": stop})
         server.start()

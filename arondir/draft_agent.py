@@ -122,13 +122,14 @@ def _complete_pr_link(tasks, links: set[str]):
     return tasks, recovered
 
 
-def _chat_completion(config: dict, messages: list[dict], *, timeout_limit: int = _ATTEMPT_TIMEOUT) -> dict:
+def _chat_completion(config: dict, messages: list[dict]) -> dict:
     profile = resolve_model(config, "chat")
-    return request_json(profile, messages, timeout_limit=timeout_limit, max_bytes=256 * 1024)
+    limit = min(config.get("_attempt_timeout", _ATTEMPT_TIMEOUT), _ATTEMPT_TIMEOUT)
+    return request_json(profile, messages, timeout_limit=limit, max_bytes=256 * 1024)
 
 
-def _proposal(config, messages, links, repos, caps, *, timeout_limit: int = _ATTEMPT_TIMEOUT):
-    answer = _chat_completion(config, messages, timeout_limit=timeout_limit)
+def _proposal(config, messages, links, repos, caps):
+    answer = _chat_completion(config, messages)
     reply = answer["reply"]
     try:
         tasks, recovered = _complete_pr_link(answer.get("tasks", []), links)
@@ -168,8 +169,8 @@ def _plan_messages(config: dict, chat: dict, caps: dict, links: set[str]) -> lis
     return messages
 
 
-def ask_agent(config: dict, messages: list[dict], *, timeout_limit: int = _ATTEMPT_TIMEOUT) -> tuple[str, str]:
-    answer = _chat_completion(config, messages, timeout_limit=timeout_limit)
+def ask_agent(config: dict, messages: list[dict]) -> tuple[str, str]:
+    answer = _chat_completion(config, messages)
     # A clarification can leave the user's current draft unchanged.
     try:
         draft = draft_text(answer.get("draft", ""))
@@ -187,12 +188,12 @@ def _draft_messages(chat: dict) -> list[dict]:
     return messages
 
 
-def _attempt(config, messages, chat, caps, links, *, timeout_limit: int = _ATTEMPT_TIMEOUT):
+def _attempt(config, messages, chat, caps, links):
     try:
         if "tasks" in chat:
-            reply, result = _proposal(config, messages, links, chat["session_repos"], caps, timeout_limit=timeout_limit)
+            reply, result = _proposal(config, messages, links, chat["session_repos"], caps)
         else:
-            reply, result = ask_agent(config, messages, timeout_limit=timeout_limit)
+            reply, result = ask_agent(config, messages)
         if not isinstance(reply, str) or not reply.strip() or "\x00" in reply or len(reply.encode()) > MAX_MESSAGE_BYTES:
             raise PlanError("Return a short, non-empty reply of at most 8 KiB without NUL bytes.")
         return reply, result
@@ -224,14 +225,16 @@ def _answer(config: dict, chat: dict, root: Path) -> None:
         messages = _draft_messages(chat)
 
     max_wait = _MAX_ATTEMPTS * _ATTEMPT_TIMEOUT
-    profile = resolve_model(config, "chat")
-    remaining = min(profile.timeout, max_wait)
+    has_models = all(key in config for key in ("endpoints", "models", "routing"))
+    configured_timeout = resolve_model(config, "chat").timeout if has_models else config.get("timeout", max_wait)
+    remaining = min(configured_timeout, max_wait)
     deadline = time.monotonic() + remaining
     instructions = messages[0]["content"]
     errors = []
     while True:
         try:
-            reply, result = _attempt(config, messages, chat, caps, links, timeout_limit=min(remaining, _ATTEMPT_TIMEOUT))
+            attempt = config | {"_attempt_timeout": min(remaining, _ATTEMPT_TIMEOUT)}
+            reply, result = _attempt(attempt, messages, chat, caps, links)
             break
         except (PlanError, TimeoutError) as exc:
             errors.append("The model timed out. Keep the reply concise." if isinstance(exc, TimeoutError) else str(exc))

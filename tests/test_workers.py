@@ -15,8 +15,9 @@ from arondir.workflow import Workflow
 
 BASE = """owner = "example-bot"
 allowed_repos = ["example/*"]
-model = "test"
-endpoint = "http://localhost:8000/v1"
+endpoints = { default = { url = "http://localhost:8000/v1" } }
+models = { default = { endpoint = "default", model = "test" } }
+routing = { default = "default" }
 """
 
 

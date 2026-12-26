@@ -9,17 +9,18 @@ from arondir.conversations import Conversations
 from arondir.coordination import Store, WORK_TYPES
 from arondir.draft_agent import process_turn
 from arondir.inbox import InboxClient, InboxWorker
+from model_fixtures import model_config
 
 
 @pytest.fixture
 def env(tmp_path):
-    config = {
-        "data_dir": str(tmp_path),
-        "owner": "worker",
-        "allowed_repos": ["example/*"],
-        "mcp": {"enabled": True},
-        "autoresearch": {"default_max_iterations": 5, "max_iterations_limit": 10},
-    }
+    config = model_config(
+        data_dir=str(tmp_path),
+        owner="worker",
+        allowed_repos=["example/*"],
+        mcp={"enabled": True},
+        autoresearch={"default_max_iterations": 5, "max_iterations_limit": 10},
+    )
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()
     worker.write_capabilities(config, sorted(WORK_TYPES))
