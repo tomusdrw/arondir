@@ -460,15 +460,25 @@ def _build_bench_config(
     max_passes: int,
     instructions: str,
     rules_file: str,
+    api_key_env: str | None = None,
 ) -> dict:
     resolved_rules_dir = str(Path(rules_dir).resolve()) if rules_dir else ""
+    ep_spec: dict[str, str] = {"url": endpoint}
+    if api_key_env:
+        ep_spec["api_key_env"] = api_key_env
     return {
         "owner": owner,
         "allowed_repos": [repo],
         "data_dir": str(data_dir),
-        "endpoint": endpoint,
-        "model": model,
-        "reasoning_effort": reasoning_effort,
+        "endpoints": {"default": ep_spec},
+        "models": {
+            "default": {
+                "endpoint": "default",
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            }
+        },
+        "routing": {"default": "default"},
         "timeout": timeout,
         "rules_file": rules_file,
         "auto_prepare": False,
@@ -1010,9 +1020,15 @@ def score_run_with_judge(
     if harness is None:
         with tempfile.TemporaryDirectory(prefix="arondir-judge-") as td:
             cfg = {
-                "endpoint": endpoint,
-                "model": model,
-                "reasoning_effort": reasoning_effort,
+                "endpoints": {"default": {"url": endpoint}},
+                "models": {
+                    "default": {
+                        "endpoint": "default",
+                        "model": model,
+                        "reasoning_effort": reasoning_effort,
+                    }
+                },
+                "routing": {"default": "default"},
                 "timeout": timeout,
                 "data_dir": td,
                 "rules_file": "",

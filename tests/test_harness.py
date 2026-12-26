@@ -15,6 +15,7 @@ from arondir.discovery import PreparationBlocked, ProjectMetadataError
 from arondir.harness import Harness, HarnessError, _OpenCodeAnswer, _answer, _model_socket, ask_structured
 from arondir.session_log import read_session
 from arondir.telemetry import Trace
+from model_fixtures import model_config
 
 
 class SyntheticModel(BaseHTTPRequestHandler):
@@ -183,8 +184,8 @@ class HarnessTests(unittest.TestCase):
                 """printf '%s\\n' '{"type":"text","part":{"text":"ok"}}' '{"type":"step_finish","part":{"reason":"stop"}}'\n"""
             )
             opencode.chmod(0o755)
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
-                                   timeout=5, data_dir=directory, rules_file=""), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=5,
+                                           data_dir=directory, rules_file=""), lambda *a, **k: None)
             which = shutil.which
             with patch("arondir.harness.shutil.which",
                        side_effect=lambda name: str(opencode) if name == "opencode" else which(name)):
@@ -207,8 +208,8 @@ class HarnessTests(unittest.TestCase):
                 "    subprocess.run([sys.executable, '-I', '-c', 'import arondir; assert arondir.candidate'], "
                 "cwd='/tmp', check=True)\n"
             )
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=30,
-                                   data_dir=directory), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=30,
+                                           data_dir=directory), lambda *a, **k: None)
             results = []
             harness.project_checks(checkout, None, ["python3 -m pytest -q"],
                                    lambda number, command, run: results.append(run()))
@@ -244,8 +245,8 @@ class HarnessTests(unittest.TestCase):
                 "printf 'installed' > candidate\n"
             )
             pnpm.chmod(0o755)
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
-                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test",
+                                           timeout=5, data_dir=directory), lambda *a, **k: None)
             command = "test ! -e .git/config && test \"$(node --version)\" = v24.22.2 && cat candidate-link"
             results = []
             harness.project_checks(checkout, runtime, [command],
@@ -296,8 +297,8 @@ class HarnessTests(unittest.TestCase):
                 """printf '%s\\n' '{"type":"text","part":{"text":"repaired"}}' '{"type":"step_finish","part":{"reason":"stop"}}'\n"""
             )
             opencode.chmod(0o755)
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5,
-                                   data_dir=directory, rules_file=""), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=5,
+                                           data_dir=directory, rules_file=""), lambda *a, **k: None)
             which = shutil.which
             with patch("arondir.harness.shutil.which",
                        side_effect=lambda name: str(opencode) if name == "opencode" else which(name)):
@@ -322,8 +323,8 @@ class HarnessTests(unittest.TestCase):
                           else "echo 'ERR_PNPM_NO_OFFLINE_TARBALL private diagnostic' >&2\nexit 1")
                 executable.write_text(f"#!/bin/sh\n{script}\n")
                 executable.chmod(0o755)
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
-                                   timeout=5, data_dir=directory), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test",
+                                           timeout=5, data_dir=directory), lambda *a, **k: None)
             with self.assertRaisesRegex(PreparationBlocked, "Populate the prepared store") as blocked:
                 harness.project_checks(checkout, runtime, ["false"], lambda *args: self.fail("check ran"))
             self.assertNotIsInstance(blocked.exception, ProjectMetadataError)
@@ -353,13 +354,55 @@ class HarnessTests(unittest.TestCase):
                         harness.project_checks(checkout, runtime, (), None)
                     self.assertNotIsInstance(infra.exception, ProjectMetadataError)
 
-    def test_nonlocal_endpoint_is_rejected(self):
+    def test_unsafe_endpoint_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
-            for endpoint in ("https://example.test/v1", "http://127.0.0.1.evil.test/v1",
+            for endpoint in ("http://example.test/v1", "http://127.0.0.1.evil.test/v1",
+                             "https://169.254.169.254/v1", "https://0.0.0.0/v1",
                              "http://secret@localhost/v1", "http://localhost/v1?token=secret"):
                 with self.subTest(endpoint=endpoint), self.assertRaises(HarnessError):
-                    Harness(dict(endpoint=endpoint, model="test", timeout=5, data_dir=directory),
+                    Harness(model_config(endpoint, "test", timeout=5, data_dir=directory),
                             lambda *args, **kwargs: None)
+
+    def test_model_context_and_model_timeout_do_not_shorten_sandbox_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = {
+                "endpoints": {
+                    "local": {"url": "http://127.0.0.1:8080/v1"},
+                    "openrouter": {"url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
+                },
+                "models": {
+                    "local-coder": {"endpoint": "local", "model": "qwen3-coder", "reasoning_effort": "high"},
+                    "or-fast": {
+                        "endpoint": "openrouter",
+                        "model": "anthropic/claude-haiku-4.5",
+                        "reasoning_effort": "low",
+                        "timeout": 180,
+                    },
+                },
+                "routing": {"default": "local-coder", "pr_review": "or-fast"},
+                "timeout": 900,
+                "data_dir": directory,
+                "rules_file": "",
+            }
+            from arondir.models import resolve_model
+
+            harness = Harness(cfg, lambda *a, **k: None)
+            self.assertEqual(harness.model, "qwen3-coder")
+            self.assertEqual(harness.sandbox_model, "qwen3-coder")
+            self.assertEqual(harness.timeout, 900)
+            self.assertEqual(harness.model_timeout, 900)
+
+            with harness.model_context(resolve_model(cfg, "pr_review")):
+                self.assertEqual(harness.model, "anthropic/claude-haiku-4.5")
+                self.assertEqual(harness.sandbox_model, "or-fast")
+                self.assertEqual(harness.api_key_env, "OPENROUTER_API_KEY")
+                self.assertEqual(harness.reasoning_effort, "low")
+                # Non-model sandbox timeout stays 900 while model_timeout is 180.
+                self.assertEqual(harness.timeout, 900)
+                self.assertEqual(harness.model_timeout, 180)
+
+            self.assertEqual(harness.model, "qwen3-coder")
+            self.assertEqual(harness.model_timeout, 900)
 
     def test_extracts_final_turn_text(self):
         events = [
@@ -427,7 +470,7 @@ class HarnessTests(unittest.TestCase):
         self._require_sandbox()
         with tempfile.TemporaryDirectory() as directory:
             trace = Trace(Path(directory), "run")
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5), trace.emit)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=5), trace.emit)
             checkout = Path(directory) / "work"
             checkout.mkdir()
             output = harness.check(checkout, "printf '%0262144dstdout-end' 0; printf '%0131072dstderr-end' 0 >&2")
@@ -450,14 +493,14 @@ class HarnessTests(unittest.TestCase):
     def test_verbose_check_still_times_out(self):
         self._require_sandbox()
         with tempfile.TemporaryDirectory() as directory:
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=1), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=1), lambda *a, **k: None)
             with self.assertRaisesRegex(HarnessError, "exceeded its timeout"):
                 harness.check(Path(directory), "printf '%0131072d' 0; sleep 10")
 
     def test_setup_and_model_output_limits_still_stop_the_sandbox(self):
         self._require_sandbox()
         with tempfile.TemporaryDirectory() as directory:
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=5), lambda *a, **k: None)
             for stage, on_line in (("project_setup", None), ("planning", self.fail)):
                 with self.subTest(stage=stage), self.assertRaisesRegex(HarnessError, "exceeded its output limit"):
                     harness._run(stage, Path(directory), [], ["/bin/bash", "-c", "printf '%0100d' 0"],
@@ -481,8 +524,8 @@ class HarnessTests(unittest.TestCase):
             tool = tools / "fixture-check"
             tool.write_text("#!/bin/sh\necho evidence\n")
             tool.chmod(0o755)
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
-                                   timeout=5, data_dir=directory, toolchains=["fixture"]),
+            harness = Harness(model_config("http://127.0.0.1/v1", "test",
+                                           timeout=5, data_dir=directory, toolchains=["fixture"]),
                               lambda *a, **k: None)
             command = (
                 "set -eu\n"
@@ -528,9 +571,9 @@ class HarnessTests(unittest.TestCase):
             events = []
             trace = Trace(Path(directory), "run")
             try:
-                harness = Harness(dict(endpoint=f"http://127.0.0.1:{model.server_port}/v1",
-                                       model="fixture-model", timeout=20, data_dir=directory,
-                                       rules_file=str(rules)),
+                harness = Harness(model_config(f"http://127.0.0.1:{model.server_port}/v1",
+                                               "fixture-model", timeout=20, data_dir=directory,
+                                               rules_file=str(rules)),
                                   lambda event, **fields: events.append((event, fields)), session=trace.session)
                 task = "Write proof.txt to demonstrate the harness."
                 answer = harness.ask("planning", checkout, task)
@@ -573,8 +616,8 @@ class HarnessTests(unittest.TestCase):
             bundle = path / "toolchains" / "fixture"
             bundle.mkdir(parents=True)
             host_socket.bind(str(bundle / "sock"))
-            config = dict(endpoint="http://127.0.0.1/v1", model="test",
-                          timeout=5, data_dir=directory, toolchains=["fixture"])
+            config = model_config("http://127.0.0.1/v1", "test",
+                                  timeout=5, data_dir=directory, toolchains=["fixture"])
             with self.assertRaisesRegex(HarnessError, "special file"):
                 Harness(config, lambda *a, **k: None)
             (bundle / "sock").unlink()
@@ -591,8 +634,8 @@ class HarnessTests(unittest.TestCase):
             att_dir = path / "attachments"
             att_dir.mkdir()
             (att_dir / "note.txt").write_text("hello")
-            harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test",
-                                   timeout=5, data_dir=directory, rules_file=""), lambda *a, **k: None)
+            harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=5,
+                                           data_dir=directory, rules_file=""), lambda *a, **k: None)
             captured = []
 
             class FakeProcess:

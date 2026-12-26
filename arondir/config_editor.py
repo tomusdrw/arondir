@@ -19,6 +19,7 @@ from .coordination import specs_git
 from .github import REPO, GitHub
 from .github_auth import APP_KEY_ENV, app_for
 from .local_model import ModelHTTPError, request_json
+from .models import endpoint_secret_envs, migrate_legacy_config_text, resolve_model
 
 CONFIG_PATH = "arondir/config.toml"
 MAX_CONFIG_BYTES = 64 * 1024
@@ -118,7 +119,8 @@ def _smtp_settings(email):
 
 def _complete(active, messages):
     try:
-        answer = request_json(active, messages, timeout_limit=900, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
+        profile = resolve_model(active, "config_editor")
+        answer = request_json(profile, messages, timeout_limit=900, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
         reply, proposal = answer["reply"], answer["text"]
         if not isinstance(reply, str) or not reply.strip() or (proposal is not None and not isinstance(proposal, str)):
             raise ValueError

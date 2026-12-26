@@ -17,6 +17,7 @@ from arondir.inbox import InboxWorker
 from arondir.telemetry import Trace
 from arondir.web import create_app
 from arondir.workflow import VerificationFailure, Workflow
+from model_fixtures import model_config
 
 REPO = "example/app"
 CHECK = "Verification check 1 failed with status 1"
@@ -104,7 +105,7 @@ def test_workflow_records_private_redacted_output_and_matches_only_that_attempt(
 def env(tmp_path):
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()
-    config = {"data_dir": str(tmp_path), "allowed_repos": [REPO], "mcp": {"enabled": True}}
+    config = model_config(data_dir=str(tmp_path), allowed_repos=[REPO], mcp={"enabled": True})
     worker.write_capabilities(config, ["implementation"])
     trace = _failed_run(tmp_path)
     _snapshot(tmp_path, trace)
@@ -272,7 +273,7 @@ def test_automatic_assessment_keeps_the_final_check_when_repair_is_unavailable(t
                    check_number=1, exit_status=1, verification_entry=entry)
         trace.emit("job.failed", error_type="VerificationFailure")
     trace.emit("run.finished", success=False)
-    config = {"data_dir": str(tmp_path), "allowed_repos": [REPO], "mcp": {"enabled": True}}
+    config = model_config(data_dir=str(tmp_path), allowed_repos=[REPO], mcp={"enabled": True})
     model = create_autospec(
         run_diagnostics.request_json,
         return_value={"assessment": "Check the output.", "prompt": "Run the checks."},
@@ -320,17 +321,32 @@ def test_process_diagnosis_calls_real_request_json_with_low_reasoning_and_retrie
         try:
             active_config = {
                 **config,
-                "endpoint": f"http://127.0.0.1:{server.server_port}/v1",
-                "model": "local",
+                "endpoints": {"default": {"url": f"http://127.0.0.1:{server.server_port}/v1"}},
+                "models": {
+                    "default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"},
+                    "diag-med": {"endpoint": "default", "model": "diag-model", "reasoning_effort": "medium"},
+                },
+                "routing": {"default": "default"},
                 "timeout": 10,
-                "reasoning_effort": "high",
             }
             assert client.post(route, data=data, headers=ORIGIN).status_code == 303
             assert run_diagnostics.process_diagnosis(active_config)
+
+            # Explicit routing.diagnostics honors its configured reasoning_effort and model.
+            replies.append(json.dumps({"choices": [{"message": {
+                "content": json.dumps({"assessment": "Explicit model diagnosis.", "prompt": "repo: rerun prettier."}),
+            }}]}).encode())
+            explicit_config = {**active_config, "routing": {"default": "default", "diagnostics": "diag-med"}}
+            result = run_diagnostics._answer(explicit_config, run_diagnostics.Failure(
+                repo="example/widget", stage="verification", problem="check failed",
+            ))
+            assert result["assessment"] == "Explicit model diagnosis."
         finally:
             server.shutdown()
             thread.join(timeout=3)
 
-    assert len(seen) == 2
-    assert all(req["reasoning_effort"] == "low" for req in seen)
+    assert len(seen) == 3
+    assert all(req["reasoning_effort"] == "low" for req in seen[:2])
+    assert seen[2]["model"] == "diag-model"
+    assert seen[2]["reasoning_effort"] == "medium"
     assert "Prettier flagged the file." in client.get(route).text

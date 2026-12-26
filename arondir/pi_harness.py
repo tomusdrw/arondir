@@ -638,7 +638,7 @@ class PiHarness:
             "--provider",
             "arondir",
             "--model",
-            self.harness.model,
+            getattr(self.harness, "sandbox_model", self.harness.model),
             "-e",
             sandbox_ext,
         ]
@@ -828,13 +828,14 @@ class PiHarness:
                 log=log,
             )
 
+        sandbox_model = getattr(self.harness, "sandbox_model", self.harness.model)
         models_payload = {
             "providers": {
                 "arondir": {
                     "baseUrl": "http://127.0.0.1:18491/v1",
                     "api": "openai-completions",
                     "apiKey": "arondir-local",
-                    "models": [{"id": self.harness.model, "name": self.harness.model}],
+                    "models": [{"id": sandbox_model, "name": sandbox_model}],
                 }
             }
         }
@@ -856,9 +857,24 @@ class PiHarness:
                     ))
             argv = self._build_sandbox_argv(resolved_checkout, models_path, sock_path, runtime, resolved_inputs)
 
-            with _model_socket(sock_path, self.harness.endpoint, self.harness.model, effective_deadline,
-                               reasoning_effort=self.harness.reasoning_effort) as broker:
-                self.emit("sandbox_started", stage="autoresearch")
+            active_profile = getattr(self.harness, "active_model", None)
+            with _model_socket(
+                sock_path,
+                self.harness.endpoint,
+                self.harness.model,
+                effective_deadline,
+                reasoning_effort=self.harness.reasoning_effort,
+                api_key_env=getattr(self.harness, "api_key_env", None),
+                sandbox_model=sandbox_model,
+            ) as broker:
+                started_fields = {}
+                if active_profile is not None:
+                    started_fields = {
+                        "model_label": active_profile.label,
+                        "model": active_profile.model,
+                        "endpoint": active_profile.endpoint_name,
+                    }
+                self.emit("sandbox_started", stage="autoresearch", **started_fields)
                 start = self._clock()
                 deadline = start + effective_deadline
                 state: dict = {

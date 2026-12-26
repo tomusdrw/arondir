@@ -556,7 +556,7 @@ def test_score_run_with_judge_attaches_diff_excerpt_and_reasoning_effort(tmp_pat
 
     class CapturingHarness:
         def __init__(self, cfg, emit):
-            captured["reasoning_effort"] = cfg["reasoning_effort"]
+            captured["reasoning_effort"] = cfg["models"]["default"]["reasoning_effort"]
 
         def reason(self, stage, instructions, data):
             captured["stage"] = stage
