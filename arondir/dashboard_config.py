@@ -14,18 +14,29 @@ from .ui import count_badge, escape, icon, refresh_link, settings_heading, statu
 
 
 def _reference():
-    groups = {"Top level": {}}
+    groups: dict[str, tuple[dict, set[str]]] = {"Top level": ({}, set(SCHEMA["required"]))}
     for key, prop in SCHEMA["properties"].items():
         if prop["type"] == "object":
-            groups[f"[{key}]"] = prop.get("properties") or {'"owner/repo"': prop["additionalProperties"]}
+            if prop.get("properties"):
+                groups[f"[{key}]"] = (prop["properties"], set(prop.get("required", ())))
+            else:
+                additional = prop["additionalProperties"]
+                if additional.get("type") == "object" and additional.get("properties"):
+                    placeholder = {"endpoints": "<name>", "models": "<label>"}.get(key, "<name>")
+                    groups[f"[{key}.{placeholder}]"] = (
+                        additional["properties"],
+                        set(additional.get("required", ())),
+                    )
+                else:
+                    groups[f"[{key}]"] = ({'"owner/repo"': additional}, set())
         else:
-            groups["Top level"][key] = prop
+            groups["Top level"][0][key] = prop
     sections = []
-    for section, fields in groups.items():
+    for section, (fields, required) in groups.items():
         rows = []
         for key, prop in fields.items():
             hints = ["list of strings" if prop["type"] == "array" else prop["type"]]
-            if key in SCHEMA["required"]:
+            if key in required:
                 hints.append("required")
             if "default" in prop:
                 hints.append("default " + json.dumps(prop["default"]))

@@ -32,7 +32,7 @@ Return only a JSON object with "reply" (brief explanation) and "text" (the entir
 proposed TOML, or null for a question). The latest draft is authoritative.
 Preserve unrelated settings, formatting and comments. Make the smallest requested
 change. Ask for missing information. Never put credentials into TOML. For repair,
-fix the reported error. Preserve owner, data_dir, specs_url, specs_branch and [github.app],
+fix the reported error. Preserve owner, data_dir, specs_url, specs_branch, [endpoints.*] and [github.app],
 which are set on the host. The operator reviews and saves separately. You cannot
 save, run tools, or change the deployment. The schema describes available fields:
 """ + json.dumps(SCHEMA)
@@ -168,7 +168,12 @@ class ConfigEditor:
         self.secrets = {
             value for name, value in os.environ.items()
             if value and (re.search("password|secret|token|api[_-]?key", name, re.IGNORECASE)
-                          or name in (APP_KEY_ENV, email.get("password_env"), email.get("resend_api_key_env")))
+                          or name in (
+                              APP_KEY_ENV,
+                              email.get("password_env"),
+                              email.get("resend_api_key_env"),
+                              *endpoint_secret_envs(bootstrap),
+                          ))
         }
 
     def _check_text(self, text):
@@ -195,6 +200,8 @@ class ConfigEditor:
                 if draft["autoresearch"][key] != self.bootstrap["autoresearch"][key]:
                     raise ValueError(f"autoresearch.{key} must match the deployment")
             # A change in the repository must never redirect an existing host secret.
+            if draft.get("endpoints", {}) != self.bootstrap.get("endpoints", {}):
+                raise ValueError("endpoints must match the deployment")
             if "app" in draft["github"] and draft["github"]["app"] != self.bootstrap["github"].get("app"):
                 raise ValueError("github.app must match the deployment")
             email = draft["email"]
@@ -241,6 +248,10 @@ class ConfigEditor:
             if not allow_initial and self.mirror.exists():
                 raise EditorError(409, "The configuration was removed. Restore it in the specifications repository.")
             text = self.path.read_bytes().decode()
+            try:
+                text, _ = migrate_legacy_config_text(text)
+            except (ValueError, tomllib.TOMLDecodeError):
+                pass
         self._check_text(text)
         return {"text": text, "head": git.head, "initial": initial,
                 "revision": self._revision(text, initial)}
@@ -263,8 +274,32 @@ class ConfigEditor:
     def start(self, *, persist=True):
         with self._repository() as git:
             saved = self._snapshot(git)
-        self.active = self.validate(saved["text"])
-        self.active_text = saved["text"]
+            text = saved["text"]
+            migrated = False
+            if not saved["initial"]:
+                try:
+                    text, migrated = migrate_legacy_config_text(text)
+                except (ValueError, tomllib.TOMLDecodeError) as exc:
+                    raise EditorError(422, str(exc), _error_line(text, str(exc))) from None
+            active = self.validate(text)
+            if migrated and persist and not saved["initial"]:
+                for attempt in range(3):
+                    if git.write(
+                        CONFIG_PATH,
+                        text,
+                        message="Migrate Arondir configuration to multi-model format",
+                        create=False,
+                    ):
+                        break
+                    if attempt == 2:
+                        raise EditorError(409, "Could not commit migrated configuration to Git. Retry startup.")
+                    saved = self._snapshot(git)
+                    text, migrated = migrate_legacy_config_text(saved["text"])
+                    active = self.validate(text)
+                    if not migrated:
+                        break
+        self.active = active
+        self.active_text = text
         if persist:
             _ensure_dir(self.directory)
             if not saved["initial"]:
