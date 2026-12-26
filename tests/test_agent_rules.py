@@ -130,3 +130,16 @@ def test_rules_skip_fifo_and_follow_replaced_symlink(tmp_path, worker):
 def test_rules_file_must_be_a_string(worker):
     with pytest.raises(ValueError, match="rules_file"):
         worker("rules_file = false")
+
+
+def test_missing_default_rules_file_is_silent_but_unreadable_default_warns(tmp_path, worker):
+    ask, events = worker()
+    assert ask("reviewing") == b"Zadanie.\n"
+    assert not any(event == "rules_file_warning" for event, _ in events)
+
+    default_path = tmp_path / ".config/agents/AGENTS.md"
+    default_path.parent.mkdir(parents=True)
+    default_path.write_bytes(b"\xff")
+    assert ask("reviewing") == b"Zadanie.\n"
+    assert any(event == "rules_file_warning" and fields["stage"] == "reviewing"
+               for event, fields in events)

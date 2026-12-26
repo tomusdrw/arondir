@@ -321,3 +321,29 @@ def test_ci_workflow_exercises_credential_free_web_and_mcp_container():
     assert "/login" in script
 
 
+def test_review_text_edit_includes_rejection_reasons():
+    from unittest.mock import Mock
+
+    from arondir import review_text
+
+    harness = Mock()
+    harness.reason.return_value = {"texts": ["Clean concise summary."]}
+    overlong = "All tests passed. " + ("x" * 620)
+    assert review_text.edit(harness, [("summary", overlong)]) == ["Clean concise summary."]
+    draft = harness.reason.call_args.args[2]["drafts"][0]
+    assert "exceeds_max_chars" in draft["reasons"]
+    assert "process_or_environment_narration" in draft["reasons"]
+    assert draft["max_chars"] == 600
+
+
+def test_review_text_bounds_scan_length_and_marks_oversized_unsuitable():
+    from arondir import review_text
+
+    oversized = "a" * (review_text._MAX_SCAN_CHARS + 1)
+    assert review_text._edit_reasons("summary", oversized) == ["exceeds_max_chars", "exceeds_scan_limit"]
+    assert review_text._edit_reasons("summary", oversized, include_length=False) == ["exceeds_scan_limit"]
+    assert review_text.needs_edit("summary", oversized) is True
+    assert review_text.has_unsuitable_content("summary", oversized) is True
+    assert review_text._edit_reasons("summary", None) == ["empty_or_invalid_chars"]
+
+

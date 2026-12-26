@@ -255,3 +255,62 @@ def test_invalid_dashboard_address_does_not_break_alerts(tmp_path, monkeypatch, 
         assert bad_url not in body and "/runs/" not in body
         assert trace.path.name in body
 
+
+def test_email_metadata_table_includes_pull_request_row_and_execute_job_passes_url(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from arondir import cli
+
+    trace = Trace(tmp_path, "reviews")
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    sent = []
+    monkeypatch.setattr(alerts, "_send", sent.append)
+    pr_url = "https://github.com/example/widget/pull/51"
+    alerts.issue("job-51", "failed", "ResponseError", repo="example/widget", url=pr_url)
+    html = sent[0].get_body(("html",)).get_content()
+    assert "Pull request" in html and f'href="{pr_url}"' in html and "example/widget #51" in html
+
+    monkeypatch.setattr(cli, "_workflow", lambda *a: SimpleNamespace(
+        monitor=lambda _j: (_ for _ in ()).throw(RuntimeError("boom")),
+        run=lambda _j: (_ for _ in ()).throw(RuntimeError("boom")),
+    ))
+    monkeypatch.setattr(cli, "process_job", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("crash")))
+    job = SimpleNamespace(
+        key="job-exec", meta={"target_repo": "example/widget", "source_pr_url": pr_url},
+    )
+    issued = []
+    monkeypatch.setattr(cli, "Alerts", lambda *a: SimpleNamespace(issue=lambda *args, **kw: issued.append((args, kw))))
+    assert not cli._execute_job(job, {"data_dir": str(tmp_path), "email": {}}, Trace(tmp_path, "run"))
+    assert issued[0][1]["url"] == pr_url
+
+    # Cross-repo URLs are rejected when repo is set; valid URLs are canonicalized.
+    alerts.issue("job-cross", "failed", "ResponseError", repo="example/widget",
+                 url="https://github.com/other/repo/pull/99")
+    cross_html = sent[1].get_body(("html",)).get_content()
+    cross_plain = sent[1].get_body(("plain",)).get_content()
+    assert "other/repo/pull/99" not in cross_html and "other/repo/pull/99" not in cross_plain
+    assert "Pull request" not in cross_html
+
+    alerts.issue("job-canon", "failed", "ResponseError", repo="example/widget",
+                 url="https://github.com/example/widget/pull/51#issuecomment-12")
+    canon_html = sent[2].get_body(("html",)).get_content()
+    assert 'href="https://github.com/example/widget/pull/51"' in canon_html
+    assert "#issuecomment-12" not in canon_html
+
+    # Malformed or cross-repo PR URLs fall back to valid source_issue_url in _job_status and _execute_job.
+    issue_url = "https://github.com/example/widget/issues/14"
+    bad_job = SimpleNamespace(
+        key="job-fallback",
+        meta={
+            "target_repo": "example/widget",
+            "work_type": "implementation",
+            "implementation_pr": "https://github.com/other/repo/pull/99",
+            "source_pr_url": "javascript:alert(1)",
+            "source_issue_url": issue_url,
+        },
+    )
+    assert cli._job_status(bad_job, {"allowed_repos": ["example/widget"]})["url"] == issue_url
+    issued.clear()
+    assert not cli._execute_job(bad_job, {"data_dir": str(tmp_path), "email": {}}, Trace(tmp_path, "run"))
+    assert issued[0][1]["url"] == issue_url
+

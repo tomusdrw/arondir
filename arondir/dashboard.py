@@ -24,9 +24,9 @@ _RUN_ROUTE = re.compile(r"/runs/([0-9a-f]{32})")
 STRICT_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'"
 CSP_HEADER = STRICT_CSP
 STYLE = ui.STYLE
-_EVENT_FIELDS = ("outcome", "success", "blocker", "next", "issue", "pr")
+_EVENT_FIELDS = ("outcome", "success", "blocker", "next")
 _AGENT_FIELDS = ("tool", "tool_status", "stop_reason", "duration_ms", "is_error")
-_CONTEXT_FIELDS = ("stage", "repo", "job")
+_CONTEXT_FIELDS = ("stage", "repo", "pr", "issue", "job")
 
 def _log_value(value: object) -> str:
     if isinstance(value, bool):
@@ -107,6 +107,15 @@ _RUN_ICONS = {
 }
 
 
+def _enrich_run_source(run, *, inbox=None, allowed=(), review_state=None):
+    if run.source_url:
+        return
+    if inbox and run.job_id:
+        run.set_source(dashboard_queue.run_source_url(inbox, allowed, run))
+    if not run.source_url and review_state:
+        run.set_source(dashboard_reviews.run_review_pr(review_state, run))
+
+
 def _run_row(run, queue, token, action_url, state_dir):
     kind = run.check or ui.humanize_label(run.kind) or "Assignment"
     repo = f"{run.repo} {run.ref}".strip()
@@ -117,6 +126,12 @@ def _run_row(run, queue, token, action_url, state_dir):
     stage = progress or ui.humanize_label(run.stage)
     meta = [repo if title != repo else "", kind if title != kind else "", stage if stage != kind else ""]
     labels = "".join(f"<span>{escape(value)}</span>" for value in meta if value)
+    if run.source_url:
+        labels += (
+            f'<span><a class="ui-row-action ui-source-link" href="{escape(run.source_url)}" '
+            f'rel="noopener noreferrer">{escape(run.source_label)} #{escape(run.source_number)} '
+            f'{icon("external")}</a></span>'
+        )
     if run.active and run.updated:
         labels += f'<span>{format_time(run.updated)}</span>'
     href = f"/runs/{run.id}"
@@ -174,7 +189,7 @@ def _filters(route, view, counts):
 
 
 def overview(logs, route, index, query, *, inbox=None, token="", navigation=ui.TaskNavigation(),
-             state_dir=None, review_success=0, config=False, error=""):
+             state_dir=None, review_success=0, config=False, error="", review_state=None):
     monitoring = route == "/monitoring"
     title = "Monitoring" if monitoring else "Tasks"
     queue = git = None
@@ -187,6 +202,11 @@ def overview(logs, route, index, query, *, inbox=None, token="", navigation=ui.T
             if route == "/queue":
                 raise
             error = "Queue state unavailable. Run logs are still available."
+        if review_state is None:
+            try:
+                review_state = dashboard_reviews.snapshot(inbox.public_state_dir)
+            except (OSError, ValueError):
+                review_state = {}
 
     running, history, failures = index.latest(
         logs, monitoring=monitoring, queue=queue, review_success=review_success,
@@ -237,6 +257,13 @@ def overview(logs, route, index, query, *, inbox=None, token="", navigation=ui.T
         )
 
     def section(anchor, heading, runs):
+        for run in runs:
+            _enrich_run_source(
+                run,
+                inbox=queue.inbox if queue else None,
+                allowed=queue.allowed if queue else (),
+                review_state=review_state,
+            )
         rows = "".join(_run_row(run, queue, token, action_url, state_dir) for run in runs)
         hint = ""
         if anchor == "history" and limited:
@@ -300,7 +327,7 @@ def render(
         run_events = read_run(logs, selected[1])
         if run_events is None:
             return None
-        slot, command, caps, allowed = None, "", {}, []
+        slot, command, caps, allowed, review_state = None, "", {}, [], {}
         if inbox_client:
             try:
                 caps = inbox_client.capabilities()
@@ -311,7 +338,12 @@ def render(
                     command = worker_command
             except (OSError, ValueError):
                 pass  # Worker projections are optional. The trace is still readable.
+            try:
+                review_state = dashboard_reviews.snapshot(inbox_client.public_state_dir)
+            except (OSError, ValueError):
+                pass
         run = Run(logs, selected[1], run_events, slot=slot, command=command)
+        _enrich_run_source(run, inbox=inbox_client, allowed=allowed, review_state=review_state)
         active = run.active
         session = run_session(logs, selected[1], active=active, paused=paused, before=before, open_target=open_target)
         if paused or before or run.terminal or (not active and run.status == "Attention"):
@@ -402,7 +434,7 @@ class DashboardApp(AutoresearchDashboardMixin):
         return overview(
             self.logs_dir, route, self.run_index, query, inbox=self.inbox_client, token=token,
             navigation=self.task_navigation(reviews), state_dir=self.state_dir, config=config, error=error,
-            review_success=dashboard_reviews.last_success(reviews),
+            review_success=dashboard_reviews.last_success(reviews), review_state=reviews,
         )
 
     def _page_shell(

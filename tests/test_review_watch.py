@@ -234,7 +234,12 @@ def test_review_edits_only_author_text_and_recovers_the_accepted_review(case):
     case.reason.assert_called_once()
     stage, _, data = case.reason.call_args.args
     assert stage == "review_wording"
-    assert data == {"drafts": [{"kind": "summary", "text": draft, "max_chars": 600}]}
+    assert data == {
+        "drafts": [{
+            "kind": "summary", "text": draft, "max_chars": 600,
+            "reasons": ["process_or_environment_narration"],
+        }]
+    }
     submission, = case.github.submissions
     assert submission["state"] == "APPROVED"
     assert submission["body"].startswith(final + "\n\n<!-- arondir-review:")
@@ -276,7 +281,10 @@ def test_review_rewrites_confirmed_findings_without_moving_them(case):
     case.poll()
     assert case.ask.call_count == 2
     case.reason.assert_called_once()
-    assert case.reason.call_args.args[2]["drafts"] == [{"kind": "finding", "text": draft, "max_chars": 1000}]
+    assert case.reason.call_args.args[2]["drafts"] == [{
+        "kind": "finding", "text": draft, "max_chars": 1000,
+        "reasons": ["process_or_environment_narration"],
+    }]
     payload = case.github.review.call_args.args[-1]
     assert payload["event"] == "REQUEST_CHANGES" and payload["body"].startswith(summary)
     assert payload["comments"] == [{"path": "lib.py", "line": 1, "side": "RIGHT", "body": final}]
@@ -516,17 +524,20 @@ def test_public_review_progress_shows_only_confirmed_results_and_current_work(ca
         observed.append(item)
 
     case.during_review = observe
-    case.poll()
+    case.poll(run_id="f" * 32)
+    assert observed[0]["run_id"] == "f" * 32
     assert "review_outcome" not in observed[0] and "review_round" not in observed[0]
     case.github.data["head"]["sha"] = "c" * 40
     case.poll(1)
     assert case.state()["requests"][0]["review_after"] == 91
     case.poll(91)
+    assert "run_id" not in observed[1]
     assert observed[1]["review_round"] == 1
     assert observed[1]["review_outcome"] == "approved"
     assert observed[1]["review_url"].endswith("pullrequestreview-1")
     item, = case.state()["requests"]
     assert item["review_round"] == 2 and item["status"] == "watching"
+    assert "run_id" not in item
     assert "review_after" not in item
     case.command("ignore")
     case.poll(92)

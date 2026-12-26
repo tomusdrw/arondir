@@ -923,10 +923,10 @@ class InboxWorker:
         self.set_worker_busy(worker_busy)
 
     def set_worker_busy(self, busy: bool, *, command=None, run_id=None, work_type=None, repo=None,
-                        running=None) -> None:
+                        url=None, running=None) -> None:
         """Atomically update public-state/worker-status.json."""
         _mkdir_private(self.public_state_dir)
-        details = {"command": command, "run_id": run_id, "work_type": work_type, "repo": repo}
+        details = {"command": command, "run_id": run_id, "work_type": work_type, "repo": repo, "url": url}
         _atomic_write_json(
             self.public_state_dir / "worker-status.json",
             {
@@ -1164,7 +1164,7 @@ class InboxWorker:
                     yield _job_summary(data)
 
     def _publish_queue(self, summaries) -> None:
-        fields = ("job_type", "status", "stage", "target_repo", "created_at", "pr_url")
+        fields = ("job_type", "status", "stage", "target_repo", "created_at", "pr_url", "source_issue_url")
         jobs = {
             job["job_id"]: {**{key: job.get(key) for key in fields}, "title": str(job.get("title") or "")[:256]}
             for job in summaries if _waiting_job(job)

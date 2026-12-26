@@ -241,6 +241,20 @@ main code:not(.diag) {
 .ui-meta { margin-top: 3px; }
 .ui-meta b { font-weight: 500; }
 .ui-meta > span:first-child { font-weight: 600; }
+.ui-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.ui-source-link:hover { text-decoration: underline; }
+.ui-source-link .ui-icon { width: 13px; height: 13px; }
+.ui-meta-strip > span:has(.ui-source-link),
+.ui-meta > span:has(.ui-source-link) {
+  display: inline-flex;
+  align-items: center;
+}
 
 /* Section headings */
 section + section,
@@ -1781,6 +1795,7 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
   .ui-meta-strip > span + span:not(.pill)::before { content: none; }
   .ui-heading-plain .ui-meta-strip { max-width: 100%; display: flex; }
   .ui-heading-plain .ui-meta-strip > span + span:not(.pill)::before { content: "·"; }
+  .ui-heading-plain .ui-meta-strip .ui-source-link .ui-icon { display: inline-block; }
   .ui-landscape { width: 48%; }
   .ui-heading { min-height: 0; padding-bottom: 16px; margin-bottom: 16px; }
   .ui-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 20px; }

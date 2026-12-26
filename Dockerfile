@@ -60,7 +60,7 @@ RUN pip wheel --no-cache-dir --wheel-dir /wheels --group dev . \
 
 FROM python:3.15-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bubblewrap ca-certificates git gh libatomic1 python3 tini \
+      bubblewrap ca-certificates git gh libatomic1 python3 ripgrep tini \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system credential.https://github.com.helper '!gh auth git-credential' \
     && useradd --uid 10001 --create-home --shell /bin/bash arondir \

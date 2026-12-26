@@ -10,6 +10,7 @@ from . import ui
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .config import LOGIN, REPO_NAME
 from .dashboard_autoresearch import _HttpError
+from .dashboard_runs import source_for_url
 from .github import REPO
 from .inbox import _read_json
 from .ui import count_badge, escape, icon, section_heading, status_pill
@@ -202,7 +203,11 @@ def _trusted(repo, token, *, configured):
         token, "repo", repo, '<button class="ui-btn-text" name="action" value="revoke">Revoke trust</button>',
         f"Manage {repo}",
     )
-    return f'<div class="ui-repo">{icon("repo")}<strong>{escape(repo)}</strong>{control}</div>'
+    return (
+        f'<div class="ui-repo">{icon("repo")}<strong>'
+        f'<a class="ui-source-link" href="https://github.com/{escape(repo)}" rel="noopener noreferrer">'
+        f'{escape(repo)} {icon("external")}</a></strong>{control}</div>'
+    )
 
 
 def _stamp(value):
@@ -240,7 +245,10 @@ def _pr_event(item, now):
     if kind == "revoke":
         label = escape(repo)
     elif type(number) is int and number > 0:
-        label = f'<a href="https://github.com/{escape(repo)}/pull/{number}">{escape(repo)} #{number}</a>'
+        label = (
+            f'<a class="ui-source-link" href="https://github.com/{escape(repo)}/pull/{number}" '
+            f'rel="noopener noreferrer">{escape(repo)} #{number} {icon("external")}</a>'
+        )
     else:
         return ""
     return _history_row(item, label, _EVENTS[kind], now)
@@ -280,6 +288,31 @@ def last_success(state):
     return 0
 
 
+def run_review_pr(state: dict, run) -> str:
+    """Resolve a PR URL for pre-upgrade or active automatic review runs from reviews.json."""
+    if not isinstance(state, dict) or run.kind != "pr_review" or not _repo(run.repo):
+        return ""
+    ledger = state.get("ledger")
+    events = ledger.get("events") if isinstance(ledger, dict) else None
+    if isinstance(events, list):
+        for event in events:
+            if (isinstance(event, dict) and event.get("run_id") == run.id
+                    and _repo(event.get("repo")) and event["repo"].casefold() == run.repo.casefold()
+                    and type(event.get("number")) is int and event["number"] > 0):
+                return f'https://github.com/{run.repo}/pull/{event["number"]}'
+    if run.active and isinstance(state.get("requests"), list):
+        matches = [
+            item for item in state["requests"]
+            if isinstance(item, dict) and item.get("status") == "reviewing"
+            and item.get("run_id") == run.id
+            and _repo(item.get("repo")) and item["repo"].casefold() == run.repo.casefold()
+            and type(item.get("number")) is int and item["number"] > 0
+        ]
+        if len(matches) == 1:
+            return f'https://github.com/{run.repo}/pull/{matches[0]["number"]}'
+    return ""
+
+
 def _worker_notice(public_state, scan, poll, now):
     worker = _read_json(public_state / "worker-status.json")
     if isinstance(worker, dict) and worker.get("worker_busy") is True:
@@ -291,6 +324,12 @@ def _worker_notice(public_state, scan, poll, now):
         ) else "Current run"
         if _repo(worker.get("repo")):
             description += f' · {escape(worker["repo"])}'
+            url, label, number = source_for_url(worker["repo"], worker.get("url"))
+            if url:
+                description += (
+                    f' · <a class="ui-source-link" href="{escape(url)}" rel="noopener noreferrer">'
+                    f'{escape(label)} #{escape(number)} {icon("external")}</a>'
+                )
         start = ui.format_time(worker.get("updated_at"), now=now)
         timing = f"Started {start} · " if start else ""
         return (

@@ -25,6 +25,7 @@ from .autoresearch_store import (
 )
 from .dashboard_runs import experiment_state
 from .dashboard_session import session_panel
+from .github import REPO, SHA
 from .session_log import read_session
 from .ui import (
     PALETTE, escape, format_duration_ms, format_time, humanize_label, icon, page_heading, refresh_link,
@@ -1002,6 +1003,8 @@ class AutoresearchDashboardMixin:
         )
 
         meta_items = []
+        repo_val = job.get("repo")
+        valid_repo = isinstance(repo_val, str) and bool(REPO.fullmatch(repo_val)) and repo_val.split("/")[1] not in (".", "..")
         for label, key in (
             ("Repository", "repo"),
             ("Base branch", "base_branch"),
@@ -1012,7 +1015,19 @@ class AutoresearchDashboardMixin:
             val = job.get(key)
             if val:
                 cls = ' class="mono"' if key in {"branch", "head"} else ""
-                meta_items.append(f"<dt>{label}</dt><dd{cls}>{escape(val)}</dd>")
+                if key == "repo" and valid_repo:
+                    rendered = (
+                        f'<a class="ui-source-link" href="https://github.com/{escape(val)}" rel="noopener noreferrer">'
+                        f'{escape(val)} {icon("external")}</a>'
+                    )
+                elif key == "head" and valid_repo and isinstance(val, str) and SHA.fullmatch(val):
+                    rendered = (
+                        f'<a class="ui-source-link" href="https://github.com/{escape(repo_val)}/commit/{escape(val)}" '
+                        f'rel="noopener noreferrer" title="{escape(val)}">{escape(val[:12])} {icon("external")}</a>'
+                    )
+                else:
+                    rendered = escape(val)
+                meta_items.append(f"<dt>{label}</dt><dd{cls}>{rendered}</dd>")
         if job.get("stop_reason"):
             meta_items.append(f"<dt>Stop reason</dt><dd>{escape(humanize_label(job['stop_reason']))}</dd>")
         metric_summary = _format_metric_summary(metric)

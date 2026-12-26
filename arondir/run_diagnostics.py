@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import re
+import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -207,10 +208,10 @@ def _queue(inbox, logs, run_id, key, *, retry):
 
 
 def _answer(config, failure):
-    answer = request_json(config, [
+    answer = request_json({**config, "reasoning_effort": "low"}, [
         {"role": "system", "content": _INSTRUCTIONS},
         {"role": "user", "content": failure.evidence()},
-    ], timeout_limit=120, max_bytes=65536, reasoning_effort="low")
+    ], timeout_limit=120, max_bytes=65536, retry_format=True)
     result = {}
     for key, limit in (("assessment", 1200), ("prompt", 3000)):
         field = answer.get(key)
@@ -269,8 +270,9 @@ def _process(config, root, run_id, key):
         return
     try:
         result = {"status": "ready", **_answer(config, failure)}
-    except Exception:
+    except Exception as exc:
         # Model errors may contain the entire request or response.
+        print(f"Run diagnosis failed for {run_id[:8]} ({type(exc).__name__})", file=sys.stderr)
         result = {"status": "failed"}
     if (logs / f"run-{run_id}.jsonl").is_file():
         _atomic_write_json(logs / f"diagnosis-{run_id}.json", {"fingerprint": key, **result})

@@ -310,16 +310,18 @@ def test_busy_worker_and_cached_scan_explain_a_missing_request(client, ledger, m
     worker.write_text(json.dumps({
         "worker_busy": True, "updated_at": "2027-01-15T08:01:05Z", "command": "run",
         "run_id": run_id, "work_type": "autoresearch", "repo": "acme/tools",
+        "url": "https://github.com/acme/tools/pull/19",
     }))
     before = ledger.read_bytes()
     html = client.get("/reviews").text
     assert "<h2>Review ledger" in html and "Worker busy" in html
     assert "Autoresearch" in html and "acme/tools" in html and f'href="/runs/{run_id}"' in html
+    assert 'href="https://github.com/acme/tools/pull/19"' in html and "PR #19" in html
     assert "Last GitHub search" in html and "8m ago" in html and "7m ago" in html
     assert "Cached results" in html and "@worker" in html and "acme/*" in html
     assert "Webhook off" in html and "30 sec" in html and "2 min" in html
     assert "3 excluded" in html and "1 of 2" in html
-    assert 'href="https://github.com/acme/lib/pull/7"' in html
+    assert 'href="https://github.com/acme/lib/pull/7"' in html and 'rel="noopener noreferrer"' in html
     assert html.index("Request withdrawn") < html.index("Waiting for approval")
     assert ledger.read_bytes() == before
     assert not (ledger.parent.parent / "inbox/reviews").exists()
@@ -401,3 +403,11 @@ def test_approval_is_reachable_before_the_ledger_and_older_events_show_the_date(
     assert html.index("Review PR") < html.index("<h2>Review ledger")
     assert "15 Jan" in html and "08:01:00 UTC" in html
     assert html.count('class="ui-refresh"') == 1
+
+
+def test_trusted_repo_links_to_github(client, ledger):
+    state = json.loads(ledger.read_text())
+    state["trusted_repos"] = ["acme/lib"]
+    ledger.write_text(json.dumps(state))
+    html = client.get("/reviews").text
+    assert 'href="https://github.com/acme/lib"' in html and "acme/lib" in html
