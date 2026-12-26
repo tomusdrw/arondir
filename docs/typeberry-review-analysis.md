@@ -307,4 +307,77 @@ Exact output from `arondir.review_benchmark compare --dataset benchmarks/typeber
    - Use **`local` (`Swift-Qwen4-35B-A3B`)** when you want **highest signal-to-noise precision (`81.8%`)** and **100% defect recall** on local loopback hardware.
 3. **Next high-leverage step:** port `benchmarks/typeberry_reviews/profiles/human_like/` into `FluffyLabs/typeberry` as `.arondir/review.toml` + `.arondir/reviews/*.md` (adding a brief hint pointing at `binary-merkleization` / existing math helpers) and run the full **18-PR** benchmark (including PR `#836` + closing issue `#804` and all 3 clean controls).
 
+---
+
+## 9. Full 18-PR Benchmark Results (61 Ground-Truth Items + 3 Clean Controls)
+
+Executed all 18 curated PRs (15 positive PRs with 61 ground-truth items across 10 categories, plus 3 clean negative controls: `#895`, `#936`, `#958`) comparing:
+
+- **`local/high` 1-pass `baseline`** (`Swift-Qwen4-35B-A3B-Q4_K_XL`, default rules, `rules_file=""`).
+- **`remote/high` 2-pass `human_like`** (`Muse-Glimmer-1.5-30B-GGUF` on Mac Studio, `benchmarks/typeberry_reviews/profiles/human_like/`, `max_passes = 2`, `rules_file=""`).
+
+All completed runs were scored by a unified **`local/high` judge** with bounded PR diff excerpts (`--mirror`, `<= 12 KiB`).
+
+### Judge Validation Audit & Fix
+
+An audit of the initial 18-PR judge outputs caught 4 malformed judge responses:
+- `full_18pr_local_high_baseline_scored.json`: PR `#929` omitted `"label"` on 3 `finding_labels` entries (silently coerced to `false_positive`, inflating raw FP rate from `2.0%` to `7.8%`).
+- `full_18pr_remote_high_human_like_scored.json`: PRs `#865` (8) and `#929` (11) omitted `"label"` (inflating raw FP rate from `1.7%` to `16.7%`), and PR `#746` emitted typo `"id": "pr74-1"` instead of `"pr746-1"` (creating a spurious `unknown` category).
+
+Fixed in `arondir/review_benchmark.py` (with regression coverage in `tests/test_review_benchmark.py`, `10 passed`): `_JUDGE_INSTRUCTIONS` now explicitly requires exact `"id"` and valid `"label"` enum values, `_score_with_harness` validates both lists and retries once before setting `judge_error`, and `_aggregate_judge_metrics` skips invalid/missing labels rather than defaulting to `false_positive`. Re-scoring only those 4 malformed entries produced `judge_errors=0`, `bad_gt=0`, `bad_fl=0`, and `unknown_cats=False` on both files.
+
+### Full 18-PR & Common-Only 17-PR Comparison
+
+Exact output from `arondir.review_benchmark compare --dataset benchmarks/typeberry_reviews/dataset.json` (plus the 17-PR common-only subset excluding the PR `#923` timeout in `local/high`):
+
+| Metric | `local/high baseline` (18 PRs) | `remote/high human_like` (18 PRs) | `remote/high human_like` (17 common OK PRs) |
+| --- | --- | --- | --- |
+| Completed / Total | 17/18 | **18/18** | **17/17** |
+| Error rate | 5.6% (`timeout` on `#923`) | **0.0%** | **0.0%** |
+| File recall | 52.9% (27/51) | **83.3% (50/60)** | **84.3%** |
+| Line proximity recall (±15) | 29.4% (15/51) | **56.7% (34/60)** | **58.8%** |
+| Inline / PR findings | 41 / 10 | 101 / 19 | 91 / 18 |
+| Inline ````suggestion` blocks | 6/41 (14.6%) | **27/101 (26.7%)** | — |
+| Clean zero-blocking rate | **100.0% (3/3)** | **100.0% (3/3)** | **100.0% (3/3)** |
+| Clean avg findings | **0.67** | 3.0 | 3.0 |
+| Pass 2 runs (before -> after) | 7 (10->8) | 9 (24->23) | 8 (22->21) |
+| Verdicts | `{"REQUEST_CHANGES": 6, "APPROVE": 8, "ERROR": 1, "COMMENT": 3}` | `{"REQUEST_CHANGES": 9, "APPROVE": 8, "COMMENT": 1}` | `{"REQUEST_CHANGES": 8, "APPROVE": 8, "COMMENT": 1}` |
+| Total / Mean latency | `9893.1s` (`2h44m53s`) / 549.6s | **`5567.0s` (`1h32m47s`) / 309.3s** | **305.8s** |
+| Tokens (in / out / reasoning) | 1,520,035 / 392,468 / 2,650 | 2,134,920 / 120,517 / 220,661 | — |
+| **Judge weighted recall** | 28.8% (14M / 2P / 36m of 52) | **46.7% (23M / 11P / 27m of 61)** | **51.9%** |
+| **Judge precision (match+extra)** | 70.6% (36/51) | **80.0% (96/120)** | **82.6%** |
+| **Judge human-aligned precision** | **25.5%** (13/51) | 20.8% (25/120) | 22.9% |
+| **Judge false-positive rate** | 2.0% (1/51) | **1.7% (2/120)** | **1.8%** |
+| **Clean control FP rate** | **0.0%** | **0.0%** | **0.0%** |
+| Recall: `defect` | 83.3% (n=6) | **91.7% (n=6)** | **91.7%** |
+| Recall: `perf_allocations` | 50.0% (n=3) | **83.3% (n=3)** | **83.3%** |
+| Recall: `scope_yagni` | **75.0% (n=4)** | 70.0% (n=5) | **75.0%** |
+| Recall: `tests` | 16.7% (n=6) | **66.7% (n=6)** | **66.7%** |
+| Recall: `duplication` | 33.3% (n=3) | **62.5% (n=4)** | **66.7%** |
+| Recall: `architecture` | 28.6% (n=7) | **55.0% (n=10)** | **71.4%** |
+| Recall: `types_codestyle` | 25.0% (n=6) | **41.7% (n=6)** | **41.7%** |
+| Recall: `logging_naming` | 0.0% (n=11) | **16.7% (n=12)** | **18.2%** |
+| Recall: `alternatives` | 0.0% (n=1) | **12.5% (n=4)** | **50.0%** |
+| Recall: `spec_traceability` | 0.0% (n=5) | 0.0% (n=5) | 0.0% |
+
+*M = matched, P = partial, m = missed. Both runs recorded `{}` in `events_summary` (0 tracked `review_verdict_downgraded`, `review_rules_truncated`, `review_passes_capped`, `review_rules_warning`, `review_rule_locked_override_ignored`, or `correcting_response` events).*
+
+### Key Qualitative Findings
+
+- **Clean negative controls (`#895`, `#936`, `#958`):** Both configurations returned **`APPROVE` on 3/3 controls with `0.0%` FP**. On `#936`, `remote/high` flagged the `undefined as unknown as IPvmInterpreter` double cast (a pattern `tomusdrw` later flagged on PR `#944`), two concrete test-assertion weaknesses (`valid_extra`), and a Gray Paper reference note (`nitpick`). On `#958`, it caught duplicate `MessagePort` transfer-list fragility and helper-vs-`spawnWorker` test coverage (`valid_extra`).
+- **PR `#836` (with closing issue `#804`):** `remote/high` fired the `closing-issues` rule (`accumulate.test.ts:50`, flagging that the `[false, true]` fixture only used service `1729` with empty `autoAccumulateServices`), and also caught the `minimist` strict `val === true` boolean-parsing bug in both `bin/jam/args.ts:122` and `bin/test-runner/common.ts:141`. However, **both runs missed** the human scope/UX remarks (`pr836-1`: removing a debug-only flag from the main node CLI; `pr836-2`: adding help/usage output to the test runner).
+- **Actionable suggestions:** The 2-pass `human_like` profile nearly doubled inline ````suggestion` density from **`14.6%` (`6/41`) to `26.7%` (`27/101`)**, moving close to the Typeberry human baseline of **`36.2%`**.
+- **Rule contribution (`remote/high`, 120 findings: 23 blocking / 97 advisory):** `defects` (29), `test-quality` (29), `typeberry-idioms` (18), `consistency` (13), `duplication` (10), `alternatives` (9), `api-encapsulation` (8), `repo-fit` (3), `closing-issues` (1).
+- **Remaining false positives:**
+  - **PR `#928` (both runs):** claimed `currentServiceId` reached `historicalLookup` unresolved, contradicting `currentServiceId: item.service` in the diff.
+  - **PR `#929` (`remote/high` only):** misread `W_X` (`MAX_NUMBER_OF_EXPORTS_WP`) as a per-item export cap rather than a per-work-package cap (`packages/jam/in-core/externalities/refine.ts:125`).
+- **Re-scored PR highlights (`remote/high`):** `#746` scored `2M/1P` (2 `matches_human`, 3 `valid_extra`, 3 `nitpick`), `#865` scored `1M/2P` (2 `matches_human`, 5 `valid_extra`, 1 `nitpick`), and `#929` scored `3M/1P` (3 `matches_human`, 6 `valid_extra`, 1 `nitpick`, 1 `false_positive`). In `local/high`, `#929` scored `0M/0P/4m` (3 `valid_extra`).
+
+### Remaining Gaps & Recommended Next Step
+
+1. **`spec_traceability` = `0.0%` (5 items):** Arondir never requests Gray Paper section/equation links, version tags, or spec-comment alignment unless explicitly told which conventions the repository enforces.
+2. **`logging_naming` = `16.7%` (12 items) & `alternatives` = `12.5%` (4 items on full 18 PRs; 50% on 17 common PRs):** PR `#923` alone holds a large share of `architecture` and `alternatives` ground truth and timed out on `local/high` (`900.2s`), whereas `remote/high` finished it in `369.2s`.
+3. **Recommended next step:** open a PR in `FluffyLabs/typeberry` adding `.arondir/review.toml` and `.arondir/reviews/*.md` adapted from `benchmarks/typeberry_reviews/profiles/human_like/`, enriched with explicit rules for Gray Paper section/version references, repo naming/logging conventions, and a pointer to shared helpers such as `binary-merkleization`.
+
+
 

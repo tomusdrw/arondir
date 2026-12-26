@@ -529,3 +529,97 @@ def test_score_run_with_judge_attaches_diff_excerpt_and_reasoning_effort(tmp_pat
     assert "console.log(total)" in captured["data"]["diff_excerpt"]
     assert scored["judge_metrics"]["weighted_recall"] == 1.0
 
+
+def test_judge_retries_on_invalid_label_or_id_and_skips_none_label(tmp_path):
+    from arondir.review_benchmark import _aggregate_judge_metrics
+
+    _, case = _make_temp_mirror(tmp_path)
+    dataset = {"cases": [case]}
+    run_doc = {
+        "results": [{
+            "pr_number": case["pr_number"],
+            "is_clean_control": False,
+            "status": "ok",
+            "verdict": "COMMENT",
+            "body": "Remove debug log.",
+            "findings": [{
+                "path": "src/calc.ts",
+                "line": 3,
+                "rule_id": "defects",
+                "severity": "advisory",
+                "body": "Remove console.log.",
+            }],
+            "pr_findings": [],
+        }],
+        "metrics": {},
+        "judge_metrics": None,
+    }
+
+    # Missing label triggers retry and succeeds on attempt 2.
+    calls = []
+
+    class RetryMissingLabelHarness:
+        def reason(self, stage, instructions, data):
+            calls.append(stage)
+            assert 'Every finding_labels entry MUST include "label"' in instructions
+            assert 'exact "id"' in instructions
+            if len(calls) == 1:
+                return {
+                    "ground_truth_matches": [
+                        {"id": "pr999-1", "status": "matched", "matched_indices": [0], "reason": "Match."}
+                    ],
+                    "finding_labels": [
+                        {"index": 0, "reason": "Forgot label field."},
+                    ],
+                }
+            return {
+                "ground_truth_matches": [
+                    {"id": "pr999-1", "status": "matched", "matched_indices": [0], "reason": "Match."}
+                ],
+                "finding_labels": [
+                    {"index": 0, "label": "matches_human", "reason": "Matches."},
+                ],
+            }
+
+    scored = score_run_with_judge(dataset, run_doc, harness=RetryMissingLabelHarness())
+    assert len(calls) == 2
+    assert "judge_error" not in scored["results"][0]
+    assert scored["judge_metrics"]["weighted_recall"] == 1.0
+    assert scored["judge_metrics"]["false_positive_rate"] == 0.0
+
+    # Unknown ground_truth id on both attempts records judge_error and leaves judge unset.
+    bad_id_calls = []
+
+    class BadIdHarness:
+        def reason(self, stage, instructions, data):
+            bad_id_calls.append(stage)
+            return {
+                "ground_truth_matches": [
+                    {"id": "pr99-1", "status": "matched", "matched_indices": [0], "reason": "Typo id."}
+                ],
+                "finding_labels": [
+                    {"index": 0, "label": "matches_human", "reason": "Matches."},
+                ],
+            }
+
+    failed = score_run_with_judge(dataset, run_doc, harness=BadIdHarness())
+    assert len(bad_id_calls) == 2
+    assert "invalid ground_truth_matches id or status" in failed["results"][0]["judge_error"]
+    assert failed["results"][0].get("judge") is None
+
+    # Direct aggregation must skip None/invalid labels rather than coercing to false_positive.
+    agg = _aggregate_judge_metrics(dataset, [{
+        **run_doc["results"][0],
+        "judge": {
+            "ground_truth_matches": [],
+            "finding_labels": [
+                {"index": 0, "label": None},
+                {"index": 1, "label": "bogus"},
+                {"index": 2, "label": "valid_extra"},
+            ],
+        },
+    }])
+    assert agg["total_arondir_findings_scored"] == 1
+    assert agg["finding_labels"] == {"valid_extra": 1}
+    assert agg["false_positive_rate"] == 0.0
+
