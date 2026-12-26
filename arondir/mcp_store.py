@@ -330,7 +330,9 @@ class McpStoreMixin:
                 raise ValueError("Dependency belongs to a different task group")
             self._check_mcp_repo(parent.meta["target_repo"], cmd.get("session_repos"), "dependency")
             states = {parent.meta.get("status"), parent.meta.get("implementation_status")}
-            if states & {"cancelled", "canceled", "withdrawn", "failed", "rejected"}:
+            # pr_closed is terminal but the parent was never merged, so its
+            # dependents must not be released as if it had succeeded.
+            if states & {"cancelled", "canceled", "withdrawn", "failed", "rejected", "pr_closed"}:
                 raise ValueError("An earlier task did not succeed")
             if dep == source:
                 if (payload.get("job_type") != c.REVIEW or parent.meta["work_type"] not in ("implementation", c.AUTORESEARCH)

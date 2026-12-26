@@ -26,8 +26,15 @@ class MaintenanceMixin:
         Best effort: the PR is terminal either way, so a failed or skipped
         request never blocks accepting the closure. Feedback means a
         non-empty comment or review from anyone other than Arondir itself.
+
+        The terminal state is persisted before this runs, and the local
+        `close_feedback_requested` flag is set before posting, so a repeat
+        pass cannot post a second comment even if the marker check races
+        or the marker fetch fails.
         """
         if isinstance(job, AssignedPull):
+            return False
+        if job.local.get("close_feedback_requested"):
             return False
         try:
             if not self.eligible(job):
@@ -54,6 +61,8 @@ class MaintenanceMixin:
                and (item.get("user") or {}).get("login", "").casefold() == actor
                for item in discussion):
             return False
+        job.local["close_feedback_requested"] = True
+        job.save_local()
         body = (
             "This pull request was closed without being merged. "
             "If it was closed intentionally, could you share the reason or any feedback? "
@@ -327,8 +336,10 @@ class MaintenanceMixin:
             # A PR closed without a merge is terminal: there is no will to
             # merge it, so do not keep polling it as a blocker. Accept the
             # closure and, once, ask for the reason if none was given.
-            feedback_requested = self._request_close_feedback(job, repo, number)
+            # Persist the terminal state first; the feedback request is
+            # best effort and must not leave the closure uncommitted.
             job.update(status="completed", implementation_status="pr_closed", blocker=None)
+            feedback_requested = self._request_close_feedback(job, repo, number)
             self._event(job, "pr_closed", pull_request=url, reason="closed without merge",
                         feedback_requested=feedback_requested)
             return

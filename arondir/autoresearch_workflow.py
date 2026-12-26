@@ -1330,7 +1330,8 @@ class AutoresearchWorkflowMixin:
         stage = job.meta.get("implementation_status")
         # A closed-unmerged PR is terminal for the job (completed/pr_closed);
         # keep the experiment snapshot on its historical blocked status.
-        status = {"merged": "completed", "cancelled": "cancelled", "pr_closed": "blocked"}.get(stage, "pr_open")
+        status = {"merged": "completed", "cancelled": "cancelled", "blocked": "blocked",
+                  "pr_closed": "blocked"}.get(stage, "pr_open")
         reason = stage
         self._sync_autoresearch_pr_state(
             state_dir, job, job_id, repo, status=status, pr_url=job.meta["implementation_pr"],

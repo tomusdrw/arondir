@@ -928,6 +928,23 @@ def test_autoresearch_monitor_ignores_untrusted_feedback_and_tracks_merge_and_cl
     assert len(github.comment_calls) == 1
 
 
+def test_autoresearch_monitor_preserves_blocked_snapshot_status(tmp_path):
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir)
+    store, job, job_id = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Blocked monitor"})
+    github = _FakeGitHub(remote)
+    wf = _make_workflow(config, remote, github, _FakeHarness(), _FakePiHarness(lambda *a, **k: None), [])
+    job.update(
+        implementation_pr="https://github.com/example/project/pull/1",
+        implementation_status="blocked",
+        status="in_progress",
+    )
+    wf._maintain = lambda _job: None  # A pass that leaves the job blocked.
+    wf._monitor_autoresearch_pr(job)
+    assert autoresearch_store.read_state(data_dir / "autoresearch-state", job_id)["status"] == "blocked"
+
+
 def test_autoresearch_eligible_clamping_pnpm_no_pr_and_error_stop(tmp_path, monkeypatch):
     remote = _setup_remote(
         tmp_path,
