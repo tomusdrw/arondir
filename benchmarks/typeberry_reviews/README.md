@@ -7,7 +7,7 @@ Reproducible, leak-free offline benchmark built from real human pull request rev
 In the `FluffyLabs/typeberry` review corpus (823 PRs, 2024-07-10 to 2026-12-15), 97.5% of human inline review comments were posted on earlier `originalCommit` revisions before fixes were pushed. Evaluating against the merged `headRefOid` leaks the fixes, and using GraphQL `baseRefOid` mixes in unrelated commits from newer `main`.
 
 Every positive case in `dataset.json` therefore pins:
-- `review_head_sha`: the primary round-1 `originalCommit` SHA that humans reviewed.
+- `review_head_sha`: the primary most-reviewed `originalCommit` SHA that humans reviewed (matching the curated ground-truth thread indices).
 - `base_sha`: `git merge-base main <review_head_sha>` computed from repository history.
 
 During replay, `OfflineTargetGit` fetches only those two commits from a local bare mirror (`protocol.file.allow=always`), and `ReplayGitHub` returns empty `reviews`, `comments`, `review_comments`, and `review_threads` lists.

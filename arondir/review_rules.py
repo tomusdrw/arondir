@@ -873,7 +873,7 @@ def _base_documents(target, base, paths, *, extra_texts=()):
 
     ref_paths = _extract_referenced_md_paths(ref_sources, set(blobs))
     if ref_paths and remaining > 0:
-        ref_tree = target.text("--literal-pathspecs", "ls-tree", "-rlz", base, "--", *ref_paths)
+        ref_tree = target.text("--literal-pathspecs", "ls-tree", "-lz", base, "--", *ref_paths)
         ref_blobs = {}
         ref_set = set(ref_paths)
         for entry in ref_tree.split("\0"):

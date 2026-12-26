@@ -1199,5 +1199,63 @@ def test_pass2_confirmed_blocker_suppresses_duplicate_advisory_from_other_pass(t
     ]
 
 
+def test_merge_findings_preserves_distinct_specific_advisories_and_collapses_overlapping_dupes():
+    from arondir.review import _merge_findings
+
+    # Generic note drops while two distinct specific rules on the same line both survive.
+    merged_generic = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "consistency", "severity": "advisory", "body": "General style remark.", "_badge": True, "_pass": "conventions"},
+        {"path": "a.ts", "line": 10, "rule_id": "logging-naming", "severity": "advisory", "body": "Use trace log level for outgoing packet.", "_badge": False, "_pass": "conventions"},
+        {"path": "a.ts", "line": 10, "rule_id": "api-encapsulation", "severity": "advisory", "body": "Keep internal helper unexported.", "_badge": False, "_pass": "design"},
+    ])
+    assert [(m["rule_id"], m["_badge"]) for m in merged_generic] == [
+        ("logging-naming", True),
+        ("api-encapsulation", True),
+    ]
+
+    # Unrelated cross-pass advisories on the same line stay; textually overlapping cross-pass duplicate collapses.
+    merged_overlap = _merge_findings([
+        {"path": "a.ts", "line": 12, "rule_id": "typeberry-idioms", "severity": "advisory", "body": "Mark exportedSegments field readonly to prevent mutation.", "_badge": False, "_pass": "conventions"},
+        {"path": "a.ts", "line": 12, "rule_id": "api-encapsulation", "severity": "advisory", "body": "Mark exportedSegments field readonly to prevent external mutation.", "_badge": True, "_pass": "design"},
+        {"path": "a.ts", "line": 12, "rule_id": "duplication", "severity": "advisory", "body": "Reuse Bytes.fill helper from core bytes package.", "_badge": False, "_pass": "design"},
+    ])
+    assert [m["rule_id"] for m in merged_overlap] == ["api-encapsulation", "duplication"]
+    assert merged_overlap[0]["_badge"] is True
+
+
+def test_summary_validation_catches_cross_paragraph_narration_and_cleans_section_bullets_as_findings(tmp_path):
+    from arondir.review import ReviewMixin
+
+    split_narration = "I\n\nran the tests."
+    assert ReviewMixin._summary_needs_edit(split_narration) is True
+
+    # Ensure _review_copy submits cross-paragraph narration as one 'summary' field
+    # and submits generated section '- ' bullets as 'finding' (1000-char limit), keeping headings intact.
+    captured = []
+
+    class DummyReview(ReviewMixin):
+        def _review_texts(self, job, fields, *, stage="reviewing", extra_private=()):
+            captured.append(list(fields))
+            return [text.replace("I\n\nran the tests.", "Behavior matches spec.") for _, text in fields]
+
+    dummy = DummyReview()
+    cleaned_narration = dummy._review_copy(object(), split_narration, [])
+    assert captured[-1] == [("summary", split_narration)]
+    assert cleaned_narration == "Behavior matches spec."
+
+    long_bullet = "**[defects] file.ts:1**: " + ("x" * 700)
+    body = f"Short overview.\n\n### Blocking issues\n- {long_bullet}\n\n### Suggestions & review notes\n- **[duplication] a.ts:2**: Reuse helper."
+    assert ReviewMixin._summary_needs_edit(body) is False
+    rebuilt = dummy._review_copy(object(), body, [{"body": "Inline finding."}])
+    assert captured[-1] == [
+        ("summary", "Short overview."),
+        ("finding", long_bullet),
+        ("finding", "**[duplication] a.ts:2**: Reuse helper."),
+        ("finding", "Inline finding."),
+    ]
+    assert "### Blocking issues\n- " in rebuilt
+    assert "### Suggestions & review notes\n- " in rebuilt
+
+
 
 

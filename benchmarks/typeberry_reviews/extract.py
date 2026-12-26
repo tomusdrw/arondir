@@ -525,7 +525,9 @@ def build_dataset(raw_path: Path, seed_repo: str, out_path: Path, *, fetch_issue
                 by_commit = defaultdict(list)
                 for t in ts:
                     by_commit[t["original_commit"]].append(t)
-                review_head, best_ts = max(by_commit.items(), key=lambda kv: len(kv[1]))
+                # Select the most-reviewed pre-review originalCommit (deterministic SHA tie-break)
+                # matching the curated thread indices; the raw GraphQL snapshot omits per-thread timestamps.
+                review_head, best_ts = max(by_commit.items(), key=lambda kv: (len(kv[1]), kv[0]))
 
             subprocess.run(
                 ["git", "-C", td, "fetch", "--quiet", f"https://github.com/{REPO}.git", review_head],

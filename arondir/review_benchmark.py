@@ -333,8 +333,54 @@ class BenchmarkWorkflow(Workflow):
         )
 
     def _format_review_output(self, job, target, base, sha, merged, *, extra_private=()):
-        self.final_merged = json.loads(json.dumps(merged, default=str))
-        return super()._format_review_output(job, target, base, sha, merged, extra_private=extra_private)
+        from .review import _split_review_body_sections
+
+        summary, comments = super()._format_review_output(job, target, base, sha, merged, extra_private=extra_private)
+        validated, _ = self._partition_findings(target, base, sha, merged.get("findings") or [])
+        cleaned_findings = []
+        for meta, comment in zip(validated, comments):
+            body = comment["body"]
+            if meta.get("_badge"):
+                prefix = f"**[{meta['_severity']} · {meta['_rule_id']}]** "
+                if body.startswith(prefix):
+                    body = body[len(prefix):]
+            cleaned_findings.append({
+                "path": comment["path"],
+                "line": comment["line"],
+                "body": body,
+                "rule_id": meta.get("_rule_id") or meta.get("rule_id") or "review",
+                "severity": meta.get("_severity") or meta.get("severity") or "advisory",
+            })
+
+        prose, sections = _split_review_body_sections(summary)
+        cleaned_pr_findings = []
+        for heading, lines in sections:
+            severity = "blocking" if heading == "### Blocking issues" else "advisory"
+            current = None
+            for line in lines:
+                match = re.match(r"^- \*\*\[([^\]]+)\] (.*?)\*\*: (.*)$", line)
+                if match:
+                    if current is not None:
+                        cleaned_pr_findings.append(current)
+                    current = {
+                        "rule_id": match[1],
+                        "title": match[2],
+                        "body": match[3],
+                        "severity": severity,
+                    }
+                elif current is not None:
+                    current["body"] += "\n" + line
+            if current is not None:
+                cleaned_pr_findings.append(current)
+
+        self.final_merged = {
+            "verdict": merged.get("verdict"),
+            "body": prose,
+            "terminal": merged.get("terminal"),
+            "findings": cleaned_findings,
+            "pr_findings": cleaned_pr_findings,
+        }
+        return summary, comments
 
 
 def _strip_internal_fields(item: dict) -> dict:
@@ -538,6 +584,7 @@ def run_case(
                 include_issues = bool(closing_issues) and any(
                     r.requires_issues or r.id == "closing-issues" for r in pass_rules
                 )
+                advisory_only = bool(pass_rules) and all(rule.severity == "advisory" for rule in pass_rules)
                 prompt = wf._build_pass_prompt(
                     job,
                     case["review_head_sha"],
@@ -553,6 +600,7 @@ def run_case(
                     closing_issues,
                     include_closing_issues=include_issues,
                     allow_question=(pass_name == "default"),
+                    advisory_only=advisory_only,
                 )
                 leaks.extend(_check_prompt_leakage(case, prompt))
                 pass_plans.append({
@@ -1051,8 +1099,28 @@ def _score_with_harness(dataset: dict, run_doc: dict, case_map: dict, harness, *
                     for m in gt_matches
                 ):
                     raise ValueError("Judge JSON contains invalid ground_truth_matches id or status")
+                gt_ids = [m.get("id") for m in gt_matches]
+                if len(gt_ids) != len(valid_ids) or set(gt_ids) != valid_ids:
+                    raise ValueError("Judge JSON must match every ground-truth id exactly once")
+                for m in gt_matches:
+                    matched_indices = m.get("matched_indices")
+                    if matched_indices is None:
+                        continue
+                    if (
+                        not isinstance(matched_indices, list)
+                        or any(type(i) is not int or not 0 <= i < len(candidates) for i in matched_indices)
+                        or len(set(matched_indices)) != len(matched_indices)
+                    ):
+                        raise ValueError("Judge JSON contains invalid matched_indices")
                 if any(not isinstance(fl, dict) or fl.get("label") not in _JUDGE_FINDING_LABELS for fl in f_labels):
                     raise ValueError("Judge JSON contains missing or invalid finding_labels label")
+                indices = [fl.get("index") for fl in f_labels]
+                if (
+                    any(type(i) is not int for i in indices)
+                    or len(indices) != len(candidates)
+                    or set(indices) != set(range(len(candidates)))
+                ):
+                    raise ValueError("Judge JSON must label every candidate index exactly once")
                 item["judge"] = {
                     "ground_truth_matches": gt_matches,
                     "finding_labels": f_labels,
@@ -1128,8 +1196,13 @@ def _filter_run_doc(doc: dict, common_prs: set[int], dataset: dict | None = None
 
 def compare_runs(runs: list[tuple[str, dict]], *, common_only: bool = False, dataset: dict | None = None) -> str:
     """Render a Markdown A/B comparison table for two or more benchmark result JSON documents."""
+    for label, d in runs:
+        if d.get("metrics") is None or (d.get("config") or {}).get("dry_run"):
+            raise ValueError(f"Cannot compare dry-run or metrics-free benchmark run '{label}'")
     if common_only and runs:
         common_prs = set.intersection(*({r["pr_number"] for r in (d.get("results") or [])} for _, d in runs))
+        if not common_prs:
+            raise ValueError("No common PRs across benchmark runs")
         runs = [(label, _filter_run_doc(d, common_prs, dataset=dataset)) for label, d in runs]
 
     def fmt(val) -> str:
@@ -1242,9 +1315,32 @@ def main(argv=None) -> int:
         dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
         selected = _select_cases(dataset, args.cases)
         ok_status = "dry_run_ok" if args.dry_run else "ok"
+        run_config = {
+            "model": args.model,
+            "endpoint": args.endpoint,
+            "reasoning_effort": args.reasoning_effort,
+            "timeout": args.timeout,
+            "rules_dir": args.rules_dir,
+            "max_passes": args.max_passes,
+            "instructions": args.instructions,
+            "rules_file": args.rules_file,
+            "skip_checks": args.skip_checks,
+            "no_pass2": args.no_pass2,
+            "dry_run": args.dry_run,
+        }
+        comparable_config = {k: v for k, v in run_config.items() if k != "timeout"}
         cached: dict[int, dict] = {}
         if args.resume and args.out.exists():
             prior = json.loads(args.out.read_text(encoding="utf-8"))
+            prior_cfg = prior.get("config") or {}
+            prior_comparable = {k: prior_cfg.get(k) for k in comparable_config}
+            if prior_comparable != comparable_config:
+                print(
+                    f"[bench] Cannot resume {args.out}: saved config differs from current flags "
+                    f"(saved={prior_comparable}, current={comparable_config})",
+                    file=sys.stderr,
+                )
+                return 2
             for item in prior.get("results") or []:
                 if item.get("status") == ok_status and type(item.get("pr_number")) is int:
                     cached[item["pr_number"]] = item
@@ -1253,17 +1349,7 @@ def main(argv=None) -> int:
             return {
                 "schema_version": 1,
                 "created_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                "config": {
-                    "model": args.model,
-                    "endpoint": args.endpoint,
-                    "reasoning_effort": args.reasoning_effort,
-                    "timeout": args.timeout,
-                    "rules_dir": args.rules_dir,
-                    "max_passes": args.max_passes,
-                    "skip_checks": args.skip_checks,
-                    "no_pass2": args.no_pass2,
-                    "dry_run": args.dry_run,
-                },
+                "config": dict(run_config),
                 "results": items,
                 "metrics": compute_deterministic_metrics(dataset, items) if not args.dry_run else None,
                 "judge_metrics": None,
@@ -1339,7 +1425,11 @@ def main(argv=None) -> int:
     if args.command == "compare":
         runs = [(p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in args.files]
         dataset = json.loads(args.dataset.read_text(encoding="utf-8")) if args.dataset else None
-        print(compare_runs(runs, common_only=args.common_only, dataset=dataset))
+        try:
+            print(compare_runs(runs, common_only=args.common_only, dataset=dataset))
+        except ValueError as exc:
+            print(f"[bench] {exc}", file=sys.stderr)
+            return 2
         return 0
 
     return 2

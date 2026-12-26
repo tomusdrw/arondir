@@ -566,3 +566,37 @@ def test_codestyle_and_referenced_docs_load_strictly_from_base_with_priority(tmp
     assert order.index("AGENTS.md") < order.index("CODESTYLE.md")
     assert order.index("CODESTYLE.md") < order.index(".coderabbit.yaml")
 
+
+def test_referenced_md_lookup_uses_non_recursive_ls_tree_and_ignores_directories(tmp_path):
+    from arondir.review_rules import resolve_review_rules
+
+    git, base, head = _git_fixture(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[review]\ninstructions = "Follow guide.md, docs/real.md, and keep code clean."\n',
+            "guide.md/nested.md": "Should never be listed or loaded.",
+            "docs/real.md": "Real referenced doc.",
+            "src/app.ts": "export const a = 1;\n",
+        },
+        {"src/app.ts": "export const a = 2;\n"},
+    )
+    calls = []
+
+    class SpyGit:
+        def text(self, *args):
+            calls.append(args)
+            return git.text(*args)
+
+        def __getattr__(self, name):
+            return getattr(git, name)
+
+    resolved = resolve_review_rules(SpyGit(), base, head)
+    sources = [item["source"] for item in resolved.legacy_guidance]
+    assert "docs/real.md" in sources
+    assert "guide.md" not in sources
+    assert "guide.md/nested.md" not in sources
+    ref_calls = [c for c in calls if "ls-tree" in c and "guide.md" in c]
+    assert ref_calls
+    assert "-rlz" not in ref_calls[0]
+    assert "-lz" in ref_calls[0]
+

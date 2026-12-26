@@ -383,6 +383,8 @@ def test_run_case_demotes_out_of_diff_finding_to_pr_findings(tmp_path):
     res = run_case(case, mirror=mirror, harness_factory=BadLineHarness)
     assert res["status"] == "ok"
     assert res["verdict"] == "COMMENT"
+    assert res["findings"] == []
+    assert any("src/calc.ts:999" in pf["title"] for pf in res["pr_findings"])
     assert res["published_payload"]["comments"] == []
     assert "src/calc.ts:999" in res["published_payload"]["body"]
     assert _classify_error("WorkflowError: Review finding is outside the verified diff") == "diff_line_error"
@@ -762,4 +764,113 @@ def test_score_run_with_judge_attaches_finding_context_and_prioritizes_diff(tmp_
     assert ctx[0]["line"] == 21
     assert "   1: export function header() { return '...args_visible_in_context'; }" in ctx[0]["snippet"]
     assert "  21: export function target(x: number) { return x + 1; }" in ctx[0]["snippet"]
+
+
+def test_dry_run_includes_advisory_only_hint(tmp_path):
+    from arondir import review_benchmark
+
+    mirror, case = _make_temp_mirror(tmp_path)
+    captured = []
+    orig = review_benchmark.BenchmarkWorkflow._build_pass_prompt
+
+    def spy_prompt(self, *args, **kwargs):
+        captured.append((args[8], kwargs.get("advisory_only")))
+        return orig(self, *args, **kwargs)
+
+    import unittest.mock
+    with unittest.mock.patch.object(review_benchmark.BenchmarkWorkflow, "_build_pass_prompt", spy_prompt):
+        res = run_case(case, mirror=mirror, rules_dir=str(_HUMAN_LIKE_DIR), max_passes=3, dry_run=True)
+    assert res["status"] == "dry_run_ok"
+    assert ("default", False) in captured
+    assert ("conventions", True) in captured
+    assert ("design", True) in captured
+
+
+def test_judge_rejects_duplicate_or_missing_ids_indices_and_bad_matched_indices(tmp_path):
+    _, case = _make_temp_mirror(tmp_path)
+    dataset = {"cases": [case]}
+    base_run = {
+        "results": [{
+            "pr_number": case["pr_number"],
+            "is_clean_control": False,
+            "status": "ok",
+            "verdict": "COMMENT",
+            "body": "Remove debug log.",
+            "findings": [{"path": "src/calc.ts", "line": 3, "rule_id": "defects", "severity": "advisory", "body": "Log."}],
+            "pr_findings": [],
+        }],
+        "metrics": {},
+        "judge_metrics": None,
+    }
+
+    bad_payloads = [
+        {"ground_truth_matches": [], "finding_labels": [{"index": 0, "label": "matches_human"}]},
+        {
+            "ground_truth_matches": [
+                {"id": "pr999-1", "status": "matched", "matched_indices": [0]},
+                {"id": "pr999-1", "status": "missed", "matched_indices": []},
+            ],
+            "finding_labels": [{"index": 0, "label": "matches_human"}],
+        },
+        {
+            "ground_truth_matches": [{"id": "pr999-1", "status": "matched", "matched_indices": [0]}],
+            "finding_labels": [],
+        },
+        {
+            "ground_truth_matches": [{"id": "pr999-1", "status": "matched", "matched_indices": [0, 0]}],
+            "finding_labels": [{"index": 0, "label": "matches_human"}],
+        },
+        {
+            "ground_truth_matches": [{"id": "pr999-1", "status": "matched", "matched_indices": [5]}],
+            "finding_labels": [{"index": 0, "label": "matches_human"}],
+        },
+    ]
+    for payload in bad_payloads:
+        class BadJudge:
+            def reason(self, stage, instructions, data):
+                return payload
+
+        scored = score_run_with_judge(dataset, base_run, harness=BadJudge())
+        assert "judge_error" in scored["results"][0]
+        assert scored["results"][0].get("judge") is None
+
+
+def test_compare_runs_rejects_dry_run_and_disjoint_common_only_and_resume_rejects_mismatch(tmp_path):
+    import pytest
+    from arondir import review_benchmark
+
+    dry_doc = {"config": {"dry_run": True}, "results": [], "metrics": None}
+    with pytest.raises(ValueError, match="dry-run or metrics-free"):
+        compare_runs([("dry", dry_doc), ("other", dry_doc)])
+
+    doc_a = {"config": {"dry_run": False}, "results": [{"pr_number": 1, "status": "ok"}], "metrics": {}}
+    doc_b = {"config": {"dry_run": False}, "results": [{"pr_number": 2, "status": "ok"}], "metrics": {}}
+    with pytest.raises(ValueError, match="No common PRs"):
+        compare_runs([("a", doc_a), ("b", doc_b)], common_only=True)
+
+    mirror, case1 = _make_temp_mirror(tmp_path)
+    dataset_path = tmp_path / "dataset.json"
+    dataset_path.write_text(json.dumps({"schema_version": 1, "repo": "FluffyLabs/typeberry", "cases": [case1]}))
+    out_path = tmp_path / "resume.json"
+    out_path.write_text(json.dumps({
+        "config": {
+            "model": "local",
+            "endpoint": "http://127.0.0.1:8080/v1",
+            "reasoning_effort": "high",
+            "timeout": 600,
+            "rules_dir": "",
+            "max_passes": 4,
+            "instructions": "",
+            "rules_file": "",
+            "skip_checks": True,
+            "no_pass2": False,
+            "dry_run": False,
+        },
+        "results": [],
+    }))
+    rc = review_benchmark.main([
+        "run", "--dataset", str(dataset_path), "--mirror", str(mirror),
+        "--out", str(out_path), "--model", "remote", "--reasoning-effort", "high", "--resume",
+    ])
+    assert rc == 2
 

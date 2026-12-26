@@ -72,6 +72,35 @@ def _truncate_bounded(text: str, limit: int) -> str:
 
 
 _GENERIC_ADVISORY_RULES = {"consistency", "review"}
+_TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
+_SECTION_SPLIT_RE = re.compile(r"\n\n(?=### (?:Blocking issues|Suggestions & review notes)\n)")
+
+
+def _finding_tokens(text: str) -> set[str]:
+    return set(_TOKEN_RE.findall((text or "").casefold()))
+
+
+def _advisory_overlaps(a: str, b: str) -> bool:
+    ta = _finding_tokens(a)
+    tb = _finding_tokens(b)
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / min(len(ta), len(tb)) >= 0.5
+
+
+def _split_review_body_sections(body: str) -> tuple[str, list[tuple[str, list[str]]]]:
+    if body.startswith(("### Blocking issues\n", "### Suggestions & review notes\n")):
+        prose = ""
+        rest = _SECTION_SPLIT_RE.split("\n\n" + body)[1:]
+    else:
+        parts = _SECTION_SPLIT_RE.split(body)
+        prose = parts[0]
+        rest = parts[1:]
+    sections: list[tuple[str, list[str]]] = []
+    for section in rest:
+        lines = section.splitlines()
+        sections.append((lines[0], lines[1:]))
+    return prose, sections
 
 
 def _merge_findings(items):
@@ -90,9 +119,10 @@ def _merge_findings(items):
             existing["body"] = item["body"]
         existing["_badge"] = bool(existing.get("_badge") or item.get("_badge"))
 
-    # Collapse duplicate advisory findings on the same (path, line) across passes
-    # or when a generic rule ('consistency'/'review') duplicates a more specific rule.
-    best_advisory = {}
+    # On the same (path, line):
+    # 1. If both generic ('consistency'/'review') and specific advisories exist,
+    #    drop only the generic advisories while preserving all distinct specific ones.
+    # 2. Among remaining cross-pass advisories, collapse only textually overlapping pairs.
     collapsed_keys = set()
     advisory_by_loc = {}
     for key in order:
@@ -104,19 +134,43 @@ def _merge_findings(items):
     for loc, keys in advisory_by_loc.items():
         if len(keys) < 2:
             continue
-        passes = {merged[k].get("_pass") for k in keys if merged[k].get("_pass") is not None}
-        has_generic = any(merged[k]["rule_id"] in _GENERIC_ADVISORY_RULES for k in keys)
-        if len(passes) < 2 and not has_generic:
-            continue
-        winner = max(
-            keys,
+        generic_keys = [k for k in keys if merged[k]["rule_id"] in _GENERIC_ADVISORY_RULES]
+        specific_keys = [k for k in keys if merged[k]["rule_id"] not in _GENERIC_ADVISORY_RULES]
+        if generic_keys and specific_keys:
+            any_generic_badge = any(bool(merged[k].get("_badge")) for k in generic_keys)
+            if any_generic_badge:
+                for sk in specific_keys:
+                    merged[sk]["_badge"] = True
+            collapsed_keys.update(generic_keys)
+            surviving = list(specific_keys)
+        else:
+            surviving = list(keys)
+
+        # Collapse textually overlapping cross-pass advisory duplicates.
+        ranked = sorted(
+            surviving,
             key=lambda k: (merged[k]["rule_id"] not in _GENERIC_ADVISORY_RULES, len(merged[k]["body"])),
+            reverse=True,
         )
-        winner_badge = any(bool(merged[k].get("_badge")) for k in keys)
-        best_advisory[winner] = winner_badge
-        for k in keys:
-            if k != winner:
+        kept = []
+        for k in ranked:
+            item = merged[k]
+            dup_of = next(
+                (
+                    winner
+                    for winner in kept
+                    if item.get("_pass") is not None
+                    and merged[winner].get("_pass") is not None
+                    and item.get("_pass") != merged[winner].get("_pass")
+                    and _advisory_overlaps(item["body"], merged[winner]["body"])
+                ),
+                None,
+            )
+            if dup_of is not None:
+                merged[dup_of]["_badge"] = bool(merged[dup_of].get("_badge") or item.get("_badge"))
                 collapsed_keys.add(k)
+            else:
+                kept.append(k)
 
     # Suppress cross-pass advisory findings on a (path, line) that already carries
     # a blocking finding from a different pass.
@@ -135,8 +189,6 @@ def _merge_findings(items):
             other_passes = blocking_passes_by_loc.get((item["path"], item["line"]), ())
             if any(bp != item.get("_pass") for bp in other_passes):
                 continue
-        if key in best_advisory:
-            item["_badge"] = best_advisory[key]
         result.append(item)
     return result
 
@@ -508,13 +560,14 @@ class ReviewMixin:
 
     @staticmethod
     def _summary_needs_edit(body):
-        sections = re.split(r"\n\n(?=### (?:Blocking issues|Suggestions & review notes)\n)", body)
-        prose = sections[0]
+        prose, sections = _split_review_body_sections(body)
+        if review_text.has_unsuitable_content("summary", prose):
+            return True
         paragraphs = [p for p in prose.split("\n\n") if p.strip()] or [prose]
         if any(review_text.needs_edit("summary", p) for p in paragraphs):
             return True
-        for section in sections[1:]:
-            for line in section.splitlines()[1:]:
+        for _, lines in sections:
+            for line in lines:
                 if line.startswith("- ") and review_text.needs_edit("finding", line[2:]):
                     return True
         return False
@@ -589,16 +642,47 @@ class ReviewMixin:
         return texts
 
     def _review_copy(self, job, body, comments, *, extra_private=()):
-        paragraphs = _dedupe_texts(body.split("\n\n"))
+        prose, sections = _split_review_body_sections(body)
+        paragraphs = _dedupe_texts(prose.split("\n\n"))
         if not paragraphs:
-            paragraphs = [body]
-        fields = [*(("summary", p) for p in paragraphs), *(("finding", item["body"]) for item in comments)]
+            paragraphs = [prose]
+        if (
+            len(paragraphs) > 1
+            and review_text.has_unsuitable_content("summary", prose)
+            and not any(review_text.has_unsuitable_content("summary", p) for p in paragraphs)
+        ):
+            paragraphs = [prose]
+
+        fields = [("summary", p) for p in paragraphs]
+        section_slots = []
+        for heading, lines in sections:
+            slots = []
+            for line in lines:
+                if line.startswith("- "):
+                    slots.append(("bullet", len(fields)))
+                    fields.append(("finding", line[2:]))
+                else:
+                    slots.append(("raw", line))
+            section_slots.append((heading, slots))
+
+        comment_offset = len(fields)
+        fields.extend(("finding", item["body"]) for item in comments)
         cleaned = self._review_texts(job, fields, extra_private=extra_private)
+
         summary_parts = cleaned[: len(paragraphs)]
-        details = cleaned[len(paragraphs):]
-        for item, text in zip(comments, details):
+        for item, text in zip(comments, cleaned[comment_offset:]):
             item["body"] = text
-        return "\n\n".join(summary_parts)
+
+        rebuilt = ["\n\n".join(summary_parts)] if summary_parts else []
+        for heading, slots in section_slots:
+            rebuilt_lines = [heading]
+            for kind, value in slots:
+                if kind == "bullet":
+                    rebuilt_lines.append(f"- {cleaned[value]}")
+                else:
+                    rebuilt_lines.append(value)
+            rebuilt.append("\n".join(rebuilt_lines))
+        return "\n\n".join(part for part in rebuilt if part)
 
     def _format_review_output(self, job, target, base, sha, merged, *, extra_private=()):
         findings = merged.get("findings", [])
@@ -618,6 +702,13 @@ class ReviewMixin:
         if not summary_paragraphs:
             body_text = (merged.get("body") or "").strip()
             summary_paragraphs = _dedupe_texts(body_text.split("\n\n")) if body_text else [""]
+        joined_summary = "\n\n".join(summary_paragraphs)
+        if (
+            len(summary_paragraphs) > 1
+            and review_text.has_unsuitable_content("summary", joined_summary)
+            and not any(review_text.has_unsuitable_content("summary", p) for p in summary_paragraphs)
+        ):
+            summary_paragraphs = [joined_summary]
         fields = [("summary", p) for p in summary_paragraphs]
         for item in pr_findings:
             title = self._public(job, item["title"]).strip()
