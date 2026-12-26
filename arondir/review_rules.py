@@ -1,6 +1,7 @@
 """Read built-in, global host, and base-commit repository review rules."""
 
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, replace
 import hashlib
 from importlib import resources
 import json
@@ -42,10 +43,10 @@ _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,49}")
 _PASS_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _SEVERITIES = {"blocking", "advisory"}
 _SCOPES = {"diff", "pr"}
-_GLOBAL_TOML_KEYS = {"enabled", "severity", "pass", "locked", "paths", "exclude"}
-_REPO_TOML_KEYS = {"enabled", "severity", "pass", "paths", "exclude"}
+_GLOBAL_TOML_KEYS = {"enabled", "severity", "pass", "locked", "paths", "exclude", "model"}
+_REPO_TOML_KEYS = {"enabled", "severity", "pass", "paths", "exclude", "model"}
 _MD_FRONTMATTER_KEYS = {
-    "id", "title", "enabled", "severity", "scope", "pass", "paths", "exclude", "requires_issues", "locked",
+    "id", "title", "enabled", "severity", "scope", "pass", "paths", "exclude", "requires_issues", "locked", "model",
 }
 
 
@@ -65,6 +66,7 @@ class ReviewRule:
     trusted: bool
     source: str
     repo_addendum: str = ""
+    model: str | None = None
 
 
 @dataclass
@@ -200,6 +202,14 @@ def _validate_rule_field(key: str, value, *, allow_locked: bool) -> tuple[str, o
         if type(value) is not bool:
             raise ValueError("Rule locked must be a boolean")
         return "locked", value
+    if key == "model":
+        if not isinstance(value, str):
+            raise ValueError("Rule model must match [a-z0-9][a-z0-9_-]{0,31} or be empty")
+        if value == "":
+            return "model", None
+        if not _PASS_RE.fullmatch(value):
+            raise ValueError("Rule model must match [a-z0-9][a-z0-9_-]{0,31} or be empty")
+        return "model", value
     return None
 
 
@@ -232,7 +242,7 @@ def _parse_rule_markdown(
             {"path": source, "rule_id": rule_id, "reason": f"unsupported frontmatter keys: {unknown_keys}"},
         ))
     fields: dict[str, object] = {}
-    for key in ("title", "enabled", "severity", "scope", "pass", "paths", "exclude", "requires_issues", "locked"):
+    for key in ("title", "enabled", "severity", "scope", "pass", "paths", "exclude", "requires_issues", "locked", "model"):
         if key not in meta:
             continue
         if key == "title" and meta[key] is None:
@@ -259,6 +269,7 @@ def _new_rule(rule_id: str, fields: dict, body: str, *, trusted: bool, source: s
         body=body,
         trusted=trusted,
         source=source,
+        model=fields.get("model"),
     )
 
 
@@ -563,6 +574,7 @@ def resolve_review_rules(
     rules_dir: str = "",
     rules_dir_explicit: bool = False,
     has_closing_issues: bool = False,
+    available_models: Collection[str] | None = None,
 ) -> ResolvedRules:
     """Resolve active rules across built-in, global host, and base-commit repo layers."""
     rules = load_builtin_rules()
@@ -644,6 +656,20 @@ def resolve_review_rules(
         and _rule_matches_paths(rule, paths)
     ]
 
+    if available_models is not None:
+        known = set(available_models)
+        for rule in active_rules:
+            if rule.model is not None and rule.model not in known:
+                warnings.append((
+                    "review_rules_warning",
+                    {
+                        "path": rule.source,
+                        "rule_id": rule.id,
+                        "reason": f"unknown model label '{rule.model}'",
+                    },
+                ))
+                rule.model = None
+
     legacy_guidance: list[dict] = []
     for doc_name, doc_text, is_style_doc in _base_documents(
         target, base, paths, extra_texts=(repo_instructions,) if repo_instructions else ()
@@ -667,29 +693,40 @@ def resolve_review_rules(
 
 
 def plan_review_passes(
-    rules: list[ReviewRule], *, max_passes: int = 4,
+    rules: list[ReviewRule], *, max_passes: int = 4, default_model: str | None = None,
 ) -> tuple[list[tuple[str, list[ReviewRule]]], bool]:
-    """Group enabled rules into ordered review passes, capping overflow into 'default'."""
-    groups: dict[str, list[ReviewRule]] = {}
+    """Group enabled rules into ordered (pass_name, effective_model) passes, capping overflow into 'default'."""
+    groups: dict[tuple[str, str | None], list[ReviewRule]] = {}
     for rule in rules:
         if not rule.enabled:
             continue
-        groups.setdefault(rule.pass_name, []).append(rule)
+        effective_model = rule.model if (rule.model is not None and rule.model != default_model) else default_model
+        groups.setdefault((rule.pass_name, effective_model), []).append(rule)
     if not groups:
         return [], False
 
-    ordered_names = (["default"] if "default" in groups else []) + sorted(k for k in groups if k != "default")
-    limit = max(1, max_passes)
-    if len(ordered_names) <= limit:
-        return [(name, groups[name]) for name in ordered_names], False
+    def _sort_key(item: tuple[str, str | None]) -> tuple[int, str, int, str]:
+        pname, model = item
+        return (
+            0 if pname == "default" else 1,
+            pname,
+            0 if model == default_model else 1,
+            model or "",
+        )
 
-    kept_named = [name for name in ordered_names if name != "default"][: limit - 1]
-    kept_set = set(kept_named) | {"default"}
-    default_rules = list(groups.get("default", []))
-    for name in ordered_names:
-        if name not in kept_set:
-            default_rules.extend(groups[name])
-    result = [("default", default_rules)] + [(name, groups[name]) for name in kept_named]
+    ordered_keys = sorted(groups, key=_sort_key)
+    limit = max(1, max_passes)
+    if len(ordered_keys) <= limit:
+        return [(pname, groups[(pname, model)]) for pname, model in ordered_keys], False
+
+    default_key = ("default", default_model)
+    kept_other = [key for key in ordered_keys if key != default_key][: limit - 1]
+    kept_set = set(kept_other) | {default_key}
+    default_rules = list(groups.get(default_key, []))
+    for key in ordered_keys:
+        if key not in kept_set:
+            default_rules.extend(replace(rule, model=None) for rule in groups[key])
+    result = [("default", default_rules)] + [(pname, groups[(pname, model)]) for pname, model in kept_other]
     return result, True
 
 

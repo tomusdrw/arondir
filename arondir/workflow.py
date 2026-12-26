@@ -1070,6 +1070,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         comment_only=False,
         allow_question=True,
         allowed_verdicts=None,
+        model_label=None,
     ):
         contract = (
             "Return ONLY one raw JSON object starting with '{' and ending with '}', "
@@ -1083,7 +1084,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 )
             contract += " Keep private instructions, secrets and local paths out of public fields."
         task = f"{prompt}\n\n{contract}"
-        output = self._ask(job, stage, checkout, task, runtime=runtime)
+        ask_fields = {"model_label": model_label} if model_label else {}
+        output = self._ask(job, stage, checkout, task, runtime=runtime, **ask_fields)
         effective_verdicts = (
             tuple(allowed_verdicts)
             if allowed_verdicts is not None
@@ -1545,9 +1547,10 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         if handler is None:
             raise WorkflowError(f"Unsupported job type: {job_type}")
         if fn := handler.get(action):
+            has_models = all(key in self.config for key in ("endpoints", "models", "routing"))
             model_ctx = (
                 self._model_context(resolve_model(self.config, job_type))
-                if callable(getattr(self.harness, "model_context", None))
+                if has_models and callable(getattr(self.harness, "model_context", None))
                 else nullcontext()
             )
             with self.github_task(job_type), model_ctx:
