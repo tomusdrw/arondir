@@ -96,7 +96,7 @@ def start(job, head):
         watch.save()
     if _sync(watch, row, check, first=first, create=True) and not check.get("id"):
         row.pop("check")
-    elif first and check.get("id"):
+    elif first and check.get("id") and check.get("progress_stage") != "ci_waiting":
         job._check_progress_key = (check["id"], "starting", None, None)
     watch.save()
 
@@ -110,6 +110,12 @@ def progress(job, stage, *, index=None, total=None):
     if (not check or not check.get("id") or not watch.checks_enabled(row, check)
             or not _owned(watch, check) or not watch.authorized(row)):
         return
+    if stage == "ci_waiting":
+        if check.get("progress_stage") in ("ci_waiting", "ci_waiting_failed"):
+            return
+    elif "progress_stage" in check:
+        check.pop("progress_stage", None)
+        watch.save()
     key = (check["id"], stage, index, total)
     if getattr(job, "_check_progress_key", None) == key:
         return
@@ -121,9 +127,15 @@ def progress(job, stage, *, index=None, total=None):
         watch.github.api(f"repos/{row['repo']}/check-runs/{check['id']}", payload, method="PATCH")
     except (GitHubError, ValueError, OSError):
         job._check_progress_disabled = True
+        if stage == "ci_waiting":
+            check["progress_stage"] = "ci_waiting_failed"
+            watch.save()
         watch.worker.emit("review_check_progress_failed", repo=row["repo"], number=row["number"], stage=stage)
         return
     job._check_progress_key = key
+    if stage == "ci_waiting":
+        check["progress_stage"] = "ci_waiting"
+        watch.save()
 
 
 def finish(row, result, url=None):
@@ -226,6 +238,11 @@ def _sync(watch, row, check, *, first=False, create=False):
             if not _matches(check, run):
                 raise GitHubError("Could not verify the GitHub review check")
             check["id"] = run["id"]
+            if completion is None:
+                if initial_stage == "ci_waiting":
+                    check["progress_stage"] = "ci_waiting"
+                else:
+                    check.pop("progress_stage", None)
         elif completion:
             github.api(f"{path}/{check['id']}", completion, method="PATCH")
         row.pop("check_warning", None)

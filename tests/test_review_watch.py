@@ -3795,3 +3795,78 @@ def test_recreated_check_while_ci_waiting_starts_with_ci_waiting_output(checked_
     check, = gh.runs
     assert check["status"] == "in_progress"
     assert check["output"]["title"] == "Waiting for required checks"
+    assert _saved_review(case)["check"]["progress_stage"] == "ci_waiting"
+
+
+def test_ci_waiting_check_progress_patch_is_not_repeated_across_polls(checked_case):
+    case = checked_case
+    case.config["reviews"]["delay_seconds"] = 0
+    gh = case.github
+    gh.fail_ci = True
+    assert case.poll(0)
+    ci_patches = [out["title"] for _, out in gh.progress_updates if out["title"] == "Waiting for required checks"]
+    assert ci_patches == ["Waiting for required checks"]
+    assert _saved_review(case)["check"]["progress_stage"] == "ci_waiting"
+    # Subsequent due CI polls must not repeat the same PATCH.
+    for now in (35, 100, 230, 500):
+        assert case.poll(now)
+    ci_patches_after = [out["title"] for _, out in gh.progress_updates if out["title"] == "Waiting for required checks"]
+    assert ci_patches_after == ["Waiting for required checks"]
+
+    # If a ci_waiting PATCH fails, persist the disabled state so it does not retry every CI poll.
+    gh.data["head"]["sha"] = "c" * 40
+    original_api = gh.api
+    failed_ci_patches = []
+
+    def fail_ci_patch(path, payload, *, method="POST", **kwargs):
+        if method == "PATCH" and payload.get("output", {}).get("title") == "Waiting for required checks":
+            failed_ci_patches.append(path)
+            raise GitHubError("HTTP 502")
+        return original_api(path, payload, method=method, **kwargs)
+
+    gh.api = fail_ci_patch
+    assert case.poll(600)
+    assert len(failed_ci_patches) == 1
+    assert _saved_review(case)["check"]["progress_stage"] == "ci_waiting_failed"
+    for now in (640, 710, 840):
+        assert case.poll(now)
+    assert len(failed_ci_patches) == 1
+
+
+def test_pr_reaction_cleanup_retries_http_403_within_bounded_limit(checked_case):
+    case = checked_case
+    case.config["reviews"]["delay_seconds"] = 0
+    gh = case.github
+    attempts = []
+    gh.react_to_issue = lambda repo, number, content: {"id": 44, "created": True}
+
+    def transient_403(repo, number, rid):
+        attempts.append(rid)
+        if len(attempts) == 1:
+            raise GitHubError("HTTP 403")
+
+    gh.delete_issue_reaction = transient_403
+    assert case.poll(0)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 1
+    assert case.poll(1)
+    assert attempts == [44, 44]
+    assert "pr_reaction" not in _saved_review(case)
+
+    # Persistent HTTP 403 stops after 3 attempts; HTTP 404 drops immediately.
+    gh.data["head"]["sha"] = "c" * 40
+    attempts.clear()
+    gh.delete_issue_reaction = lambda repo, number, rid: (attempts.append(rid), (_ for _ in ()).throw(GitHubError("HTTP 403")))[1]
+    assert case.poll(100)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 1
+    assert case.poll(101)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 2
+    assert case.poll(102)
+    assert "pr_reaction" not in _saved_review(case)
+    assert attempts == [44, 44, 44]
+
+    gh.data["head"]["sha"] = "d" * 40
+    attempts.clear()
+    gh.delete_issue_reaction = lambda repo, number, rid: (attempts.append(rid), (_ for _ in ()).throw(GitHubError("HTTP 404")))[1]
+    assert case.poll(200)
+    assert attempts == [44]
+    assert "pr_reaction" not in _saved_review(case)

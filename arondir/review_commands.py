@@ -169,7 +169,7 @@ def clear_pr_reaction(watch, row):
     except (GitHubError, OSError, ValueError) as exc:
         watch.worker.emit("review_pr_reaction_failed", repo=row["repo"], number=row["number"])
         attempts = int(record.get("attempts") or 0) + 1
-        gone = any(code in str(exc) for code in ("HTTP 403", "HTTP 404", "HTTP 410"))
+        gone = any(code in str(exc) for code in ("HTTP 404", "HTTP 410"))
         if gone or attempts >= _MAX_PR_REACTION_CLEANUP_ATTEMPTS:
             row.pop("pr_reaction", None)
         else:
