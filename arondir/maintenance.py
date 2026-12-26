@@ -18,6 +18,63 @@ def _wf():
 
 
 class MaintenanceMixin:
+    _CLOSED_PR_MARKER = "<!-- arondir-pr-closed -->"
+
+    def _request_close_feedback(self, job, repo, number):
+        """Ask once why a PR was closed without a merge, if no feedback exists.
+
+        Best effort: the PR is terminal either way, so a failed or skipped
+        request never blocks accepting the closure. Feedback means a
+        non-empty comment or review from anyone other than Arondir itself.
+
+        The terminal state is persisted before this runs, and the local
+        `close_feedback_requested` flag is set before posting, so a repeat
+        pass cannot post a second comment even if the marker check races
+        or the marker fetch fails.
+        """
+        if isinstance(job, AssignedPull):
+            return False
+        if job.local.get("close_feedback_requested"):
+            return False
+        try:
+            if not self.eligible(job):
+                return False
+            discussion = self.github.comments(repo, number)
+            reviews = self.github.reviews(repo, number)
+        except (GitHubError, _wf().WorkflowError):
+            return False
+        actor = self.actor.casefold()
+
+        def _human_feedback(items):
+            for item in items or []:
+                user = item.get("user") or {}
+                if not isinstance(item.get("body"), str) or not item["body"].strip():
+                    continue
+                if user.get("login", "").casefold() == actor or user.get("type") == "Bot":
+                    continue
+                return True
+            return False
+
+        if _human_feedback(discussion) or _human_feedback(reviews):
+            return False
+        if any(self._CLOSED_PR_MARKER in (item.get("body") or "")
+               and (item.get("user") or {}).get("login", "").casefold() == actor
+               for item in discussion):
+            return False
+        job.local["close_feedback_requested"] = True
+        job.save_local()
+        body = (
+            "This pull request was closed without being merged. "
+            "If it was closed intentionally, could you share the reason or any feedback? "
+            "It helps Arondir learn whether the approach, checks, or scope were the issue.\n\n"
+            f"{self._CLOSED_PR_MARKER}"
+        )
+        try:
+            self.github.comment(repo, number, self._public(job, body))
+        except (GitHubError, _wf().WorkflowError):
+            return False
+        return True
+
     def _pending_steering(self, job):
         if not self._is_mcp(job):
             return []
@@ -276,8 +333,15 @@ class MaintenanceMixin:
             return
         if pull["state"] != "open":
             self._clear(job)
-            job.update(status="blocked", implementation_status="blocked", blocker="implementation PR closed without merge")
-            self._event(job, "blocked", pull_request=url, reason="closed without merge")
+            # A PR closed without a merge is terminal: there is no will to
+            # merge it, so do not keep polling it as a blocker. Accept the
+            # closure and, once, ask for the reason if none was given.
+            # Persist the terminal state first; the feedback request is
+            # best effort and must not leave the closure uncommitted.
+            job.update(status="completed", implementation_status="pr_closed", blocker=None)
+            feedback_requested = self._request_close_feedback(job, repo, number)
+            self._event(job, "pr_closed", pull_request=url, reason="closed without merge",
+                        feedback_requested=feedback_requested)
             return
         if not self.eligible(job):
             reason = "MCP session is no longer authorized" if self._is_mcp(job) else "source issue is no longer assigned"

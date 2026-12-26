@@ -458,7 +458,7 @@ def _stage_pill(job):
         variant = ""
     elif stage in {"rejected", "failed", "blocked", "unavailable"}:
         variant = "attention"
-    elif stage in {"cancelled", "canceled", "withdrawn"}:
+    elif stage in {"cancelled", "canceled", "withdrawn", "pr_closed"}:
         variant = "muted"
     label = "Waiting for earlier tasks" if stage == "waiting_for_dependency" else humanize_label(stage)
     return status_pill(label, variant)

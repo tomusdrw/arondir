@@ -23,6 +23,7 @@ _OUTCOMES = {
     "pr_open": "Pull request is open",
     "merge_ready": "Ready to merge",
     "merged": "Pull request merged",
+    "pr_closed": "Pull request closed without merge",
     "reviewed": "Review finished",
     "review_followup": "Review submitted",
     "review_waiting": "Review on hold",
