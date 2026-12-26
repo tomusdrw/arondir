@@ -71,6 +71,22 @@ with socketserver.ThreadingTCPServer(('127.0.0.1', 18491), Relay) as listener:
 """
 
 
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+
+
+def _valid_remote_host(host: str) -> bool:
+    if not host or len(host) > 253 or "%" in host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if host.startswith(".") or host.endswith(".") or ".." in host:
+            return False
+        labels = host.split(".")
+        return all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
+    return not (ip.is_unspecified or ip.is_link_local or ip.is_multicast)
+
+
 def _endpoint(value):
     try:
         url = urlsplit(value)
@@ -78,14 +94,24 @@ def _endpoint(value):
         if host == "localhost":
             host = "127.0.0.1"
         if (url.scheme not in {"http", "https"} or not host or "%" in host or
-                not ipaddress.ip_address(host).is_loopback or url.username is not None or
+                url.username is not None or url.password is not None or
                 url.query or url.fragment or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", url.path or "/")):
             raise ValueError
         if any(segment in {".", ".."} for segment in url.path.split("/")):
             raise ValueError
+        is_loopback = False
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            pass
+        if not is_loopback:
+            if url.scheme != "https" or not _valid_remote_host(host):
+                raise ValueError
         return url.scheme, host, url.port, url.path.rstrip("/") + "/chat/completions"
     except (TypeError, ValueError) as exc:
-        raise HarnessError("The model endpoint must be a loopback HTTP OpenAI-compatible base URL") from exc
+        raise HarnessError(
+            "Model endpoint must be a loopback HTTP(S) or remote HTTPS OpenAI-compatible base URL"
+        ) from exc
 
 
 def apply_reasoning(payload, effort):

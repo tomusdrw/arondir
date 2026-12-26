@@ -7,8 +7,8 @@ from .config import (
     DEFAULT_REASONING_EFFORT, DEFAULT_REPAIR_ROUNDS, DEFAULT_RULES_FILE,
     MAX_WORKERS, MCP_SCOPES, MERGE_METHODS, REASONING_EFFORTS,
 )
+from .models import validate_models
 from .review_config import DEFAULT_MAX_PASSES, DEFAULT_REVIEW_RULES_DIR, MAX_REVIEW_PASSES
-from .sandbox import HarnessError, _endpoint
 
 
 def _field(kind, description, default=None, **options):
@@ -39,12 +39,47 @@ SCHEMA = _table(
     specs_url=_field("string", "Private specifications repository for assignments and this file. Set in the deployment.", ""),
     specs_branch=_field("string", "Shared branch for assignments and this file. Set in the deployment.", "main"),
     data_dir=_field("string", "Private worker state. Must match the deployment.", "~/.local/state/arondir"),
-    endpoint=_field("string", "Loopback OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1."),
-    model=_field("string", "Local model ID for the worker and this assistant."),
-    reasoning_effort=_field(
-        "string", "Reasoning effort for all model calls. Use default to omit the parameter.",
-        DEFAULT_REASONING_EFFORT, enum=list(REASONING_EFFORTS),
-    ),
+    endpoints={
+        "type": "object",
+        "description": "Named OpenAI-compatible model endpoints (set on the host).",
+        "additionalProperties": {
+            **_table(
+                url=_field("string", "Loopback HTTP(S) or remote HTTPS OpenAI-compatible base URL, e.g. https://openrouter.ai/api/v1."),
+                api_key_env=_field("string", "Optional environment variable name holding the Bearer API key."),
+            ),
+            "required": ["url"],
+        },
+    },
+    models={
+        "type": "object",
+        "description": "Named model profiles binding an endpoint, model ID, reasoning effort and optional timeout.",
+        "additionalProperties": {
+            **_table(
+                endpoint=_field("string", "Name of an endpoint configured under [endpoints.<name>]."),
+                model=_field("string", "Provider model ID, e.g. qwen3-coder or anthropic/claude-sonnet-4.6."),
+                reasoning_effort=_field(
+                    "string", "Reasoning effort for calls using this model. Use default to omit the parameter.",
+                    DEFAULT_REASONING_EFFORT, enum=list(REASONING_EFFORTS),
+                ),
+                timeout=_field("integer", "Optional time limit in seconds for model calls using this profile."),
+            ),
+            "required": ["endpoint", "model"],
+        },
+    },
+    routing={
+        **_table(
+            default=_field("string", "Default model label for tasks without an explicit override."),
+            implementation=_field("string", "Model label for implementation jobs."),
+            pr_review=_field("string", "Default model label for pull request review passes and wording."),
+            pr_review_verify=_field("string", "Model label for Pass 2 blocker verification (falls back to pr_review)."),
+            pr_maintenance=_field("string", "Model label for standalone pull request maintenance jobs."),
+            autoresearch=_field("string", "Model label for autoresearch experiments and validation."),
+            chat=_field("string", "Model label for task drafting and conversation planning."),
+            config_editor=_field("string", "Model label for the configuration assistant and merge helper."),
+            diagnostics=_field("string", "Model label for failed-run diagnosis."),
+        ),
+        "required": ["default"],
+    },
     rules_file=_field("string", "Host path for OpenCode instructions. Empty disables them. Limit 16 KiB.", DEFAULT_RULES_FILE),
     timeout=_field("integer", "Time limit for a model task, in seconds.", 900),
     git_timeout=_field("integer", "Git and GitHub timeout in seconds. Defaults to 60 for the queue and 90 for targets."),
@@ -144,7 +179,7 @@ SCHEMA = _table(
         monitor_interval_seconds=_field("integer", "Seconds between checks for active MCP jobs.", 60),
     ),
 )
-SCHEMA.update(title="Arondir", required=["owner", "allowed_repos", "endpoint", "model"])
+SCHEMA.update(title="Arondir", required=["owner", "allowed_repos", "endpoints", "models", "routing"])
 
 
 def _check_table(values, table, prefix=""):
@@ -173,13 +208,7 @@ def validate_fields(config):
     _check_table(config, SCHEMA)
     if not _valid_branch(config.get("specs_branch", "main")):
         raise ValueError("specs_branch must be a valid Git branch")
-    if "endpoint" in config:
-        try:
-            _endpoint(config["endpoint"])
-        except HarnessError as exc:
-            raise ValueError("endpoint must be a loopback HTTP or HTTPS base URL") from exc
-    if "model" in config and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", config["model"]):
-        raise ValueError("model must be a valid local model identifier")
+    validate_models(config)
     names = config.get("toolchains", [])
     if len(set(names)) != len(names) or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", n) for n in names):
         raise ValueError("toolchains must contain distinct directory names")

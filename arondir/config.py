@@ -1,7 +1,11 @@
 """Load operator settings without expanding arbitrary environment variables."""
 
+import errno
 import os
 import re
+import stat
+import sys
+import tempfile
 import tomllib
 from email import policy
 from email.errors import HeaderParseError
@@ -106,13 +110,47 @@ def _validate_mcp(mcp: object) -> dict:
     return mcp
 
 
+def _write_migrated_config(path: Path, text: str) -> None:
+    target = path.resolve() if path.is_symlink() else path
+    mode = stat.S_IMODE(target.stat().st_mode)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".arondir-migrate-")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(text.encode("utf-8"))
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def load(path: Path) -> dict:
+    from .models import migrate_legacy_config_text
+
     path = path.expanduser().absolute()
-    return parse(path.read_bytes().decode("utf-8"), path)
+    raw_text = path.read_bytes().decode("utf-8")
+    text, changed = migrate_legacy_config_text(raw_text)
+    parsed = parse(text, path)
+    if changed:
+        try:
+            _write_migrated_config(path, text)
+        except OSError as exc:
+            if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+                print(
+                    f"Arondir: migrated legacy configuration in memory ({path} is read-only; "
+                    "update the host file to persist [endpoints], [models], and [routing]).",
+                    file=sys.stderr,
+                )
+            else:
+                raise
+    return parsed
 
 
 def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     """Validate a draft exactly where it will be used, including relative rules_file."""
+    from .models import validate_models
     from .review_config import validate_reviews
 
     path = path.expanduser().absolute()
@@ -121,11 +159,9 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
         from .config_schema import validate_fields
 
         validate_fields(config)
-    for name in ("owner", "model", "endpoint"):
-        if not isinstance(config.get(name), str) or not config[name].strip():
-            raise ValueError(f"set {name} in the configuration file")
-    if config.setdefault("reasoning_effort", DEFAULT_REASONING_EFFORT) not in REASONING_EFFORTS:
-        raise ValueError(f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}")
+    if not isinstance(config.get("owner"), str) or not config["owner"].strip():
+        raise ValueError("set owner in the configuration file")
+    validate_models(config)
     if not LOGIN.fullmatch(config["owner"]):
         raise ValueError("owner must be a GitHub login")
     _validate_github(config.setdefault("github", {}), path.parent)
