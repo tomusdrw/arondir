@@ -370,20 +370,22 @@ async def page(socket, csrf, form, query, render, *, mcp=False):
                         merging_pending = {"turn_id": turn_id, "polling": bool(refresh_seconds)}
                 elif merging and turn["error"]:
                     error = {"status": 200, "merge_failed": True, "error": turn["error"]}
+            elif "saved" in query or "applying" in query:
+                saved = await call("cached")
+                draft = {"text": saved["text"], "revision": saved["revision"]}
+                info = saved
+                if info["pending"]:
+                    refresh_seconds = 3 if can_poll else 0
+                    notice = "Configuration saved to Git. Applying to the worker after its current pass."
+                    if not refresh_seconds:
+                        notice_action = refresh_link("/config?saved=1", "Check status")
+                elif info["saved"] and info["active"] == info["digest"]:
+                    notice = "Configuration saved and active."
+                else:
+                    notice = "Configuration saved to Git."
             else:
                 saved = await call("read")
                 draft = {"text": saved["text"], "revision": saved["revision"]}
-                if "saved" in query or "applying" in query:
-                    info = await call("inspect", **draft)
-                    if info["pending"]:
-                        refresh_seconds = 3 if can_poll else 0
-                        notice = "Configuration saved to Git. Applying to the worker after its current pass."
-                        if not refresh_seconds:
-                            notice_action = refresh_link("/config?saved=1", "Check status")
-                    elif info["saved"] and info["active"] == info["digest"]:
-                        notice = "Configuration saved and active."
-                    else:
-                        notice = "Configuration saved to Git."
         else:
             text = form["text"].replace("\r\n", "\n")
             if form.get("eol") == "crlf":

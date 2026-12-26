@@ -179,7 +179,8 @@ def post(inbox: InboxClient, cid: str | None, form: dict) -> str:
         try:
             chats.stop(cid, revision)
         except Conflict:
-            pass
+            if chats.get(cid)["status"] == "waiting":
+                raise
     elif action == "retry":
         if message:
             raise ValueError("Send or clear the unsent message before retrying.")

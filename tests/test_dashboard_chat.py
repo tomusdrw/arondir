@@ -464,6 +464,21 @@ def test_stop_waiting_after_reply_landed_redirects_without_error(env, monkeypatc
     assert "Which branch?" in client.get(path).text
 
 
+def test_stale_stop_waiting_while_newer_turn_waits_returns_conflict(env, monkeypatch):
+    config, _, client, token = env
+    path = client.post("/chat", headers=ORIGIN, data={"_csrf": token, "message": "First question"}).headers["location"]
+    monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {"reply": "First answer"})
+    assert draft_agent.process_turn(config)
+    # Tab 2 starts a newer waiting turn (revision 2 -> 3)
+    newer = client.post(path, headers=ORIGIN, data={"_csrf": token, "revision": "2", "action": "reply", "message": "Newer question"})
+    assert newer.status_code == 303
+    # Tab 1 submits a stale stop for revision 1 -> must surface 409 and keep newer wait active
+    stale = client.post(path, headers=ORIGIN, data={"_csrf": token, "revision": "1", "action": "stop"})
+    assert stale.status_code == 409 and 'role="alert"' in stale.text
+    waiting = client.get(path).text
+    assert 'data-refresh-seconds="3"' in waiting and "Stop waiting" in waiting
+
+
 def test_chat_header_and_submitted_job_render_pr_and_issue_links(env):
     _, worker, client, token = env
     pr_url = "https://github.com/acme/app/pull/42"

@@ -20,6 +20,8 @@ def _dispatch(editor, action, body):
         raise EditorError(400, "Expected a JSON object.")
     if action == "read":
         return editor.read()
+    if action == "cached":
+        return editor.cached()
     if action in ("save", "save_apply"):
         try:
             return editor.save(body, apply=action == "save_apply")

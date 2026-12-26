@@ -1198,3 +1198,41 @@ def test_pending_merge_stays_on_editor_and_transitions_to_review(editor, tmp_pat
         ready = client.get(review.headers["location"])
         assert 'data-refresh-seconds=' not in ready.text
         assert "Review merged changes" in ready.text and "<ins>+monitor_limit = 7</ins>" in ready.text
+
+
+def test_saved_config_polling_uses_local_snapshot_without_git_fetches(editor, tmp_path, monkeypatch):
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    updated = editor.active_text.replace("timeout = 110", "timeout = 140")
+    repo_calls = []
+    original_repo = editor._repository
+
+    def counted_repo():
+        repo_calls.append(True)
+        return original_repo()
+
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        form = _fields(client.get("/config"))
+        saved = client.post("/config", data=form | {"text": updated, "action": "save_apply"}, headers=headers)
+        assert saved.status_code == 303
+        url = saved.headers["location"]
+        monkeypatch.setattr(editor, "_repository", counted_repo)
+        # Both full GET and refresh fragment while pending must skip Git completely
+        pending_page = client.get(url)
+        pending_frag = client.get(url, headers={"X-Arondir-Refresh": "1"})
+        assert pending_page.status_code == 200 and 'data-refresh-seconds="3"' in pending_page.text
+        assert "Configuration saved to Git." in pending_page.text and "timeout = 140" in pending_page.text
+        assert pending_frag.status_code == 200 and 'data-refresh-seconds="3"' in pending_frag.text
+        assert repo_calls == []
+        # After activation, polling saved=1 still skips Git
+        editor.activate()
+        active_page = client.get(url)
+        active_frag = client.get(url, headers={"X-Arondir-Refresh": "1"})
+        assert active_page.status_code == 200 and 'data-refresh-seconds=' not in active_page.text
+        assert "Configuration saved and active." in active_page.text
+        assert active_frag.status_code == 200 and 'data-refresh-seconds=' not in active_frag.text
+        assert repo_calls == []
+        # Explicit Reload file (plain GET /config) still fetches Git
+        reloaded = client.get("/config")
+        assert reloaded.status_code == 200 and "timeout = 140" in reloaded.text
+        assert len(repo_calls) == 1
