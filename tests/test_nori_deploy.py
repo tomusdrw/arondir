@@ -83,3 +83,9 @@ esac
     assert commands[-4:] == [
         "start candidate", "rm -f candidate", "rename previous worker", "start previous"
     ]
+
+
+def test_runtime_dockerfile_installs_ripgrep():
+    dockerfile = (DEPLOY.parent / "Dockerfile").read_text(encoding="utf-8")
+    runtime = dockerfile.split("FROM python:3.15-slim-trixie\n", 1)[1]
+    assert "ripgrep" in runtime.split("rm -rf /var/lib/apt/lists/*", 1)[0]

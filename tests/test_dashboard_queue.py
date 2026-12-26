@@ -617,3 +617,23 @@ def test_history_uses_only_public_titles_linked_to_the_run_and_recovers_without_
     page = browser.get("/")
     assert page.status_code == 200 and "Queue state unavailable" in page.text
     assert f'href="/runs/{run_id}"' in page.text and 'action="/queue"' not in page.text
+
+
+def test_waiting_queue_and_running_slots_render_validated_source_links(controller, browser):
+    _, _, store = controller
+    store.inbox.write_job_projection(dict(
+        job_id="job-wait-pr", job_type="pr_review", target_repo="example/app", status="queued",
+        stage="queued", title="Review PR", pr_url="https://github.com/example/app/pull/42/",
+    ))
+    store.inbox.write_job_projection(dict(
+        job_id="job-wait-issue", job_type="implementation", target_repo="example/app", status="queued",
+        stage="queued", title="Implement issue", source_issue_url="https://github.com/example/app/issues/17",
+    ))
+    store.inbox.write_job_projection(dict(
+        job_id="job-wait-cross", job_type="pr_review", target_repo="example/app", status="queued",
+        stage="queued", title="Cross repo", pr_url="https://github.com/other/repo/pull/99",
+    ))
+    page = browser.get("/").text
+    assert 'href="https://github.com/example/app/pull/42"' in page and "PR #42" in page
+    assert 'href="https://github.com/example/app/issues/17"' in page and "Issue #17" in page
+    assert "other/repo/pull/99" not in page

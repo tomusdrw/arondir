@@ -184,3 +184,180 @@ def test_repair_rounds_group_sandbox_processes_and_record_the_real_outcome(tmp_p
     ])
     assert "made no further changes" in failure and "No new fix" in failure
     assert "All checks passed" not in failure
+
+
+def test_failed_pr_review_shows_pr_link_across_header_links_and_details(tmp_path):
+    import re
+    from types import SimpleNamespace
+
+    from arondir.cli import process_job
+    from arondir.telemetry import Alerts, Trace
+
+    pr_url = "https://github.com/tomusdrw/arondir/pull/51"
+    trace = Trace(tmp_path, "reviews")
+    job = SimpleNamespace(
+        key="job-pr-51",
+        meta={"work_type": "pr_review", "target_repo": "tomusdrw/arondir", "source_pr_url": pr_url},
+    )
+
+    def work(_job):
+        for i in range(125):
+            trace.emit("github.request", index=i)
+        raise RuntimeError("Invalid reviewing response")
+
+    assert not process_job(job, work, trace, Alerts(tmp_path, {}, trace))
+    trace.emit("run.finished", success=False)
+    page = render(tmp_path / "logs", f"/runs/{trace.run_id}", fragment=True)
+    summary, log = page.split('<details class="diag-box"><summary>')
+    assert "<h1>tomusdrw/arondir #51</h1>" in summary
+    meta = re.search(r'<div class="ui-meta-strip">(.*?)</div>', summary, re.S)[1]
+    assert f'href="{pr_url}"' in meta and "PR #51" in meta
+    links = re.search(r'<div class="run-links">(.*?)</div>', summary, re.S)[1]
+    assert f'href="{pr_url}"' in links and "PR #51" in links and "Repository" not in links
+    facts = re.search(r'<dl class="run-facts">(.*?)</dl>', summary, re.S)[1]
+    assert "Pull request" in facts and f'href="{pr_url}"' in facts and "#51" in facts
+    assert log.count(f"pr={pr_url}") == 1
+
+
+def test_review_fallback_uses_ledger_or_unique_active_review_from_reviews_json(tmp_path):
+    from arondir.dashboard_runs import Run
+    from arondir.inbox import InboxClient, InboxWorker
+    from arondir.telemetry import timestamp
+
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    worker.write_capabilities({"allowed_repos": ["tomusdrw/arondir", "other/repo"]}, ["pr_review"])
+    inbox = InboxClient(worker.inbox_dir, worker.public_state_dir, worker.logs_dir)
+    reviews_path = worker.public_state_dir / "reviews.json"
+
+    ledger_run = "1" * 32
+    (worker.logs_dir / f"run-{ledger_run}.jsonl").write_text(
+        json.dumps({"event": "job.started", "work_type": "pr_review", "repo": "tomusdrw/arondir"}) + "\n"
+        + json.dumps({"event": "run.finished", "success": False}) + "\n"
+    )
+    reviews_path.write_text(json.dumps({
+        "enabled": True, "configured_repos": [], "trusted_repos": [], "requests": [],
+        "ledger": {"events": [
+            {"id": "x", "repo": "other/repo", "number": 9, "run_id": ledger_run, "kind": "failed", "at": 1},
+            {"id": "y", "repo": "tomusdrw/arondir", "number": 51, "run_id": ledger_run, "kind": "failed", "at": 2},
+        ]},
+    }))
+    ledger_page = render(worker.logs_dir, f"/runs/{ledger_run}", inbox_client=inbox, fragment=True)
+    assert 'href="https://github.com/tomusdrw/arondir/pull/51"' in ledger_page
+    assert "other/repo" not in ledger_page
+
+    active_run = "2" * 32
+    (worker.logs_dir / f"run-{active_run}.jsonl").write_text(
+        json.dumps({"event": "job.started", "work_type": "pr_review", "repo": "tomusdrw/arondir", "time": timestamp()})
+        + "\n"
+    )
+    base_state = {"enabled": True, "configured_repos": [], "trusted_repos": []}
+    reviews_path.write_text(json.dumps({
+        **base_state,
+        "requests": [
+            {"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing", "run_id": active_run},
+            {"id": "b" * 32, "repo": "other/repo", "number": 99, "status": "reviewing", "run_id": active_run},
+        ],
+    }))
+    active_page = render(worker.logs_dir, f"/runs/{active_run}", inbox_client=inbox, fragment=True)
+    assert 'href="https://github.com/tomusdrw/arondir/pull/51"' in active_page
+    assert "pull/99" not in active_page
+
+    # Active reviewing items without a matching run_id must not guess a PR number.
+    for requests in (
+        [{"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing"}],
+        [{"id": "a" * 32, "repo": "tomusdrw/arondir", "number": 51, "status": "reviewing", "run_id": "9" * 32}],
+    ):
+        reviews_path.write_text(json.dumps({**base_state, "requests": requests}))
+        uncorrelated_page = render(worker.logs_dir, f"/runs/{active_run}", inbox_client=inbox, fragment=True)
+        assert "pull/51" not in uncorrelated_page
+
+    # Mismatched repo in reviews.json is ignored even for a matching run_id.
+    assert Run(worker.logs_dir, active_run, [
+        {"event": "job.started", "work_type": "pr_review", "repo": "tomusdrw/arondir", "time": timestamp()}
+    ]).source_url == ""
+
+
+def test_mcp_job_fallback_uses_matching_job_projection(tmp_path):
+    from arondir.inbox import InboxClient, InboxWorker
+
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    worker.write_capabilities({"allowed_repos": ["acme/app"]}, ["implementation"])
+    inbox = InboxClient(worker.inbox_dir, worker.public_state_dir, worker.logs_dir)
+    run_id = "3" * 32
+    job_id = "mcp-job-42"
+    (worker.logs_dir / f"run-{run_id}.jsonl").write_text(
+        json.dumps({"event": "job.started", "job_id": job_id, "work_type": "implementation", "repo": "acme/app"})
+        + "\n" + json.dumps({"event": "run.finished", "success": False}) + "\n"
+    )
+    job_file = inbox.jobs_dir / f"{job_id}.json"
+    job_file.parent.mkdir(parents=True, exist_ok=True)
+    job_file.write_text(json.dumps({
+        "job_id": job_id, "target_repo": "acme/app", "title": "Fix widget",
+        "pr_url": "https://github.com/acme/app/pull/42", "run_ids": ["4" * 32],
+    }))
+    assert "pull/42" not in render(worker.logs_dir, f"/runs/{run_id}", inbox_client=inbox, fragment=True)
+
+    job_file.write_text(json.dumps({
+        "job_id": job_id, "target_repo": "acme/app", "title": "Fix widget",
+        "pr_url": "https://github.com/acme/app/pull/42", "run_ids": [run_id],
+    }))
+    page = render(worker.logs_dir, f"/runs/{run_id}", inbox_client=inbox, fragment=True)
+    assert 'href="https://github.com/acme/app/pull/42"' in page and "PR #42" in page
+
+    # Malformed, cross-repo, or non-string pr_url must not mask a valid source_issue_url.
+    issue_url = "https://github.com/acme/app/issues/17"
+    for bad_pr in ("javascript:alert(1)", "https://github.com/other/app/pull/42", 123):
+        job_file.write_text(json.dumps({
+            "job_id": job_id, "target_repo": "acme/app", "title": "Fix widget",
+            "pr_url": bad_pr, "source_issue_url": issue_url, "run_ids": [run_id],
+        }))
+        fallback_page = render(worker.logs_dir, f"/runs/{run_id}", inbox_client=inbox, fragment=True)
+        assert f'href="{issue_url}"' in fallback_page and "Issue #17" in fallback_page
+        assert "pull/42" not in fallback_page
+
+
+def test_pr_link_takes_precedence_over_source_issue_on_failure_and_completion(tmp_path):
+    from types import SimpleNamespace
+
+    from arondir.cli import process_job
+    from arondir.telemetry import Alerts, Trace
+
+    issue_url = "https://github.com/team/app/issues/12"
+    pr_url = "https://github.com/team/app/pull/77"
+    trace = Trace(tmp_path, "run")
+    job = SimpleNamespace(
+        key="job-issue-77",
+        meta={"work_type": "implementation", "target_repo": "team/app", "source_issue_url": issue_url},
+    )
+
+    def fail_after_pr(j):
+        j.meta["implementation_pr"] = pr_url
+        raise RuntimeError("Checks failed")
+
+    assert not process_job(job, fail_after_pr, trace, Alerts(tmp_path, {}, trace))
+    trace.emit("run.finished", success=False)
+    summary = render(tmp_path / "logs", f"/runs/{trace.run_id}", fragment=True).split("<details")[0]
+    assert f'href="{pr_url}"' in summary and "PR #77" in summary
+    assert f'href="{issue_url}"' not in summary and "Issue #12" not in summary
+
+
+def test_cross_repo_url_does_not_leak_ref_and_valid_url_is_canonicalized(tmp_path):
+    from arondir.dashboard_queue import Entry
+    from arondir.dashboard_runs import Run, source_for_url
+
+    assert source_for_url("team/app", "https://github.com/team/app/pull/42#issuecomment-99") == (
+        "https://github.com/team/app/pull/42", "PR", "42",
+    )
+    cross_run = Run(tmp_path, "5" * 32, [
+        {"event": "job.finished", "repo": "team/app", "pr": "https://github.com/other/app/pull/42"},
+        {"event": "run.finished", "success": True},
+    ])
+    assert cross_run.source_url == "" and cross_run.ref == ""
+
+    slot = Entry("mcp:job-1", "team/app", "pr_review", run="6" * 32,
+                 source_url="https://github.com/team/app/pull/51/")
+    active_run = Run(tmp_path, "6" * 32, [{"event": "run.started"}], slot=slot)
+    assert active_run.source_url == "https://github.com/team/app/pull/51"
+    assert active_run.ref == "#51"

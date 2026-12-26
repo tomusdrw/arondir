@@ -14,6 +14,7 @@ from starlette.requests import Request
 from .conversations import Conflict, Conversations, UnknownConversation, check_access
 from .coordination import AUTORESEARCH, PR_MAINTENANCE, REVIEW
 from .dashboard_autoresearch import _HttpError
+from .dashboard_runs import source_for_url
 from .inbox import InboxClient, _repo_from_pr_url
 from .task_plans import PlanError
 from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, TaskPolicyError, checked_job_type
@@ -491,8 +492,21 @@ def _job_details(job_id, job, show_research):
                 f'<p>{escape(item.get("body"))}</p>'
             )
     links = []
-    if _repo_from_pr_url(job.get("pr_url")):
-        links.append(f'<a href="{escape(job["pr_url"])}">View pull request {icon("external")}</a>')
+    pr_repo = _repo_from_pr_url(job.get("pr_url"))
+    if pr_repo:
+        pr_url, _, pr_num = source_for_url(pr_repo, job.get("pr_url"))
+        if pr_url:
+            links.append(
+                f'<a href="{escape(pr_url)}" rel="noopener noreferrer">'
+                f'View pull request #{escape(pr_num)} {icon("external")}</a>'
+            )
+    else:
+        issue_url, _, issue_num = source_for_url(str(job.get("target_repo") or ""), job.get("source_issue_url"))
+        if issue_url:
+            links.append(
+                f'<a href="{escape(issue_url)}" rel="noopener noreferrer">'
+                f'View issue #{escape(issue_num)} {icon("external")}</a>'
+            )
     research = job.get("progress", {}).get("autoresearch_job_id")
     if show_research and isinstance(research, str) and re.fullmatch(r"[a-f0-9]{32}", research):
         links.append(f'<a href="/autoresearch/{research}">View experiments</a>')
@@ -528,8 +542,9 @@ def _task_row(task, index, *, show_research=False):
     display = _task(kind)
     opts = task["options"]
     target = task["target_repo"]
-    if _repo_from_pr_url(task["pr_url"]):
-        target += " #" + task["pr_url"].split("/")[-1]
+    _, _, pr_num = source_for_url(task["target_repo"], task["pr_url"])
+    if pr_num:
+        target += f" #{pr_num}"
     elif task["pr_from"]:
         target += f' · PR from task {task["pr_from"]}'
     info = [display.label, target]
@@ -548,10 +563,20 @@ def _task_row(task, index, *, show_research=False):
     details = ""
     if "job" in task:
         details = _job_details(task["job_id"], task["job"], show_research)
-    settings = "".join(
-        f'<dt>{escape(humanize_label(k))}</dt><dd>{escape(str(v))}</dd>' for k, v in opts.items()
-        if k not in {"max_iterations", "max_minutes", "open_pr", "publish_review"}
-    )
+    setting_rows = []
+    for k, v in opts.items():
+        if k in {"max_iterations", "max_minutes", "open_pr", "publish_review"}:
+            continue
+        rendered = escape(str(v))
+        if k == "source_issue_url":
+            url, label, num = source_for_url(task["target_repo"], v)
+            if url:
+                rendered = (
+                    f'<a class="ui-source-link" href="{escape(url)}" rel="noopener noreferrer">'
+                    f'{escape(label)} #{escape(num)} {icon("external")}</a>'
+                )
+        setting_rows.append(f"<dt>{escape(humanize_label(k))}</dt><dd>{rendered}</dd>")
+    settings = "".join(setting_rows)
     if settings:
         details += f'<dl class="meta-grid">{settings}</dl>'
     stage = _stage_pill(task["job"]) if "job" in task else ""
@@ -638,9 +663,17 @@ def render(
         return body, 3 if chat["status"] == "waiting" else 0
     task = _task(chat["job_type"])
     target = chat["target_repo"]
-    if chat["pr_url"]:
-        target += " #" + chat["pr_url"].split("/")[-1]
-    meta = f'{icon(task.glyph)}<span>{escape(target)}</span><span>{format_time(chat["updated_at"])}</span>'
+    source_url, _, source_num = source_for_url(target, chat["pr_url"])
+    if not source_url:
+        source_url, _, source_num = source_for_url(target, chat.get("options", {}).get("source_issue_url"))
+    if source_url:
+        target_html = (
+            f'<span><a class="ui-source-link" href="{escape(source_url)}" rel="noopener noreferrer">'
+            f'{escape(target)} #{escape(source_num)} {icon("external")}</a></span>'
+        )
+    else:
+        target_html = f"<span>{escape(target)}</span>"
+    meta = f'{icon(task.glyph)}{target_html}<span>{format_time(chat["updated_at"])}</span>'
     heading = page_heading(task.label, meta_html=meta, back=("/chat", "All conversations"))
     if chat["status"] == "submitted":
         return heading + _job(chats, chat, show_research), 0

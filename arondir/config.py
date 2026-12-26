@@ -140,10 +140,12 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     )
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())
+    rules_explicit = "rules_file" in config
     rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
     if not isinstance(rules_file, str):
         raise ValueError("rules_file must be a string")
     config["rules_file"] = str(path.parent / os.path.expanduser(rules_file)) if rules_file.strip() else ""
+    config["_rules_file_explicit"] = rules_explicit and bool(config["rules_file"])
     config.setdefault("specs_url", "")
     config.setdefault("specs_branch", "main")
     if config["specs_url"] and "://" in config["specs_url"]:

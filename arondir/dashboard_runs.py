@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import NamedTuple
 
 from .autoresearch_store import JOB_ID_RE, read_state
+from .github import REPO, SOURCE
 from .inbox import _is_valid_id
 from .session_log import latest_session_time
 
@@ -74,13 +75,38 @@ def _run_status(events: list[dict], *, active: bool) -> tuple[str, str, str]:
     return "Incomplete", "warn", "ui-mark ui-mark-warn"
 
 
-def _run_ref(events: list[dict]) -> str:
+def source_for_url(repo: str, value: object) -> tuple[str, str, str]:
+    """Return canonical (url, label, number) for a validated GitHub PR or issue in repo."""
+    if not isinstance(value, str) or not REPO.fullmatch(repo) or repo.split("/")[1] in (".", ".."):
+        return "", "", ""
+    target = SOURCE.fullmatch(value.strip().rstrip("/"))
+    if not target or target["repo"].casefold() != repo.casefold():
+        return "", "", ""
+    label = "PR" if target["kind"] == "pull" else "Issue"
+    return f'https://github.com/{target["repo"]}/{target["kind"]}/{target["number"]}', label, target["number"]
+
+
+def _run_source(repo: str, events: list[dict]) -> tuple[str, str, str]:
+    for key in ("pr", "issue"):
+        for event in reversed(events):
+            found = source_for_url(repo, event.get(key))
+            if found[0]:
+                return found
+    return "", "", ""
+
+
+def _run_ref(events: list[dict], repo: str = "") -> str:
     for event in reversed(events):
         for key in ("pr", "issue"):
             val = event.get(key)
             if val not in (None, ""):
                 text = str(val).strip()
-                match = re.fullmatch(r"(?:https://github[.]com/[^/]+/[^/]+/(?:pull|issues)/|#)?([1-9][0-9]*)/?", text)
+                if text.startswith("https://"):
+                    target = SOURCE.fullmatch(text.rstrip("/"))
+                    if target and (not repo or target["repo"].casefold() == repo.casefold()):
+                        return f'#{target["number"]}'
+                    continue
+                match = re.fullmatch(r"#?([1-9][0-9]*)", text)
                 if match:
                     return f"#{match[1]}"
     return ""
@@ -165,7 +191,10 @@ class Run:
         self.status, self.color, self.mark = _run_status(events, active=self.active)
         self.blocker = _run_blocker(events)
         self.repo = slot.repo if slot else _last(events, "repo")
-        self.ref = _run_ref(events)
+        self.source_url, self.source_label, self.source_number = _run_source(self.repo, events)
+        self.ref = f"#{self.source_number}" if self.source_number else _run_ref(events, self.repo)
+        if not self.source_url and slot and getattr(slot, "source_url", ""):
+            self.set_source(slot.source_url)
         self.stage = _last(events, "stage")
         self.research = _last(events, "research_id")
         self.job_id = _last(events, "job_id")
@@ -199,6 +228,15 @@ class Run:
             self.stage = "Missing intake" if any(e.get("event") == "intake.missing" for e in events) else "No tasks ready"
         elif self.check == "Review scan" and self.status == "Attention":
             self.stage = "Scan failed"
+
+    def set_source(self, value: object) -> None:
+        if self.source_url:
+            return
+        url, label, number = source_for_url(self.repo, value)
+        if url:
+            self.source_url, self.source_label, self.source_number = url, label, number
+            if not self.ref:
+                self.ref = f"#{number}"
 
     @property
     def attention(self):

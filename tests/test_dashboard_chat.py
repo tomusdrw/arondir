@@ -462,3 +462,36 @@ def test_stop_waiting_after_reply_landed_redirects_without_error(env, monkeypatc
     stopped = client.post(path, headers=ORIGIN, data={"_csrf": token, "revision": "1", "action": "stop"})
     assert stopped.status_code == 303 and stopped.headers["location"] == path
     assert "Which branch?" in client.get(path).text
+
+
+def test_chat_header_and_submitted_job_render_pr_and_issue_links(env):
+    _, worker, client, token = env
+    pr_url = "https://github.com/acme/app/pull/42"
+    issue_url = "https://github.com/acme/app/issues/15"
+    response = client.post(
+        "/chat", headers=ORIGIN,
+        data={"_csrf": token, "job_type": "pr_review", "pr_url": pr_url, "draft": "Check it"},
+    )
+    path = response.headers["location"]
+    header_html = client.get(path).text
+    assert f'href="{pr_url}"' in header_html and "acme/app #42" in header_html
+
+    impl_resp = client.post(
+        "/chat", headers=ORIGIN,
+        data={"_csrf": token, "job_type": "implementation", "target_repo": "acme/app", "draft": "Fix bug"},
+    )
+    impl_path = impl_resp.headers["location"]
+    client.post(
+        impl_path, headers=ORIGIN,
+        data={
+            "_csrf": token, "revision": "1", "action": "submit",
+            "draft": "Fix bug", "source_issue_url": issue_url,
+        },
+    )
+    command = json.loads(worker.pending_files()[0].read_text())
+    worker.write_job_projection({
+        "job_id": command["job_id"], "job_type": "implementation", "status": "queued",
+        "stage": "queued", "target_repo": "acme/app", "source_issue_url": issue_url,
+    })
+    impl_html = client.get(impl_path).text
+    assert f'href="{issue_url}"' in impl_html and "View issue #15" in impl_html

@@ -208,6 +208,7 @@ class ReviewWatch:
         self.github = worker.github
         self.owner = config["owner"].lower()
         self.slug = None
+        self.run_id = None
         self.clock = time.time if now is None else lambda: now
         self.now = self.clock()
         self.state = _read_json_file(self.root / "review-watch.json", missing_ok=True) or {}
@@ -400,6 +401,8 @@ class ReviewWatch:
                 item.update(status="watching", detail="Automatic reviews paused by the author filter.")
             elif self.authorized(row):
                 item["status"] = "reviewing" if row is reviewing else row.get("status", "watching")
+                if row is reviewing and isinstance(self.run_id, str) and self.run_id:
+                    item["run_id"] = self.run_id
                 if item["status"] == "delayed":
                     item["review_after"] = self._review_after(row)
                 if row.get("detail"):

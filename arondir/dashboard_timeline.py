@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from . import ui
 from .dashboard_runs import _event_time
-from .github import REPO, SOURCE
+from .github import REPO
 from .ui import escape, format_duration_ms, format_time, icon, section_heading
 
 _STAGES = {
@@ -201,6 +201,15 @@ def _facts(run, events, report):
     if elapsed is None and (start := _event_time(started)) and (end := _event_time(run.updated)) and end >= start:
         elapsed = int((end - start).total_seconds() * 1000)
     facts = ""
+    if run.source_url:
+        glyph = "pull" if run.source_label == "PR" else "link"
+        label = "Pull request" if run.source_label == "PR" else "Issue"
+        facts += fact(
+            glyph,
+            label,
+            f'<a class="ui-source-link" href="{escape(run.source_url)}" rel="noopener noreferrer">'
+            f'#{escape(run.source_number)} {icon("external")}</a>',
+        )
     if elapsed is not None:
         facts += fact("delayed", "Duration" if run.terminal else "Elapsed", format_duration_ms(elapsed))
     if started:
@@ -219,14 +228,12 @@ def _facts(run, events, report):
 def _github_link(run):
     if not REPO.fullmatch(run.repo) or run.repo.split("/")[1] in (".", ".."):
         return ""
-    for event in reversed(run.job_events):
-        for key in ("pr", "issue"):
-            value = event.get(key)
-            target = SOURCE.fullmatch(value) if isinstance(value, str) else None
-            if target and target["repo"].casefold() == run.repo.casefold():
-                label = "PR" if target["kind"] == "pull" else "Issue"
-                return f'<a href="{escape(value)}">{label} #{target["number"]} {icon("external")}</a>'
-    return f'<a href="https://github.com/{escape(run.repo)}">Repository {icon("external")}</a>'
+    if run.source_url:
+        return (
+            f'<a href="{escape(run.source_url)}" rel="noopener noreferrer">'
+            f'{escape(run.source_label)} #{escape(run.source_number)} {icon("external")}</a>'
+        )
+    return f'<a href="https://github.com/{escape(run.repo)}" rel="noopener noreferrer">Repository {icon("external")}</a>'
 
 
 def _diagnosis(run, failure, advice, token):
@@ -269,7 +276,13 @@ def run_overview(run, events, *, title, experiment, has_session, failure, advice
     meta = ui.status_pill(run.status, run.color)
     if kind and heading != kind:
         meta += f"<span>{escape(kind)}</span>"
-    if repo and heading != repo:
+    if run.source_url:
+        source_text = repo if (repo and heading != repo) else f"{run.source_label} #{run.source_number}"
+        meta += (
+            f'<span><a class="ui-source-link" href="{escape(run.source_url)}" rel="noopener noreferrer">'
+            f'{escape(source_text)} {icon("external")}</a></span>'
+        )
+    elif repo and heading != repo:
         meta += f"<span>{escape(repo)}</span>"
     if experiment and experiment[1]:
         meta += f"<span>{escape(experiment[1])}</span>"
