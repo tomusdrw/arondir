@@ -188,6 +188,66 @@ Raw runner output (`arondir.review_benchmark compare --common-only --dataset`):
 
 ## 6. Next Verification Steps
 
-1. Fix the summary-length bug in `arondir/review.py:204` / `arondir/review_text.py:25` first.
-2. Re-run `arondir.review_benchmark` on `#833,746,1027,895` with `--timeout 600` (both `baseline` and `human_like`) using `--resume`.
-3. Once the 4-PR pilot completes 4/4 without wording/timeout errors, expand to the full 18-PR suite (including PR `#836` + closing issue `#804` and all 3 clean controls `#895`, `#936`, `#958`).
+1. Fix the summary-length bug in `arondir/review.py:204` / `arondir/review_text.py:25` first. *(Done in commit `4039098`.)*
+2. Re-run `arondir.review_benchmark` on `#833,746,1027,895` with `--timeout 600` (both `baseline` and `human_like`). *(Done — results below.)*
+3. Once the remaining `json_error` extraction flake is fixed and evaluated on `reasoning_effort=high` (or a stronger model/judge), expand to the full 18-PR suite (including PR `#836` + closing issue `#804` and all 3 clean controls `#895`, `#936`, `#958`).
+
+---
+
+## 7. v2 Improvements & Repeat Pilot Results (Before vs After)
+
+All Tier 1 and Tier 2 improvements were implemented in commit `4039098` (`1482 passed, 2 skipped, 25 subtests passed`):
+
+- **Per-pass summary validation & safe length-only fallback** (`arondir/review.py`, `arondir/review_text.py`): kept `_LIMITS["summary"] = 600` unchanged, split `has_unsuitable_content` from `needs_edit`, validated summary paragraphs independently, added concise secondary-pass summary hints, and kept clean text bounded on length-only wording failures while preserving hard blocks on process narration / check reports / praise.
+- **Advisory wording & ````suggestion` blocks** (`arondir/review_text.py`): updated `REVIEW` to allow concise 1–3 sentence advisory findings with fenced ````suggestion` blocks for safe 1–5 line replacements.
+- **Cross-pass/generic advisory deduplication & graceful diff-line fallback** (`arondir/review.py`): collapsed duplicate advisory findings on the same `(path, line)` across passes or generic rules (`consistency`/`review`) vs specific rules, and demoted out-of-diff inline findings to `pr_findings` (`review_finding_demoted_to_pr`) instead of crashing the review.
+- **Base-commit style-doc auto-loading** (`arondir/review_rules.py`): automatically loads `CODESTYLE.md`, `STYLEGUIDE.md`, and up to 8 referenced repo-relative `.md` docs strictly from `base` blobs (`<= 32 KiB` each), ordered `.arondir/*` > `AGENTS.md`/`CLAUDE.md`/copilot > style docs > `.coderabbit*`.
+- **Stronger built-in rules & 2-pass `human_like` profile**: added overflow/helper-reuse, accidental-edit, encapsulation, zero-allocation, and compatibility-grep checks to `arondir/default_rules/`; consolidated `profiles/human_like/` from 3 passes (`max_passes = 3`) to 2 focused passes (`default` + `craftsmanship`, `max_passes = 2`) with a Typeberry `defects.md` override.
+
+### 3-Way Pilot Comparison (`#746`, `#1027`, `#833`, `#895`, `swift-q4kxl`, `--reasoning-effort low`)
+
+Exact output from `arondir.review_benchmark compare --dataset benchmarks/typeberry_reviews/dataset.json`:
+
+| Metric | `pilot_baseline` (v1, 240s) | `pilot_v2_baseline` (600s) | `pilot_v2_human_like` (2-pass, 600s) |
+| --- | --- | --- | --- |
+| Completed / Total | 2/4 | **3/4** | **3/4** |
+| Error rate | 50.0% | **25.0%** | **25.0%** |
+| File recall | 60.0% | 50.0% | **60.0%** |
+| Line proximity recall (±15) | 20.0% | 25.0% | **40.0%** |
+| Inline / PR findings | 4 / 1 | 1 / 2 | 7 / 2 |
+| Clean zero-blocking rate | — | **100.0%** | **100.0%** |
+| Clean avg findings | — | 1.0 | 2.0 |
+| Pass 2 runs (before -> after) | 1 (1->1) | 0 (0->0) | 1 (2->1) |
+| Verdicts | `{"REQUEST_CHANGES": 1, "ERROR": 2, "APPROVE": 1}` | `{"ERROR": 1, "APPROVE": 2, "COMMENT": 1}` | `{"REQUEST_CHANGES": 1, "APPROVE": 2, "ERROR": 1}` |
+| Mean latency (s) | 202.6s | 417.8s | 677.9s |
+| Judge weighted recall | 10.0% | **25.0%** | 10.0% |
+| Judge precision (match+extra) | 60.0% | **66.7%** | 44.4% |
+| Judge human-aligned precision | 20.0% | **33.3%** | 0.0% |
+| Judge false-positive rate | 0.0% | **0.0%** | 33.3% |
+| Clean control FP rate | — | **0.0%** | **0.0%** |
+| Recall: architecture | 50.0% | **100.0%** | — |
+| Recall: defect | 0.0% | — | **16.7%** |
+| Recall: duplication | — | 0.0% | 0.0% |
+| Recall: perf_allocations | 0.0% | 0.0% | — |
+| Recall: types_codestyle | — | 0.0% | 0.0% |
+
+### Verified Wins
+
+- **Zero timeouts and zero `review_wording` crashes across all 8 v2 PR runs** (down from 2 timeouts and 2 wording crashes across 6 v1 PR runs).
+- **Clean control `#895` passed in both v2 runs** with `APPROVE`, `0%` false-positive rate, and a genuine `valid_extra` observation pointing out that sibling `json.record` (`descriptors.ts`) still accepts arrays silently.
+- **`pilot_v2_baseline` on `#833`**: upgraded `pr833-1` (`convertInMemoryStateToDictionary`) from `partial` to exact **`matched`** and emitted Arondir's **first GitHub ````suggestion` block** (`getEntries(): Array<{ key: StateKey; value: BytesBlob }> {` — note Biome shorthand prefers `{}[]`).
+- **`pilot_v2_human_like` on `#746` and `#1027`**: completed both PRs with zero errors, ran Pass 2 verification cleanly (`2 -> 1` blockers on `#746`), doubled `line_proximity_recall_15` (`20.0% -> 40.0%`), caught `api-encapsulation` (`packages/jam/in-core/index.ts:1`) and missing test-oracle derivation (`exports-root.test.ts:30`) on `#1027`, and spotted duplicate gas-accumulation logic at `accumulate-data.ts:80`.
+
+### Remaining Gaps Exposed by v2
+
+1. **JSON extraction fragility (`json_error` in 2/8 v2 runs):**
+   - `pilot_v2_baseline` `#746` (`501.1s`) and `pilot_v2_human_like` `#833` (`202.4s`) both failed with `Harness returned invalid JSON at line 1, column 1: Expecting value` after 2 corrections because `swift-q4kxl` occasionally emits prose before `{...}`.
+   - *Next fix:* tolerate a single trailing/extracted JSON object in `local_model.json_object` (or add a stricter JSON-only retry instruction).
+2. **Same-line `blocking` + `advisory` duplication:**
+   - On `pilot_v2_human_like` `#746`, `serialized-state.ts:115` received both `blocking · defects` and `advisory · typeberry-idioms` describing the same commented-out `this.dataCache.set(key, data);` line, because `_merge_findings` currently collapses advisory-vs-advisory pairs only.
+   - *Next fix:* suppress advisory comments on a `(path, line)` that already carries a `blocking` finding from the same pass set (unless explicitly tagged distinct).
+3. **Model depth & judge stability at `reasoning_effort=low`:**
+   - `swift-q4kxl` at `low` still missed `sumU64` overflow (`#746`) and `binary-merkleization` unification (`#1027`).
+   - Using the same local `swift-q4kxl` model as judge introduced scoring variance: it labeled the exact same real regression `// this.dataCache.set(key, data);` (`serialized-state.ts:115`) as **`valid_extra`** in v1 and **`false_positive`** in v2 (claiming it was "almost certainly intentional temporary debug code"), inflating v2 `human_like`'s reported `false_positive_rate` to `33.3%`.
+   - *Next fix:* run future A/B comparisons with `--reasoning-effort high` (or `nemochonk-nano` / `remote`) and use a stronger, fixed judge model across runs.
+
