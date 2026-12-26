@@ -239,10 +239,14 @@ def _notify_autoresearch_complete_if_needed(job, repo, stage, outcome, url, obse
 
 def process_job(job, action, trace, alerts, config=None, *, notify=True):
     repo = job.meta.get("target_repo", "")
-    # Keep the task type available in the bounded log tail for long assignments.
+    # Keep the task type and source link available in the bounded log tail for long assignments.
     scope_fields = {"job": job.key, "repo": repo, "work_type": job.meta.get("work_type", "implementation")}
     if job.meta.get("work_type") == "autoresearch":
         scope_fields["research_id"] = _autoresearch_job_id(job)[1]
+    if pr_url := (job.meta.get("implementation_pr") or job.meta.get("source_pr_url")):
+        scope_fields["pr"] = pr_url
+    if issue_url := job.meta.get("source_issue_url"):
+        scope_fields["issue"] = issue_url
 
     def report_fault(kind, detail, *, cause=None):
         url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url")
@@ -269,8 +273,10 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
                 finish_work()
         except Exception as exc:
             detail = trace.clean(str(exc) or type(exc).__name__)
-            trace.emit("job.failed", **error_fields(exc),
-                       stage=job.meta.get("implementation_status"))
+            failed_fields = {"stage": job.meta.get("implementation_status")}
+            if pr_url := (job.meta.get("implementation_pr") or job.meta.get("source_pr_url")):
+                failed_fields["pr"] = pr_url
+            trace.emit("job.failed", **error_fields(exc), **failed_fields)
             environment_request = isinstance(exc, PreparationBlocked)
             try:
                 if record_failure := getattr(job, "record_failure", None):

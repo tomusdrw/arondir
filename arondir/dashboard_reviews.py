@@ -280,6 +280,30 @@ def last_success(state):
     return 0
 
 
+def run_review_pr(state: dict, run) -> str:
+    """Resolve a PR URL for pre-upgrade or active automatic review runs from reviews.json."""
+    if not isinstance(state, dict) or run.kind != "pr_review" or not _repo(run.repo):
+        return ""
+    ledger = state.get("ledger")
+    events = ledger.get("events") if isinstance(ledger, dict) else None
+    if isinstance(events, list):
+        for event in events:
+            if (isinstance(event, dict) and event.get("run_id") == run.id
+                    and _repo(event.get("repo")) and event["repo"].casefold() == run.repo.casefold()
+                    and type(event.get("number")) is int and event["number"] > 0):
+                return f'https://github.com/{run.repo}/pull/{event["number"]}'
+    if run.active and isinstance(state.get("requests"), list):
+        matches = [
+            item for item in state["requests"]
+            if isinstance(item, dict) and item.get("status") == "reviewing"
+            and _repo(item.get("repo")) and item["repo"].casefold() == run.repo.casefold()
+            and type(item.get("number")) is int and item["number"] > 0
+        ]
+        if len(matches) == 1:
+            return f'https://github.com/{run.repo}/pull/{matches[0]["number"]}'
+    return ""
+
+
 def _worker_notice(public_state, scan, poll, now):
     worker = _read_json(public_state / "worker-status.json")
     if isinstance(worker, dict) and worker.get("worker_busy") is True:

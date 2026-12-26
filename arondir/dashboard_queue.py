@@ -65,6 +65,21 @@ def run_title(inbox, allowed, run):
     return ""
 
 
+def run_source_url(inbox, allowed, run) -> str:
+    """Return a projected PR or issue URL when the job file confirms this exact run."""
+    if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, allowed):
+        return ""
+    try:
+        row = _read_json(inbox.jobs_dir / f"{run.job_id}.json")
+    except (OSError, ValueError):
+        return ""
+    if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
+            and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
+        value = row.get("pr_url") or row.get("source_issue_url") or ""
+        return value if isinstance(value, str) else ""
+    return ""
+
+
 class Queue:
     def __init__(self, inbox: InboxClient, *, research: bool, git: bool = False):
         self.inbox = inbox

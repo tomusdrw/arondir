@@ -54,7 +54,7 @@ def test_run_without_session_keeps_plain_log_lines_in_latest_events(tmp_path):
 
 def test_event_log_only_repeats_context_fields_that_change(tmp_path):
     run_id = "a" * 32
-    fields = dict(event="pi_event", repo="acme/app", stage="autoresearch")
+    fields = dict(event="pi_event", repo="acme/app", pr="https://github.com/acme/app/pull/51", stage="autoresearch")
     events = [
         dict(fields, job="a" * 64, stage="verify", kind="turn_end"),
         dict(fields, job="a" * 64, kind="message_start"),
@@ -66,11 +66,13 @@ def test_event_log_only_repeats_context_fields_that_change(tmp_path):
     lines = page.split('aria-label="Worker event log">')[1].split("</pre>")[0].splitlines()
     assert len(lines) == 4
     assert "pi.message_end" in lines[0] and "stop_reason=stop" in lines[0]
-    assert "repo=acme/app" in lines[0] and "job=" + "b" * 64 in lines[0]
+    assert "repo=acme/app" in lines[0] and "pr=https://github.com/acme/app/pull/51" in lines[0]
+    assert "job=" + "b" * 64 in lines[0]
     assert lines[1].endswith("pi.turn_start")
     assert "job=" + "a" * 64 in lines[2]
     assert lines[3].endswith("stage=verify")
     assert page.count("repo=acme/app") == 1
+    assert page.count("pr=https://github.com/acme/app/pull/51") == 1
     assert page.count("stage=autoresearch") == 1
     assert page.count("job=") == 2
 
@@ -2057,3 +2059,46 @@ def test_browser_overview_refresh_keeps_cancel_on_the_same_task_after_reorder(tm
                 form.elements.ref.value, form.elements._csrf.value];
     """)
     assert result == ["mcp:job-second", True, "mcp:job-first", "fresh"]
+
+
+def test_overview_renders_direct_pr_links_and_rejects_untrusted_urls(tmp_path):
+    from arondir.telemetry import Trace, timestamp
+
+    active = Trace(tmp_path, "reviews")
+    active.emit(
+        "job.started",
+        work_type="pr_review",
+        repo="tomusdrw/arondir",
+        pr="https://github.com/tomusdrw/arondir/pull/51",
+        time=timestamp(),
+    )
+    failed = Trace(tmp_path, "reviews")
+    failed.emit(
+        "job.failed",
+        work_type="pr_review",
+        repo="tomusdrw/arondir",
+        pr="https://github.com/tomusdrw/arondir/pull/50",
+        stage="reviewing",
+    )
+    failed.emit("run.finished", success=False)
+    cross_repo = Trace(tmp_path, "reviews")
+    cross_repo.emit(
+        "job.finished",
+        work_type="pr_review",
+        repo="tomusdrw/arondir",
+        pr="https://github.com/other/repo/pull/99",
+    )
+    cross_repo.emit("run.finished", success=True)
+
+    home = render(tmp_path / "logs", "/")
+    assert "tomusdrw/arondir #51" in home
+    assert (
+        '<a class="ui-row-action ui-source-link" href="https://github.com/tomusdrw/arondir/pull/51" '
+        'rel="noopener noreferrer">PR #51 '
+    ) in home
+    assert "tomusdrw/arondir #50" in home
+    assert (
+        '<a class="ui-row-action ui-source-link" href="https://github.com/tomusdrw/arondir/pull/50" '
+        'rel="noopener noreferrer">PR #50 '
+    ) in home
+    assert "other/repo/pull/99" not in home
