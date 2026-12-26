@@ -389,10 +389,15 @@ def pending_count(state):
     return sum(item["status"] == "pending" for item in state.get("requests", []))
 
 
-def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False, task_navigation=None) -> str:
+def render(
+    public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False,
+    task_navigation=None, error: str = "",
+) -> str:
     state = snapshot(public_state)
     navigation = task_navigation(state) if task_navigation else ui.TaskNavigation(pending=pending_count(state))
     heading = _heading(state.get("delay_seconds"), navigation)
+    if error:
+        heading += f'<div class="banner error" role="alert">{escape(error)}</div>'
     if state.get("error"):
         return heading + f'<div class="banner error" role="alert">{escape(state["error"])}</div>'
     if state.get("paused_by_policy"):

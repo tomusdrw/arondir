@@ -269,7 +269,7 @@ def _diagnosis(run, failure, advice, token):
     return output + f'<div id="diagnosis" aria-live="polite">{body}</div>'
 
 
-def run_overview(run, events, *, title, experiment, has_session, failure, advice, token):
+def run_overview(run, events, *, title, experiment, has_session, failure, advice, token, error=""):
     kind = run.check or ui.humanize_label(run.kind)
     repo = f"{run.repo} {run.ref}".strip() if run.repo else ""
     heading = title or (experiment and experiment[0]) or repo or kind or "Run timeline"
@@ -290,6 +290,8 @@ def run_overview(run, events, *, title, experiment, has_session, failure, advice
         meta += f"<span>{format_time(run.updated)}</span>"
     back = ("/monitoring", "Monitoring") if run.check else ("/", "All tasks")
     body = ui.page_heading(heading, back=back, meta_html=meta)
+    if error:
+        body += f'<div class="banner error" role="alert">{escape(error)}</div>'
     if not events:
         return body
 

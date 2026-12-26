@@ -68,7 +68,7 @@ Ten dokument jest kanonicznym przewodnikiem po systemie UI projektu Arondir. Ka�
 - **Pigułki statusów (`status_pill`)**: `.pill` (domyślna zielona), `.open` / `.reviewing`, `.delayed` / `.warn`, `.attention` / `.blocked`, `.muted` / `.ignored`. Każda dziedzina (np. statusy eksperymentów `keep`/`discard`/`crash`) musi jawnie mapować swoje stany.
 - **Karty wyboru radio/checkbox (`.ui-choice`)**: używane zarówno w decyzjach Reviews, jak i w wyborze scope/repozytoriów MCP/OAuth; wspierają `.high-privilege` i `.disabled`.
 - **Przyciski**: domyślny (`--pine`), `.ui-btn-secondary`, `.ui-btn-danger` / `.btn-danger`, `.ui-btn-text` (tekstowa akcja drugorzędna).
-- **Bannery**: `.banner.token` (sukces/kolejka/token), `.banner.notice` (ostrzeżenie), `.banner.error` (błąd z `role="alert"`).
+- **Bannery**: `.banner.token` (sukces/kolejka/token), `.banner.notice` (ostrzeżenie), `.banner.error` (błąd z `role="alert"`). Błędy walidacji i konfliktów formularzy HTML (`400`/`409`) powinny ponownie renderować ten sam widok z `.banner.error`, zachowanymi danymi użytkownika i `refresh_seconds=0` zamiast przechodzić na osobny komunikat tekstowy lub stronę błędu.
 - **Diagnostyka i tabele**: `.diag-box` + `pre.diag`, `.exp-diag`, `.table-wrap > table`.
 - **Ikony (`icon(name)`)**: wspólny zestaw ikon stroke `24×24`, `stroke-width="1.8"`, `aria-hidden="true"`. Nowe ikony dopisuj do `_ICONS` w `arondir/ui.py`.
 
@@ -77,7 +77,7 @@ Ten dokument jest kanonicznym przewodnikiem po systemie UI projektu Arondir. Ka�
 1. Użyj `ui.refresh_link(...)` do ręcznego odświeżania bieżącego widoku. Dla automatycznych odczytów ustaw `refresh_seconds`, a po zakończeniu zadania ustaw `0`. Zapis i inne operacje zmieniające stan pozostają zwykłymi formularzami.
 2. Przekaż `fragment=_is_refresh(request)` do renderera. Dla nagłówka `X-Arondir-Refresh: 1` zwróć tylko `<main>` z aktualnym interwałem. Zachowaj autoryzację, ochronę CSRF i `Cache-Control: no-store`.
 3. Aby ręcznie aktualizować tylko część widoku, umieść kontrolkę w elemencie z unikalnym `id` i atrybutem `data-refresh-scope`. W obu odpowiedziach musi istnieć ten sam element. Przykładowo `#config-agent` obejmuje historię i jej kursor, a wersja pliku pozostaje przy edytorze.
-4. Grupy i wiersze, które mogą zmieniać kolejność, potrzebują stabilnego identyfikatora. Użyj `id` unikalnego w dokumencie lub `data-key` unikalnego w obrębie tego samego rodzica. Atrybut `data-preserve` zachowuje treść dopasowanego elementu, np. niewysłane pytanie w Config.
+4. Grupy i wiersze, które mogą zmieniać kolejność, potrzebują stabilnego identyfikatora. Użyj `id` unikalnego w dokumencie lub `data-key` unikalnego w obrębie tego samego rodzica. Atrybut `data-preserve` zachowuje treść dopasowanego elementu, np. niewysłane pytanie w Config. Atrybut `data-preserve-poll` chroni pola edytora i ich rewizję podczas automatycznego oraz nie-resetującego odświeżania; nadpisuje je dopiero link z `data-reload-draft` (np. **Reload file**).
 5. Uruchom `uv run pytest -q tests/test_dashboard.py -k browser` z dostępnym Chromium lub Chrome. Sprawdź, czy testy wykonały się na koncie bez uprawnień roota. Dodaj przypadek z otwartym wierszem lub wpisanym tekstem, jeśli zmieniasz zachowanie formularza.
 
 ## 5. Ilustracje krajobrazowe (`landscape-*.svg`)
