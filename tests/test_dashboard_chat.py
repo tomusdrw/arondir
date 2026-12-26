@@ -133,7 +133,9 @@ def test_file_preview_save_stale_tab_and_dispatch(env):
     assert error.status_code == 400 and "# Keep &lt;these&gt; edits" in error.text
     assert 'value="-bad"' in error.text and 'role="alert"' in error.text
     assert "# Keep" not in client.get(path).text
-    assert client.post(path, headers=ORIGIN, data=data).status_code == 303
+    assert client.post(path, headers=ORIGIN, data=data).headers["location"] == f"{path}?saved=1"
+    saved_page = client.get(f"{path}?saved=1").text
+    assert "Draft saved." in saved_page and 'role="status"' in saved_page
     data.update(action="submit")
     conflict = client.post(path, headers=ORIGIN, data=data | {
         "draft": "# Keep <these> edits", "action": "reply", "message": "My idea", "base_branch": "release",
@@ -402,6 +404,79 @@ def test_file_alone_starts_a_conversation(env, monkeypatch):
     assert "Which repository?" in page and "A &lt;private&gt; spec" in page
     assert 'name="message"' in page and 'name="job_type"' not in page
     assert not worker.pending_files()
+
+
+def test_single_task_editor_stays_visible_while_waiting_for_reply(env):
+    _, worker, client, token = env
+    response = client.post(
+        "/chat", headers=ORIGIN,
+        data={"_csrf": token, "job_type": "implementation", "target_repo": "acme/app", "draft": "Initial draft"},
+    )
+    path = response.headers["location"]
+    reply = client.post(
+        path, headers=ORIGIN,
+        data={"_csrf": token, "revision": "1", "action": "reply", "draft": "Edited draft", "message": "Refine it"},
+    )
+    assert reply.status_code == 303
+    waiting = client.get(path).text
+    assert 'data-refresh-seconds="3"' in waiting
+    assert 'class="chat-layout"' in waiting and "Task draft" in waiting
+    assert "Edited draft" in waiting
+    assert re.search(r'<textarea id="draft"[^>]*readonly', waiting)
+    assert 'name="draft"' not in waiting
+    assert re.search(r'name="action" value="save"[^>]*disabled', waiting)
+    assert re.search(r'name="action" value="submit"[^>]*disabled', waiting)
+    assert "Stop waiting" in waiting and 'name="message"' not in waiting
+    assert not worker.pending_files()
+
+
+def test_multi_task_conversation_keeps_proposed_tasks_visible_while_waiting(env, monkeypatch):
+    config, worker, client, token = env
+    path = client.post("/chat", headers=ORIGIN, data={"_csrf": token, "message": "Add CSV export in acme/app"}).headers["location"]
+    monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {
+        "reply": "Ready to start.",
+        "tasks": [{"title": "Export CSV", "draft": "Add export", "job_type": "implementation", "target_repo": "acme/app"}],
+    })
+    assert draft_agent.process_turn(config)
+    page = client.get(path).text
+    assert "Export CSV" in page and "Start task" in page
+    sent = client.post(
+        path, headers=ORIGIN,
+        data={"_csrf": token, "revision": "2", "action": "reply", "message": "Also add tests"},
+    )
+    assert sent.status_code == 303
+    waiting = client.get(path).text
+    assert 'data-refresh-seconds="3"' in waiting
+    assert "Proposed tasks" in waiting and "Export CSV" in waiting
+    assert re.search(r'name="action" value="submit"[^>]*disabled', waiting)
+    assert "Stop waiting" in waiting and 'name="message"' not in waiting
+    assert "textarea " not in waiting.partition("</style>")[2]
+    assert not worker.pending_files()
+
+
+def test_stop_waiting_after_reply_landed_redirects_without_error(env, monkeypatch):
+    config, _, client, token = env
+    path = client.post("/chat", headers=ORIGIN, data={"_csrf": token, "message": "Add CSV export in acme/app"}).headers["location"]
+    monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {"reply": "Which branch?"})
+    assert draft_agent.process_turn(config)
+    stopped = client.post(path, headers=ORIGIN, data={"_csrf": token, "revision": "1", "action": "stop"})
+    assert stopped.status_code == 303 and stopped.headers["location"] == path
+    assert "Which branch?" in client.get(path).text
+
+
+def test_stale_stop_waiting_while_newer_turn_waits_returns_conflict(env, monkeypatch):
+    config, _, client, token = env
+    path = client.post("/chat", headers=ORIGIN, data={"_csrf": token, "message": "First question"}).headers["location"]
+    monkeypatch.setattr(draft_agent, "request_json", lambda *a, **kw: {"reply": "First answer"})
+    assert draft_agent.process_turn(config)
+    # Tab 2 starts a newer waiting turn (revision 2 -> 3)
+    newer = client.post(path, headers=ORIGIN, data={"_csrf": token, "revision": "2", "action": "reply", "message": "Newer question"})
+    assert newer.status_code == 303
+    # Tab 1 submits a stale stop for revision 1 -> must surface 409 and keep newer wait active
+    stale = client.post(path, headers=ORIGIN, data={"_csrf": token, "revision": "1", "action": "stop"})
+    assert stale.status_code == 409 and 'role="alert"' in stale.text
+    waiting = client.get(path).text
+    assert 'data-refresh-seconds="3"' in waiting and "Stop waiting" in waiting
 
 
 def test_chat_header_and_submitted_job_render_pr_and_issue_links(env):

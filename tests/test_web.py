@@ -755,6 +755,7 @@ def test_sessions_ui_creates_and_revokes_static_token(tmp_path):
             },
         )
         assert revoked.status_code == 200
+        assert "Session revoked." in revoked.text and 'role="status"' in revoked.text
 
         # /mcp immediately rejects revoked token with 401.
         rejected = client.post(

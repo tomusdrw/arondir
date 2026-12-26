@@ -433,10 +433,13 @@ def render_view(
     queued: bool,
     webhook_enabled: bool = False,
     task_navigation=None,
+    error: str = "",
 ) -> tuple[str, int]:
     state = snapshot(public_state)
     navigation = task_navigation(state) if task_navigation else ui.TaskNavigation(pending=pending_count(state))
     heading = _heading(state.get("delay_seconds"), navigation)
+    if error:
+        heading += f'<div class="banner error" role="alert">{escape(error)}</div>'
     if state.get("error"):
         return heading + f'<div class="banner error" role="alert">{escape(state["error"])}</div>', 0
     if state.get("paused_by_policy"):
@@ -456,7 +459,7 @@ def render_view(
         and worker.get("worker_busy") is True
         and (worker.get("command") in ("reviews", "review-events") or worker.get("work_type") == "pr_review")
     )
-    refresh_seconds = 5 if has_reviewing or worker_reviewing else 15
+    refresh_seconds = 0 if error else (5 if has_reviewing or worker_reviewing else 15)
     pending, active_items, ignored = [], [], []
     now = time()
     for item in state["requests"]:
@@ -475,7 +478,10 @@ def render_view(
             '<div class="banner token" role="status">Decision queued. '
             '<a data-refresh href="/reviews">Refresh</a> to see the worker’s update.</div>'
         )
-    refresh_link = ui.refresh_link("/reviews", title=f"Auto-refreshes every {refresh_seconds}s")
+    refresh_link = ui.refresh_link(
+        "/reviews",
+        title=f"Auto-refreshes every {refresh_seconds}s" if refresh_seconds else "",
+    )
     ledger = _ledger(
         public_state,
         state.get("ledger"),
@@ -505,8 +511,21 @@ def render_view(
     ), refresh_seconds
 
 
-def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False, task_navigation=None) -> str:
+def render(
+    public_state: Path,
+    token: str,
+    *,
+    queued: bool,
+    webhook_enabled: bool = False,
+    task_navigation=None,
+    error: str = "",
+) -> str:
     body, _ = render_view(
-        public_state, token, queued=queued, webhook_enabled=webhook_enabled, task_navigation=task_navigation,
+        public_state,
+        token,
+        queued=queued,
+        webhook_enabled=webhook_enabled,
+        task_navigation=task_navigation,
+        error=error,
     )
     return body

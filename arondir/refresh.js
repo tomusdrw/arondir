@@ -15,13 +15,13 @@ function key(node) {
   return node.nodeName + ":" + identity;
 }
 
-function patch(current, incoming) {
+function patch(current, incoming, preservePoll = false) {
   if (current.isEqualNode(incoming)) return;
   if (current.nodeType !== Node.ELEMENT_NODE) {
     current.nodeValue = incoming.nodeValue;
     return;
   }
-  if (current.hasAttribute("data-preserve")) return;
+  if (current.hasAttribute("data-preserve") || (preservePoll && current.hasAttribute("data-preserve-poll"))) return;
 
   // Follow the server's default (e.g. failure diagnostics) until the reader
   // changes it. Native disclosure state can also change without a click.
@@ -61,7 +61,7 @@ function patch(current, incoming) {
       current.insertBefore(child, cursor);
     } else {
       if (match !== cursor) current.insertBefore(match, cursor);
-      patch(match, child);
+      patch(match, child, preservePoll);
       cursor = match.nextSibling;
     }
   }
@@ -80,11 +80,11 @@ function update(next, trigger, url) {
   const incoming = scope ? next.ownerDocument.getElementById(scope.id) : next;
   if (!incoming) throw new Error("Missing refresh scope");
   for (const item of incoming.querySelectorAll("details[open]")) serverOpen.add(item);
-  patch(scope || main, incoming);
+  patch(scope || main, incoming, !trigger?.hasAttribute("data-reload-draft"));
   const paging = trigger?.hasAttribute("data-refresh-page");
   if (paging) {
     history.pushState(null, "", url);
-  } else if (trigger && url.search !== location.search) {
+  } else if (trigger && !scope && url.search !== location.search) {
     history.replaceState(null, "", url);
   }
   const target = trigger && url.hash && document.getElementById(url.hash.slice(1));
@@ -141,7 +141,9 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
   stopRefresh();
   const controller = new AbortController();
   request = { controller, trigger };
-  const editor = trigger?.closest("#config-editor")?.querySelector("#config-text");
+  const editor = (body || trigger?.hasAttribute("data-reload-draft"))
+    ? trigger?.closest("#config-editor")?.querySelector("#config-text")
+    : null;
   const draft = editor?.value;
   trigger?.setAttribute("aria-busy", "true");
   let response;
@@ -179,7 +181,7 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
     }
     notice.remove();
     update(next, trigger, url);
-    if (editor && !body) editor.value = editor.defaultValue;
+    if (editor && !body && trigger?.hasAttribute("data-reload-draft")) editor.value = editor.defaultValue;
     failures = 0;
     retryAt = 0;
   } catch {

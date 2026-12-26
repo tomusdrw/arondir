@@ -297,6 +297,30 @@ class ConfigEditor:
         finally:
             self.write_lock.release()
 
+    def cached(self):
+        """Return the local saved/active configuration snapshot without contacting Git."""
+        with self.state_lock:
+            pending_text = self.pending[1] if self.pending is not None else None
+            active_text = self.active_text
+            status = {"active": hashlib.sha256(active_text.encode()).hexdigest(), "pending": self.pending is not None}
+        if pending_text is not None:
+            text, initial = pending_text, False
+        elif self.mirror.exists():
+            try:
+                text, initial = self.mirror.read_bytes().decode(), False
+            except (OSError, UnicodeDecodeError):
+                raise EditorError(503, "Local configuration copy unavailable. Reload from Git.") from None
+        else:
+            text, initial = active_text, True
+        self._check_text(text)
+        return self.source | status | {
+            "text": text,
+            "initial": initial,
+            "saved": not initial,
+            "revision": self._revision(text, initial),
+            "digest": hashlib.sha256(text.encode()).hexdigest(),
+        }
+
     def read(self):
         # A concurrent first save can create the mirror after this read fetched
         # the previous head. Only a mirror that predates the fetch proves deletion.
@@ -347,6 +371,7 @@ class ConfigEditor:
             # Queue exactly the validated text while this save still holds the write lock.
             if apply and text != self.active_text:
                 self._queue(draft, text)
+            self.chat.mark_saved()
             return {"revision": self._revision(text), "head": head,
                     "digest": hashlib.sha256(text.encode()).hexdigest(), **self.status()}
 

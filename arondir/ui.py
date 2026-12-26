@@ -304,9 +304,12 @@ def section_heading(title: str, *, count: int | None = None, action_html: str = 
     return f"<h2>{escape(title)}{badge}{action_html}</h2>"
 
 
-def refresh_link(href: str, label: str = "Refresh", *, glyph: str = "refresh", title: str = "") -> str:
+def refresh_link(
+    href: str, label: str = "Refresh", *, glyph: str = "refresh", title: str = "", reload_draft: bool = False,
+) -> str:
     hint = f' title="{escape(title)}"' if title else ""
-    return f'<a data-refresh class="ui-refresh" href="{escape(href)}"{hint}>{icon(glyph)}{escape(label)}</a>'
+    extra = " data-reload-draft" if reload_draft else ""
+    return f'<a data-refresh class="ui-refresh" href="{escape(href)}"{extra}{hint}>{icon(glyph)}{escape(label)}</a>'
 
 
 def render_page(
