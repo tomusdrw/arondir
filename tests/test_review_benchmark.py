@@ -671,3 +671,95 @@ def test_judge_retries_on_invalid_label_or_id_and_skips_none_label(tmp_path):
     assert agg["finding_labels"] == {"valid_extra": 1}
     assert agg["false_positive_rate"] == 0.0
 
+
+def test_score_run_with_judge_attaches_finding_context_and_prioritizes_diff(tmp_path, monkeypatch):
+    from arondir import review_benchmark
+
+    work = tmp_path / "seed_big"
+    work.mkdir()
+    _git(work, "init", "-b", "main")
+    _git(work, "config", "user.name", "Test")
+    _git(work, "config", "user.email", "test@example.invalid")
+    (work / "a_noise.ts").write_text("export const init = 0;\n")
+    (work / "z_target.ts").write_text(
+        "\n".join([
+            "export function header() { return '...args_visible_in_context'; }",
+            *[f"export const pad{i} = {i};" for i in range(1, 20)],
+            "export function target(x: number) { return x; }",
+        ]) + "\n"
+    )
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "base")
+    base_sha = _git(work, "rev-parse", "HEAD")
+
+    # Make a_noise.ts huge (>24 KiB) so naive alphabetical diff truncation would drop z_target.ts.
+    (work / "a_noise.ts").write_text("".join(f"export const noise{i} = '{'x' * 80}';\n" for i in range(400)))
+    (work / "z_target.ts").write_text(
+        "\n".join([
+            "export function header() { return '...args_visible_in_context'; }",
+            *[f"export const pad{i} = {i};" for i in range(1, 20)],
+            "export function target(x: number) { return x + 1; }",
+        ]) + "\n"
+    )
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "head")
+    head_sha = _git(work, "rev-parse", "HEAD")
+
+    mirror = tmp_path / "big_mirror.git"
+    subprocess.run(["git", "clone", "--bare", str(work), str(mirror)], check=True, capture_output=True)
+
+    case = {
+        "pr_number": 777,
+        "repo": "FluffyLabs/typeberry",
+        "title": "Big PR",
+        "is_clean_control": False,
+        "base_sha": base_sha,
+        "review_head_sha": head_sha,
+        "ground_truth": [],
+    }
+    dataset = {"cases": [case]}
+    run_doc = {
+        "results": [{
+            "pr_number": 777,
+            "is_clean_control": False,
+            "status": "ok",
+            "verdict": "COMMENT",
+            "body": "Check target.",
+            "findings": [{
+                "path": "z_target.ts",
+                "line": 21,
+                "rule_id": "defects",
+                "severity": "advisory",
+                "body": "Check header context.",
+            }],
+            "pr_findings": [],
+        }],
+        "metrics": {},
+        "judge_metrics": None,
+    }
+    captured = {}
+
+    class CapturingHarness:
+        def __init__(self, cfg, emit):
+            pass
+
+        def reason(self, stage, instructions, data):
+            captured["instructions"] = instructions
+            captured["data"] = data
+            return {
+                "ground_truth_matches": [],
+                "finding_labels": [{"index": 0, "label": "valid_extra", "reason": "Verified."}],
+            }
+
+    monkeypatch.setattr(review_benchmark, "Harness", CapturingHarness)
+    score_run_with_judge(dataset, run_doc, reasoning_effort="high", mirror=mirror)
+    assert "finding_context" in captured["instructions"]
+    assert "diff --git a/z_target.ts b/z_target.ts" in captured["data"]["diff_excerpt"]
+    assert "return x + 1;" in captured["data"]["diff_excerpt"]
+    ctx = captured["data"]["finding_context"]
+    assert len(ctx) == 1
+    assert ctx[0]["path"] == "z_target.ts"
+    assert ctx[0]["line"] == 21
+    assert "   1: export function header() { return '...args_visible_in_context'; }" in ctx[0]["snippet"]
+    assert "  21: export function target(x: number) { return x + 1; }" in ctx[0]["snippet"]
+

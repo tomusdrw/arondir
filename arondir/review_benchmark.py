@@ -13,7 +13,7 @@ import time
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .github import SHA
 from .harness import Harness
@@ -827,6 +827,9 @@ _JUDGE_INSTRUCTIONS = (
     '"nitpick" (minor stylistic remark), or "false_positive" (factually wrong, hallucinated, or contradicted '
     "by the diff).\n"
     "- reason: one concise sentence.\n"
+    'Verify technical claims against diff_excerpt and finding_context (numbered source lines at the reviewed head). '
+    'Only label a finding "false_positive" when it is factually contradicted by the code; never label a finding '
+    '"false_positive" solely because human reviewers did not mention it or because a large diff was truncated.\n'
     'Every finding_labels entry MUST include "label" in '
     '{"matches_human","valid_extra","nitpick","false_positive"} '
     'and every ground_truth_matches entry MUST echo the exact "id".\n'
@@ -834,23 +837,113 @@ _JUDGE_INSTRUCTIONS = (
 )
 
 
-_MAX_JUDGE_DIFF_BYTES = 12 * 1024
+_MAX_JUDGE_DIFF_BYTES = 24 * 1024
+_MAX_JUDGE_CONTEXT_BYTES = 16 * 1024
 
 
-def _load_diff_excerpt(mirror: Path | None, case: dict) -> str:
+def _safe_repo_relpath(path: Any) -> bool:
+    return (
+        isinstance(path, str)
+        and bool(path)
+        and not path.startswith("/")
+        and ".." not in path.split("/")
+    )
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore") + "\n...[truncated]"
+
+
+def _load_diff_excerpt(mirror: Path | None, case: dict, *, priority_paths: Iterable[str] = ()) -> str:
     if not mirror or not Path(mirror).exists():
         return ""
     base_sha = case.get("base_sha")
     head_sha = case.get("review_head_sha")
     if not (isinstance(base_sha, str) and SHA.fullmatch(base_sha) and isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
         return ""
+    unique_priority: list[str] = []
+    seen: set[str] = set()
+    for path in priority_paths:
+        if _safe_repo_relpath(path) and path not in seen:
+            seen.add(path)
+            unique_priority.append(path)
+
+    if unique_priority:
+        pri_proc = _git(
+            mirror, "diff", "--no-ext-diff", f"{base_sha}...{head_sha}", "--", *unique_priority, check=False,
+        )
+        pri_diff = pri_proc.stdout if pri_proc.returncode == 0 else ""
+        if pri_diff:
+            pri_bytes = len(pri_diff.encode("utf-8"))
+            if pri_bytes >= _MAX_JUDGE_DIFF_BYTES - 1024:
+                return _truncate_utf8(pri_diff, _MAX_JUDGE_DIFF_BYTES)
+            names_proc = _git(mirror, "diff", "--name-only", f"{base_sha}...{head_sha}", "--", check=False)
+            other_paths = [
+                p for p in (names_proc.stdout.splitlines() if names_proc.returncode == 0 else [])
+                if _safe_repo_relpath(p) and p not in seen
+            ]
+            if not other_paths:
+                return pri_diff
+            other_proc = _git(
+                mirror, "diff", "--no-ext-diff", f"{base_sha}...{head_sha}", "--", *other_paths, check=False,
+            )
+            other_diff = other_proc.stdout if other_proc.returncode == 0 else ""
+            combined = pri_diff + ("\n" + other_diff if other_diff else "")
+            return _truncate_utf8(combined, _MAX_JUDGE_DIFF_BYTES)
+
     proc = _git(mirror, "diff", "--no-ext-diff", f"{base_sha}...{head_sha}", "--", check=False)
     if proc.returncode != 0 or not proc.stdout:
         return ""
-    raw = proc.stdout.encode("utf-8")
-    if len(raw) <= _MAX_JUDGE_DIFF_BYTES:
-        return proc.stdout
-    return raw[:_MAX_JUDGE_DIFF_BYTES].decode("utf-8", errors="ignore") + "\n...[truncated]"
+    return _truncate_utf8(proc.stdout, _MAX_JUDGE_DIFF_BYTES)
+
+
+def _load_finding_snippets(
+    mirror: Path | None,
+    case: dict,
+    candidates: list[dict],
+    *,
+    radius: int = 25,
+    max_bytes: int = _MAX_JUDGE_CONTEXT_BYTES,
+) -> list[dict]:
+    if not mirror or not Path(mirror).exists():
+        return []
+    head_sha = case.get("review_head_sha")
+    if not (isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
+        return []
+    file_cache: dict[str, list[str] | None] = {}
+    seen_locs: set[tuple[str, int]] = set()
+    snippets: list[dict] = []
+    used_bytes = 0
+    for cand in candidates:
+        if cand.get("kind") != "inline":
+            continue
+        path = cand.get("path")
+        line = cand.get("line")
+        if not _safe_repo_relpath(path) or type(line) is not int or line < 1:
+            continue
+        loc = (path, line)
+        if loc in seen_locs:
+            continue
+        seen_locs.add(loc)
+        if path not in file_cache:
+            proc = _git(mirror, "show", f"{head_sha}:{path}", check=False)
+            file_cache[path] = proc.stdout.splitlines() if proc.returncode == 0 else None
+        lines = file_cache[path]
+        if not lines:
+            continue
+        start = max(1, line - radius)
+        end = min(len(lines), line + radius)
+        snippet = "\n".join(f"{lineno:4d}: {lines[lineno - 1]}" for lineno in range(start, end + 1))
+        entry = {"path": path, "line": line, "snippet": snippet}
+        entry_bytes = len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
+        if used_bytes + entry_bytes > max_bytes:
+            break
+        used_bytes += entry_bytes
+        snippets.append(entry)
+    return snippets
 
 
 def score_run_with_judge(
@@ -930,9 +1023,16 @@ def _score_with_harness(dataset: dict, run_doc: dict, case_map: dict, harness, *
             "review_summary": item.get("body"),
             "candidate_findings": candidates,
         }
-        diff_excerpt = _load_diff_excerpt(mirror, case)
+        priority_paths = [
+            *(c["path"] for c in candidates if c.get("path")),
+            *(g["path"] for g in (case.get("ground_truth") or []) if g.get("path")),
+        ]
+        diff_excerpt = _load_diff_excerpt(mirror, case, priority_paths=priority_paths)
         if diff_excerpt:
             payload["diff_excerpt"] = diff_excerpt
+        finding_context = _load_finding_snippets(mirror, case, candidates)
+        if finding_context:
+            payload["finding_context"] = finding_context
         last_exc: Exception | None = None
         valid_ids = {g["id"] for g in (case.get("ground_truth") or [])}
         for _attempt in range(2):
