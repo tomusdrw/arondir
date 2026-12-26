@@ -727,3 +727,41 @@ def test_apply_inbox_submit_rejects_invalid_autoresearch_field_types(tmp_path: P
     assert list(store._mcp_jobs()) == []
     assert len(list(store.inbox.rejected_dir.glob("*.json"))) == len(bad_payloads)
 
+
+def test_pr_closed_parent_does_not_release_dependents(tmp_path: Path):
+    store, client, _ = _make_store(tmp_path)
+    plan_id = "plan-1111222233334444"
+    parent_id = "mcp-parent111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=parent_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:read"],
+        session_repos=["example/*"],
+        payload={
+            "job_type": "implementation",
+            "target_repo": "example/app",
+            "title": "Add endpoint",
+            "spec": "# Spec\n\nAdd the endpoint.",
+        },
+    )
+    parent = store.next_job(inbox_only=True)
+    assert parent is not None
+    parent.record["mcp"]["plan"] = {"id": plan_id, "depends_on": [], "pr_from": None}
+    parent.save_local()
+    parent.update(
+        status="completed",
+        implementation_status="pr_closed",
+        implementation_pr="https://github.com/example/app/pull/9",
+        blocker=None,
+    )
+    cmd = {
+        "job_id": "mcp-child111122223333",
+        "session_id": "sess-1",
+        "session_repos": ["example/*"],
+        "plan": {"id": plan_id, "depends_on": [parent_id], "pr_from": None},
+    }
+    payload = {"job_type": "implementation", "target_repo": "example/app", "spec": "# Spec\n\nDependent work."}
+    with pytest.raises(ValueError, match="did not succeed"):
+        store._resolve_plan(cmd, payload)
+

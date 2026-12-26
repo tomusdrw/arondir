@@ -76,6 +76,7 @@ class _FakeGitHub:
         self.review_comments_list: list[dict] = []
         self.comments_list: list[dict] = []
         self.reviews_list: list[dict] = []
+        self.comment_calls: list[dict] = []
         self.reply_calls = 0
 
     def login(self):
@@ -136,6 +137,12 @@ class _FakeGitHub:
 
     def comments(self, repo, number):
         return list(self.comments_list)
+
+    def comment(self, repo, number, body):
+        entry = {"id": 9000 + len(self.comment_calls), "user": {"login": self.owner}, "body": body}
+        self.comment_calls.append(entry)
+        self.comments_list.append(entry)
+        return entry
 
     def reviews(self, repo, number):
         return list(self.reviews_list)
@@ -903,14 +910,39 @@ def test_autoresearch_monitor_ignores_untrusted_feedback_and_tracks_merge_and_cl
     assert state_merge["status"] == "completed"
     assert state_merge["run_id"] == research_run  # PR polling must not hide the Pi session.
 
-    # Closed unmerged PR transitions to blocked and updates state snapshot.
+    # Closed unmerged PR is accepted as terminal (completed/pr_closed) and
+    # asks for a reason once; the state snapshot keeps its blocked status.
     github.merged_at = None
     github.pr_state = "closed"
     wf.monitor(job_close)
-    assert job_close.meta["status"] == "blocked"
-    assert job_close.meta["implementation_status"] == "blocked"
+    assert job_close.meta["status"] == "completed"
+    assert job_close.meta["implementation_status"] == "pr_closed"
+    assert job_close.meta.get("blocker") is None
+    assert store._is_terminal(job_close) is True
+    assert store._monitorable(job_close) is False
+    assert len(github.comment_calls) == 1
     state_close = autoresearch_store.read_state(data_dir / "autoresearch-state", id_close)
     assert state_close["status"] == "blocked"
+    # A repeat pass must not post the feedback request again.
+    wf.monitor(job_close)
+    assert len(github.comment_calls) == 1
+
+
+def test_autoresearch_monitor_preserves_blocked_snapshot_status(tmp_path):
+    remote = _setup_remote(tmp_path)
+    data_dir = tmp_path / "data"
+    config = _make_config(data_dir)
+    store, job, job_id = _enqueue_and_claim(config, {"repo": "example/project", "goal": "Blocked monitor"})
+    github = _FakeGitHub(remote)
+    wf = _make_workflow(config, remote, github, _FakeHarness(), _FakePiHarness(lambda *a, **k: None), [])
+    job.update(
+        implementation_pr="https://github.com/example/project/pull/1",
+        implementation_status="blocked",
+        status="in_progress",
+    )
+    wf._maintain = lambda _job: None  # A pass that leaves the job blocked.
+    wf._monitor_autoresearch_pr(job)
+    assert autoresearch_store.read_state(data_dir / "autoresearch-state", job_id)["status"] == "blocked"
 
 
 def test_autoresearch_eligible_clamping_pnpm_no_pr_and_error_stop(tmp_path, monkeypatch):
