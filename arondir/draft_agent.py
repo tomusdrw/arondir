@@ -23,6 +23,7 @@ from .inbox import InboxClient, _repo_from_pr_url, is_session_revoked
 from .local_model import ModelHTTPError, request_json
 from .models import resolve_model
 from .run_diagnostics import process_diagnosis
+from .sandbox import HarnessError
 from .task_plans import MAX_PLAN_TASKS, PlanError, planning_context, validate_plan
 from .task_specs import ALIASES, PR_TYPES, TaskPolicyError, checked_job_type, draft_text
 
@@ -276,6 +277,8 @@ def _explanation(exc: Exception) -> str:
             429: "Wait before retrying.",
         }.get(exc.status, "Check the model service and retry here.")
         return f"The local model returned HTTP {exc.status}. {hint}"
+    if isinstance(exc, HarnessError):
+        return "The model configuration or API key environment variable is unavailable. Check Config and the worker environment."
     if isinstance(exc, TimeoutError):
         return "The local model timed out. Retry here when it is less busy or shorten the request."
     if isinstance(exc, (OSError, http.client.HTTPException)):

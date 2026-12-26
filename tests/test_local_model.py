@@ -53,6 +53,16 @@ def test_diagnostics_keep_only_http_status(model):
     assert error.value.status == 502 and str(error.value) == "The local model returned HTTP 503."
 
 
+def test_config_editor_complete_maps_missing_api_key_env_to_editor_error_502(model, monkeypatch):
+    config, _ = model
+    config["endpoints"]["default"]["api_key_env"] = "MISSING_ROUTER_KEY"
+    monkeypatch.delenv("MISSING_ROUTER_KEY", raising=False)
+    with pytest.raises(config_editor.EditorError) as error:
+        config_editor._complete(config, [])
+    assert error.value.status == 502
+    assert "MISSING_ROUTER_KEY" in str(error.value)
+
+
 @pytest.mark.parametrize(("setting", "expected"), [
     ({}, "high"), ({"reasoning_effort": "medium"}, "medium"), ({"reasoning_effort": "default"}, None),
 ])

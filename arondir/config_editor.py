@@ -20,6 +20,7 @@ from .github import REPO, GitHub
 from .github_auth import APP_KEY_ENV, app_for
 from .local_model import ModelHTTPError, request_json
 from .models import endpoint_secret_envs, migrate_legacy_config_text, resolve_model
+from .sandbox import HarnessError
 
 CONFIG_PATH = "arondir/config.toml"
 MAX_CONFIG_BYTES = 64 * 1024
@@ -125,6 +126,8 @@ def _complete(active, messages):
         if not isinstance(reply, str) or not reply.strip() or (proposal is not None and not isinstance(proposal, str)):
             raise ValueError
         return reply.strip()[:MAX_MESSAGE_CHARS], proposal
+    except HarnessError as exc:
+        raise EditorError(502, str(exc)) from None
     except ModelHTTPError as exc:
         raise EditorError(502, f"The local model returned HTTP {exc.status}.") from None
     except TimeoutError:
@@ -271,16 +274,20 @@ class ConfigEditor:
             finally:
                 tmp.unlink(missing_ok=True)
 
+    @staticmethod
+    def _migrate_text(text):
+        try:
+            return migrate_legacy_config_text(text)
+        except (ValueError, tomllib.TOMLDecodeError) as exc:
+            raise EditorError(422, str(exc), _error_line(text, str(exc))) from None
+
     def start(self, *, persist=True):
         with self._repository() as git:
             saved = self._snapshot(git)
             text = saved["text"]
             migrated = False
             if not saved["initial"]:
-                try:
-                    text, migrated = migrate_legacy_config_text(text)
-                except (ValueError, tomllib.TOMLDecodeError) as exc:
-                    raise EditorError(422, str(exc), _error_line(text, str(exc))) from None
+                text, migrated = self._migrate_text(text)
             active = self.validate(text)
             if migrated and persist and not saved["initial"]:
                 for attempt in range(3):
@@ -294,7 +301,9 @@ class ConfigEditor:
                     if attempt == 2:
                         raise EditorError(409, "Could not commit migrated configuration to Git. Retry startup.")
                     saved = self._snapshot(git)
-                    text, migrated = migrate_legacy_config_text(saved["text"])
+                    if saved["initial"]:
+                        break
+                    text, migrated = self._migrate_text(saved["text"])
                     active = self.validate(text)
                     if not migrated:
                         break

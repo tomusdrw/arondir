@@ -137,7 +137,7 @@ def load(path: Path) -> dict:
         try:
             _write_migrated_config(path, text)
         except OSError as exc:
-            if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM, errno.EBUSY):
                 print(
                     f"Arondir: migrated legacy configuration in memory ({path} is read-only; "
                     "update the host file to persist [endpoints], [models], and [routing]).",

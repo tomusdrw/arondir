@@ -178,9 +178,14 @@ def resolve_api_key(api_key_env: str | None) -> str | None:
     if not isinstance(api_key_env, str) or not ENV_VAR_RE.fullmatch(api_key_env):
         raise HarnessError("Invalid api_key_env name for model endpoint")
     raw = os.environ.get(api_key_env)
-    if not isinstance(raw, str) or not raw.strip() or any(ch in raw for ch in ("\r", "\n", "\0")):
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or raw != raw.strip()
+        or any(ord(ch) < 32 or ord(ch) >= 127 for ch in raw)
+    ):
         raise HarnessError(f"Missing or invalid environment variable {api_key_env} for model endpoint")
-    return raw.strip()
+    return raw
 
 
 def _starts_unclosed_multiline(rhs: str) -> str | None:

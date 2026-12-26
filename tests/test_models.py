@@ -91,6 +91,9 @@ def test_endpoint_url_validation_accepts_loopback_and_remote_https():
     "http://127.0.0.1.evil.test/v1",
     "http://192.168.1.50:8080/v1",
     "https://169.254.169.254/latest",
+    "https://2852039166/v1",
+    "https://0251.0376.0251.0376/v1",
+    "https://0xa9fea9fe/v1",
     "https://[fe80::1]/v1",
     "https://0.0.0.0/v1",
     "https://[::]/v1",
@@ -217,11 +220,12 @@ def test_resolve_api_key_reads_env_and_never_leaks_value(monkeypatch):
     with pytest.raises(HarnessError, match="OPENROUTER_API_KEY"):
         resolve_api_key("OPENROUTER_API_KEY")
 
-    monkeypatch.setenv("OPENROUTER_API_KEY", "bad\nsecret-value")
-    with pytest.raises(HarnessError) as exc:
-        resolve_api_key("OPENROUTER_API_KEY")
-    assert "OPENROUTER_API_KEY" in str(exc.value)
-    assert "secret-value" not in str(exc.value)
+    for bad in ("bad\nsecret-value", " padded-secret ", "non-ascii-é-secret"):
+        monkeypatch.setenv("OPENROUTER_API_KEY", bad)
+        with pytest.raises(HarnessError) as exc:
+            resolve_api_key("OPENROUTER_API_KEY")
+        assert "OPENROUTER_API_KEY" in str(exc.value)
+        assert "secret" not in str(exc.value)
 
 
 def test_migrate_legacy_config_text_preserves_comments_and_roundtrips():
@@ -288,7 +292,8 @@ def test_config_load_auto_migrates_host_file_atomically(tmp_path):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_config_load_handles_read_only_host_file_gracefully(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("err_code", [errno.EROFS, errno.EBUSY])
+def test_config_load_handles_read_only_host_file_gracefully(tmp_path, monkeypatch, capsys, err_code):
     path = tmp_path / "config.toml"
     original = (
         'owner = "bot"\nallowed_repos = ["org/repo"]\n'
@@ -297,7 +302,7 @@ def test_config_load_handles_read_only_host_file_gracefully(tmp_path, monkeypatc
     path.write_text(original, encoding="utf-8")
 
     def fail_write(*args, **kwargs):
-        raise OSError(errno.EROFS, "Read-only file system")
+        raise OSError(err_code, "Read-only or busy mount")
 
     monkeypatch.setattr(config, "_write_migrated_config", fail_write)
     cfg = config.load(path)

@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import socketserver
 import ssl
 import stat
@@ -82,6 +83,13 @@ def _valid_remote_host(host: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         if host.startswith(".") or host.endswith(".") or ".." in host:
+            return False
+        # Reject legacy non-dotted/octal/hex IPv4 forms (e.g. 2852039166, 0xa9fea9fe, 0251.0376...).
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            pass
+        else:
             return False
         labels = host.split(".")
         return all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
