@@ -20,7 +20,8 @@ REVIEW = (
     "what changed since the previous review and answer new questions without repeating the history. "
     "Each blocking finding should explain a trigger, its impact and a focused fix or test. "
     "Keep advisory findings (design, encapsulation, reuse, idioms, allocations, naming) to one to three "
-    "direct sentences, and include a fenced ```suggestion block when a safe 1-5 line replacement applies. "
+    "direct sentences, and include a fenced ```suggestion block when a safe 1-5 line replacement applies "
+    "(escape newlines as \\n and quotes properly inside JSON strings). "
     "Omit the question field unless a specific decision from the author is essential."
 )
 

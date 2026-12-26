@@ -476,3 +476,56 @@ def test_cli_incremental_save_resume_and_compare_common_only(tmp_path, monkeypat
         dataset=json.loads(dataset_path.read_text(encoding="utf-8")),
     )
     assert "| Completed / Total | 1/1 | 1/1 |" in subset_table
+
+
+def test_score_run_with_judge_attaches_diff_excerpt_and_reasoning_effort(tmp_path, monkeypatch):
+    from arondir import review_benchmark
+
+    mirror, case = _make_temp_mirror(tmp_path)
+    dataset = {"cases": [case]}
+    run_doc = {
+        "results": [{
+            "pr_number": case["pr_number"],
+            "is_clean_control": False,
+            "status": "ok",
+            "verdict": "COMMENT",
+            "body": "Remove debug log.",
+            "findings": [{
+                "path": "src/calc.ts",
+                "line": 3,
+                "rule_id": "defects",
+                "severity": "advisory",
+                "body": "Remove console.log.",
+            }],
+            "pr_findings": [],
+        }],
+        "metrics": {},
+        "judge_metrics": None,
+    }
+    captured = {}
+
+    class CapturingHarness:
+        def __init__(self, cfg, emit):
+            captured["reasoning_effort"] = cfg["reasoning_effort"]
+
+        def reason(self, stage, instructions, data):
+            captured["stage"] = stage
+            captured["instructions"] = instructions
+            captured["data"] = data
+            return {
+                "ground_truth_matches": [
+                    {"id": "pr999-1", "status": "matched", "matched_indices": [0], "reason": "Direct match."}
+                ],
+                "finding_labels": [
+                    {"index": 0, "label": "matches_human", "reason": "Matches."}
+                ],
+            }
+
+    monkeypatch.setattr(review_benchmark, "Harness", CapturingHarness)
+    scored = score_run_with_judge(dataset, run_doc, reasoning_effort="high", mirror=mirror)
+    assert captured["reasoning_effort"] == "high"
+    assert captured["stage"] == "benchmark_judge"
+    assert "commented-out cache writes" in captured["instructions"]
+    assert "console.log(total)" in captured["data"]["diff_excerpt"]
+    assert scored["judge_metrics"]["weighted_recall"] == 1.0
+

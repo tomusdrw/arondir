@@ -1111,4 +1111,89 @@ def test_out_of_diff_finding_demotes_to_pr_findings(tmp_path):
     )
 
 
+def test_merge_findings_suppresses_cross_pass_advisory_on_blocking_line_only():
+    from arondir.review import _merge_findings
+
+    # Cross-pass advisory on the same line as a blocking finding is suppressed.
+    merged_cross = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "defects", "severity": "blocking", "body": "Cache write disabled.", "_pass": "pass2"},
+        {"path": "a.ts", "line": 10, "rule_id": "typeberry-idioms", "severity": "advisory", "body": "Same cache line.", "_pass": "craftsmanship"},
+        {"path": "a.ts", "line": 20, "rule_id": "duplication", "severity": "advisory", "body": "Separate helper reuse.", "_pass": "craftsmanship"},
+    ])
+    assert [(m["line"], m["rule_id"], m["severity"]) for m in merged_cross] == [
+        (10, "defects", "blocking"),
+        (20, "duplication", "advisory"),
+    ]
+
+    # Single-pass distinct blocking + advisory findings on the same line remain intact.
+    merged_same = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "defects", "severity": "blocking", "body": "Overflow bug.", "_pass": "default"},
+        {"path": "a.ts", "line": 10, "rule_id": "typeberry-idioms", "severity": "advisory", "body": "Use U64 type.", "_pass": "default"},
+    ])
+    assert [(m["rule_id"], m["severity"]) for m in merged_same] == [
+        ("defects", "blocking"),
+        ("typeberry-idioms", "advisory"),
+    ]
+
+
+def test_pass2_confirmed_blocker_suppresses_duplicate_advisory_from_other_pass(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[rules.duplication]\npass = "craft"\n',
+            "app.py": "a = 1\nb = 2\n",
+        },
+        {"app.py": "a = 10\nb = 20\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+
+    def ask(stage, checkout, prompt, idx):
+        if "Review pass: default" in prompt:
+            return json.dumps({
+                "verdict": "REQUEST_CHANGES",
+                "body": "Cache write disabled.",
+                "findings": [
+                    {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Blocker on line 1."},
+                ],
+            })
+        if "Review pass: craft" in prompt:
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Advisory pass notes.",
+                "findings": [
+                    {"rule_id": "duplication", "severity": "advisory", "path": "app.py", "line": 1, "body": "Duplicate comment on line 1."},
+                    {"rule_id": "duplication", "severity": "advisory", "path": "app.py", "line": 2, "body": "Keep note on line 2."},
+                ],
+            })
+        return json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "body": "Confirmed blocker on line 1.",
+            "findings": [
+                {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Confirmed blocker on line 1."},
+            ],
+        })
+
+    harness, prompts = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    job = _make_auto_job(repo)
+    worker.run(job)
+
+    assert len(prompts) == 3
+    assert "Return ONLY one raw JSON object starting with '{'" in prompts[0]
+    comments = github.review.call_args.args[2]["comments"]
+    assert [(c["line"], c["body"]) for c in comments] == [
+        (1, "**[blocking · defects]** Confirmed blocker on line 1."),
+        (2, "**[advisory · duplication]** Keep note on line 2."),
+    ]
+
+
+
 

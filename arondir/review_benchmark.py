@@ -818,11 +818,32 @@ _JUDGE_INSTRUCTIONS = (
     "- reason: one concise sentence.\n"
     "For each candidate_finding (by 0-based index) return:\n"
     '- label: "matches_human" (aligns with any ground_truth item), "valid_extra" (genuinely valuable '
-    'technical issue not raised by humans), "nitpick" (minor stylistic remark), or "false_positive" '
-    "(incorrect, speculative, or hallucinated).\n"
+    "technical issue not raised by humans — including real bugs, performance regressions, accidental edits "
+    'such as commented-out cache writes or debug logs, or adjacent gaps visible in the diff), '
+    '"nitpick" (minor stylistic remark), or "false_positive" (factually wrong, hallucinated, or contradicted '
+    "by the diff).\n"
     "- reason: one concise sentence.\n"
     'Return ONLY JSON: {"ground_truth_matches": [...], "finding_labels": [...]}.'
 )
+
+
+_MAX_JUDGE_DIFF_BYTES = 12 * 1024
+
+
+def _load_diff_excerpt(mirror: Path | None, case: dict) -> str:
+    if not mirror or not Path(mirror).exists():
+        return ""
+    base_sha = case.get("base_sha")
+    head_sha = case.get("review_head_sha")
+    if not (isinstance(base_sha, str) and SHA.fullmatch(base_sha) and isinstance(head_sha, str) and SHA.fullmatch(head_sha)):
+        return ""
+    proc = _git(mirror, "diff", "--no-ext-diff", f"{base_sha}...{head_sha}", "--", check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    raw = proc.stdout.encode("utf-8")
+    if len(raw) <= _MAX_JUDGE_DIFF_BYTES:
+        return proc.stdout
+    return raw[:_MAX_JUDGE_DIFF_BYTES].decode("utf-8", errors="ignore") + "\n...[truncated]"
 
 
 def score_run_with_judge(
@@ -831,8 +852,9 @@ def score_run_with_judge(
     *,
     endpoint: str = "http://127.0.0.1:8080/v1",
     model: str = "local",
-    reasoning_effort: str = "default",
+    reasoning_effort: str = "high",
     timeout: int = 300,
+    mirror: Path | None = None,
     harness=None,
 ) -> dict:
     """Score each completed case in a benchmark run using a tool-free LLM judge."""
@@ -848,11 +870,11 @@ def score_run_with_judge(
                 "rules_file": "",
             }
             harness = Harness(cfg, lambda *args, **kwargs: None)
-            return _score_with_harness(dataset, run_doc, case_map, harness)
-    return _score_with_harness(dataset, run_doc, case_map, harness)
+            return _score_with_harness(dataset, run_doc, case_map, harness, mirror=mirror)
+    return _score_with_harness(dataset, run_doc, case_map, harness, mirror=mirror)
 
 
-def _score_with_harness(dataset: dict, run_doc: dict, case_map: dict, harness) -> dict:
+def _score_with_harness(dataset: dict, run_doc: dict, case_map: dict, harness, *, mirror: Path | None = None) -> dict:
     updated_results = []
     for result in run_doc["results"]:
         item = dict(result)
@@ -901,6 +923,9 @@ def _score_with_harness(dataset: dict, run_doc: dict, case_map: dict, harness) -
             "review_summary": item.get("body"),
             "candidate_findings": candidates,
         }
+        diff_excerpt = _load_diff_excerpt(mirror, case)
+        if diff_excerpt:
+            payload["diff_excerpt"] = diff_excerpt
         try:
             verdict = harness.reason("benchmark_judge", _JUDGE_INSTRUCTIONS, payload)
             gt_matches = verdict.get("ground_truth_matches")
@@ -1062,6 +1087,7 @@ def main(argv=None) -> int:
     run_p.add_argument("--judge", action="store_true")
     run_p.add_argument("--judge-endpoint", default=None)
     run_p.add_argument("--judge-model", default=None)
+    run_p.add_argument("--judge-reasoning-effort", default="high")
     run_p.add_argument("--dry-run", action="store_true")
     run_p.add_argument("--resume", action="store_true", help="Reuse completed cases already stored in --out")
 
@@ -1071,8 +1097,9 @@ def main(argv=None) -> int:
     score_p.add_argument("--out", type=Path, required=True)
     score_p.add_argument("--endpoint", default="http://127.0.0.1:8080/v1")
     score_p.add_argument("--model", default="local")
-    score_p.add_argument("--reasoning-effort", default="default")
+    score_p.add_argument("--reasoning-effort", default="high")
     score_p.add_argument("--timeout", type=int, default=300)
+    score_p.add_argument("--mirror", type=Path, default=None, help="Optional bare git mirror to attach bounded PR diff context")
 
     cmp_p = sub.add_parser("compare", help="Compare two or more benchmark result JSON files")
     cmp_p.add_argument("--common-only", action="store_true", help="Restrict comparison to PR numbers present in all runs")
@@ -1159,8 +1186,9 @@ def main(argv=None) -> int:
                 doc,
                 endpoint=args.judge_endpoint or args.endpoint,
                 model=args.judge_model or args.model,
-                reasoning_effort=args.reasoning_effort,
+                reasoning_effort=args.judge_reasoning_effort,
                 timeout=min(args.timeout, 300),
+                mirror=args.mirror,
             )
         _write_json(args.out, doc)
         print(f"[bench] Saved results to {args.out}")
@@ -1176,6 +1204,7 @@ def main(argv=None) -> int:
             model=args.model,
             reasoning_effort=args.reasoning_effort,
             timeout=args.timeout,
+            mirror=args.mirror,
         )
         _write_json(args.out, scored)
         print(f"[bench] Saved scored results to {args.out}")

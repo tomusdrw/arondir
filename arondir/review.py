@@ -118,11 +118,23 @@ def _merge_findings(items):
             if k != winner:
                 collapsed_keys.add(k)
 
+    # Suppress cross-pass advisory findings on a (path, line) that already carries
+    # a blocking finding from a different pass.
+    blocking_passes_by_loc = {}
+    for key in order:
+        item = merged[key]
+        if item["severity"] == "blocking":
+            blocking_passes_by_loc.setdefault((item["path"], item["line"]), set()).add(item.get("_pass"))
+
     result = []
     for key in order:
         if key in collapsed_keys:
             continue
         item = merged[key]
+        if item["severity"] != "blocking" and item.get("_pass") is not None:
+            other_passes = blocking_passes_by_loc.get((item["path"], item["line"]), ())
+            if any(bp != item.get("_pass") for bp in other_passes):
+                continue
         if key in best_advisory:
             item["_badge"] = best_advisory[key]
         result.append(item)
@@ -841,7 +853,8 @@ class ReviewMixin:
 
         advisory_findings = [item for item in merged["findings"] if item["severity"] != "blocking"]
         advisory_pr_findings = [item for item in merged["pr_findings"] if item["severity"] != "blocking"]
-        final_findings = _merge_findings([*pass2_norm["findings"], *advisory_findings])
+        pass2_tagged = [{**item, "_pass": "pass2"} for item in pass2_norm["findings"]]
+        final_findings = _merge_findings([*pass2_tagged, *advisory_findings])
         final_pr_findings = _merge_pr_findings([*pass2_norm["pr_findings"], *advisory_pr_findings])
 
         reconciled_body = "\n\n".join(_dedupe_texts([pass2_norm["body"], *merged["advisory_summaries"]]))

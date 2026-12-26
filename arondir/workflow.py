@@ -1066,7 +1066,10 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         allow_question=True,
         allowed_verdicts=None,
     ):
-        contract = f"Return exactly one JSON object. {schema}"
+        contract = (
+            "Return ONLY one raw JSON object starting with '{' and ending with '}', "
+            f"with no introductory prose, headings, or commentary outside the JSON. {schema}"
+        )
         if stage != "discovering_checks":
             if allow_question:
                 contract += (
@@ -1119,7 +1122,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 output = self._ask(
                     job, stage, checkout,
                     f"{task}\nYour previous answer could not be validated ({problem}). "
-                    "Reassess the evidence and supply one unambiguous review.",
+                    "Reassess the evidence and reply with ONLY one raw JSON object starting with '{' "
+                    "and ending with '}' (no introductory prose, no markdown or commentary outside the JSON).",
                     runtime=runtime, response_correction=attempt + 1,
                 )
                 continue
