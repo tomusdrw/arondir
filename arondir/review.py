@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 from . import review_checks, review_text
 from .github import SHA, GitHubError
-from .review_commands import acknowledge
+from .review_commands import acknowledge, clear_manual_pr_reaction, start_manual_pr_reaction, start_pr_reaction
 from .review_rules import (
     global_rules_digest,
     hide_head_instructions,
@@ -756,6 +756,38 @@ class ReviewMixin:
     def _review_content(self, job, target, base, sha, result, *, extra_private=()):
         return self._format_review_output(job, target, base, sha, result, extra_private=extra_private)
 
+    def _review_stage(
+        self,
+        job,
+        *,
+        label,
+        check_stage=None,
+        review_phase=None,
+        pass_name=None,
+        pass_index=None,
+        pass_total=None,
+        emit_workflow=False,
+        record_session=False,
+    ):
+        if _automatic(job):
+            if hasattr(job, "set_progress"):
+                job.set_progress(label)
+            if check_stage:
+                review_checks.progress(job, check_stage, index=pass_index, total=pass_total)
+        if emit_workflow:
+            fields = {}
+            if review_phase is not None:
+                fields["review_phase"] = review_phase
+            if pass_name is not None:
+                fields["pass_name"] = pass_name
+            if pass_index is not None:
+                fields["pass_index"] = pass_index
+            if pass_total is not None:
+                fields["pass_total"] = pass_total
+            self._event(job, "reviewing", **fields)
+        if record_session and (session := getattr(self.harness, "session", None)):
+            session.record("reviewing", "stage", label)
+
     def _review_checks(self, job, repo, target, checkout):
         # Discovery sees the same instruction-free copy as the reviewer. Checks
         # get a separate copy of the complete verified head, including docs.
@@ -763,6 +795,7 @@ class ReviewMixin:
         with self._environment(job, repo, checkout, baseline=True) as (runtime, commands):
             if not commands:
                 return runtime, "No local checks selected.", None
+            self._review_stage(job, label="Running local checks", check_stage="checks")
             try:
                 results = self._run_checks(job, getattr(target, "control", checkout), runtime, commands)
             except _wf().VerificationFailure as failure:
@@ -919,6 +952,12 @@ class ReviewMixin:
             "(never claim blocking defects remain when returning COMMENT). Return the verified review in the "
             f"same JSON format.\n\n{review_text.STYLE}\n{review_text.REVIEW}"
         )
+        self._review_stage(
+            job,
+            label="Verifying blocking findings",
+            check_stage="verifying",
+            record_session=True,
+        )
         pass2_raw = self._ask_structured(
             job,
             "reviewing",
@@ -928,6 +967,7 @@ class ReviewMixin:
             comment_only=False,
             allow_question=False,
             allowed_verdicts=("REQUEST_CHANGES", "COMMENT"),
+            event_fields={"review_phase": "verifying_findings"},
             schema=(
                 f"Use verdict REQUEST_CHANGES or COMMENT, {fields} Keep only confirmed blockers. "
                 "Use COMMENT if none remain. Do not approve on the strength of this verification pass alone."
@@ -1037,165 +1077,119 @@ class ReviewMixin:
         if fingerprint in {job.local.get("review_evidence"), job.local.get("waiting"), job.local.get("ci_waiting")}:
             if self._changes_requested(job):
                 job.update(status="in_progress", implementation_status="review_followup", blocker=None)
+            if automatic and job.local.get("ci_waiting"):
+                review_checks.progress(job, "ci_waiting")
             self._event(job, "review_waiting", head=sha, next_condition="new PR evidence")
             return
         prior_head = job.meta.get("review_head_sha") or job.meta.get("reviewed_head_sha")
         job.update(status="in_progress", implementation_status="reviewing", review_head_sha=sha, blocker=None)
-        target = self._target(job, repo)
-        target.fetch_pull(number, sha)
-        checkout = target.prepare(sha, fresh=True)
-        base = pull["base"]["sha"]
-        if not SHA.fullmatch(base):
-            raise wf.WorkflowError("GitHub did not report a full pull request base SHA")
-        target.fetch_branch(pull["base"]["ref"])
-        patch = target.text("diff", "--no-ext-diff", f"{base}...{sha}", "--")
-        if not patch:
-            raise wf.WorkflowError("Pull request has no complete review diff")
-        hide_head_instructions(target, checkout)
-        runtime, verification, failure = self._review_checks(job, repo, target, checkout)
-
-        resolved = resolve_review_rules(
-            _CompatTarget(target),
-            base,
-            sha,
-            rules_dir=rules_dir,
-            rules_dir_explicit=bool(self.config.get("_review_rules_dir_explicit")),
-            has_closing_issues=bool(closing_issues),
-        )
-        for event_name, event_payload in resolved.warnings:
-            self._event(job, event_name, **event_payload)
-
-        max_passes = reviews_cfg.get("max_passes", 4)
-        passes, capped = plan_review_passes(resolved.rules, max_passes=max_passes)
-        if capped:
-            self._event(job, "review_passes_capped", max_passes=max_passes, passes=len(passes))
-        is_fallback_pass = not passes
-        if is_fallback_pass:
-            passes = [("default", [])]
-
-        fields = (
-            "a public body, terminal boolean for a comment to fulfill the scope, a findings array "
-            "(with path, line as positive right-hand diff line number, body, and optional rule_id and severity), "
-            "and an optional pr_findings array (with title, body, and optional rule_id and severity)."
-        )
-        pass_outputs = []
-        question_result = None
-        for pass_index, (pass_name, pass_rules) in enumerate(passes):
-            if pass_index > 0:
-                if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
-                    return
-            trusted_rules_json, untrusted_guidance_json, truncated = render_pass_rules(
-                pass_rules,
-                repo_instructions=resolved.repo_instructions,
-                legacy_guidance=resolved.legacy_guidance,
+        manual_reaction_id = None
+        if automatic:
+            start_pr_reaction(job.watch, job.row)
+        elif not self._is_private_mcp_review(job):
+            manual_reaction_id = start_manual_pr_reaction(
+                self.github, repo, number, is_app=bool(self.github_app), emit=self.emit,
             )
-            if truncated:
-                self._event(job, "review_rules_truncated", pass_name=pass_name)
-
-            allow_question = pass_name == "default"
-            advisory_only = bool(pass_rules) and all(rule.severity == "advisory" for rule in pass_rules)
-            if comment_only:
-                verdicts = "COMMENT"
-                reason = "The reviewing app opened this PR." if job.own_pr else "This PR is a draft."
-                guidance = f"{reason} Give non-blocking feedback. Do not approve or request changes."
-                allowed_verdicts = None if pass_name == "default" else ("COMMENT",)
-            elif advisory_only:
-                verdicts = "COMMENT"
-                guidance = "This pass evaluates advisory rules only. Give non-blocking feedback with COMMENT."
-                allowed_verdicts = ("COMMENT",)
-            elif is_fallback_pass:
-                if failure:
-                    verdicts = "COMMENT"
-                    guidance = (
-                        "No repository or built-in review rules matched the changed files. "
-                        "A local check failed; leave non-blocking comments without approving."
-                    )
-                    allowed_verdicts = ("COMMENT",)
-                else:
-                    verdicts = "APPROVE or COMMENT"
-                    guidance = (
-                        "No repository or built-in review rules matched the changed files. "
-                        "Approve if clean or leave non-blocking comments."
-                    )
-                    allowed_verdicts = ("APPROVE", "COMMENT")
-            elif failure:
-                verdicts = "REQUEST_CHANGES or COMMENT"
-                guidance = "Request changes only for verified blocking findings."
-                allowed_verdicts = None
-            else:
-                verdicts = "APPROVE, REQUEST_CHANGES, or COMMENT"
-                guidance = "Request changes only for verified blocking findings."
-                allowed_verdicts = ("APPROVE", "COMMENT", "REQUEST_CHANGES")
-
-            include_closing_issues = bool(closing_issues) and any(
-                rule.requires_issues or rule.id == "closing-issues" for rule in pass_rules
-            )
-            prompt = self._build_pass_prompt(
+        try:
+            self._review_stage(
                 job,
-                sha,
-                prior_head,
+                label="Preparing review",
+                check_stage="preparing",
+                review_phase="preparing",
+                emit_workflow=True,
+            )
+            target = self._target(job, repo)
+            target.fetch_pull(number, sha)
+            checkout = target.prepare(sha, fresh=True)
+            base = pull["base"]["sha"]
+            if not SHA.fullmatch(base):
+                raise wf.WorkflowError("GitHub did not report a full pull request base SHA")
+            target.fetch_branch(pull["base"]["ref"])
+            patch = target.text("diff", "--no-ext-diff", f"{base}...{sha}", "--")
+            if not patch:
+                raise wf.WorkflowError("Pull request has no complete review diff")
+            hide_head_instructions(target, checkout)
+            runtime, verification, failure = self._review_checks(job, repo, target, checkout)
+
+            resolved = resolve_review_rules(
+                _CompatTarget(target),
                 base,
-                pull,
-                public_evidence,
-                patch,
-                verification,
-                pass_name,
-                trusted_rules_json,
-                untrusted_guidance_json,
-                closing_issues,
-                include_closing_issues=include_closing_issues,
-                allow_question=allow_question,
-                advisory_only=advisory_only,
+                sha,
+                rules_dir=rules_dir,
+                rules_dir_explicit=bool(self.config.get("_review_rules_dir_explicit")),
+                has_closing_issues=bool(closing_issues),
             )
-            raw_result = self._ask_structured(
-                job,
-                "reviewing",
-                checkout,
-                prompt,
-                runtime=runtime,
-                comment_only=comment_only,
-                allow_question=allow_question,
-                allowed_verdicts=allowed_verdicts,
-                schema=f"Use verdict {verdicts}, {fields} {guidance}",
-            )
-            if raw_result.get("question"):
-                question, = self._review_texts(
-                    job, [("question", raw_result["question"])], extra_private=resolved.private_texts,
-                )
-                if not automatic:
-                    self._question(job, question, fingerprint, job.meta["source_pr_url"])
-                    return
-                # Keep automatic questions on the same commit-bound, recoverable review path.
-                question_result = {
-                    "verdict": "COMMENT",
-                    "body": question,
-                    "terminal": False,
-                    "findings": [],
-                    "pr_findings": [],
-                }
-                break
-            normalized, downgraded = _normalize_pass_result(
-                raw_result, pass_rules, comment_only=comment_only,
-            )
-            if downgraded:
-                self._event(
-                    job,
-                    "review_verdict_downgraded",
-                    pass_name=pass_name,
-                    from_verdict="REQUEST_CHANGES",
-                    to_verdict=normalized["verdict"],
-                )
-            pass_outputs.append({"pass_name": pass_name, "pass_rules": pass_rules, "result": normalized})
+            for event_name, event_payload in resolved.warnings:
+                self._event(job, event_name, **event_payload)
 
-        if question_result is not None:
-            merged = question_result
-        else:
-            merged = _merge_pass_results(pass_outputs, comment_only=comment_only)
-            if automatic and not comment_only and merged["verdict"] == "REQUEST_CHANGES":
-                merged = self._run_pass2_verification(
+            max_passes = reviews_cfg.get("max_passes", 4)
+            passes, capped = plan_review_passes(resolved.rules, max_passes=max_passes)
+            if capped:
+                self._event(job, "review_passes_capped", max_passes=max_passes, passes=len(passes))
+            is_fallback_pass = not passes
+            if is_fallback_pass:
+                passes = [("default", [])]
+
+            fields = (
+                "a public body, terminal boolean for a comment to fulfill the scope, a findings array "
+                "(with path, line as positive right-hand diff line number, body, and optional rule_id and severity), "
+                "and an optional pr_findings array (with title, body, and optional rule_id and severity)."
+            )
+            pass_outputs = []
+            question_result = None
+            total_passes = len(passes)
+            for pass_index, (pass_name, pass_rules) in enumerate(passes):
+                if pass_index > 0:
+                    if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
+                        return
+                trusted_rules_json, untrusted_guidance_json, truncated = render_pass_rules(
+                    pass_rules,
+                    repo_instructions=resolved.repo_instructions,
+                    legacy_guidance=resolved.legacy_guidance,
+                )
+                if truncated:
+                    self._event(job, "review_rules_truncated", pass_name=pass_name)
+
+                allow_question = pass_name == "default"
+                advisory_only = bool(pass_rules) and all(rule.severity == "advisory" for rule in pass_rules)
+                if comment_only:
+                    verdicts = "COMMENT"
+                    reason = "The reviewing app opened this PR." if job.own_pr else "This PR is a draft."
+                    guidance = f"{reason} Give non-blocking feedback. Do not approve or request changes."
+                    allowed_verdicts = None if pass_name == "default" else ("COMMENT",)
+                elif advisory_only:
+                    verdicts = "COMMENT"
+                    guidance = "This pass evaluates advisory rules only. Give non-blocking feedback with COMMENT."
+                    allowed_verdicts = ("COMMENT",)
+                elif is_fallback_pass:
+                    if failure:
+                        verdicts = "COMMENT"
+                        guidance = (
+                            "No repository or built-in review rules matched the changed files. "
+                            "A local check failed; leave non-blocking comments without approving."
+                        )
+                        allowed_verdicts = ("COMMENT",)
+                    else:
+                        verdicts = "APPROVE or COMMENT"
+                        guidance = (
+                            "No repository or built-in review rules matched the changed files. "
+                            "Approve if clean or leave non-blocking comments."
+                        )
+                        allowed_verdicts = ("APPROVE", "COMMENT")
+                elif failure:
+                    verdicts = "REQUEST_CHANGES or COMMENT"
+                    guidance = "Request changes only for verified blocking findings."
+                    allowed_verdicts = None
+                else:
+                    verdicts = "APPROVE, REQUEST_CHANGES, or COMMENT"
+                    guidance = "Request changes only for verified blocking findings."
+                    allowed_verdicts = ("APPROVE", "COMMENT", "REQUEST_CHANGES")
+
+                include_closing_issues = bool(closing_issues) and any(
+                    rule.requires_issues or rule.id == "closing-issues" for rule in pass_rules
+                )
+                prompt = self._build_pass_prompt(
                     job,
-                    repo,
-                    number,
                     sha,
                     prior_head,
                     base,
@@ -1203,78 +1197,174 @@ class ReviewMixin:
                     public_evidence,
                     patch,
                     verification,
-                    runtime,
-                    checkout,
-                    resolved,
-                    merged,
+                    pass_name,
+                    trusted_rules_json,
+                    untrusted_guidance_json,
                     closing_issues,
-                    fields,
+                    include_closing_issues=include_closing_issues,
+                    allow_question=allow_question,
+                    advisory_only=advisory_only,
                 )
-                if merged is None:
+                pass_num = pass_index + 1
+                if total_passes > 1:
+                    pass_label = f"Review pass {pass_num}/{total_passes} · {pass_name}"
+                    check_stage = "reviewing_pass"
+                elif pass_name != "default":
+                    pass_label = f"Reviewing changes · {pass_name}"
+                    check_stage = "reviewing"
+                else:
+                    pass_label = "Reviewing changes"
+                    check_stage = "reviewing"
+                self._review_stage(
+                    job,
+                    label=pass_label,
+                    check_stage=check_stage,
+                    pass_name=pass_name,
+                    pass_index=pass_num,
+                    pass_total=total_passes,
+                    record_session=True,
+                )
+                raw_result = self._ask_structured(
+                    job,
+                    "reviewing",
+                    checkout,
+                    prompt,
+                    runtime=runtime,
+                    comment_only=comment_only,
+                    allow_question=allow_question,
+                    allowed_verdicts=allowed_verdicts,
+                    event_fields={"pass_name": pass_name, "pass_index": pass_num, "pass_total": total_passes},
+                    schema=f"Use verdict {verdicts}, {fields} {guidance}",
+                )
+                if raw_result.get("question"):
+                    question, = self._review_texts(
+                        job, [("question", raw_result["question"])], extra_private=resolved.private_texts,
+                    )
+                    if not automatic:
+                        self._question(job, question, fingerprint, job.meta["source_pr_url"])
+                        return
+                    # Keep automatic questions on the same commit-bound, recoverable review path.
+                    question_result = {
+                        "verdict": "COMMENT",
+                        "body": question,
+                        "terminal": False,
+                        "findings": [],
+                        "pr_findings": [],
+                    }
+                    break
+                normalized, downgraded = _normalize_pass_result(
+                    raw_result, pass_rules, comment_only=comment_only,
+                )
+                if downgraded:
+                    self._event(
+                        job,
+                        "review_verdict_downgraded",
+                        pass_name=pass_name,
+                        from_verdict="REQUEST_CHANGES",
+                        to_verdict=normalized["verdict"],
+                    )
+                pass_outputs.append({"pass_name": pass_name, "pass_rules": pass_rules, "result": normalized})
+
+            if question_result is not None:
+                merged = question_result
+            else:
+                merged = _merge_pass_results(pass_outputs, comment_only=comment_only)
+                if automatic and not comment_only and merged["verdict"] == "REQUEST_CHANGES":
+                    merged = self._run_pass2_verification(
+                        job,
+                        repo,
+                        number,
+                        sha,
+                        prior_head,
+                        base,
+                        pull,
+                        public_evidence,
+                        patch,
+                        verification,
+                        runtime,
+                        checkout,
+                        resolved,
+                        merged,
+                        closing_issues,
+                        fields,
+                    )
+                    if merged is None:
+                        return
+            outcomes = {"APPROVE": "approved", "REQUEST_CHANGES": "changes_requested", "COMMENT": "commented"}
+            verdict = merged.get("verdict")
+            if verdict not in outcomes:
+                raise wf.WorkflowError("Review verdict is invalid")
+            if verdict == "APPROVE" and failure:
+                raise failure
+            if comment_only:
+                # A draft or a PR by this app can only receive non-blocking feedback.
+                verdict = "COMMENT"
+                merged = {**merged, "verdict": verdict}
+            if self._is_private_mcp_review(job):
+                summary, comments = self._format_review_output(
+                    job, target, base, sha, merged, extra_private=resolved.private_texts,
+                )
+                reviewed_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+                job.local["review_result"] = {
+                    "verdict": verdict,
+                    "body": summary,
+                    "findings": comments,
+                    "head_sha": sha,
+                    "reviewed_at": reviewed_at,
+                }
+                job.local["review_evidence"] = fingerprint
+                job.save_local()
+                job.update(
+                    status="completed",
+                    implementation_status="reviewed",
+                    review_outcome=outcomes[verdict],
+                    reviewed_head_sha=sha,
+                    reviewed_at=reviewed_at,
+                    blocker=None,
+                )
+                self._event(job, "reviewed", head=sha, outcome=outcomes[verdict], next_condition="complete")
+                return
+            if verdict == "APPROVE" and not self._reviewable_checks(
+                repo, number, sha, pull, checks, required, review_job=job if automatic else None,
+            ):
+                job.local["ci_waiting"] = fingerprint
+                job.save_local()
+                job.update(implementation_status="review_followup")
+                if automatic:
+                    review_checks.progress(job, "ci_waiting")
+                self._event(job, "review_waiting", head=sha, next_condition="passing required checks")
+                return
+            equivalent = next((item for item in reversed(reviews)
+                               if (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
+                               and item.get("commit_id") == sha and item.get("state") in
+                               {"APPROVED", "DISMISSED", "CHANGES_REQUESTED", "COMMENTED"}), None)
+            if (equivalent and not automatic
+                    and equivalent["state"].casefold() == outcomes[verdict]
+                    and (job.local.get("review_evidence") is None or verdict == "APPROVE")):
+                if self._current_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
                     return
-        outcomes = {"APPROVE": "approved", "REQUEST_CHANGES": "changes_requested", "COMMENT": "commented"}
-        verdict = merged.get("verdict")
-        if verdict not in outcomes:
-            raise wf.WorkflowError("Review verdict is invalid")
-        if verdict == "APPROVE" and failure:
-            raise failure
-        if comment_only:
-            # A draft or a PR by this app can only receive non-blocking feedback.
-            verdict = "COMMENT"
-            merged = {**merged, "verdict": verdict}
-        if self._is_private_mcp_review(job):
+                self._review_result(job, equivalent, outcomes[verdict], sha, merged.get("terminal") is True)
+                job.local["review_evidence"] = fingerprint
+                job.save_local()
+                return
+            self._review_stage(
+                job,
+                label="Publishing review",
+                check_stage="publishing",
+                review_phase="publishing",
+                emit_workflow=True,
+            )
             summary, comments = self._format_review_output(
                 job, target, base, sha, merged, extra_private=resolved.private_texts,
             )
-            reviewed_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-            job.local["review_result"] = {
-                "verdict": verdict,
-                "body": summary,
-                "findings": comments,
-                "head_sha": sha,
-                "reviewed_at": reviewed_at,
-            }
-            job.local["review_evidence"] = fingerprint
-            job.save_local()
-            job.update(
-                status="completed",
-                implementation_status="reviewed",
-                review_outcome=outcomes[verdict],
-                reviewed_head_sha=sha,
-                reviewed_at=reviewed_at,
-                blocker=None,
-            )
-            self._event(job, "reviewed", head=sha, outcome=outcomes[verdict], next_condition="complete")
-            return
-        if verdict == "APPROVE" and not self._reviewable_checks(
-            repo, number, sha, pull, checks, required, review_job=job if automatic else None,
-        ):
-            job.local["ci_waiting"] = fingerprint
-            job.save_local()
-            job.update(implementation_status="review_followup")
-            self._event(job, "review_waiting", head=sha, next_condition="passing required checks")
-            return
-        equivalent = next((item for item in reversed(reviews)
-                           if (item.get("user") or {}).get("login", "").casefold() == self.actor.casefold()
-                           and item.get("commit_id") == sha and item.get("state") in
-                           {"APPROVED", "DISMISSED", "CHANGES_REQUESTED", "COMMENTED"}), None)
-        if (equivalent and not automatic
-                and equivalent["state"].casefold() == outcomes[verdict]
-                and (job.local.get("review_evidence") is None or verdict == "APPROVE")):
-            if self._current_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
-                return
-            self._review_result(job, equivalent, outcomes[verdict], sha, merged.get("terminal") is True)
-            job.local["review_evidence"] = fingerprint
-            job.save_local()
-            return
-        summary, comments = self._format_review_output(
-            job, target, base, sha, merged, extra_private=resolved.private_texts,
-        )
-        marker = f"<!-- arondir-review:{wf.digest([job.key, sha, fingerprint])[:24]} -->"
-        payload = {"event": verdict, "body": f"{summary}\n\n{marker}", "commit_id": sha, "comments": comments}
-        self._intent(job, "review", sha=sha, base=self._review_base(pull), marker=marker, evidence=fingerprint,
-                     terminal=merged.get("terminal") is True, outcome=outcomes[verdict], payload=payload)
-        self._submit_review(job, repo, number, reviews)
+            marker = f"<!-- arondir-review:{wf.digest([job.key, sha, fingerprint])[:24]} -->"
+            payload = {"event": verdict, "body": f"{summary}\n\n{marker}", "commit_id": sha, "comments": comments}
+            self._intent(job, "review", sha=sha, base=self._review_base(pull), marker=marker, evidence=fingerprint,
+                         terminal=merged.get("terminal") is True, outcome=outcomes[verdict], payload=payload)
+            self._submit_review(job, repo, number, reviews)
+        finally:
+            if manual_reaction_id is not None:
+                clear_manual_pr_reaction(self.github, repo, number, manual_reaction_id, emit=self.emit)
 
     def _review_fingerprint(self, job, sha, pull, evidence, *, closing_issues=(), rules_digest=""):
         own_marker = re.compile(r"<!-- arondir-(?:question|review):")

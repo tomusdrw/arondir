@@ -162,6 +162,99 @@ def test_ask_structured_reasks_reviewing_on_disallowed_verdict_or_question(tmp_p
     assert [call.args[0] for call in harness.ask.call_args_list] == ["reviewing", "reviewing", "reviewing"]
 
 
+def test_ask_structured_forwards_event_fields_on_initial_and_reask(tmp_path):
+    events = []
+    job = SimpleNamespace(key="key", meta={}, local={}, body="Review PR", is_mcp=False)
+    harness = Mock()
+    harness.ask.side_effect = [
+        '{"verdict":"APPROVE","body":"LGTM"}',
+        '{"verdict":"COMMENT","body":"Advisory note."}',
+    ]
+    worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, harness, lambda event, **kw: events.append((event, kw)))
+    fields = {"pass_name": "security", "pass_index": 2, "pass_total": 3}
+    result = worker._ask_structured(
+        job, "reviewing", tmp_path, "Review diff",
+        schema="Use verdict COMMENT, a public body, and findings.",
+        allow_question=False, allowed_verdicts=("COMMENT",),
+        event_fields=fields,
+    )
+    assert result == {"verdict": "COMMENT", "body": "Advisory note."}
+    assert len(events) == 2
+    for _, payload in events:
+        assert payload["stage"] == "reviewing"
+        assert payload["pass_name"] == "security"
+        assert payload["pass_index"] == 2
+        assert payload["pass_total"] == 3
+
+
+def test_non_automatic_public_review_toggles_pr_reaction_and_private_mcp_skips_it(tmp_path):
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"})
+    reactions = []
+    github = _make_github("org/repo", base, head)
+    github.react_to_issue.side_effect = lambda repo, number, content: (reactions.append(("add", content)) or {"id": 91, "created": True})
+    github.delete_issue_reaction.side_effect = lambda repo, number, rid: reactions.append(("delete", rid))
+    harness = Mock()
+    harness.ask.side_effect = ['{"checks":[]}', '{"verdict":"APPROVE","body":"Clean change."}']
+    emitted = []
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["org/repo"], "auto_prepare": False},
+        harness,
+        lambda event, **kw: emitted.append((event, kw)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    public_job = _make_queue_job()
+    worker._review_pull(public_job)
+    assert reactions == [("add", "eyes"), ("delete", 91)]
+    assert any(kw.get("review_phase") == "preparing" for ev, kw in emitted if ev == "workflow")
+    assert any(kw.get("review_phase") == "publishing" for ev, kw in emitted if ev == "workflow")
+
+    # Private MCP review must never react on GitHub.
+    reactions.clear()
+    git2, base2, head2 = _make_git_pr(tmp_path / "mcp", {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"})
+    github2 = _make_github("org/repo", base2, head2)
+    github2.react_to_issue.side_effect = lambda *a: pytest.fail("Private MCP review must not react")
+    harness2 = Mock()
+    harness2.ask.side_effect = ['{"checks":[]}', '{"verdict":"COMMENT","body":"Private note."}']
+    mcp_job = SimpleNamespace(
+        key="b" * 64,
+        is_mcp=True,
+        body="Review privately.",
+        source="mcp",
+        record={"mcp": {"session_id": "s1", "granted_scopes": ["jobs:submit"], "events": []}},
+        local={"review_trigger": "mcp"},
+        meta={
+            "work_type": "pr_review",
+            "source_pr_url": "https://github.com/org/repo/pull/7",
+            "target_repo": "org/repo",
+            "publish_review": False,
+        },
+        save_local=lambda: None,
+        update=lambda **kw: mcp_job.meta.update(kw),
+    )
+    worker2 = Workflow(
+        {
+            "data_dir": str(tmp_path / "mcp"),
+            "owner": "worker",
+            "allowed_repos": ["org/repo"],
+            "auto_prepare": False,
+            "mcp": {"enabled": True},
+        },
+        harness2,
+        lambda *a, **kw: None,
+        github=github2,
+        git_factory=lambda *a: git2,
+        revocation_check=lambda sid: False,
+    )
+    worker2._review_pull(mcp_job)
+    assert mcp_job.meta["implementation_status"] == "reviewed"
+    assert not reactions
+    summaries = [entry["summary"] for entry in mcp_job.record["mcp"]["events"]]
+    assert any("reviewing — preparing" in s for s in summaries)
+    worker2._event(mcp_job, "reviewing", pass_name="security", pass_index=2, pass_total=3)
+    assert mcp_job.record["mcp"]["progress_summary"] == "reviewing — pass 2/3 (security)"
+
+
 def test_private_content_blocks_leaked_global_rule_prose(tmp_path):
     job = SimpleNamespace(key="key", meta={}, local={}, body="Review PR", is_mcp=False)
     worker = Workflow({"data_dir": str(tmp_path), "owner": "worker"}, Mock(), Mock())

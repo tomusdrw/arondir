@@ -174,6 +174,25 @@ def _pending(item, token):
     )
 
 
+def _progress_text(value):
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:160]
+
+
+def _active_review_progress(state, run_id):
+    if not isinstance(state, dict) or not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
+        return ""
+    requests = state.get("requests")
+    if not isinstance(requests, list):
+        return ""
+    for item in requests:
+        if (isinstance(item, dict) and item.get("status") == "reviewing"
+                and item.get("run_id") == run_id):
+            return _progress_text(item.get("progress"))
+    return ""
+
+
 def _active(item, token, now):
     repo, number = item["repo"], item["number"]
     review = item.get("review_url")
@@ -189,11 +208,18 @@ def _active(item, token, now):
         f"Stop watching {repo} #{number}",
     )
     status_html, timing = _status(item, now)
+    progress_html = ""
+    if item["status"] == "reviewing":
+        progress = _progress_text(item.get("progress"))
+        run_link = _run_link(item)
+        if progress or run_link:
+            progress_text = f"<span>{escape(progress)}</span>" if progress else ""
+            progress_html = f'<span class="ui-detail rv-progress">{progress_text}{run_link}</span>'
     detail = f'<span class="ui-detail">{escape(item["detail"])}</span>' if item.get("detail") else ""
     chevron = icon("down", cls="ui-icon ui-chevron")
     return (
         f'<details class="ui-item ui-{item["status"]}" id="review-{item["id"]}"><summary class="ui-row">'
-        f'{_identity(item)}{status_html}{chevron}{detail}</summary>'
+        f'{_identity(item)}{status_html}{chevron}{progress_html}{detail}</summary>'
         f'<div class="ui-controls">{latest}{timing}{stop}</div></details>'
     )
 
@@ -313,8 +339,9 @@ def run_review_pr(state: dict, run) -> str:
     return ""
 
 
-def _worker_notice(public_state, scan, poll, now):
-    worker = _read_json(public_state / "worker-status.json")
+def _worker_notice(public_state, scan, poll, now, *, worker=None, state=None):
+    if worker is None:
+        worker = _read_json(public_state / "worker-status.json")
     if isinstance(worker, dict) and worker.get("worker_busy") is True:
         task = worker.get("work_type")
         if worker.get("command") in ("reviews", "review-events") and not task:
@@ -331,6 +358,16 @@ def _worker_notice(public_state, scan, poll, now):
                     f'{escape(label)} #{escape(number)} {icon("external")}</a>'
                 )
         start = ui.format_time(worker.get("updated_at"), now=now)
+        if worker.get("command") in ("reviews", "review-events") and task == "pr_review":
+            progress = _active_review_progress(state, worker.get("run_id"))
+            sub_parts = [escape(progress)] if progress else []
+            if start:
+                sub_parts.append(f"Started {start}")
+            subtitle = f'<small>{" · ".join(sub_parts)}</small>' if sub_parts else ""
+            return (
+                f'{status_pill("Reviewing", "reviewing", icon_name="reviewing")}'
+                f'<span>{description}{subtitle}</span>{_run_link(worker)}'
+            )
         timing = f"Started {start} · " if start else ""
         return (
             f'{status_pill("Worker busy", "warn", icon_name="delayed")}'
@@ -346,7 +383,7 @@ def _worker_notice(public_state, scan, poll, now):
     return ""
 
 
-def _ledger(public_state, data, now, webhook_enabled, refresh):
+def _ledger(public_state, data, now, webhook_enabled, refresh, *, worker=None, state=None):
     # Older workers have no ledger. Diagnostics must never prevent an approval.
     if not isinstance(data, dict) or not isinstance(data.get("scans"), list):
         return ""
@@ -359,7 +396,7 @@ def _ledger(public_state, data, now, webhook_enabled, refresh):
         return ""
     last = scans[0]
     ref = datetime.fromtimestamp(now, UTC)
-    notice = _worker_notice(public_state, last, poll, ref)
+    notice = _worker_notice(public_state, last, poll, ref, worker=worker, state=state)
     webhook = "Webhook enabled" if webhook_enabled else "Webhook off"
     search = ui.format_time(_stamp(data.get("last_search_at")), now=ref, empty="No successful search")
     last_scan = ui.format_time(_stamp(_scan_time(last)), now=ref)
@@ -376,9 +413,9 @@ def _ledger(public_state, data, now, webhook_enabled, refresh):
         + f'<small>Results cached for {_duration(cache)}</small></div>'
         + f'<div>{icon("activity")}<span>Last scan</span><strong>{last_scan}</strong>'
         + f'<small>{_SOURCES[last["source"]]} · Poll every {_duration(poll)}</small></div></div>'
-        + f'<details><summary>{icon("branch")}PR history {count_badge(len(events))}{arrow}</summary>'
+        + f'<details id="rv-pr-history"><summary>{icon("branch")}PR history {count_badge(len(events))}{arrow}</summary>'
         + (f'<ol>{"".join(events)}</ol>' if events else '<div class="ui-empty">No PR events recorded yet.</div>')
-        + f'</details><details><summary>{icon("refresh")}Scan history {count_badge(len(scans))}'
+        + f'</details><details id="rv-scan-history"><summary>{icon("refresh")}Scan history {count_badge(len(scans))}'
         + f'<small>{_scan_result(last)}</small>{arrow}</summary>'
         + f'<p>Allowed repositories · <strong>{repos}</strong></p>'
         + f'<ol>{sources}</ol></details></div></section>'
@@ -389,23 +426,38 @@ def pending_count(state):
     return sum(item["status"] == "pending" for item in state.get("requests", []))
 
 
-def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False, task_navigation=None) -> str:
+def render_view(
+    public_state: Path,
+    token: str,
+    *,
+    queued: bool,
+    webhook_enabled: bool = False,
+    task_navigation=None,
+) -> tuple[str, int]:
     state = snapshot(public_state)
     navigation = task_navigation(state) if task_navigation else ui.TaskNavigation(pending=pending_count(state))
     heading = _heading(state.get("delay_seconds"), navigation)
     if state.get("error"):
-        return heading + f'<div class="banner error" role="alert">{escape(state["error"])}</div>'
+        return heading + f'<div class="banner error" role="alert">{escape(state["error"])}</div>', 0
     if state.get("paused_by_policy"):
         return heading + (
             '<div class="ui-card ui-card-pad">Automatic reviews are paused by the shared policy. '
             'Check <code>[reviews]</code> on the configured GitHub branch.</div>'
-        )
+        ), 0
     if not state:
         return heading + (
             '<div class="ui-card ui-card-pad">Automatic reviews are off or the worker has not reported yet. '
             'Set <code>enabled = true</code> under <code>[reviews]</code> in the worker configuration.</div>'
-        )
-    pending, active, ignored = [], [], []
+        ), 0
+    worker = _read_json(public_state / "worker-status.json")
+    has_reviewing = any(item["status"] == "reviewing" for item in state["requests"])
+    worker_reviewing = (
+        isinstance(worker, dict)
+        and worker.get("worker_busy") is True
+        and (worker.get("command") in ("reviews", "review-events") or worker.get("work_type") == "pr_review")
+    )
+    refresh_seconds = 5 if has_reviewing or worker_reviewing else 15
+    pending, active_items, ignored = [], [], []
     now = time()
     for item in state["requests"]:
         if item["status"] == "pending":
@@ -413,7 +465,9 @@ def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: boo
         elif item["status"] == "ignored":
             ignored.append(f'<div class="ui-row">{_identity(item)}</div>')
         else:
-            active.append(_active(item, token, now))
+            active_items.append(item)
+    active_items.sort(key=lambda item: item["status"] != "reviewing")
+    active = [_active(item, token, now) for item in active_items]
     trusted = [_trusted(repo, token, configured=False) for repo in state["trusted_repos"]]
     trusted.extend(_trusted(repo, token, configured=True) for repo in state["configured_repos"])
     if queued:
@@ -421,8 +475,16 @@ def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: boo
             '<div class="banner token" role="status">Decision queued. '
             '<a data-refresh href="/reviews">Refresh</a> to see the worker’s update.</div>'
         )
-    refresh_link = ui.refresh_link("/reviews")
-    ledger = _ledger(public_state, state.get("ledger"), now, webhook_enabled, "" if pending else refresh_link)
+    refresh_link = ui.refresh_link("/reviews", title=f"Auto-refreshes every {refresh_seconds}s")
+    ledger = _ledger(
+        public_state,
+        state.get("ledger"),
+        now,
+        webhook_enabled,
+        "" if pending else refresh_link,
+        worker=worker,
+        state=state,
+    )
     approval_heading = section_heading("Needs approval", count=len(pending),
                                        action_html=refresh_link if pending or not ledger else "")
     approvals = "".join(pending) or '<div class="ui-empty-plain">No requests waiting for approval.</div>'
@@ -433,11 +495,18 @@ def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: boo
         + f'<section>{section_heading("In progress", count=len(active))}'
         + (f'<div class="ui-card">{"".join(active)}</div>' if active else
            '<div class="ui-empty-plain">No pull requests under review.</div>')
-        + '</section><div class="ui-card ui-settings"><details>'
+        + '</section><div class="ui-card ui-settings"><details id="rv-trusted-repos">'
         + f'<summary>{icon("shield")}Trusted repositories {count_badge(len(trusted))}{chevron}</summary>'
         + ("".join(trusted) or '<div class="ui-empty">No repositories approved for automatic reviews.</div>')
         + '</details>'
-        + (f'<details><summary>{icon("ignored")}Ignored {count_badge(len(ignored))}{chevron}</summary>'
+        + (f'<details id="rv-ignored-prs"><summary>{icon("ignored")}Ignored {count_badge(len(ignored))}{chevron}</summary>'
            f'{"".join(ignored)}</details>' if ignored else "")
         + '</div>'
+    ), refresh_seconds
+
+
+def render(public_state: Path, token: str, *, queued: bool, webhook_enabled: bool = False, task_navigation=None) -> str:
+    body, _ = render_view(
+        public_state, token, queued=queued, webhook_enabled=webhook_enabled, task_navigation=task_navigation,
     )
+    return body

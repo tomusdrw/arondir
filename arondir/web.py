@@ -604,8 +604,8 @@ def create_app(
                 return RedirectResponse("/reviews?queued=1", status_code=303, headers={"Cache-Control": "no-store"})
 
             token, cookie = dashboard_app._resolve_page_csrf(headers)
-            body = await run_in_threadpool(
-                dashboard_reviews.render, public_state_dir, token, task_navigation=dashboard_app.task_navigation,
+            body, refresh_seconds = await run_in_threadpool(
+                dashboard_reviews.render_view, public_state_dir, token, task_navigation=dashboard_app.task_navigation,
                 queued=request.query_params.get("queued") == "1",
                 webhook_enabled=bool(webhook_secret),
             )
@@ -615,6 +615,7 @@ def create_app(
                 body_html=body,
                 nav_links=nav,
                 active_href="/",
+                refresh_seconds=refresh_seconds,
                 show_logout=admin_secret is not None,
                 logout_csrf=_logout_csrf(request),
             )

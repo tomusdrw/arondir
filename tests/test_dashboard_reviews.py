@@ -411,3 +411,61 @@ def test_trusted_repo_links_to_github(client, ledger):
     ledger.write_text(json.dumps(state))
     html = client.get("/reviews").text
     assert 'href="https://github.com/acme/lib"' in html and "acme/lib" in html
+
+
+def test_active_review_row_shows_live_progress_run_link_and_sorts_first(client, ledger):
+    run_id = "f" * 32
+    state = json.loads(ledger.read_text())
+    state["requests"][1].update(status="watching", title="Quiet watch")
+    state["requests"][2].update(
+        status="reviewing", title="Active review", run_id=run_id, progress="Review pass 2/3 · <security>",
+    )
+    ledger.write_text(json.dumps(state))
+    worker = ledger.parent / "worker-status.json"
+    worker.write_text(json.dumps({
+        "worker_busy": True, "command": "reviews", "work_type": "pr_review",
+        "repo": "Acme/Widget", "url": "https://github.com/Acme/Widget/pull/15", "run_id": run_id,
+    }))
+    response = client.get("/reviews")
+    html = response.text
+    assert 'data-refresh-seconds="5"' in html
+    assert html.index("Active review") < html.index("Quiet watch")
+    assert "Review pass 2/3 · &lt;security&gt;" in html
+    assert f'href="/runs/{run_id}"' in html
+    assert "Worker busy" not in html
+    assert '<span class="pill reviewing">' in html
+
+    # Invalid run_id must never produce a broken link.
+    state["requests"][2]["run_id"] = "bad-id"
+    ledger.write_text(json.dumps(state))
+    html_bad = client.get("/reviews").text
+    assert "/runs/bad-id" not in html_bad
+    assert "Review pass 2/3 · &lt;security&gt;" in html_bad
+
+
+def test_reviews_refresh_interval_tracks_review_activity_and_disabled_state(client, ledger):
+    worker = ledger.parent / "worker-status.json"
+    worker.write_text(json.dumps({"worker_busy": False}))
+    assert 'data-refresh-seconds="15"' in client.get("/reviews").text
+
+    worker.write_text(json.dumps({"worker_busy": True, "command": "reviews"}))
+    assert 'data-refresh-seconds="5"' in client.get("/reviews").text
+
+    ledger.write_text(json.dumps({"enabled": False}))
+    assert "data-refresh-seconds=" not in client.get("/reviews").text
+
+    ledger.write_text(json.dumps({"paused_by_policy": True}))
+    assert "data-refresh-seconds=" not in client.get("/reviews").text
+
+    ledger.write_text(json.dumps({"error": "Policy unavailable"}))
+    assert "data-refresh-seconds=" not in client.get("/reviews").text
+
+
+def test_reviews_stable_disclosure_ids_and_render_wrapper(client, ledger):
+    from arondir import dashboard_reviews
+
+    html = client.get("/reviews").text
+    for elem_id in ("rv-pr-history", "rv-scan-history", "rv-trusted-repos"):
+        assert f'<details id="{elem_id}">' in html
+    wrapped = dashboard_reviews.render(ledger.parent, "csrf-token", queued=False)
+    assert isinstance(wrapped, str) and "Review ledger" in wrapped

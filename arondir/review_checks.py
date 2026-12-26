@@ -15,6 +15,22 @@ _RESULTS = {
     "stopped": ("cancelled", "Review stopped", "The review of {commit} on PR #{pr} is no longer active."),
     "failed": ("action_required", "Review interrupted", "No verdict was confirmed for {commit} on PR #{pr}."),
 }
+_PROGRESS = {
+    "starting": ("Review in progress", "Arondir started reviewing {commit} on PR #{pr}."),
+    "preparing": ("Preparing review", "Preparing checkout and review environment for {commit} on PR #{pr}."),
+    "checks": ("Running local checks", "Running local repository checks on {commit} for PR #{pr}."),
+    "reviewing": ("Reviewing changes", "Reviewing {commit} on PR #{pr}."),
+    "reviewing_pass": (
+        "Reviewing changes (pass {index} of {total})",
+        "Running review pass {index} of {total} on {commit} for PR #{pr}.",
+    ),
+    "verifying": ("Verifying findings", "Verifying blocking findings on {commit} for PR #{pr}."),
+    "publishing": ("Publishing review", "Formatting and publishing the review for {commit} on PR #{pr}."),
+    "ci_waiting": (
+        "Waiting for required checks",
+        "Review of {commit} on PR #{pr} is ready and waiting for required checks to pass.",
+    ),
+}
 
 
 def _matches(check, run):
@@ -80,7 +96,34 @@ def start(job, head):
         watch.save()
     if _sync(watch, row, check, first=first, create=True) and not check.get("id"):
         row.pop("check")
+    elif first and check.get("id"):
+        job._check_progress_key = (check["id"], "starting", None, None)
     watch.save()
+
+
+def progress(job, stage, *, index=None, total=None):
+    """Best-effort live output update on an active in-progress check run."""
+    if stage not in _PROGRESS or getattr(job, "_check_progress_disabled", False):
+        return
+    watch, row = job.watch, job.row
+    check = row.get("check")
+    if (not check or not check.get("id") or not watch.checks_enabled(row, check)
+            or not _owned(watch, check) or not watch.authorized(row)):
+        return
+    key = (check["id"], stage, index, total)
+    if getattr(job, "_check_progress_key", None) == key:
+        return
+    payload = {
+        "status": "in_progress",
+        "output": _progress_output(row, check, stage, index=index, total=total),
+    }
+    try:
+        watch.github.api(f"repos/{row['repo']}/check-runs/{check['id']}", payload, method="PATCH")
+    except (GitHubError, ValueError, OSError):
+        job._check_progress_disabled = True
+        watch.worker.emit("review_check_progress_failed", repo=row["repo"], number=row["number"], stage=stage)
+        return
+    job._check_progress_key = key
 
 
 def finish(row, result, url=None):
@@ -139,6 +182,16 @@ def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
     watch.save()
 
 
+def _progress_output(row, check, stage, *, index=None, total=None):
+    title, summary = _PROGRESS[stage]
+    values = {"commit": check["head"][:8], "pr": row["number"]}
+    if index is not None:
+        values["index"] = int(index)
+    if total is not None:
+        values["total"] = int(total)
+    return {"title": title.format(**values), "summary": summary.format(**values)}
+
+
 def _completion(row, check):
     conclusion, title, summary = _RESULTS[check["result"]]
     payload = {"status": "completed", "conclusion": conclusion,
@@ -165,9 +218,10 @@ def _sync(watch, row, check, *, first=False, create=False):
             if not create or (not first and not watch.can_recreate_check(row, check)):
                 # A superseded or withdrawn attempt has no remote run to settle.
                 return True
+            initial_stage = "ci_waiting" if row.get("local", {}).get("ci_waiting") else "starting"
             run = github.api(path, {
                 "name": NAME, "head_sha": check["head"], "external_id": check["external_id"],
-                **(completion or {"status": "in_progress"}),
+                **(completion or {"status": "in_progress", "output": _progress_output(row, check, initial_stage)}),
             })
             if not _matches(check, run):
                 raise GitHubError("Could not verify the GitHub review check")
