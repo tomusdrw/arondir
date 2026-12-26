@@ -411,6 +411,47 @@ def test_browser_task_refresh_keeps_the_open_batch_and_original_draft_revision(t
     assert result == ["second", True, "My reply", "1"]
 
 
+def test_browser_reviews_refresh_preserves_open_row_and_radio_selection(tmp_path):
+    from arondir import dashboard_reviews
+
+    public = tmp_path / "public-state"
+    public.mkdir()
+    pending_id = "a" * 32
+    reviewing_id = "b" * 32
+    run_id = "c" * 32
+
+    def snapshot(progress):
+        (public / "reviews.json").write_text(json.dumps({
+            "enabled": True,
+            "delay_seconds": 1800,
+            "requests": [
+                {"id": pending_id, "repo": "acme/app", "number": 1, "title": "Pending PR", "author": "alice", "status": "pending"},
+                {"id": reviewing_id, "repo": "acme/app", "number": 2, "title": "Active PR", "author": "bob",
+                 "status": "reviewing", "progress": progress, "run_id": run_id},
+            ],
+            "trusted_repos": [],
+            "configured_repos": [],
+        }), encoding="utf-8")
+        body, _ = dashboard_reviews.render_view(public, "csrf-token", queued=False)
+        return body
+
+    initial = snapshot("Review pass 1/2 · default")
+    updated = snapshot("Review pass 2/2 · security")
+    result = _exercise_refresh(tmp_path, initial, [updated], f"""
+        const row = find("#review-{reviewing_id}");
+        row.open = true;
+        const trust = find('#pending-{pending_id} input[value="trust"]');
+        trust.checked = true;
+        await click('a[data-refresh]');
+        return [
+          row.isConnected && row.open,
+          trust.isConnected && trust.checked,
+          find("#review-{reviewing_id} .rv-progress span").textContent,
+        ];
+    """, seconds=5)
+    assert result == [True, True, "Review pass 2/2 · security"]
+
+
 def test_browser_updates_a_live_log_without_navigating_and_stops_at_completion(tmp_path, monkeypatch):
     from arondir.dashboard import DashboardApp
     from arondir.telemetry import Trace

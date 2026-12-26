@@ -13,7 +13,7 @@ from starlette.testclient import TestClient
 
 from arondir import cli, review_hook
 from arondir.cache import cache_lock
-from arondir.github import GitHub
+from arondir.github import GitHub, GitHubError
 from arondir.web import create_app
 
 
@@ -441,3 +441,53 @@ def test_review_command_reacts_to_the_conversation_comment(monkeypatch, reaction
     client = GitHub()
     monkeypatch.setattr(client, "api", api)
     client.react_to_comment("acme/lib", 123, reaction)
+
+
+@pytest.mark.parametrize(("status", "created"), [(201, True), (200, False)])
+def test_react_to_issue_reports_creation_status(monkeypatch, status, created):
+    def api(path, payload, **kwargs):
+        assert path == "repos/acme/lib/issues/7/reactions"
+        assert payload == {"content": "eyes"}
+        assert kwargs["endpoint"] == "review_pr_reaction"
+        assert kwargs["include"] is True
+        assert kwargs["timeout"] <= 10
+        return f"HTTP/2 {status}\r\nContent-Type: application/json\r\n\r\n" + '{"id": 55, "content": "eyes"}'
+
+    client = GitHub()
+    monkeypatch.setattr(client, "api", api)
+    assert client.react_to_issue("acme/lib", 7, "eyes") == {"id": 55, "created": created}
+
+
+@pytest.mark.parametrize("body", ["not-json", '{"id": 0}', '{"id": "55"}', '[]'])
+def test_react_to_issue_rejects_unexpected_payload(monkeypatch, body):
+    client = GitHub()
+    monkeypatch.setattr(client, "api", lambda *args, **kwargs: f"HTTP/2 201\n\n{body}")
+    with pytest.raises(GitHubError, match="Unexpected GitHub reaction response"):
+        client.react_to_issue("acme/lib", 7, "eyes")
+
+
+def test_delete_issue_reaction_and_list_issue_reactions(monkeypatch):
+    calls = []
+
+    def api(path, payload=None, **kwargs):
+        calls.append((path, payload, kwargs))
+        return None
+
+    client = GitHub()
+    monkeypatch.setattr(client, "api", api)
+    client.delete_issue_reaction("acme/lib", 7, 55)
+    assert len(calls) == 1
+    path, payload, kwargs = calls[0]
+    assert path == "repos/acme/lib/issues/7/reactions/55"
+    assert payload is None
+    assert kwargs["method"] == "DELETE"
+    assert kwargs["endpoint"] == "review_pr_reaction_delete"
+    assert kwargs["timeout"] <= 10
+
+    for bad_id in (0, -1, True, "55", None):
+        with pytest.raises(ValueError, match="Invalid GitHub reaction ID"):
+            client.delete_issue_reaction("acme/lib", 7, bad_id)
+
+    monkeypatch.setattr(client, "_items", lambda path, **kwargs: (calls.append((path, kwargs)) or [{"id": 55}]))
+    assert client.issue_reactions("acme/lib", 7) == [{"id": 55}]
+    assert calls[-1] == ("repos/acme/lib/issues/7/reactions", {"endpoint": "issue_reactions", "content": "eyes"})

@@ -9,7 +9,7 @@ from . import review_checks
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .github import GitHubError, REPO, SOURCE
 from .inbox import _read_json, _repo_allowed
-from .review_commands import acknowledge, command_text, latest_command, remember_command, stopped
+from .review_commands import acknowledge, clear_pr_reaction, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
 from .review_hook import queue_review_refresh
 from .workflow import digest
@@ -131,21 +131,30 @@ class ReviewJob:
             return "GitHub denied permission to submit this review."
         return "Review failed. Retrying automatically."
 
+    def set_progress(self, text: str) -> None:
+        cleaned = " ".join(str(text or "").split())[:120]
+        self.watch._active_progress = cleaned
+        self.watch.publish(reviewing=self.row)
+
     def run(self, process):
         watch, row = self.watch, self.row
         repo, number = row["repo"], row["number"]
         watch.record("reviewing", repo, number)
         watch.save()
+        watch._active_progress = "Starting review"
         watch.publish(reviewing=row)
         try:
-            success = process(self)
-        except Exception:
-            # A log or alert can fail after GitHub has already confirmed the verdict.
-            if not self.outcome:
-                watch.record("interrupted", repo, number)
-            self._settle_check(False)
-            raise
-        self._settle_check(success)
+            try:
+                success = process(self)
+            except Exception:
+                # A log or alert can fail after GitHub has already confirmed the verdict.
+                if not self.outcome:
+                    watch.record("interrupted", repo, number)
+                self._settle_check(False)
+                raise
+            self._settle_check(success)
+        finally:
+            watch._active_progress = ""
         if not success:
             if not self.outcome:
                 watch.record("unconfirmed" if self.local.get("pending") else "failed", repo, number)
@@ -162,6 +171,7 @@ class ReviewJob:
         if not self.outcome and not self.local.get("pending") and not self.local.get("ci_waiting"):
             review_checks.finish(self.row, "stopped" if success else "failed")
         review_checks.reconcile(self.watch, self.row, fresh_only=True)
+        clear_pr_reaction(self.watch, self.row)
 
     def assert_current(self):
         # Called immediately before a GitHub write, including recovery of a saved intent.
@@ -209,6 +219,7 @@ class ReviewWatch:
         self.owner = config["owner"].lower()
         self.slug = None
         self.run_id = None
+        self._active_progress = ""
         self.clock = time.time if now is None else lambda: now
         self.now = self.clock()
         self.state = _read_json_file(self.root / "review-watch.json", missing_ok=True) or {}
@@ -300,6 +311,7 @@ class ReviewWatch:
         """A PR leaving the watch can still have an unfinished remote check."""
         if row := self.rows.get(key):
             review_checks.reconcile(self, row, cancel=True)
+            clear_pr_reaction(self, row)
             if row.get("check_updates"):
                 row["check_cleanup"] = True
                 return
@@ -403,6 +415,8 @@ class ReviewWatch:
                 item["status"] = "reviewing" if row is reviewing else row.get("status", "watching")
                 if row is reviewing and isinstance(self.run_id, str) and self.run_id:
                     item["run_id"] = self.run_id
+                if row is reviewing and isinstance(self._active_progress, str) and self._active_progress:
+                    item["progress"] = self._active_progress
                 if item["status"] == "delayed":
                     item["review_after"] = self._review_after(row)
                 if row.get("detail"):
@@ -541,7 +555,13 @@ class ReviewWatch:
         if not row or not (idle := row.get("idle")):
             return None
         check = row.get("check")
-        if (check and (not self.publish_checks or "retry_at" in check and self.now >= check["retry_at"])
+        pr_reaction = row.get("pr_reaction")
+        own_reaction = (
+            isinstance(pr_reaction, dict)
+            and (pr_reaction.get("actor") or "").casefold() == self.worker.actor.casefold()
+        )
+        if (own_reaction
+                or (check and (not self.publish_checks or "retry_at" in check and self.now >= check["retry_at"]))
                 or any(self.now >= item.get("retry_at", 0) for item in row.get("check_updates", []))):
             return None
         if not 0 < idle["until"] - self.now <= _REFRESH_SECONDS or idle["authorized"] != bool(self.authorized(row)):
@@ -612,6 +632,8 @@ class ReviewWatch:
         valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
         excluded = self.excluded(repo, pull) if valid else None
         paused = valid and (excluded == "author" or bool(row and row.get("ignored")))
+        if paused and row and row.get("pr_reaction"):
+            clear_pr_reaction(self, row)
         if pending and paused:
             check = row.get("check")
             revoked = check and not self.checks_enabled(row, check)
@@ -643,6 +665,8 @@ class ReviewWatch:
             row.pop("author_paused", None)
         job = self._inspect_pull(key, repo, number, pull, force, excluded)
         row = self.rows.get(key)
+        if not job and row and row.get("pr_reaction"):
+            clear_pr_reaction(self, row)
         if row and row.get("check_cleanup"):
             return
         pending = row and row.get("local", {}).get("pending")

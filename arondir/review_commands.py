@@ -5,6 +5,7 @@ from .github import GitHubError
 from .review_config import effective_reviews
 
 _REACTION_RETRY_DELAYS = (60, 120)
+_MAX_PR_REACTION_CLEANUP_ATTEMPTS = 3
 
 
 def command_text(slug, item):
@@ -95,3 +96,107 @@ def remember_command(watch, row, command):
         # stop from an authorized author also withdraws the single-PR grant.
         if stopped(row) and "author" in command:
             row.pop("approved", None)
+
+
+def start_pr_reaction(watch, row):
+    """Best-effort temporary 👀 reaction on the PR while a review is actively running."""
+    if not hasattr(watch, "github") or not hasattr(watch.github, "react_to_issue"):
+        return
+    watch.decisions()
+    if not watch.authorized(row):
+        return
+    actor = watch.worker.actor
+    existing = row.get("pr_reaction")
+    if (isinstance(existing, dict)
+            and (existing.get("actor") or "").casefold() == actor.casefold()
+            and type(existing.get("id")) is int):
+        return
+    is_app = bool(watch.worker.github_app)
+    try:
+        result = watch.github.react_to_issue(row["repo"], row["number"], "eyes")
+    except (GitHubError, OSError, ValueError) as exc:
+        watch.worker.emit("review_pr_reaction_failed", repo=row["repo"], number=row["number"])
+        rejected = any(code in str(exc) for code in ("HTTP 403", "HTTP 404", "HTTP 410", "HTTP 422"))
+        if is_app and not rejected:
+            row["pr_reaction"] = {"id": None, "actor": actor, "lookup": True}
+            watch.save()
+        return
+    if isinstance(result, dict) and type(result.get("id")) is int and result["id"] > 0:
+        if result.get("created") is True or is_app:
+            row["pr_reaction"] = {"id": result["id"], "actor": actor}
+            watch.save()
+
+
+def clear_pr_reaction(watch, row):
+    """Best-effort removal of the temporary 👀 reaction once a review settles or stops."""
+    record = row.get("pr_reaction")
+    if not isinstance(record, dict):
+        return
+    if not hasattr(watch, "github") or not hasattr(watch.github, "delete_issue_reaction"):
+        row.pop("pr_reaction", None)
+        watch.save()
+        return
+    actor = watch.worker.actor
+    if (record.get("actor") or "").casefold() != actor.casefold():
+        return
+    try:
+        if record.get("id") is None and record.get("lookup"):
+            if not hasattr(watch.github, "issue_reactions"):
+                row.pop("pr_reaction", None)
+                watch.save()
+                return
+            items = watch.github.issue_reactions(row["repo"], row["number"], content="eyes")
+            match = next(
+                (
+                    item for item in items
+                    if isinstance(item, dict)
+                    and type(item.get("id")) is int and item["id"] > 0
+                    and ((item.get("user") or {}).get("login") or "").casefold() == actor.casefold()
+                ),
+                None,
+            )
+            if not match:
+                row.pop("pr_reaction", None)
+                watch.save()
+                return
+            record["id"] = match["id"]
+            record.pop("lookup", None)
+            watch.save()
+        if type(record.get("id")) is int and record["id"] > 0:
+            watch.github.delete_issue_reaction(row["repo"], row["number"], record["id"])
+        row.pop("pr_reaction", None)
+        watch.save()
+    except (GitHubError, OSError, ValueError) as exc:
+        watch.worker.emit("review_pr_reaction_failed", repo=row["repo"], number=row["number"])
+        attempts = int(record.get("attempts") or 0) + 1
+        gone = any(code in str(exc) for code in ("HTTP 404", "HTTP 410"))
+        if gone or attempts >= _MAX_PR_REACTION_CLEANUP_ATTEMPTS:
+            row.pop("pr_reaction", None)
+        else:
+            record["attempts"] = attempts
+        watch.save()
+
+
+def start_manual_pr_reaction(github, repo, number, *, is_app, emit):
+    """Best-effort temporary 👀 reaction for non-automatic public reviews."""
+    if not hasattr(github, "react_to_issue"):
+        return None
+    try:
+        result = github.react_to_issue(repo, number, "eyes")
+    except (GitHubError, OSError, ValueError):
+        emit("review_pr_reaction_failed", repo=repo, number=number)
+        return None
+    if isinstance(result, dict) and type(result.get("id")) is int and result["id"] > 0:
+        if result.get("created") is True or is_app:
+            return result["id"]
+    return None
+
+
+def clear_manual_pr_reaction(github, repo, number, reaction_id, *, emit):
+    """Remove a manual public review's temporary 👀 reaction without failing the review."""
+    if reaction_id is None or not hasattr(github, "delete_issue_reaction"):
+        return
+    try:
+        github.delete_issue_reaction(repo, number, reaction_id)
+    except (GitHubError, OSError, ValueError):
+        emit("review_pr_reaction_failed", repo=repo, number=number)

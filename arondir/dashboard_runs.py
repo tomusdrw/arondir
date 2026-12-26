@@ -14,7 +14,33 @@ from .session_log import latest_session_time
 
 RUN = re.compile(r"run-([0-9a-f]{32})\.jsonl")
 _TERMINAL_EVENTS = ("run.finished", "run.failed", "job.failed")
+_PASS_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_REVIEW_PHASES = {
+    "preparing": "Preparing review",
+    "verifying_findings": "Verifying blocking findings",
+    "publishing": "Publishing review",
+}
 HISTORY_SIZE = 30
+
+
+def review_step_label(event: dict) -> str:
+    """Format a validated human-readable label for a reviewing workflow event."""
+    if not isinstance(event, dict) or event.get("stage") != "reviewing":
+        return ""
+    phase = event.get("review_phase")
+    if isinstance(phase, str) and phase in _REVIEW_PHASES:
+        return _REVIEW_PHASES[phase]
+    raw_name = event.get("pass_name")
+    pass_name = raw_name if isinstance(raw_name, str) and _PASS_NAME_RE.fullmatch(raw_name) else ""
+    idx = event.get("pass_index")
+    total = event.get("pass_total")
+    if type(idx) is int and type(total) is int and 1 <= idx <= total <= 16:
+        if total > 1:
+            return f"Review pass {idx}/{total} · {pass_name}" if pass_name else f"Review pass {idx}/{total}"
+        return f"Code review · {pass_name}" if pass_name and pass_name != "default" else "Code review"
+    if pass_name:
+        return f"Code review · {pass_name}" if pass_name != "default" else "Code review"
+    return ""
 
 
 def recent_events(path):
@@ -196,6 +222,12 @@ class Run:
         if not self.source_url and slot and getattr(slot, "source_url", ""):
             self.set_source(slot.source_url)
         self.stage = _last(events, "stage")
+        self.progress = ""
+        if self.active and self.stage == "reviewing":
+            for event in reversed(events):
+                if event.get("event") == "workflow" and event.get("stage") == "reviewing":
+                    self.progress = review_step_label(event)
+                    break
         self.research = _last(events, "research_id")
         self.job_id = _last(events, "job_id")
         # Older Autoresearch workers put the experiment ID on workflow events only.

@@ -603,6 +603,38 @@ class GitHub:
         return self.api(f"repos/{repo}/issues/comments/{comment_id}/reactions", {"content": content},
                         endpoint="review_command_reaction", timeout=min(10, self.timeout))
 
+    def react_to_issue(self, repo, number, content):
+        output = self.api(
+            f"repos/{repo}/issues/{number}/reactions",
+            {"content": content},
+            endpoint="review_pr_reaction",
+            include=True,
+            timeout=min(10, self.timeout),
+        )
+        headers, _, body = output.replace("\r\n", "\n").partition("\n\n")
+        match = re.match(r"HTTP/[\d.]+ (\d{3})\b", headers)
+        status = int(match[1]) if match else None
+        try:
+            data = json.loads(body)
+        except ValueError:
+            raise GitHubError("Unexpected GitHub reaction response") from None
+        if not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] <= 0:
+            raise GitHubError("Unexpected GitHub reaction response")
+        return {"id": data["id"], "created": status == 201}
+
+    def delete_issue_reaction(self, repo, number, reaction_id):
+        if type(reaction_id) is not int or reaction_id <= 0:
+            raise ValueError("Invalid GitHub reaction ID")
+        return self.api(
+            f"repos/{repo}/issues/{number}/reactions/{reaction_id}",
+            method="DELETE",
+            endpoint="review_pr_reaction_delete",
+            timeout=min(10, self.timeout),
+        )
+
+    def issue_reactions(self, repo, number, content="eyes"):
+        return self._items(f"repos/{repo}/issues/{number}/reactions", endpoint="issue_reactions", content=content)
+
     def pull(self, repo, number):
         return self.api(f"repos/{repo}/pulls/{number}")
 

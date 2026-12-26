@@ -361,3 +361,78 @@ def test_cross_repo_url_does_not_leak_ref_and_valid_url_is_canonicalized(tmp_pat
     active_run = Run(tmp_path, "6" * 32, [{"event": "run.started"}], slot=slot)
     assert active_run.source_url == "https://github.com/team/app/pull/51"
     assert active_run.ref == "#51"
+
+
+def test_multipass_review_timeline_and_overview_stage(tmp_path):
+    from datetime import UTC, datetime
+
+    from arondir.dashboard import overview
+    from arondir.dashboard_runs import RunIndex, review_step_label
+
+    now = datetime.now(UTC).isoformat()
+    assert review_step_label({"stage": "reviewing", "review_phase": "preparing"}) == "Preparing review"
+    assert review_step_label({"stage": "reviewing", "review_phase": "verifying_findings"}) == "Verifying blocking findings"
+    assert review_step_label({"stage": "reviewing", "review_phase": "publishing"}) == "Publishing review"
+    assert review_step_label({"stage": "reviewing", "pass_name": "security", "pass_index": 2, "pass_total": 3}) == "Review pass 2/3 · security"
+    assert review_step_label({"stage": "reviewing", "pass_name": "default", "pass_index": 1, "pass_total": 1}) == "Code review"
+    assert review_step_label({"stage": "reviewing", "pass_name": "bad name!", "pass_index": 2, "pass_total": 3}) == "Review pass 2/3"
+    assert review_step_label({"stage": "reviewing", "review_phase": "unknown"}) == ""
+    assert review_step_label({"stage": "planning", "review_phase": "preparing"}) == ""
+
+    events = [
+        {"event": "run.started", "time": now, "work_type": "pr_review", "repo": "acme/app"},
+        {"event": "workflow", "stage": "reviewing", "review_phase": "preparing", "time": now},
+        {"event": "workflow", "stage": "verification", "check_number": 1, "exit_status": 0, "time": now},
+        {"event": "workflow", "stage": "reviewing", "pass_name": "default", "pass_index": 1, "pass_total": 3, "time": now},
+        {"event": "sandbox_started", "stage": "reviewing", "time": now},
+        {"event": "sandbox_finished", "stage": "reviewing", "status": 0, "duration_ms": 1200, "time": now},
+        {"event": "workflow", "stage": "reviewing", "pass_name": "security", "pass_index": 2, "pass_total": 3, "time": now},
+        {"event": "sandbox_started", "stage": "reviewing", "time": now},
+    ]
+    live = _page(tmp_path, events)
+    assert "Preparing review" in live
+    assert "Verification check 1" in live
+    assert "Review pass 1/3 · default" in live
+    assert "Review pass 2/3 · security" in live
+    assert "<h2>Review pass 2/3 · security</h2>" in live
+    assert ">Running<" in live
+
+    _, tasks_html = overview(tmp_path, "/", RunIndex(), {})
+    assert "Review pass 2/3 · security" in tasks_html
+
+    events.extend([
+        {"event": "sandbox_finished", "stage": "reviewing", "status": 0, "duration_ms": 2300, "time": now},
+        {"event": "workflow", "stage": "reviewing", "review_phase": "verifying_findings", "time": now},
+        {"event": "sandbox_started", "stage": "reviewing", "time": now},
+        {"event": "sandbox_finished", "stage": "reviewing", "status": 0, "duration_ms": 900, "time": now},
+        {"event": "workflow", "stage": "reviewing", "review_phase": "publishing", "time": now},
+        {"event": "job.finished", "stage": "review_followup", "outcome": "review_followup", "time": now},
+        {"event": "run.finished", "success": True, "time": now},
+    ])
+    finished = _page(tmp_path, events)
+    assert "Verifying blocking findings" in finished
+    assert "Publishing review" in finished
+    assert ">Running<" not in finished
+
+    # Blocked finish must not mark Publishing review as Done.
+    blocked_events = [
+        {"event": "run.started", "time": now, "work_type": "pr_review", "repo": "acme/app"},
+        {"event": "workflow", "stage": "reviewing", "review_phase": "publishing", "time": now},
+        {"event": "job.finished", "stage": "blocked", "blocker": "Permission denied", "time": now},
+        {"event": "run.finished", "success": False, "time": now},
+    ]
+    blocked_page = _page(tmp_path, blocked_events)
+    assert "Publishing review" in blocked_page
+    assert "<span>Done</span>" not in blocked_page
+
+    # Truncated log tail with Preparing review directly followed by sandbox_finished settles Preparing review.
+    truncated_events = [
+        {"event": "run.started", "time": now, "work_type": "pr_review", "repo": "acme/app"},
+        {"event": "workflow", "stage": "reviewing", "review_phase": "preparing", "time": now},
+        {"event": "sandbox_finished", "stage": "reviewing", "status": 0, "duration_ms": 1500, "time": now},
+        {"event": "run.finished", "success": True, "time": now},
+    ]
+    truncated_page = _page(tmp_path, truncated_events)
+    assert "<strong>Preparing review</strong>" in truncated_page
+    assert "<span>Done</span>" in truncated_page
+    assert "<strong>Code review</strong>" in truncated_page

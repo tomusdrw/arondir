@@ -277,11 +277,24 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             (f"/runs/{run_id}", "Finished", 0),
             ("/autoresearch", "Reduce startup latency", 15),
             (f"/autoresearch/{job_id}", "Experiments", 0),
-            ("/reviews", "Review ledger", 0),
+            ("/reviews", "Review ledger", 15),
             ("/mcp/sessions", "Active sessions", 0),
             ("/config", "Configuration TOML", 0),
         ]:
             assert label in _assert_refresh_content(client, route, seconds=seconds)
+
+        reviews_path = dirs["public-state"] / "reviews.json"
+        original_reviews = reviews_path.read_text(encoding="utf-8")
+        reviewing_state = json.loads(original_reviews)
+        reviewing_state["requests"].append({
+            "id": "c" * 32, "repo": "acme/app", "number": 43, "title": "Live review",
+            "author": "bob", "status": "reviewing", "progress": "Review pass 1/2 · default",
+        })
+        reviews_path.write_text(json.dumps(reviewing_state), encoding="utf-8")
+        assert "Review pass 1/2 · default" in _assert_refresh_content(client, "/reviews", seconds=5)
+        reviews_path.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+        _assert_refresh_content(client, "/reviews", seconds=0)
+        reviews_path.write_text(original_reviews, encoding="utf-8")
 
         # Primary and local navigation each have exactly one current destination.
         tab_specs = [
@@ -328,7 +341,7 @@ def test_all_web_routes_share_single_stylesheet_shell_and_logout(tmp_path, monke
             _assert_script_policy(resp, interactive=route != "/chat")
             if route != "/chat":
                 assert f'<a data-refresh class="ui-refresh" href="{route}"' in resp.text
-            if route in ("/reviews", "/config", "/mcp/sessions"):
+            if route in ("/config", "/mcp/sessions"):
                 assert 'data-refresh-seconds=' not in resp.text
             if route in ("/", "/monitoring", "/reviews", "/config", "/mcp/sessions"):
                 assert "form-action 'self'" in resp.headers["content-security-policy"]
