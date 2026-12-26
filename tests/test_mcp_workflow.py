@@ -728,6 +728,7 @@ class _FakeMaintainGitHub:
         self.inline_list = list(inline_comments or [])
         self.threads_list = list(review_threads or [])
         self.reviews_list = list(reviews or [])
+        self.comments_posted: list[dict] = []
         self.replies: list[tuple[str, int, int, str]] = []
         self.resolved_threads: list[str] = []
         self.merge_calls: list[dict] = []
@@ -784,6 +785,12 @@ class _FakeMaintainGitHub:
 
     def comments(self, repo, number):
         return list(self.discussion_list)
+
+    def comment(self, repo, number, body):
+        entry = {"id": 5000 + len(self.comments_posted), "user": {"login": "worker"}, "body": body}
+        self.comments_posted.append(entry)
+        self.discussion_list.append(entry)
+        return entry
 
     def retry_failed(self, repo, failed):
         return []
@@ -1637,6 +1644,81 @@ def test_auto_merge_succeeds_and_recovers_idempotently_after_crash(tmp_path: Pat
     assert job_ok.meta["status"] == "completed"
     assert job_ok.meta["implementation_status"] == "merged"
     assert job_ok.meta["merged_at"] == "2026-12-11T12:34:56Z"
+
+
+def test_closed_without_merge_is_terminal_and_asks_for_feedback_once(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/closed-pr"))
+    store, client, config = _make_store_and_client(
+        tmp_path, mcp={"allow_pr_maintenance": True, "allow_auto_merge": False},
+    )
+    job_id = "mcp-closed-pr-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/42",
+            "context": "Keep API backwards-compatible.",
+        },
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+
+    gh = _FakeMaintainGitHub(remote, number=42, branch="feature/closed-pr", pr_author="alice")
+    gh.state = "closed"
+    gh.merged_at = None
+    wf = Workflow(config, None, lambda *a, **k: None, github=gh)
+    wf.monitor(job)
+
+    assert job.meta["status"] == "completed"
+    assert job.meta["implementation_status"] == "pr_closed"
+    assert job.meta.get("blocker") is None
+    assert store._is_terminal(job) is True
+    assert store._monitorable(job) is False
+    assert len(gh.comments_posted) == 1
+    assert "closed without being merged" in gh.comments_posted[0]["body"]
+    assert "arondir-pr-closed" in gh.comments_posted[0]["body"]
+
+    # A second pass (e.g. a stale caller) must not ask again.
+    wf.monitor(job)
+    assert len(gh.comments_posted) == 1
+
+
+def test_closed_without_merge_does_not_ask_when_feedback_exists(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/closed-pr"))
+    store, client, config = _make_store_and_client(
+        tmp_path, mcp={"allow_pr_maintenance": True, "allow_auto_merge": False},
+    )
+    job_id = "mcp-closed-feedback-111122223333"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/43",
+            "context": "Keep API backwards-compatible.",
+        },
+    )
+    job = store.next_job(inbox_only=True)
+    assert job is not None
+
+    gh = _FakeMaintainGitHub(
+        remote, number=43, branch="feature/closed-pr", pr_author="alice",
+        discussion=[{"id": 1, "user": {"login": "alice"}, "body": "Closing: superseded by #40."}],
+    )
+    gh.state = "closed"
+    gh.merged_at = None
+    Workflow(config, None, lambda *a, **k: None, github=gh).monitor(job)
+
+    assert job.meta["status"] == "completed"
+    assert job.meta["implementation_status"] == "pr_closed"
+    assert gh.comments_posted == []
 
 
 def test_cross_session_steer_auto_merge_revocation_and_scope_enforcement(tmp_path: Path):
