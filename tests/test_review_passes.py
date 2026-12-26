@@ -780,7 +780,7 @@ def test_global_rule_private_prose_is_blocked_on_review_output_and_non_automatic
     assert "pending" not in job.local
 
 
-def test_named_passes_without_default_still_receive_repo_instructions_and_legacy_guidance_on_pass0(tmp_path):
+def test_named_passes_all_receive_repo_instructions_and_legacy_guidance(tmp_path):
     repo = "org/repo"
     repo_toml = (
         '[review]\n'
@@ -826,8 +826,9 @@ def test_named_passes_without_default_still_receive_repo_instructions_and_legacy
     assert "Preserve deterministic ordering in outputs." in prompts[0]
     assert '"question"' not in prompts[0]
     assert "Review pass: design" in prompts[1]
-    assert "Always verify public API backwards compatibility." not in prompts[1]
-    assert "Preserve deterministic ordering in outputs." not in prompts[1]
+    assert "Always verify public API backwards compatibility." in prompts[1]
+    assert "Preserve deterministic ordering in outputs." in prompts[1]
+    assert "do not invent nitpicks or restyle clean code" in prompts[1]
 
 
 def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
@@ -955,5 +956,306 @@ def test_multi_pass_terminal_requires_explicit_true_from_every_pass(tmp_path):
     final_update = job.update.call_args_list[-1].kwargs
     assert final_update["status"] == "in_progress"
     assert final_update["implementation_status"] == "review_followup"
+
+
+def test_multi_pass_validates_summary_paragraphs_independently(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": (
+                '[rules.alternatives]\npass = "design"\n'
+                '[rules.duplication]\npass = "craft"\n'
+            ),
+            "app.py": "x = 1\n",
+        },
+        {"app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    p1 = ("Default summary covers updated value handling cleanly. " * 9).strip()[:450]
+    p2 = ("Design summary notes simpler data flow option for caller. " * 9).strip()[:450]
+    p3 = ("Craft summary records helper reuse opportunity in app. " * 9).strip()[:450]
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({"verdict": "APPROVE", "body": p1, "findings": []})
+        if idx == 2:
+            return json.dumps({"verdict": "COMMENT", "body": p2, "findings": []})
+        return json.dumps({"verdict": "COMMENT", "body": p3, "findings": []})
+
+    harness, prompts = _make_review_harness(ask)
+    harness.reason.side_effect = AssertionError("review_wording must not run for clean per-pass summaries")
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    assert len(prompts) == 3
+    assert "Keep body to one brief sentence" in prompts[1]
+    assert "Keep body to one brief sentence" in prompts[2]
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "APPROVE"
+    assert len(payload["body"]) > 1300
+    harness.reason.assert_not_called()
+
+
+def test_length_only_summary_falls_back_cleanly_while_process_narration_still_blocks(tmp_path):
+    from arondir.sandbox import HarnessError
+
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    long_clean = ("Value handling now rejects negative integers up front with a clear error message. " * 9).strip()[:647]
+    events = []
+
+    def ask(stage, checkout, prompt, idx):
+        return json.dumps({"verdict": "APPROVE", "body": long_clean, "findings": []})
+
+    harness, _ = _make_review_harness(ask)
+    harness.reason.side_effect = HarnessError("Could not obtain a complete local model reply during review_wording.")
+    job = _make_queue_job(repo)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda event, **fields: events.append((event, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(job)
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "APPROVE"
+    assert payload["body"].startswith(long_clean.strip())
+    assert any(
+        event == "workflow" and fields.get("stage") == "review_wording_fallback" and fields.get("reason") == "edit_failed"
+        for event, fields in events
+    )
+
+    # Unsuitable process narration must still fail hard when review_wording fails.
+    github2 = _make_github(repo, base, head)
+    harness2, _ = _make_review_harness(lambda *a: json.dumps({
+        "verdict": "COMMENT",
+        "body": "I could not run pytest locally. " + long_clean,
+        "findings": [],
+    }))
+    harness2.reason.side_effect = HarnessError("editor unavailable")
+    worker2 = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness2,
+        lambda *a, **k: None,
+        github=github2,
+        git_factory=lambda *a: git,
+    )
+    with pytest.raises(HarnessError):
+        worker2.run(_make_queue_job(repo))
+    assert github2.review.call_count == 0
+
+
+def test_merge_findings_collapses_same_line_advisories_and_preserves_blocking():
+    from arondir.review import _merge_findings
+
+    merged = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "consistency", "severity": "advisory", "body": "Generic note that is slightly longer.", "_badge": False},
+        {"path": "a.ts", "line": 10, "rule_id": "api-encapsulation", "severity": "advisory", "body": "Keep helper private.", "_badge": True},
+        {"path": "a.ts", "line": 10, "rule_id": "defects", "severity": "blocking", "body": "Overflow bug.", "_badge": True},
+    ])
+    assert [(m["rule_id"], m["severity"]) for m in merged] == [
+        ("api-encapsulation", "advisory"),
+        ("defects", "blocking"),
+    ]
+    assert merged[0]["_badge"] is True
+
+
+def test_out_of_diff_finding_demotes_to_pr_findings(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    events = []
+
+    def ask(stage, checkout, prompt, idx):
+        return json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "body": "Blocking issue outside hunk line.",
+            "findings": [
+                {"path": "app.py", "line": 99, "rule_id": "defects", "severity": "blocking", "body": "Off-line blocker."},
+                {"path": "other.py", "line": 12, "rule_id": "alternatives", "severity": "advisory", "body": "Unchanged file note."},
+            ],
+            "pr_findings": [],
+        })
+
+    harness, _ = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda event, **fields: events.append((event, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert payload["comments"] == []
+    assert "### Blocking issues" in payload["body"]
+    assert "app.py:99" in payload["body"]
+    assert "### Suggestions & review notes" in payload["body"]
+    assert "other.py:12" in payload["body"]
+    assert any(
+        event == "workflow" and fields.get("stage") == "review_finding_demoted_to_pr" and fields.get("count") == 2
+        for event, fields in events
+    )
+
+
+def test_merge_findings_suppresses_cross_pass_advisory_on_blocking_line_only():
+    from arondir.review import _merge_findings
+
+    # Cross-pass advisory on the same line as a blocking finding is suppressed.
+    merged_cross = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "defects", "severity": "blocking", "body": "Cache write disabled.", "_pass": "pass2"},
+        {"path": "a.ts", "line": 10, "rule_id": "typeberry-idioms", "severity": "advisory", "body": "Same cache line.", "_pass": "craftsmanship"},
+        {"path": "a.ts", "line": 20, "rule_id": "duplication", "severity": "advisory", "body": "Separate helper reuse.", "_pass": "craftsmanship"},
+    ])
+    assert [(m["line"], m["rule_id"], m["severity"]) for m in merged_cross] == [
+        (10, "defects", "blocking"),
+        (20, "duplication", "advisory"),
+    ]
+
+    # Single-pass distinct blocking + advisory findings on the same line remain intact.
+    merged_same = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "defects", "severity": "blocking", "body": "Overflow bug.", "_pass": "default"},
+        {"path": "a.ts", "line": 10, "rule_id": "typeberry-idioms", "severity": "advisory", "body": "Use U64 type.", "_pass": "default"},
+    ])
+    assert [(m["rule_id"], m["severity"]) for m in merged_same] == [
+        ("defects", "blocking"),
+        ("typeberry-idioms", "advisory"),
+    ]
+
+
+def test_pass2_confirmed_blocker_suppresses_duplicate_advisory_from_other_pass(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[rules.duplication]\npass = "craft"\n',
+            "app.py": "a = 1\nb = 2\n",
+        },
+        {"app.py": "a = 10\nb = 20\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+
+    def ask(stage, checkout, prompt, idx):
+        if "Review pass: default" in prompt:
+            return json.dumps({
+                "verdict": "REQUEST_CHANGES",
+                "body": "Cache write disabled.",
+                "findings": [
+                    {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Blocker on line 1."},
+                ],
+            })
+        if "Review pass: craft" in prompt:
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Advisory pass notes.",
+                "findings": [
+                    {"rule_id": "duplication", "severity": "advisory", "path": "app.py", "line": 1, "body": "Duplicate comment on line 1."},
+                    {"rule_id": "duplication", "severity": "advisory", "path": "app.py", "line": 2, "body": "Keep note on line 2."},
+                ],
+            })
+        return json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "body": "Confirmed blocker on line 1.",
+            "findings": [
+                {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Confirmed blocker on line 1."},
+            ],
+        })
+
+    harness, prompts = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    job = _make_auto_job(repo)
+    worker.run(job)
+
+    assert len(prompts) == 3
+    assert "Return ONLY one raw JSON object starting with '{'" in prompts[0]
+    assert "Focus strictly on the active rules for this pass" in prompts[0]
+    assert "falsify" in prompts[2]
+    assert "package-wide vs per-item" in prompts[2]
+    comments = github.review.call_args.args[2]["comments"]
+    assert [(c["line"], c["body"]) for c in comments] == [
+        (1, "**[blocking · defects]** Confirmed blocker on line 1."),
+        (2, "**[advisory · duplication]** Keep note on line 2."),
+    ]
+
+
+def test_merge_findings_preserves_distinct_specific_advisories_and_collapses_overlapping_dupes():
+    from arondir.review import _merge_findings
+
+    # Generic note drops while two distinct specific rules on the same line both survive.
+    merged_generic = _merge_findings([
+        {"path": "a.ts", "line": 10, "rule_id": "consistency", "severity": "advisory", "body": "General style remark.", "_badge": True, "_pass": "conventions"},
+        {"path": "a.ts", "line": 10, "rule_id": "logging-naming", "severity": "advisory", "body": "Use trace log level for outgoing packet.", "_badge": False, "_pass": "conventions"},
+        {"path": "a.ts", "line": 10, "rule_id": "api-encapsulation", "severity": "advisory", "body": "Keep internal helper unexported.", "_badge": False, "_pass": "design"},
+    ])
+    assert [(m["rule_id"], m["_badge"]) for m in merged_generic] == [
+        ("logging-naming", True),
+        ("api-encapsulation", True),
+    ]
+
+    # Unrelated cross-pass advisories on the same line stay; textually overlapping cross-pass duplicate collapses.
+    merged_overlap = _merge_findings([
+        {"path": "a.ts", "line": 12, "rule_id": "typeberry-idioms", "severity": "advisory", "body": "Mark exportedSegments field readonly to prevent mutation.", "_badge": False, "_pass": "conventions"},
+        {"path": "a.ts", "line": 12, "rule_id": "api-encapsulation", "severity": "advisory", "body": "Mark exportedSegments field readonly to prevent external mutation.", "_badge": True, "_pass": "design"},
+        {"path": "a.ts", "line": 12, "rule_id": "duplication", "severity": "advisory", "body": "Reuse Bytes.fill helper from core bytes package.", "_badge": False, "_pass": "design"},
+    ])
+    assert [m["rule_id"] for m in merged_overlap] == ["api-encapsulation", "duplication"]
+    assert merged_overlap[0]["_badge"] is True
+
+
+def test_summary_validation_catches_cross_paragraph_narration_and_cleans_section_bullets_as_findings(tmp_path):
+    from arondir.review import ReviewMixin
+
+    split_narration = "I\n\nran the tests."
+    assert ReviewMixin._summary_needs_edit(split_narration) is True
+
+    # Ensure _review_copy submits cross-paragraph narration as one 'summary' field
+    # and submits generated section '- ' bullets as 'finding' (1000-char limit), keeping headings intact.
+    captured = []
+
+    class DummyReview(ReviewMixin):
+        def _review_texts(self, job, fields, *, stage="reviewing", extra_private=()):
+            captured.append(list(fields))
+            return [text.replace("I\n\nran the tests.", "Behavior matches spec.") for _, text in fields]
+
+    dummy = DummyReview()
+    cleaned_narration = dummy._review_copy(object(), split_narration, [])
+    assert captured[-1] == [("summary", split_narration)]
+    assert cleaned_narration == "Behavior matches spec."
+
+    long_bullet = "**[defects] file.ts:1**: " + ("x" * 700)
+    body = f"Short overview.\n\n### Blocking issues\n- {long_bullet}\n\n### Suggestions & review notes\n- **[duplication] a.ts:2**: Reuse helper."
+    assert ReviewMixin._summary_needs_edit(body) is False
+    rebuilt = dummy._review_copy(object(), body, [{"body": "Inline finding."}])
+    assert captured[-1] == [
+        ("summary", "Short overview."),
+        ("finding", long_bullet),
+        ("finding", "**[duplication] a.ts:2**: Reuse helper."),
+        ("finding", "Inline finding."),
+    ]
+    assert "### Blocking issues\n- " in rebuilt
+    assert "### Suggestions & review notes\n- " in rebuilt
+
+
 
 

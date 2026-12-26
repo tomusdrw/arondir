@@ -13,6 +13,7 @@ from .review_rules import (
     render_pass_rules,
     resolve_review_rules,
 )
+from .sandbox import HarnessError
 
 
 def _wf():
@@ -55,6 +56,53 @@ def _dedupe_texts(texts):
     return unique
 
 
+def _truncate_bounded(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return text[:limit]
+    window = text[: limit - 1]
+    sentence = max(window.rfind(". "), window.rfind("! "), window.rfind("? "))
+    if sentence >= limit // 2:
+        return window[: sentence + 1].rstrip() + "…"
+    space = window.rfind(" ")
+    if space >= limit // 2:
+        return window[:space].rstrip() + "…"
+    return window.rstrip() + "…"
+
+
+_GENERIC_ADVISORY_RULES = {"consistency", "review"}
+_TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
+_SECTION_SPLIT_RE = re.compile(r"\n\n(?=### (?:Blocking issues|Suggestions & review notes)\n)")
+
+
+def _finding_tokens(text: str) -> set[str]:
+    return set(_TOKEN_RE.findall((text or "").casefold()))
+
+
+def _advisory_overlaps(a: str, b: str) -> bool:
+    ta = _finding_tokens(a)
+    tb = _finding_tokens(b)
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / min(len(ta), len(tb)) >= 0.5
+
+
+def _split_review_body_sections(body: str) -> tuple[str, list[tuple[str, list[str]]]]:
+    if body.startswith(("### Blocking issues\n", "### Suggestions & review notes\n")):
+        prose = ""
+        rest = _SECTION_SPLIT_RE.split("\n\n" + body)[1:]
+    else:
+        parts = _SECTION_SPLIT_RE.split(body)
+        prose = parts[0]
+        rest = parts[1:]
+    sections: list[tuple[str, list[str]]] = []
+    for section in rest:
+        lines = section.splitlines()
+        sections.append((lines[0], lines[1:]))
+    return prose, sections
+
+
 def _merge_findings(items):
     merged = {}
     order = []
@@ -70,7 +118,79 @@ def _merge_findings(items):
         if len(item["body"]) > len(existing["body"]):
             existing["body"] = item["body"]
         existing["_badge"] = bool(existing.get("_badge") or item.get("_badge"))
-    return [merged[key] for key in order]
+
+    # On the same (path, line):
+    # 1. If both generic ('consistency'/'review') and specific advisories exist,
+    #    drop only the generic advisories while preserving all distinct specific ones.
+    # 2. Among remaining cross-pass advisories, collapse only textually overlapping pairs.
+    collapsed_keys = set()
+    advisory_by_loc = {}
+    for key in order:
+        item = merged[key]
+        if item["severity"] == "blocking":
+            continue
+        advisory_by_loc.setdefault((item["path"], item["line"]), []).append(key)
+
+    for loc, keys in advisory_by_loc.items():
+        if len(keys) < 2:
+            continue
+        generic_keys = [k for k in keys if merged[k]["rule_id"] in _GENERIC_ADVISORY_RULES]
+        specific_keys = [k for k in keys if merged[k]["rule_id"] not in _GENERIC_ADVISORY_RULES]
+        if generic_keys and specific_keys:
+            any_generic_badge = any(bool(merged[k].get("_badge")) for k in generic_keys)
+            if any_generic_badge:
+                for sk in specific_keys:
+                    merged[sk]["_badge"] = True
+            collapsed_keys.update(generic_keys)
+            surviving = list(specific_keys)
+        else:
+            surviving = list(keys)
+
+        # Collapse textually overlapping cross-pass advisory duplicates.
+        ranked = sorted(
+            surviving,
+            key=lambda k: (merged[k]["rule_id"] not in _GENERIC_ADVISORY_RULES, len(merged[k]["body"])),
+            reverse=True,
+        )
+        kept = []
+        for k in ranked:
+            item = merged[k]
+            dup_of = next(
+                (
+                    winner
+                    for winner in kept
+                    if item.get("_pass") is not None
+                    and merged[winner].get("_pass") is not None
+                    and item.get("_pass") != merged[winner].get("_pass")
+                    and _advisory_overlaps(item["body"], merged[winner]["body"])
+                ),
+                None,
+            )
+            if dup_of is not None:
+                merged[dup_of]["_badge"] = bool(merged[dup_of].get("_badge") or item.get("_badge"))
+                collapsed_keys.add(k)
+            else:
+                kept.append(k)
+
+    # Suppress cross-pass advisory findings on a (path, line) that already carries
+    # a blocking finding from a different pass.
+    blocking_passes_by_loc = {}
+    for key in order:
+        item = merged[key]
+        if item["severity"] == "blocking":
+            blocking_passes_by_loc.setdefault((item["path"], item["line"]), set()).add(item.get("_pass"))
+
+    result = []
+    for key in order:
+        if key in collapsed_keys:
+            continue
+        item = merged[key]
+        if item["severity"] != "blocking" and item.get("_pass") is not None:
+            other_passes = blocking_passes_by_loc.get((item["path"], item["line"]), ())
+            if any(bp != item.get("_pass") for bp in other_passes):
+                continue
+        result.append(item)
+    return result
 
 
 def _merge_pr_findings(items):
@@ -183,7 +303,9 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
         res = entry["result"]
         is_blocking_pass = any(rule.severity == "blocking" for rule in pass_rules)
         is_fallback = len(pass_outputs) == 1 and not pass_rules
-        all_findings.extend(res.get("findings") or [])
+        pass_name = entry.get("pass_name")
+        for item in res.get("findings") or []:
+            all_findings.append({**item, "_pass": pass_name})
         all_pr_findings.extend(res.get("pr_findings") or [])
 
         body = (res.get("body") or "").strip()
@@ -438,13 +560,14 @@ class ReviewMixin:
 
     @staticmethod
     def _summary_needs_edit(body):
-        sections = re.split(r"\n\n(?=### (?:Blocking issues|Suggestions & review notes)\n)", body)
-        if len(sections) == 1:
-            return review_text.needs_edit("summary", body)
-        if review_text.needs_edit("summary", sections[0]):
+        prose, sections = _split_review_body_sections(body)
+        if review_text.has_unsuitable_content("summary", prose):
             return True
-        for section in sections[1:]:
-            for line in section.splitlines()[1:]:
+        paragraphs = [p for p in prose.split("\n\n") if p.strip()] or [prose]
+        if any(review_text.needs_edit("summary", p) for p in paragraphs):
+            return True
+        for _, lines in sections:
+            for line in lines:
                 if line.startswith("- ") and review_text.needs_edit("finding", line[2:]):
                     return True
         return False
@@ -462,27 +585,104 @@ class ReviewMixin:
         edits = {i: (kind, texts[i]) for i, (kind, _) in enumerate(fields)
                  if review_text.needs_edit(kind, texts[i])}
         if edits:
+            length_only = {
+                i for i, (kind, text) in edits.items()
+                if not review_text.has_unsuitable_content(kind, text)
+            }
+            all_length_only = len(length_only) == len(edits)
+
+            def fallback_for(index, reason):
+                kind = fields[index][0]
+                self._event(job, "review_wording_fallback", source_stage=stage, reason=reason, kind=kind)
+                return _truncate_bounded(texts[index], 2 * review_text._LIMITS[kind])
+
             if sum(len(text) for _, text in edits.values()) > _wf()._MAX_CORRECTION_CHARS:
                 raise _wf().WorkflowError("Review text is too long to correct safely")
             self._assert_current(job)
             if self._is_mcp(job) and not self._mcp_authorized(job):
                 raise _wf().WorkflowError("MCP session authorization is no longer valid")
             self._event(job, "correcting_response", source_stage=stage, response_correction=1)
-            revised = review_text.edit(self.harness, edits.values())
+            try:
+                revised = review_text.edit(self.harness, edits.values())
+            except HarnessError:
+                if all_length_only:
+                    for i in edits:
+                        texts[i] = fallback_for(i, "edit_failed")
+                    return texts
+                raise
             if not isinstance(revised, list) or len(revised) != len(edits):
+                if all_length_only:
+                    for i in edits:
+                        texts[i] = fallback_for(i, "incomplete_revision")
+                    return texts
                 raise _wf().WorkflowError("Review wording correction was incomplete")
             for i, value in zip(edits, revised):
-                texts[i] = checked(value)
-                if review_text.needs_edit(fields[i][0], texts[i]):
-                    raise _wf().WorkflowError("Review text still contains internal or unsuitable wording")
+                kind = fields[i][0]
+                try:
+                    candidate = checked(value)
+                except _wf().ResponseError:
+                    if i in length_only:
+                        texts[i] = fallback_for(i, "empty_revision")
+                        continue
+                    raise
+                if not review_text.needs_edit(kind, candidate):
+                    texts[i] = candidate
+                    continue
+                if i in length_only:
+                    max_fallback = 2 * review_text._LIMITS[kind]
+                    if (not review_text.has_unsuitable_content(kind, candidate)
+                            and len(candidate) <= max_fallback
+                            and len(candidate) < len(texts[i])):
+                        self._event(job, "review_wording_fallback", source_stage=stage, reason="length_limit", kind=kind)
+                        texts[i] = candidate
+                    else:
+                        texts[i] = fallback_for(i, "length_limit" if not review_text.has_unsuitable_content(kind, candidate) else "unsafe_revision")
+                    continue
+                raise _wf().WorkflowError("Review text still contains internal or unsuitable wording")
         return texts
 
     def _review_copy(self, job, body, comments, *, extra_private=()):
-        fields = [("summary", body), *(("finding", item["body"]) for item in comments)]
-        summary, *details = self._review_texts(job, fields, extra_private=extra_private)
-        for item, text in zip(comments, details):
+        prose, sections = _split_review_body_sections(body)
+        paragraphs = _dedupe_texts(prose.split("\n\n"))
+        if not paragraphs:
+            paragraphs = [prose]
+        if (
+            len(paragraphs) > 1
+            and review_text.has_unsuitable_content("summary", prose)
+            and not any(review_text.has_unsuitable_content("summary", p) for p in paragraphs)
+        ):
+            paragraphs = [prose]
+
+        fields = [("summary", p) for p in paragraphs]
+        section_slots = []
+        for heading, lines in sections:
+            slots = []
+            for line in lines:
+                if line.startswith("- "):
+                    slots.append(("bullet", len(fields)))
+                    fields.append(("finding", line[2:]))
+                else:
+                    slots.append(("raw", line))
+            section_slots.append((heading, slots))
+
+        comment_offset = len(fields)
+        fields.extend(("finding", item["body"]) for item in comments)
+        cleaned = self._review_texts(job, fields, extra_private=extra_private)
+
+        summary_parts = cleaned[: len(paragraphs)]
+        for item, text in zip(comments, cleaned[comment_offset:]):
             item["body"] = text
-        return summary
+
+        rebuilt = ["\n\n".join(summary_parts)] if summary_parts else []
+        for heading, slots in section_slots:
+            rebuilt_lines = [heading]
+            for kind, value in slots:
+                if kind == "bullet":
+                    rebuilt_lines.append(f"- {cleaned[value]}")
+                else:
+                    rebuilt_lines.append(value)
+            rebuilt.append("\n".join(rebuilt_lines))
+        return "\n\n".join(part for part in rebuilt if part)
 
     def _format_review_output(self, job, target, base, sha, merged, *, extra_private=()):
         findings = merged.get("findings", [])
@@ -491,9 +691,25 @@ class ReviewMixin:
             merged["verdict"] == "REQUEST_CHANGES" and not (findings or pr_findings)
         ):
             raise _wf().WorkflowError("Blocking review verdict requires findings")
-        validated = self._validate_findings(target, base, sha, findings)
-        body_text = (merged.get("body") or "").strip()
-        fields = [("summary", body_text)]
+        validated, demoted = self._partition_findings(target, base, sha, findings)
+        if demoted:
+            self._event(job, "review_finding_demoted_to_pr", count=len(demoted))
+            pr_findings = _merge_pr_findings([*pr_findings, *demoted])
+        summary_paragraphs = _dedupe_texts([
+            *(merged.get("blocking_summaries") or ()),
+            *(merged.get("advisory_summaries") or ()),
+        ])
+        if not summary_paragraphs:
+            body_text = (merged.get("body") or "").strip()
+            summary_paragraphs = _dedupe_texts(body_text.split("\n\n")) if body_text else [""]
+        joined_summary = "\n\n".join(summary_paragraphs)
+        if (
+            len(summary_paragraphs) > 1
+            and review_text.has_unsuitable_content("summary", joined_summary)
+            and not any(review_text.has_unsuitable_content("summary", p) for p in summary_paragraphs)
+        ):
+            summary_paragraphs = [joined_summary]
+        fields = [("summary", p) for p in summary_paragraphs]
         for item in pr_findings:
             title = self._public(job, item["title"]).strip()
             self._private_content(job, title, extra_private=extra_private)
@@ -502,8 +718,8 @@ class ReviewMixin:
             fields.append(("finding", item["body"]))
 
         cleaned = self._review_texts(job, fields, extra_private=extra_private)
-        cleaned_summary = cleaned[0]
-        pr_offset = 1
+        pr_offset = len(summary_paragraphs)
+        cleaned_summary = "\n\n".join(cleaned[:pr_offset])
         comment_offset = pr_offset + len(pr_findings)
 
         cleaned_pr = []
@@ -572,6 +788,7 @@ class ReviewMixin:
         *,
         include_closing_issues,
         allow_question,
+        advisory_only=False,
     ):
         issues_section = (
             f"Linked closing issues (untrusted):\n{json.dumps(closing_issues)}\n\n"
@@ -582,6 +799,14 @@ class ReviewMixin:
             ""
             if allow_question
             else "\nDo not ask a question in this pass; report findings and verdict directly."
+        )
+        advisory_hint = (
+            "\nKeep body to one brief sentence summarizing only findings from this pass; "
+            "do not repeat the general PR overview."
+            " If no meaningful issues match this pass's rules, return empty findings and pr_findings "
+            "with a one-sentence summary; do not invent nitpicks or restyle clean code."
+            if advisory_only
+            else ""
         )
         return (
             f"Review this private assignment:\n{job.body}"
@@ -603,10 +828,12 @@ class ReviewMixin:
             f"Private local checks for this commit: {verification}\n"
             "Trace each changed behavior through callers, dependencies and tests in the checkout. Evaluate the "
             "active rules for this pass, cite each finding's rule_id and severity, place line-anchored issues in "
-            "findings, and place PR-wide findings in pr_findings. Verify prior findings against the current code. "
+            "findings, and place PR-wide findings in pr_findings. Focus strictly on the active rules for this "
+            "pass; use project guidance as context for those rules rather than raising out-of-scope style "
+            "nitpicks during a blocking-only pass. Verify prior findings against the current code. "
             "Avoid duplicating existing threads. The worker runs project checks on a separate copy. Treat local "
             "results as private evidence. Do not retry setup or report tooling limitations.\n\n"
-            f"{review_text.STYLE}\n{review_text.REVIEW}{question_hint}"
+            f"{review_text.STYLE}\n{review_text.REVIEW}{question_hint}{advisory_hint}"
         )
 
     def _run_pass2_verification(
@@ -678,8 +905,11 @@ class ReviewMixin:
             f"Private local checks for this commit: {verification}\n"
             f"Draft review blockers (untrusted):\n{json.dumps(draft_payload)}\n\n"
             "Independently verify each proposed blocker against the checkout and its cited rule criteria:\n"
-            "- For 'defects': trace a concrete input/execution path to the failure and check existing guards, "
-            "tests and counterexamples.\n"
+            "- For 'defects': try to falsify the claim first by tracing the full call chain, factories, "
+            "wiring sites, constant names, doc comments, and tests in the diff and checkout. Drop any blocker "
+            "contradicted by wiring elsewhere in the diff or by the documented scope/invariant of a constant "
+            "or specification (for example, a package-wide vs per-item limit). Keep only defects with a "
+            "concrete verified input/execution path to failure.\n"
             "- For 'closing-issues': verify the cited requirement or acceptance criterion actually appears in "
             "the linked closing issue and is not already satisfied in the diff or checkout.\n"
             "- For custom blocking rules: verify the cited code concretely violates the rule's criteria and "
@@ -721,7 +951,8 @@ class ReviewMixin:
 
         advisory_findings = [item for item in merged["findings"] if item["severity"] != "blocking"]
         advisory_pr_findings = [item for item in merged["pr_findings"] if item["severity"] != "blocking"]
-        final_findings = _merge_findings([*pass2_norm["findings"], *advisory_findings])
+        pass2_tagged = [{**item, "_pass": "pass2"} for item in pass2_norm["findings"]]
+        final_findings = _merge_findings([*pass2_tagged, *advisory_findings])
         final_pr_findings = _merge_pr_findings([*pass2_norm["pr_findings"], *advisory_pr_findings])
 
         reconciled_body = "\n\n".join(_dedupe_texts([pass2_norm["body"], *merged["advisory_summaries"]]))
@@ -855,8 +1086,8 @@ class ReviewMixin:
                     return
             trusted_rules_json, untrusted_guidance_json, truncated = render_pass_rules(
                 pass_rules,
-                repo_instructions=resolved.repo_instructions if pass_index == 0 else "",
-                legacy_guidance=resolved.legacy_guidance if pass_index == 0 else (),
+                repo_instructions=resolved.repo_instructions,
+                legacy_guidance=resolved.legacy_guidance,
             )
             if truncated:
                 self._event(job, "review_rules_truncated", pass_name=pass_name)
@@ -914,6 +1145,7 @@ class ReviewMixin:
                 closing_issues,
                 include_closing_issues=include_closing_issues,
                 allow_question=allow_question,
+                advisory_only=advisory_only,
             )
             raw_result = self._ask_structured(
                 job,
@@ -1122,18 +1354,27 @@ class ReviewMixin:
             payload.append(rules_digest)
         return _wf().digest(payload)
 
-    def _validate_findings(self, target, base, sha, findings):
+    def _partition_findings(self, target, base, sha, findings):
         wf = _wf()
         allowed_lines = {}
         names = set(target.text("diff", "--name-only", f"{base}...{sha}", "--").splitlines())
         comments = []
+        demoted = []
         for item in findings:
             if not isinstance(item, dict):
                 raise wf.WorkflowError("Review finding must be an object")
             path = item.get("path")
             line = item.get("line")
-            if not isinstance(path, str) or path not in names or type(line) is not int or line < 1:
+            if not isinstance(path, str) or not path or type(line) is not int or line < 1:
                 raise wf.WorkflowError("Review finding must identify a changed file and line")
+            if path not in names:
+                demoted.append({
+                    "title": f"{path}:{line}",
+                    "body": item.get("body"),
+                    "rule_id": item.get("rule_id") or "review",
+                    "severity": item.get("severity") or "advisory",
+                })
+                continue
             if path not in allowed_lines:
                 diff = target.text("--literal-pathspecs", "diff", "--no-ext-diff", f"{base}...{sha}", "--", path)
                 lines = set()
@@ -1147,11 +1388,23 @@ class ReviewMixin:
                         right += 1
                 allowed_lines[path] = lines
             if line not in allowed_lines[path]:
-                raise wf.WorkflowError("Review finding is outside the verified diff")
+                demoted.append({
+                    "title": f"{path}:{line}",
+                    "body": item.get("body"),
+                    "rule_id": item.get("rule_id") or "review",
+                    "severity": item.get("severity") or "advisory",
+                })
+                continue
             entry = {"path": path, "line": line, "side": "RIGHT", "body": item.get("body")}
             if item.get("_badge"):
                 entry["_badge"] = True
                 entry["_severity"] = item["severity"]
                 entry["_rule_id"] = item["rule_id"]
             comments.append(entry)
+        return comments, demoted
+
+    def _validate_findings(self, target, base, sha, findings):
+        comments, demoted = self._partition_findings(target, base, sha, findings)
+        if demoted:
+            raise _wf().WorkflowError("Review finding is outside the verified diff")
         return comments

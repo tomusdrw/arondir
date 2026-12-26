@@ -18,7 +18,10 @@ REVIEW = (
     "correct. For requested changes, lead with the blocking impact and put reproduction and remediation "
     "on the affected lines. For a comment, give the observation or answer directly. On follow-up, say "
     "what changed since the previous review and answer new questions without repeating the history. "
-    "Each finding should explain a trigger, its impact and a focused fix or test. "
+    "Each blocking finding should explain a trigger, its impact and a focused fix or test. "
+    "Keep advisory findings (design, encapsulation, reuse, idioms, allocations, naming) to one to three "
+    "direct sentences, and include a fenced ```suggestion block when a safe 1-5 line replacement applies "
+    "(escape newlines as \\n and quotes properly inside JSON strings). "
     "Omit the question field unless a specific decision from the author is essential."
 )
 
@@ -55,14 +58,18 @@ _PROCESS = re.compile(
 )
 
 
-def needs_edit(kind, text):
+def has_unsuitable_content(kind, text):
     plain = " ".join(text.translate(_MARKUP).split()).replace("’", "'")
     return (
-        len(text) > _LIMITS[kind] or not plain or "<!--" in text or "\x00" in text
+        not plain or "<!--" in text or "\x00" in text
         or bool(_CHECK_REPORT.search(plain) or _PROCESS.search(plain))
         or bool(re.match(r"(?i)^(?:lgtm|looks good|great work|(?:approved|understood)(?=[.!:,]|$))\b", plain))
         or (kind == "question" and not plain.endswith("?"))
     )
+
+
+def needs_edit(kind, text):
+    return len(text) > _LIMITS[kind] or has_unsuitable_content(kind, text)
 
 
 def edit(harness, fields):

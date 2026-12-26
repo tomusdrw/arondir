@@ -19,6 +19,10 @@ from .targetgit import TargetGit, TargetGitError
 
 _YAML = (".coderabbit.yaml", ".coderabbit.yml")
 _DOCS = ".coderabbit/instructions/"
+_STYLE_DOC_NAMES = ("CODESTYLE.md", "STYLEGUIDE.md")
+_MD_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.md)(?![A-Za-z0-9_./-])")
+_MAX_REFERENCED_DOCS = 8
+_MAX_STYLE_DOC_BYTES = 32 * 1024
 _ARONDIR_TOML = ".arondir/review.toml"
 _ARONDIR_DOCS = ".arondir/reviews/"
 _MAX_PROMPT = 24 * 1024
@@ -641,9 +645,17 @@ def resolve_review_rules(
     ]
 
     legacy_guidance: list[dict] = []
-    for doc_name, doc_text in _base_documents(target, base, paths):
-        legacy_guidance.extend(_applicable_rules(doc_name, doc_text, paths))
-    legacy_guidance.sort(key=lambda item: _is_coderabbit_source(item.get("source", "")))
+    for doc_name, doc_text, is_style_doc in _base_documents(
+        target, base, paths, extra_texts=(repo_instructions,) if repo_instructions else ()
+    ):
+        for entry in _applicable_rules(doc_name, doc_text, paths):
+            if is_style_doc:
+                entry = {**entry, "kind": "style_doc"}
+            legacy_guidance.append(entry)
+    legacy_guidance.sort(key=lambda item: (
+        _is_coderabbit_source(item.get("source", "")),
+        item.get("kind") == "style_doc",
+    ))
 
     return ResolvedRules(
         rules=active_rules,
@@ -744,9 +756,16 @@ def render_pass_rules(
                 "body": rule.body,
             })
 
-    primary_legacy = [item for item in legacy_guidance if not _is_coderabbit_source(item.get("source", ""))]
+    primary_legacy = [
+        item for item in legacy_guidance
+        if not _is_coderabbit_source(item.get("source", "")) and item.get("kind") != "style_doc"
+    ]
+    style_docs = [
+        item for item in legacy_guidance
+        if not _is_coderabbit_source(item.get("source", "")) and item.get("kind") == "style_doc"
+    ]
     coderabbit_legacy = [item for item in legacy_guidance if _is_coderabbit_source(item.get("source", ""))]
-    untrusted_entries = arondir_entries + primary_legacy + coderabbit_legacy
+    untrusted_entries = arondir_entries + primary_legacy + style_docs + coderabbit_legacy
 
     trusted_json, trusted_truncated = _encode_bounded_list(trusted_entries, trusted_budget)
     untrusted_json, untrusted_truncated = _encode_bounded_list(untrusted_entries, untrusted_budget)
@@ -788,8 +807,33 @@ def _applicable_rules(name, text, paths):
                 break
 
 
-def _base_documents(target, base, paths):
-    candidates = {"AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", *_YAML}
+def _extract_referenced_md_paths(texts, existing):
+    refs = []
+    seen = set(existing)
+    for text in texts:
+        if not isinstance(text, str) or not text:
+            continue
+        for match in _MD_REF_RE.finditer(text):
+            rel = match.group(1)
+            if (
+                not rel
+                or len(rel) > 256
+                or rel.startswith("/")
+                or ".." in rel.split("/")
+                or any(part.lower() == ".git" for part in rel.split("/"))
+                or Path(rel).name.lower() == "readme.md"
+                or rel in seen
+            ):
+                continue
+            seen.add(rel)
+            refs.append(rel)
+            if len(refs) >= _MAX_REFERENCED_DOCS:
+                return refs
+    return refs
+
+
+def _base_documents(target, base, paths, *, extra_texts=()):
+    candidates = {"AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", *_STYLE_DOC_NAMES, *_YAML}
     for path in paths:
         for i in range(1, len(path)):
             if len(candidates) >= 128:
@@ -800,6 +844,8 @@ def _base_documents(target, base, paths):
     blobs = {}
     for entry in tree.split("\0"):
         info, _, name = entry.partition("\t")
+        if not name or not info:
+            continue
         document = (name.startswith(_DOCS) and name.endswith(".md") and Path(name).name.lower() != "readme.md")
         if name not in candidates and not (document and len(blobs) < 64):
             continue
@@ -808,15 +854,48 @@ def _base_documents(target, base, paths):
             continue
         blobs[name] = (oid, int(size))
 
+    loaded = []
+    ref_sources = list(extra_texts)
     remaining = 128 * 1024
-    for name in sorted(blobs, key=lambda n: (n.startswith(_DOCS), n.count("/"), n))[:64]:
+    for name in sorted(blobs, key=lambda n: (n.startswith(_DOCS), n in _STYLE_DOC_NAMES, n.count("/"), n))[:64]:
         oid, size = blobs[name]
-        if not 0 < size <= min(remaining, 64 * 1024):
+        cap = _MAX_STYLE_DOC_BYTES if name in _STYLE_DOC_NAMES else 64 * 1024
+        if not 0 < size <= min(remaining, cap):
             continue
         remaining -= size
         text = target.text("cat-file", "blob", oid)
         if text and "\0" not in text:
-            yield name, text
+            if name in _YAML:
+                for _, _, body in _instructions(name, text):
+                    if isinstance(body, str):
+                        ref_sources.append(body)
+            loaded.append((name, text, name in _STYLE_DOC_NAMES))
+
+    ref_paths = _extract_referenced_md_paths(ref_sources, set(blobs))
+    if ref_paths and remaining > 0:
+        ref_tree = target.text("--literal-pathspecs", "ls-tree", "-lz", base, "--", *ref_paths)
+        ref_blobs = {}
+        ref_set = set(ref_paths)
+        for entry in ref_tree.split("\0"):
+            info, _, name = entry.partition("\t")
+            if not name or not info or name not in ref_set:
+                continue
+            mode, kind, oid, size = info.split()
+            if mode not in {"100644", "100755"} or kind != "blob" or not SHA.fullmatch(oid):
+                continue
+            ref_blobs[name] = (oid, int(size))
+        for name in ref_paths:
+            if name not in ref_blobs:
+                continue
+            oid, size = ref_blobs[name]
+            if not 0 < size <= min(remaining, _MAX_STYLE_DOC_BYTES):
+                continue
+            remaining -= size
+            text = target.text("cat-file", "blob", oid)
+            if text and "\0" not in text:
+                loaded.append((name, text, True))
+
+    return loaded
 
 
 def project_rules(target, base, head):
@@ -824,7 +903,7 @@ def project_rules(target, base, head):
     paths = _changed_paths(target, base, head)
     rules = []
     remaining = _MAX_PROMPT - 2
-    for name, text in _base_documents(target, base, paths):
+    for name, text, _ in _base_documents(target, base, paths):
         for rule in _applicable_rules(name, text, paths):
             encoded = json.dumps(rule)
             if len(encoded) + 1 <= remaining:

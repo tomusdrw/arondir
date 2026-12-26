@@ -10,6 +10,6 @@ paths:
 exclude: []
 requires_issues: false
 ---
-Check whether the pull request introduces duplicated logic across changed files or reimplements helpers, constants, or utilities that already exist in the repository.
+Actively search across the checkout—including sibling packages and directories—for existing implementations of the same algorithm or helper, domain methods (such as equality, fill, or checked-arithmetic utilities), config or spec constants, and real in-memory test doubles before accepting a new implementation or fragile mock.
 
-When suggesting reuse or extraction, cite the existing symbol name and file path in the checkout.
+When suggesting reuse or extraction, cite the existing symbol name and file path verified in the checkout.
