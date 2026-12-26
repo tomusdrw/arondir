@@ -332,3 +332,23 @@ def test_pr_link_takes_precedence_over_source_issue_on_failure_and_completion(tm
     summary = render(tmp_path / "logs", f"/runs/{trace.run_id}", fragment=True).split("<details")[0]
     assert f'href="{pr_url}"' in summary and "PR #77" in summary
     assert f'href="{issue_url}"' not in summary and "Issue #12" not in summary
+
+
+def test_cross_repo_url_does_not_leak_ref_and_valid_url_is_canonicalized(tmp_path):
+    from arondir.dashboard_queue import Entry
+    from arondir.dashboard_runs import Run, source_for_url
+
+    assert source_for_url("team/app", "https://github.com/team/app/pull/42#issuecomment-99") == (
+        "https://github.com/team/app/pull/42", "PR", "42",
+    )
+    cross_run = Run(tmp_path, "5" * 32, [
+        {"event": "job.finished", "repo": "team/app", "pr": "https://github.com/other/app/pull/42"},
+        {"event": "run.finished", "success": True},
+    ])
+    assert cross_run.source_url == "" and cross_run.ref == ""
+
+    slot = Entry("mcp:job-1", "team/app", "pr_review", run="6" * 32,
+                 source_url="https://github.com/team/app/pull/51/")
+    active_run = Run(tmp_path, "6" * 32, [{"event": "run.started"}], slot=slot)
+    assert active_run.source_url == "https://github.com/team/app/pull/51"
+    assert active_run.ref == "#51"

@@ -21,9 +21,13 @@ class AlertLinks:
             self.repository = f"https://github.com/{repo}"
         self.github = ""
         self.github_label = ""
+        self.github_kind = ""
+        self.github_ref = ""
         if target := SOURCE.fullmatch(url):
             item = "pull request" if target["kind"] == "pull" else "issue"
             self.github = url
+            self.github_kind = "Pull request" if target["kind"] == "pull" else "Issue"
+            self.github_ref = f'#{target["number"]}'
             self.github_label = f'Open {item} #{target["number"]} on GitHub'
         self.job_id = research_id if JOB_ID_RE.fullmatch(research_id) else ""
         self.job = f"{origin}/autoresearch/{self.job_id}" if origin and self.job_id else ""
@@ -82,8 +86,14 @@ def render_alert(kind, detail, source, repo, links: AlertLinks, run_id, log_name
         assignment = ("Assignment", source, source[:8], links.github, True)
 
     rows = []
+    source_rows = [("Repository", repo, repo, links.repository, False)]
+    if links.github:
+        source_rows.append((
+            links.github_kind, links.github, f"{repo} {links.github_ref}".strip() if repo else links.github_ref,
+            links.github, False,
+        ))
     for label, value, display, href, is_mono in (
-        ("Repository", repo, repo, links.repository, False),
+        *source_rows,
         assignment,
         ("Run", run_id, run_id[:8], links.run, True),
         ("Diagnostic log", log_name, "View events" if links.log else log_name, links.log, not links.log),

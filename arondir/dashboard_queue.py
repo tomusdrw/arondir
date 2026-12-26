@@ -12,6 +12,7 @@ from .autoresearch_store import JOB_ID_RE, is_cancelled, list_inbox_jobs, reques
 from .config import REPO_NAME
 from .conversations import check_access
 from .dashboard_autoresearch import _HttpError
+from .dashboard_runs import source_for_url
 from .inbox import InboxClient, _is_valid_id, _read_json, _repo_allowed
 from .job_queue import GIT_REF, QueueOrder, queue_lock
 from .ui import escape, icon, section_heading, status_pill
@@ -33,6 +34,7 @@ class Entry:
     dependency: bool = False
     cancelling: bool = False
     editable: bool = False
+    source_url: str = ""
 
 
 def running_slots(inbox, allowed):
@@ -46,38 +48,37 @@ def running_slots(inbox, allowed):
         if not isinstance(run, str) or not re.fullmatch("[a-f0-9]{32}", run):
             continue
         repo = row.get("repo")
-        slots.append(Entry(str(row.get("ref", "")), repo if _repo_allowed(repo, allowed) else "",
-                           str(row.get("work_type") or ""), run=run))
+        allowed_repo = repo if _repo_allowed(repo, allowed) else ""
+        url = source_for_url(allowed_repo, row.get("url"))[0] if allowed_repo else ""
+        slots.append(Entry(str(row.get("ref", "")), allowed_repo,
+                           str(row.get("work_type") or ""), run=run, source_url=url))
     return status.get("command"), slots
+
+
+def _run_job_row(inbox, allowed, run) -> dict | None:
+    if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, allowed):
+        return None
+    try:
+        row = _read_json(inbox.jobs_dir / f"{run.job_id}.json")
+    except (OSError, ValueError):
+        return None  # A missing public projection must not hide a private run.
+    if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
+            and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
+        return row
+    return None
 
 
 def run_title(inbox, allowed, run):
     """Only use a public title when the projection confirms this exact run."""
-    if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, allowed):
-        return ""
-    try:
-        row = _read_json(inbox.jobs_dir / f"{run.job_id}.json")
-    except (OSError, ValueError):
-        return ""  # A missing public title must not hide a private run.
-    if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
-            and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
-        return str(row.get("title") or "")[:256]
-    return ""
+    row = _run_job_row(inbox, allowed, run)
+    return str(row.get("title") or "")[:256] if row else ""
 
 
 def run_source_url(inbox, allowed, run) -> str:
     """Return a projected PR or issue URL when the job file confirms this exact run."""
-    if not _is_valid_id(run.job_id) or not _repo_allowed(run.repo, allowed):
-        return ""
-    try:
-        row = _read_json(inbox.jobs_dir / f"{run.job_id}.json")
-    except (OSError, ValueError):
-        return ""
-    if (isinstance(row, dict) and row.get("job_id") == run.job_id and row.get("target_repo") == run.repo
-            and isinstance(row.get("run_ids"), list) and run.id in row["run_ids"]):
-        value = row.get("pr_url") or row.get("source_issue_url") or ""
-        return value if isinstance(value, str) else ""
-    return ""
+    row = _run_job_row(inbox, allowed, run)
+    value = (row.get("pr_url") or row.get("source_issue_url") or "") if row else ""
+    return value if isinstance(value, str) else ""
 
 
 class Queue:
@@ -161,6 +162,10 @@ class Queue:
         entry.title = str(job.get("title") or "")[:256]
         if not entry.title and (pr := re.search(r"/pull/([1-9][0-9]*)/?$", str(job.get("pr_url")))):
             entry.title = f"{ui.humanize_label(entry.kind)} #{pr[1]}"
+        entry.source_url = (
+            source_for_url(entry.repo, job.get("pr_url"))[0]
+            or source_for_url(entry.repo, job.get("source_issue_url"))[0]
+        )
         entry.cancelling = any(c.get("command_type") == "cancel" for c in job.get("pending_commands", []))
         entry.editable = steer and job.get("status") in ("queued", "in_progress")
 
@@ -271,6 +276,13 @@ def _row(queue, item, token, index, action_url):
     tone = "warn" if paused else "muted"
     meta = [escape(item.repo), escape(kind) if item.title else "", ui.format_time(item.created)]
     labels = "".join(f"<span>{part}</span>" for part in meta if part)
+    if item.source_url:
+        url, label, number = source_for_url(item.repo, item.source_url)
+        if url:
+            labels += (
+                f'<span><a class="ui-source-link" href="{escape(url)}" rel="noopener noreferrer">'
+                f'{escape(label)} #{escape(number)} {icon("external")}</a></span>'
+            )
     if paused:
         labels += status_pill("Paused", "warn")
     if item.dependency:

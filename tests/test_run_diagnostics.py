@@ -3,7 +3,7 @@
 import json
 import os
 import re
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 from starlette.testclient import TestClient
@@ -124,7 +124,10 @@ def env(tmp_path):
 
 def test_only_explicit_same_origin_request_can_trigger_one_local_diagnosis(env, tmp_path, monkeypatch):
     client, route, data, config, trace = env
-    model = Mock(return_value={"assessment": "Prettier flagged <input>.", "prompt": "Format app.tsx and rerun check 1."})
+    model = create_autospec(
+        run_diagnostics.request_json,
+        return_value={"assessment": "Prettier flagged <input>.", "prompt": "Format app.tsx and rerun check 1."},
+    )
     monkeypatch.setattr(run_diagnostics, "request_json", model)
     assert client.post(route, data=data, headers={"Origin": "https://other.invalid"}).status_code == 403
     assert client.post(route, data={"action": "diagnose"}, headers=ORIGIN).status_code == 403
@@ -161,16 +164,21 @@ def test_only_explicit_same_origin_request_can_trigger_one_local_diagnosis(env, 
     assert not (tmp_path / "logs" / f"diagnosis-{trace.run_id}.json").exists()
 
 
-def test_model_failures_are_private_and_retryable(env, monkeypatch):
+def test_model_failures_are_private_and_retryable(env, monkeypatch, capsys):
     client, route, data, config, _ = env
-    model = Mock(side_effect=[RuntimeError("private response"), {"assessment": "missing prompt"},
-                              {"assessment": "Check the formatting.", "prompt": "Reformat and verify."}])
+    model = create_autospec(
+        run_diagnostics.request_json,
+        side_effect=[RuntimeError("private response"), {"assessment": "missing prompt"},
+                     {"assessment": "Check the formatting.", "prompt": "Reformat and verify."}],
+    )
     monkeypatch.setattr(run_diagnostics, "request_json", model)
     for _ in range(2):
         assert client.post(route, data=data, headers=ORIGIN).status_code == 303
         assert run_diagnostics.process_diagnosis(config)
         html = client.get(route).text
         assert "Try again" in html and "private response" not in html and "missing prompt" not in html
+    stderr = capsys.readouterr().err
+    assert "RuntimeError" in stderr and "ValueError" in stderr and "private response" not in stderr
     assert client.post(route, data=data, headers=ORIGIN).status_code == 303
     assert run_diagnostics.process_diagnosis(config)
     assert "Reformat and verify." in client.get(route).text
@@ -178,7 +186,7 @@ def test_model_failures_are_private_and_retryable(env, monkeypatch):
 
 def test_worker_rechecks_active_policy_and_evidence(env, tmp_path, monkeypatch):
     client, route, data, config, trace = env
-    model = Mock()
+    model = create_autospec(run_diagnostics.request_json)
     monkeypatch.setattr(run_diagnostics, "request_json", model)
     for change in ({"allowed_repos": ["other/*"]}, {"mcp": {"enabled": True, "max_scopes": ["jobs:read"]}}):
         assert client.post(route, data=data, headers=ORIGIN).status_code == 303
@@ -229,7 +237,10 @@ def test_worker_uses_only_evidence_visible_without_the_experiment_mount(env, tmp
     from arondir.draft_agent import serve_drafts
 
     _, route, _, config, _ = env
-    model = Mock(return_value={"assessment": "Only the exit code is known.", "prompt": "Reproduce check 1."})
+    model = create_autospec(
+        run_diagnostics.request_json,
+        return_value={"assessment": "Only the exit code is known.", "prompt": "Reproduce check 1."},
+    )
     monkeypatch.setattr(run_diagnostics, "request_json", model)
     app = create_app(logs_dir=tmp_path / "logs", public_state_dir=tmp_path / "public-state", inbox_dir=tmp_path / "inbox")
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
@@ -257,7 +268,10 @@ def test_automatic_assessment_keeps_the_final_check_when_repair_is_unavailable(t
         trace.emit("job.failed", error_type="VerificationFailure")
     trace.emit("run.finished", success=False)
     config = {"data_dir": str(tmp_path), "allowed_repos": [REPO], "mcp": {"enabled": True}}
-    model = Mock(return_value={"assessment": "Check the output.", "prompt": "Run the checks."})
+    model = create_autospec(
+        run_diagnostics.request_json,
+        return_value={"assessment": "Check the output.", "prompt": "Run the checks."},
+    )
     monkeypatch.setattr(run_diagnostics, "request_json", model)
     for change in ({"allowed_repos": []}, {"mcp": {"enabled": False}},
                    {"mcp": {"enabled": True, "max_scopes": ["jobs:read"]}}):
@@ -266,3 +280,51 @@ def test_automatic_assessment_keeps_the_final_check_when_repair_is_unavailable(t
     run_diagnostics.schedule_failure(config, trace.run_id)
     assert run_diagnostics.process_diagnosis(config)
     assert json.loads(model.call_args.args[1][-1]["content"])["output"] == "lint failed"
+
+
+def test_process_diagnosis_calls_real_request_json_with_low_reasoning_and_retries_format(env, tmp_path):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    client, route, data, config, trace = env
+    seen = []
+    replies = [
+        json.dumps({"choices": [{"message": {"content": "not json"}, "finish_reason": "stop"}]}).encode(),
+        json.dumps({
+            "choices": [{
+                "message": {"content": json.dumps({"assessment": "Prettier flagged the file.", "prompt": "Format and rerun."})},
+                "finish_reason": "stop",
+            }]
+        }).encode(),
+    ]
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(replies.pop(0))
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Model) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            active_config = {
+                **config,
+                "endpoint": f"http://127.0.0.1:{server.server_port}/v1",
+                "model": "local",
+                "timeout": 10,
+                "reasoning_effort": "high",
+            }
+            assert client.post(route, data=data, headers=ORIGIN).status_code == 303
+            assert run_diagnostics.process_diagnosis(active_config)
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+    assert len(seen) == 2
+    assert all(req["reasoning_effort"] == "low" for req in seen)
+    assert "Prettier flagged the file." in client.get(route).text

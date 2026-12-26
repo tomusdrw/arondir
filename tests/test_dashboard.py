@@ -2102,3 +2102,20 @@ def test_overview_renders_direct_pr_links_and_rejects_untrusted_urls(tmp_path):
         'rel="noopener noreferrer">PR #50 '
     ) in home
     assert "other/repo/pull/99" not in home
+
+
+def test_autoresearch_summary_links_repository_and_full_head_sha(tmp_path):
+    from arondir.autoresearch_store import write_state
+    from arondir.dashboard import DashboardApp
+
+    jid = "a" * 32
+    head_sha = "0123456789abcdef0123456789abcdef01234567"
+    write_state(tmp_path / "state", jid, {
+        "job_id": jid, "repo": "acme/app", "goal_summary": "Speed up",
+        "status": "completed", "head": head_sha, "experiments": [],
+    })
+    app = DashboardApp(tmp_path / "logs", state=tmp_path / "state")
+    page = app._render_autoresearch_detail(app._load_job(jid), "tok")
+    assert 'href="https://github.com/acme/app"' in page
+    assert f'href="https://github.com/acme/app/commit/{head_sha}"' in page
+    assert f'title="{head_sha}"' in page and head_sha[:12] in page

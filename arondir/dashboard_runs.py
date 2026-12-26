@@ -76,14 +76,14 @@ def _run_status(events: list[dict], *, active: bool) -> tuple[str, str, str]:
 
 
 def source_for_url(repo: str, value: object) -> tuple[str, str, str]:
-    """Return (url, label, number) for a validated GitHub PR or issue in repo."""
+    """Return canonical (url, label, number) for a validated GitHub PR or issue in repo."""
     if not isinstance(value, str) or not REPO.fullmatch(repo) or repo.split("/")[1] in (".", ".."):
         return "", "", ""
-    target = SOURCE.fullmatch(value.strip())
+    target = SOURCE.fullmatch(value.strip().rstrip("/"))
     if not target or target["repo"].casefold() != repo.casefold():
         return "", "", ""
     label = "PR" if target["kind"] == "pull" else "Issue"
-    return value.strip(), label, target["number"]
+    return f'https://github.com/{target["repo"]}/{target["kind"]}/{target["number"]}', label, target["number"]
 
 
 def _run_source(repo: str, events: list[dict]) -> tuple[str, str, str]:
@@ -95,13 +95,18 @@ def _run_source(repo: str, events: list[dict]) -> tuple[str, str, str]:
     return "", "", ""
 
 
-def _run_ref(events: list[dict]) -> str:
+def _run_ref(events: list[dict], repo: str = "") -> str:
     for event in reversed(events):
         for key in ("pr", "issue"):
             val = event.get(key)
             if val not in (None, ""):
                 text = str(val).strip()
-                match = re.fullmatch(r"(?:https://github[.]com/[^/]+/[^/]+/(?:pull|issues)/|#)?([1-9][0-9]*)/?", text)
+                if text.startswith("https://"):
+                    target = SOURCE.fullmatch(text.rstrip("/"))
+                    if target and (not repo or target["repo"].casefold() == repo.casefold()):
+                        return f'#{target["number"]}'
+                    continue
+                match = re.fullmatch(r"#?([1-9][0-9]*)", text)
                 if match:
                     return f"#{match[1]}"
     return ""
@@ -187,7 +192,9 @@ class Run:
         self.blocker = _run_blocker(events)
         self.repo = slot.repo if slot else _last(events, "repo")
         self.source_url, self.source_label, self.source_number = _run_source(self.repo, events)
-        self.ref = f"#{self.source_number}" if self.source_number else _run_ref(events)
+        self.ref = f"#{self.source_number}" if self.source_number else _run_ref(events, self.repo)
+        if not self.source_url and slot and getattr(slot, "source_url", ""):
+            self.set_source(slot.source_url)
         self.stage = _last(events, "stage")
         self.research = _last(events, "research_id")
         self.job_id = _last(events, "job_id")

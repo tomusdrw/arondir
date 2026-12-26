@@ -234,6 +234,10 @@ class Harness:
         self.reasoning_effort = config.get("reasoning_effort", DEFAULT_REASONING_EFFORT)
         self.timeout = config["timeout"]
         self.rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
+        self._rules_file_explicit = bool(config.get(
+            "_rules_file_explicit",
+            "rules_file" in config and bool(str(config.get("rules_file", "")).strip()),
+        ))
         self.emit = emit
         self.toolchains = []
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", self.model):
@@ -272,6 +276,10 @@ class Harness:
                 self.emit("rules_file_warning", stage=stage, reason="rules_file exceeds 16 KiB")
                 return prompt
             rules = data.decode("utf-8").rstrip("\r\n")
+        except FileNotFoundError as exc:
+            if self._rules_file_explicit:
+                self.emit("rules_file_warning", stage=stage, reason=type(exc).__name__)
+            return prompt
         except (OSError, RuntimeError, ValueError) as exc:
             self.emit("rules_file_warning", stage=stage, reason=type(exc).__name__)
             return prompt
@@ -356,7 +364,8 @@ class Harness:
                     "/usr/bin/python3", "-I", "-c", _LAUNCH, "/opt/opencode", "run",
                     "--standalone", "--format", "json", "--model", f"arondir/{self.model}",
                     "--file", "/model/assignment.md", "--",
-                    "Read the attached assignment and carry it out in /workspace.",
+                    "Read the attached assignment and carry it out in /workspace. "
+                    "Follow the exact final output format requested in the assignment without extra prose.",
                 ]
                 try:
                     answer = _OpenCodeAnswer(lambda event, **fields: self.emit(event, stage=stage, **fields),

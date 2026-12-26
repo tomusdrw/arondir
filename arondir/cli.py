@@ -39,6 +39,7 @@ from .autoresearch_store import (
 from .cache import prune
 from .config import MCP_SCOPES, REPO_NAME, load
 from .coordination import WORK_TYPES
+from .dashboard_runs import source_for_url
 from .discovery import PreparationBlocked
 from .draft_agent import serve_drafts
 from .github import GitHub
@@ -325,10 +326,16 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
 def _job_status(job, config):
     repo = job.meta.get("target_repo")
     work_type = job.meta.get("work_type", "implementation")
-    return {
+    allowed_repo = repo if _repo_allowed(repo, config["allowed_repos"]) and REPO_NAME.fullmatch(repo) else None
+    raw_url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url")
+    url = source_for_url(allowed_repo, raw_url)[0] if allowed_repo else ""
+    status = {
         "work_type": work_type if work_type in WORK_TYPES else None,
-        "repo": repo if _repo_allowed(repo, config["allowed_repos"]) and REPO_NAME.fullmatch(repo) else None,
+        "repo": allowed_repo,
     }
+    if url:
+        status["url"] = url
+    return status
 
 
 class _Dispatch(Enum):
@@ -360,7 +367,7 @@ def _report_running(inbox, config, command, active, *, starting=None):
         # Older dashboards link to one live run. Keep that link on the oldest active job.
         first = running[0]
         inbox.set_worker_busy(True, command=command, run_id=first["run_id"], work_type=first["work_type"],
-                              repo=first["repo"], running=running)
+                              repo=first["repo"], url=first.get("url"), running=running)
     return _Dispatch.START
 
 
@@ -385,8 +392,9 @@ def _execute_job(job, config, trace):
         success = process_job(job, action, trace, alerts, config, notify=trace.command == "run")
     except Exception as exc:
         trace.emit("run.failed", **error_fields(exc))
+        url = job.meta.get("implementation_pr") or job.meta.get("source_pr_url") or job.meta.get("source_issue_url") or ""
         alerts.issue(job.key, "failed", f"{type(exc).__name__}. See the private run log for details.",
-                     repo=job.meta.get("target_repo", ""))
+                     repo=job.meta.get("target_repo", ""), url=url)
     finally:
         _finish_run(trace, config, success)
     return success

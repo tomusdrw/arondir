@@ -10,6 +10,7 @@ from . import ui
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .config import LOGIN, REPO_NAME
 from .dashboard_autoresearch import _HttpError
+from .dashboard_runs import source_for_url
 from .github import REPO
 from .inbox import _read_json
 from .ui import count_badge, escape, icon, section_heading, status_pill
@@ -202,7 +203,11 @@ def _trusted(repo, token, *, configured):
         token, "repo", repo, '<button class="ui-btn-text" name="action" value="revoke">Revoke trust</button>',
         f"Manage {repo}",
     )
-    return f'<div class="ui-repo">{icon("repo")}<strong>{escape(repo)}</strong>{control}</div>'
+    return (
+        f'<div class="ui-repo">{icon("repo")}<strong>'
+        f'<a class="ui-source-link" href="https://github.com/{escape(repo)}" rel="noopener noreferrer">'
+        f'{escape(repo)} {icon("external")}</a></strong>{control}</div>'
+    )
 
 
 def _stamp(value):
@@ -240,7 +245,10 @@ def _pr_event(item, now):
     if kind == "revoke":
         label = escape(repo)
     elif type(number) is int and number > 0:
-        label = f'<a href="https://github.com/{escape(repo)}/pull/{number}">{escape(repo)} #{number}</a>'
+        label = (
+            f'<a class="ui-source-link" href="https://github.com/{escape(repo)}/pull/{number}" '
+            f'rel="noopener noreferrer">{escape(repo)} #{number} {icon("external")}</a>'
+        )
     else:
         return ""
     return _history_row(item, label, _EVENTS[kind], now)
@@ -315,6 +323,12 @@ def _worker_notice(public_state, scan, poll, now):
         ) else "Current run"
         if _repo(worker.get("repo")):
             description += f' · {escape(worker["repo"])}'
+            url, label, number = source_for_url(worker["repo"], worker.get("url"))
+            if url:
+                description += (
+                    f' · <a class="ui-source-link" href="{escape(url)}" rel="noopener noreferrer">'
+                    f'{escape(label)} #{escape(number)} {icon("external")}</a>'
+                )
         start = ui.format_time(worker.get("updated_at"), now=now)
         timing = f"Started {start} · " if start else ""
         return (

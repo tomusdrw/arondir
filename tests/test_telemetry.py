@@ -255,3 +255,31 @@ def test_invalid_dashboard_address_does_not_break_alerts(tmp_path, monkeypatch, 
         assert bad_url not in body and "/runs/" not in body
         assert trace.path.name in body
 
+
+def test_email_metadata_table_includes_pull_request_row_and_execute_job_passes_url(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from arondir import cli
+
+    trace = Trace(tmp_path, "reviews")
+    alerts = Alerts(tmp_path, {"enabled": True, "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    sent = []
+    monkeypatch.setattr(alerts, "_send", sent.append)
+    pr_url = "https://github.com/example/widget/pull/51"
+    alerts.issue("job-51", "failed", "ResponseError", repo="example/widget", url=pr_url)
+    html = sent[0].get_body(("html",)).get_content()
+    assert "Pull request" in html and f'href="{pr_url}"' in html and "example/widget #51" in html
+
+    monkeypatch.setattr(cli, "_workflow", lambda *a: SimpleNamespace(
+        monitor=lambda _j: (_ for _ in ()).throw(RuntimeError("boom")),
+        run=lambda _j: (_ for _ in ()).throw(RuntimeError("boom")),
+    ))
+    monkeypatch.setattr(cli, "process_job", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("crash")))
+    job = SimpleNamespace(
+        key="job-exec", meta={"target_repo": "example/widget", "source_pr_url": pr_url},
+    )
+    issued = []
+    monkeypatch.setattr(cli, "Alerts", lambda *a: SimpleNamespace(issue=lambda *args, **kw: issued.append((args, kw))))
+    assert not cli._execute_job(job, {"data_dir": str(tmp_path), "email": {}}, Trace(tmp_path, "run"))
+    assert issued[0][1]["url"] == pr_url
+
