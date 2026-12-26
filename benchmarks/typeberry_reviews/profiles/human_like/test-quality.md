@@ -4,7 +4,7 @@ title: Test quality and assertions
 enabled: true
 severity: advisory
 scope: diff
-pass: craftsmanship
+pass: design
 paths:
   - "**/*.test.ts"
   - "**/test/**/*.ts"
@@ -16,7 +16,7 @@ Evaluate test reliability, realism, and maintainability.
 
 Look for:
 - Fragile mocks when real in-memory doubles (e.g. `InMemoryState`) exist.
-- Deleted assertions that leave tests vacuous without replacement or skip note.
+- Deleted tests, test files, or assertions that drop coverage without an equivalent replacement or explicit skip note.
 - Hardcoded protocol constants that should come from `chainSpec`.
 - Hardcoded sleeps or timeouts instead of relying on test timeouts or signals.
 - Multiple separate temp DB directories instead of one shared parent temp dir.
@@ -24,4 +24,4 @@ Look for:
 - Missing edge-case or benchmark variants (e.g. prefix collisions vs uniform keys).
 
 Cite existing test helpers found in the checkout.
-Keep suggestions brief and concrete.
+Keep suggestions brief and concrete; do not nitpick extra permutations when a focused regression test already pins the bug.

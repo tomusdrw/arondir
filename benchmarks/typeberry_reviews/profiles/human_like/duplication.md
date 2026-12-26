@@ -4,18 +4,19 @@ title: Avoid duplicated logic
 enabled: true
 severity: advisory
 scope: diff
-pass: craftsmanship
+pass: design
 paths:
   - "**"
 exclude: []
 requires_issues: false
 ---
-Search the checkout before flagging duplication or reimplementation.
+Search across sibling packages under `packages/jam/` and `packages/core/` before accepting a new algorithm or helper implementation.
 
 Check for existing utilities and helpers such as:
-- `Bytes.fill`, `sumU64`, `withAuxData`, `SortedArray`, `binary-merkleization`
+- `binary-merkleization`, `collections`, `numbers`, `bytes`, and `utils`
+- `Bytes.fill`, `sumU64`, `withAuxData`, `SortedArray`
 - `chainSpec` constants and `@typeberry/utils` (`name`, `version`)
 - Repeated payload/buffer builders across modified files
 
 Only cite symbols and file paths you verified exist in the checkout.
-Suggest reuse or extraction in 1-3 direct sentences.
+Suggest reuse or extraction into a shared package/helper in 1-3 direct sentences.

@@ -780,7 +780,7 @@ def test_global_rule_private_prose_is_blocked_on_review_output_and_non_automatic
     assert "pending" not in job.local
 
 
-def test_named_passes_without_default_still_receive_repo_instructions_and_legacy_guidance_on_pass0(tmp_path):
+def test_named_passes_all_receive_repo_instructions_and_legacy_guidance(tmp_path):
     repo = "org/repo"
     repo_toml = (
         '[review]\n'
@@ -826,8 +826,9 @@ def test_named_passes_without_default_still_receive_repo_instructions_and_legacy
     assert "Preserve deterministic ordering in outputs." in prompts[0]
     assert '"question"' not in prompts[0]
     assert "Review pass: design" in prompts[1]
-    assert "Always verify public API backwards compatibility." not in prompts[1]
-    assert "Preserve deterministic ordering in outputs." not in prompts[1]
+    assert "Always verify public API backwards compatibility." in prompts[1]
+    assert "Preserve deterministic ordering in outputs." in prompts[1]
+    assert "do not invent nitpicks or restyle clean code" in prompts[1]
 
 
 def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
@@ -1188,6 +1189,9 @@ def test_pass2_confirmed_blocker_suppresses_duplicate_advisory_from_other_pass(t
 
     assert len(prompts) == 3
     assert "Return ONLY one raw JSON object starting with '{'" in prompts[0]
+    assert "Focus strictly on the active rules for this pass" in prompts[0]
+    assert "falsify" in prompts[2]
+    assert "package-wide vs per-item" in prompts[2]
     comments = github.review.call_args.args[2]["comments"]
     assert [(c["line"], c["body"]) for c in comments] == [
         (1, "**[blocking · defects]** Confirmed blocker on line 1."),

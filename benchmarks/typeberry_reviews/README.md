@@ -22,9 +22,10 @@ During replay, `OfflineTargetGit` fetches only those two commits from a local ba
 ## Profiles
 
 - **Baseline** (no `--rules-dir`): Arondir's 6 built-in rules in a single default pass (+ Pass 2 verification).
-- **`profiles/human_like/`**: 2 focused passes (`max_passes = 2`):
+- **`profiles/human_like/`**: 3 focused passes (`max_passes = 3`):
   - `default` (blocking): `defects` (Typeberry override), `closing-issues`
-  - `craftsmanship` (advisory): `alternatives`, `repo-fit`, `api-encapsulation`, `duplication`, `consistency`, `typeberry-idioms`, `test-quality`
+  - `conventions` (advisory): `consistency`, `spec-traceability`, `logging-naming`, `typeberry-idioms`
+  - `design` (advisory): `alternatives`, `repo-fit`, `api-encapsulation`, `duplication`, `test-quality`
 
 ## Commands
 
@@ -40,7 +41,7 @@ uv run python -m arondir.review_benchmark run \
   --dataset benchmarks/typeberry_reviews/dataset.json \
   --mirror ~/.cache/arondir-bench/typeberry.git \
   --rules-dir benchmarks/typeberry_reviews/profiles/human_like \
-  --max-passes 2 \
+  --max-passes 3 \
   --dry-run \
   --out /tmp/dry-run.json
 
@@ -60,8 +61,8 @@ uv run python -m arondir.review_benchmark run \
   --mirror ~/.cache/arondir-bench/typeberry.git \
   --cases 833,746,1027,895 \
   --rules-dir benchmarks/typeberry_reviews/profiles/human_like \
-  --max-passes 2 \
-  --reasoning-effort low \
+  --max-passes 3 \
+  --reasoning-effort high \
   --timeout 600 \
   --judge \
   --out /tmp/pilot-human-like.json

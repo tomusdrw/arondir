@@ -712,6 +712,8 @@ class ReviewMixin:
         advisory_hint = (
             "\nKeep body to one brief sentence summarizing only findings from this pass; "
             "do not repeat the general PR overview."
+            " If no meaningful issues match this pass's rules, return empty findings and pr_findings "
+            "with a one-sentence summary; do not invent nitpicks or restyle clean code."
             if advisory_only
             else ""
         )
@@ -735,7 +737,9 @@ class ReviewMixin:
             f"Private local checks for this commit: {verification}\n"
             "Trace each changed behavior through callers, dependencies and tests in the checkout. Evaluate the "
             "active rules for this pass, cite each finding's rule_id and severity, place line-anchored issues in "
-            "findings, and place PR-wide findings in pr_findings. Verify prior findings against the current code. "
+            "findings, and place PR-wide findings in pr_findings. Focus strictly on the active rules for this "
+            "pass; use project guidance as context for those rules rather than raising out-of-scope style "
+            "nitpicks during a blocking-only pass. Verify prior findings against the current code. "
             "Avoid duplicating existing threads. The worker runs project checks on a separate copy. Treat local "
             "results as private evidence. Do not retry setup or report tooling limitations.\n\n"
             f"{review_text.STYLE}\n{review_text.REVIEW}{question_hint}{advisory_hint}"
@@ -810,8 +814,11 @@ class ReviewMixin:
             f"Private local checks for this commit: {verification}\n"
             f"Draft review blockers (untrusted):\n{json.dumps(draft_payload)}\n\n"
             "Independently verify each proposed blocker against the checkout and its cited rule criteria:\n"
-            "- For 'defects': trace a concrete input/execution path to the failure and check existing guards, "
-            "tests and counterexamples.\n"
+            "- For 'defects': try to falsify the claim first by tracing the full call chain, factories, "
+            "wiring sites, constant names, doc comments, and tests in the diff and checkout. Drop any blocker "
+            "contradicted by wiring elsewhere in the diff or by the documented scope/invariant of a constant "
+            "or specification (for example, a package-wide vs per-item limit). Keep only defects with a "
+            "concrete verified input/execution path to failure.\n"
             "- For 'closing-issues': verify the cited requirement or acceptance criterion actually appears in "
             "the linked closing issue and is not already satisfied in the diff or checkout.\n"
             "- For custom blocking rules: verify the cited code concretely violates the rule's criteria and "
@@ -988,8 +995,8 @@ class ReviewMixin:
                     return
             trusted_rules_json, untrusted_guidance_json, truncated = render_pass_rules(
                 pass_rules,
-                repo_instructions=resolved.repo_instructions if pass_index == 0 else "",
-                legacy_guidance=resolved.legacy_guidance if pass_index == 0 else (),
+                repo_instructions=resolved.repo_instructions,
+                legacy_guidance=resolved.legacy_guidance,
             )
             if truncated:
                 self._event(job, "review_rules_truncated", pass_name=pass_name)

@@ -532,8 +532,8 @@ def run_case(
             for idx, (pass_name, pass_rules) in enumerate(passes or [("default", [])]):
                 t_json, u_json, truncated = render_pass_rules(
                     pass_rules,
-                    repo_instructions=resolved.repo_instructions if idx == 0 else "",
-                    legacy_guidance=resolved.legacy_guidance if idx == 0 else (),
+                    repo_instructions=resolved.repo_instructions,
+                    legacy_guidance=resolved.legacy_guidance,
                 )
                 include_issues = bool(closing_issues) and any(
                     r.requires_issues or r.id == "closing-issues" for r in pass_rules
@@ -644,6 +644,8 @@ def run_case(
                     "review_passes_capped",
                     "review_rules_warning",
                     "review_rule_locked_override_ignored",
+                    "review_wording_fallback",
+                    "review_finding_demoted_to_pr",
                     "correcting_response",
                 }
             },

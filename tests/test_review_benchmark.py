@@ -165,7 +165,7 @@ def test_offline_target_git_and_replay_github_prevent_leakage(tmp_path):
     assert gh.submitted_payload == payload
 
 
-def test_human_like_profile_loads_cleanly_and_plans_two_passes(tmp_path):
+def test_human_like_profile_loads_cleanly_and_plans_three_passes(tmp_path):
     mirror, case = _make_temp_mirror(tmp_path)
     target = OfflineTargetGit(
         tmp_path / "target",
@@ -187,14 +187,54 @@ def test_human_like_profile_loads_cleanly_and_plans_two_passes(tmp_path):
         has_closing_issues=False,
     )
     assert resolved.warnings == []
-    passes, capped = plan_review_passes(resolved.rules, max_passes=2)
+    passes, capped = plan_review_passes(resolved.rules, max_passes=3)
     assert capped is False
-    assert [name for name, _ in passes] == ["default", "craftsmanship"]
+    assert [name for name, _ in passes] == ["default", "conventions", "design"]
     by_pass = {name: [r.id for r in rules] for name, rules in passes}
     assert by_pass["default"] == ["defects"]
-    assert "typeberry-idioms" in by_pass["craftsmanship"]
-    assert "test-quality" in by_pass["craftsmanship"]
-    assert "api-encapsulation" in by_pass["craftsmanship"]
+    assert {"consistency", "logging-naming", "typeberry-idioms"}.issubset(by_pass["conventions"])
+    assert "spec-traceability" not in by_pass["conventions"]
+    assert {"api-encapsulation", "test-quality", "alternatives", "duplication"}.issubset(by_pass["design"])
+
+    # Verify spec-traceability activates for packages/jam/**/*.ts changes.
+    jam_work = tmp_path / "jam_seed"
+    jam_work.mkdir()
+    _git(jam_work, "init", "-b", "main")
+    _git(jam_work, "config", "user.name", "Test")
+    _git(jam_work, "config", "user.email", "test@example.invalid")
+    (jam_work / "packages" / "jam" / "host").mkdir(parents=True)
+    (jam_work / "packages" / "jam" / "host" / "fetch.ts").write_text("export const v = 1;\n")
+    _git(jam_work, "add", ".")
+    _git(jam_work, "commit", "-m", "base")
+    jam_base = _git(jam_work, "rev-parse", "HEAD")
+    (jam_work / "packages" / "jam" / "host" / "fetch.ts").write_text("export const v = 2;\n")
+    _git(jam_work, "add", ".")
+    _git(jam_work, "commit", "-m", "head")
+    jam_head = _git(jam_work, "rev-parse", "HEAD")
+    jam_mirror = tmp_path / "jam_mirror.git"
+    subprocess.run(["git", "clone", "--bare", str(jam_work), str(jam_mirror)], check=True, capture_output=True)
+    jam_target = OfflineTargetGit(
+        tmp_path / "jam_target",
+        case["repo"],
+        "arondir-bench",
+        mirror=jam_mirror,
+        base_sha=jam_base,
+        head_sha=jam_head,
+    )
+    jam_target.fetch_pull(1, jam_head)
+    jam_target.fetch_branch("main")
+    jam_resolved = resolve_review_rules(
+        jam_target,
+        jam_base,
+        jam_head,
+        rules_dir=str(_HUMAN_LIKE_DIR),
+        rules_dir_explicit=True,
+        has_closing_issues=False,
+    )
+    jam_passes, jam_capped = plan_review_passes(jam_resolved.rules, max_passes=3)
+    assert jam_capped is False
+    jam_by_pass = {name: [r.id for r in rules] for name, rules in jam_passes}
+    assert {"spec-traceability", "logging-naming", "typeberry-idioms"}.issubset(jam_by_pass["conventions"])
 
 
 def test_default_bench_config_leaves_rules_file_empty(tmp_path):
@@ -222,12 +262,12 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
         case,
         mirror=mirror,
         rules_dir=str(_HUMAN_LIKE_DIR),
-        max_passes=2,
+        max_passes=3,
         dry_run=True,
     )
     assert dry["status"] == "dry_run_ok"
     assert dry["rule_warnings"] == []
-    assert [p["pass_name"] for p in dry["passes"]] == ["default", "craftsmanship"]
+    assert [p["pass_name"] for p in dry["passes"]] == ["default", "conventions", "design"]
 
     # Fake harness triggering Pass 1 blocker -> Pass 2 downgrade to COMMENT while preserving advisory.
     calls = []
@@ -254,7 +294,7 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
                     }],
                     "pr_findings": [],
                 })
-            if "Review pass: craftsmanship" in prompt:
+            if "Review pass: conventions" in prompt:
                 return json.dumps({
                     "verdict": "COMMENT",
                     "body": "Minor cleanup suggested.",
@@ -277,6 +317,14 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
                     ],
                     "pr_findings": [],
                 })
+            if "Review pass: design" in prompt:
+                return json.dumps({
+                    "verdict": "COMMENT",
+                    "body": "Design looks clean.",
+                    "terminal": False,
+                    "findings": [],
+                    "pr_findings": [],
+                })
             # Pass 2 verification downgrades blocker to advisory COMMENT
             assert "verification pass" in prompt.lower()
             return json.dumps({
@@ -297,7 +345,7 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
         case,
         mirror=mirror,
         rules_dir=str(_HUMAN_LIKE_DIR),
-        max_passes=2,
+        max_passes=3,
         harness_factory=FakeHarness,
     )
     assert res["status"] == "ok"
@@ -305,8 +353,8 @@ def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
     assert res["pass2_blockers_before"] == 1
     assert res["pass2_blockers_after"] == 0
     assert res["verdict"] == "COMMENT"
-    assert len(calls) == 3
-    assert res["usage"] == {"input": 300, "output": 120, "reasoning": 60}
+    assert len(calls) == 4
+    assert res["usage"] == {"input": 400, "output": 160, "reasoning": 80}
     assert {f["rule_id"] for f in res["findings"]} == {"defects", "typeberry-idioms"}
 
 
