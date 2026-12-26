@@ -308,6 +308,7 @@ class BenchmarkWorkflow(Workflow):
         merged,
         closing_issues,
         fields,
+        verify_profile=None,
     ):
         self.pre_pass2_merged = json.loads(json.dumps(merged, default=str))
         if self.disable_pass2:
@@ -330,6 +331,7 @@ class BenchmarkWorkflow(Workflow):
             merged,
             closing_issues,
             fields,
+            verify_profile=verify_profile,
         )
 
     def _format_review_output(self, job, target, base, sha, merged, *, extra_private=()):
