@@ -153,11 +153,13 @@ list everywhere (capabilities, `Store`, `Workflow._repo`,
 - Now a pattern list. `AssignedPull.enabled()` switches membership from
   `self.repo in config[...]` to `_repo_allowed(self.repo, ...)`.
 - Discovery (`assigned_jobs`, running under `github_task(PR_MAINTENANCE)`)
-  expands `owner/*` entries with `GitHub.owner_repos(owner)` and calls
-  `assigned_pull_numbers` per exact repo; exact entries are used as-is.
-  A failed listing skips the wildcard entries for that pass and keeps
-  exact entries (fail-soft). `assigned_jobs` keeps its ceiling filter;
-  a wildcard entry passes it when the ceiling contains the same pattern.
+  resolves `owner/*` entries with the `assigned_issue_urls` search
+  (which handles `--owner`) and filters hits to pull URLs, while exact
+  entries keep the per-repo `assigned_pull_numbers` REST call. Both feed
+  one per-repo discovery path, deduped by PR URL. A failed search skips
+  the wildcard entries for that pass and keeps exact entries (fail-soft).
+  `assigned_jobs` keeps its ceiling filter; a wildcard entry passes it
+  when the ceiling contains the same pattern.
 
 ### 4.5 `reviews.trusted_repos`
 

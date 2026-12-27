@@ -59,24 +59,24 @@ def test_discovery_checks_runtime_scope_before_reading_assignments(tmp_path):
     gh.assigned_pull_numbers.assert_called_once_with(REPO, "Worker")
 
 
-def test_wildcard_discovery_expands_owner_repos(tmp_path):
+def test_wildcard_discovery_uses_search_urls(tmp_path):
     config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
-    gh.owner_repos.return_value = [REPO, "example/other"]
-    gh.assigned_pull_numbers.side_effect = lambda repo, login: [12] if repo == REPO else []
+    gh.assigned_issue_urls.return_value = [URL, f"https://github.com/{REPO}/issues/9"]
     worker = Workflow(config, None, Mock(), github=gh)
     assert [job.url for job in assigned_jobs(worker, set())] == [URL]
-    gh.owner_repos.assert_called_once_with("example")
+    gh.assigned_issue_urls.assert_called_once_with("example/*", "Worker")
+    gh.assigned_pull_numbers.assert_not_called()
 
 
-def test_wildcard_listing_failure_still_discovers_exact_entries(tmp_path):
+def test_wildcard_search_failure_still_discovers_exact_entries(tmp_path):
     config = parse(BASE + 'auto_merge_assigned_prs = ["example/*", "example/project"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
-    gh.owner_repos.side_effect = GitHubError("boom")
+    gh.assigned_issue_urls.side_effect = GitHubError("boom")
     gh.assigned_pull_numbers.return_value = [12]
     worker = Workflow(config, None, Mock(), github=gh)
     assert [job.url for job in assigned_jobs(worker, set())] == [URL]
@@ -88,11 +88,21 @@ def test_wildcard_expansion_runs_under_maintenance_identity(tmp_path):
     gh = Mock(spec=GitHub)
     order = []
     gh.login.side_effect = lambda: order.append("login") or "worker"
-    gh.owner_repos.side_effect = lambda owner: order.append("expand") or [REPO]
+    gh.assigned_issue_urls.side_effect = lambda scope, login: order.append("search") or [URL]
+    worker = Workflow(config, None, Mock(), github=gh)
+    assert [job.url for job in assigned_jobs(worker, set())] == [URL]
+    assert order == ["login", "search"]
+
+
+def test_overlapping_exact_and_wildcard_scopes_yield_each_pr_once(tmp_path):
+    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*", "example/project"]', tmp_path / "cfg")
+    config.update(data_dir=str(tmp_path))
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "worker"
+    gh.assigned_issue_urls.return_value = [URL]
     gh.assigned_pull_numbers.return_value = [12]
     worker = Workflow(config, None, Mock(), github=gh)
     assert [job.url for job in assigned_jobs(worker, set())] == [URL]
-    assert order == ["login", "expand"]
 
 
 @pytest.fixture

@@ -138,22 +138,9 @@ def assigned_jobs(worker, managed_prs):
         except (GitHubError, WorkflowError) as error:
             worker.emit("assignment_deferred", assignment="assigned-prs", reason=str(error))
             return
-        # Expand owner/* scopes to the exact repos visible to this identity.
-        repos = []
-        for entry in scoped:
-            if entry.endswith("/*"):
-                try:
-                    repos.extend(worker.github.owner_repos(entry[:-2]))
-                except GitHubError as error:
-                    worker.emit("assignment_deferred", assignment=entry, reason=str(error))
-            elif entry not in repos:
-                repos.append(entry)
-        for repo in repos:
-            try:
-                numbers = set(worker.github.assigned_pull_numbers(repo, worker.owner))
-            except GitHubError as error:
-                worker.emit("assignment_deferred", assignment=repo, reason=str(error))
-                continue
+        yielded = set()
+
+        def discover_repo(repo, numbers):
             expired = []
             for url, row in state["pulls"].items():
                 match = SOURCE.fullmatch(url)
@@ -175,5 +162,29 @@ def assigned_jobs(worker, managed_prs):
             for number in numbers:
                 if type(number) is int and number > 0:
                     job = AssignedPull(worker, state, repo, number, state_lock=state_lock)
-                    if job.url not in managed_prs:
+                    if job.url not in managed_prs and job.url not in yielded:
+                        yielded.add(job.url)
                         yield job
+
+        for entry in scoped:
+            if entry.endswith("/*"):
+                try:
+                    urls = worker.github.assigned_issue_urls(entry, worker.owner)
+                except GitHubError as error:
+                    worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+                    continue
+                by_repo = {}
+                for url in urls:
+                    match = SOURCE.fullmatch(url)
+                    if not match or match["kind"] != "pull" or not _repo_allowed(match["repo"], config["allowed_repos"]):
+                        continue
+                    by_repo.setdefault(match["repo"], set()).add(int(match["number"]))
+                for repo, numbers in by_repo.items():
+                    yield from discover_repo(repo, numbers)
+                continue
+            try:
+                numbers = set(worker.github.assigned_pull_numbers(entry, worker.owner))
+            except GitHubError as error:
+                worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+                continue
+            yield from discover_repo(entry, numbers)
