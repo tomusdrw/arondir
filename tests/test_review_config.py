@@ -79,6 +79,12 @@ def test_shared_policy_cannot_set_auto_review_repos(tmp_path):
         review_config._apply_shared(config, config["reviews"], '[reviews]\nauto_review_repos = ["group:core"]')
 
 
+def test_shared_policy_unknown_group_is_rejected(tmp_path):
+    config = config_for(tmp_path, '[reviews]\nenabled = true\n')
+    with pytest.raises(ValueError, match="unknown group:missing"):
+        review_config._apply_shared(config, config["reviews"], '[reviews]\ntrusted_repos = ["group:missing"]')
+
+
 def test_auto_review_accepts_owner_wildcard_within_ceiling(tmp_path):
     cfg = config_for(tmp_path, APP + '[reviews]\nauto_review_repos = ["Org/*"]')
     assert cfg["reviews"]["auto_review_repos"] == ["org/*"]

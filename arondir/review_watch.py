@@ -251,6 +251,7 @@ class ReviewWatch:
             self.state.pop("discovery", None)
             self.state.pop("auto_scan", None)
             self.state.pop("ledger", None)
+            self.state.pop("auto_expansion", None)
             for row in self.rows.values():
                 row.pop("idle", None)
                 row.pop("change", None)
@@ -424,7 +425,7 @@ class ReviewWatch:
         cache = self.state.get("installation_check")
         if (isinstance(cache, dict) and isinstance(cache.get("missing"), list)
                 and 0 <= self.now - cache.get("at", -1) < _DISCOVERY_SECONDS):
-            return cache["missing"]
+            return [repo for repo in cache["missing"] if self._valid_repo(repo)]
         exact = list(dict.fromkeys(
             pattern.lower() for pattern in self.policy["trusted_repos"] + self.auto_patterns
             if not pattern.endswith("/*")))
@@ -433,11 +434,17 @@ class ReviewWatch:
             for owner in dict.fromkeys(repo.split("/")[0] for repo in exact):
                 visible.update(repo.lower() for repo in self.github.owner_repos(owner))
         except GitHubError:
-            return cache.get("missing", []) if isinstance(cache, dict) else []
+            if isinstance(cache, dict) and isinstance(cache.get("missing"), list):
+                return [repo for repo in cache["missing"] if self._valid_repo(repo)]
+            return []
         missing = [repo for repo in exact if repo not in visible]
         self.state["installation_check"] = {"at": self.now, "missing": missing}
         self.save()
         return missing
+
+    @staticmethod
+    def _valid_repo(value):
+        return isinstance(value, str) and REPO.fullmatch(value) and value.split("/")[1] not in {".", ".."}
 
     def publish(self, *, reviewing=None):
         requests = []

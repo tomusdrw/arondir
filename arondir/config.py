@@ -45,18 +45,6 @@ def _choice_list(value: object, allowed: tuple[str, ...], field: str) -> list[st
     return list(dict.fromkeys(value))
 
 
-def exact_repos(value, allowed, field):
-    from .github import REPO
-    from .inbox import _repo_allowed
-
-    if not isinstance(value, list) or not all(
-        isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}
-        and _repo_allowed(repo, allowed) for repo in value
-    ):
-        raise ValueError(f"{field} must list exact repositories within allowed_repos")
-    return list(dict.fromkeys(repo.lower() for repo in value))
-
-
 def _repo_pattern(value, field):
     if not isinstance(value, str) or not REPO_NAME.fullmatch(value) or value.split("/")[1] in {".", ".."}:
         raise ValueError(f"{field} must list owner/repository or owner/* entries")
@@ -72,6 +60,8 @@ def parse_repo_groups(raw):
     groups = {}
     for name, entries in raw.items():
         key = name.lower() if isinstance(name, str) else ""
+        if key in groups:
+            raise ValueError(f"repo_groups.{name} duplicates an earlier group name")
         if not _GROUP_NAME.fullmatch(key) or not isinstance(entries, list) or not entries:
             raise ValueError(f"repo_groups.{name} must be a non-empty list under a name like 'core'")
         seen = []

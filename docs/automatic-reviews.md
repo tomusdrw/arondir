@@ -29,6 +29,8 @@ Only the local `auto_review_repos` list supplies discovery targets and consent. 
 
 ### Repo groups
 
+The three layers are **ceiling** (`allowed_repos`), **opt-in** (the review lists below) and **reach** (the App installation must cover the repo, or the Reviews panel warns).
+
 Define sets once under `[repo_groups]` and reference them with a `group:` prefix from `allowed_repos`, `auto_merge_assigned_prs`, `reviews.trusted_repos` and `reviews.auto_review_repos`. Groups hold exact repos or `owner/*` patterns and are expanded at validation time; adding a repo to a group updates every list that references it. An `owner/*` entry in `trusted_repos` or `auto_merge_assigned_prs` grants that behaviour for the whole owner, and an `owner/*` entry in `auto_review_repos` is expanded once per discovery window from the owner's visible repositories (fail-soft: exact entries still scan, one scan error is counted). The shared review policy may use `group:` references only for `trusted_repos`, resolved against the local `[repo_groups]`. The Reviews panel warns when an exact opted-in repo is not visible to the configured GitHub App installation; wildcard entries are not enumerated for that warning.
 
 For other bots excluded from unsolicited reviews, a direct request or authorized command uses the usual request-only consent path. Require a dashboard grant or trusted repository and keep draft access and check creation disabled on that path. The app and owner exceptions still require their local opt-ins. Disabling either exception restores the usual self-review guard.

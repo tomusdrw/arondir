@@ -347,6 +347,8 @@ Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended
 
 #### Repo groups
 
+Access control is three layers, in order: **ceiling** (`allowed_repos` — the worker may never go outside it), **opt-in** (`trusted_repos`, `auto_review_repos`, `auto_merge_assigned_prs` — what extra behaviour a repo gets), and **reach** (the GitHub App installation must actually cover the repo, otherwise the Reviews panel warns).
+
 Define a set of repos once and reuse it in `allowed_repos`, `auto_merge_assigned_prs`, `reviews.trusted_repos` and `reviews.auto_review_repos` with a `group:` prefix — adding a repo to a group updates every list that references it:
 
 ```toml

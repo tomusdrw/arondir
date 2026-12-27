@@ -49,6 +49,11 @@ def test_parse_repo_groups_deduplicates_and_lowercases():
     }
 
 
+def test_parse_repo_groups_rejects_case_colliding_names():
+    with pytest.raises(ValueError, match="repo_groups"):
+        parse_repo_groups({"Core": ["example/app"], "core": ["example/other"]})
+
+
 def test_unknown_group_is_an_error(tmp_path):
     with pytest.raises(ValueError, match="group:missing"):
         parse(BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["group:missing"]') + GROUPS,

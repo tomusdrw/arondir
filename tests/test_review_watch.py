@@ -1477,6 +1477,33 @@ def test_installation_missing_empty_for_user_identity_with_app_configured(app_ca
     calls.assert_not_called()
 
 
+def test_installation_missing_cache_filters_invalid_entries(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/lib"], trusted_repos=["acme/docs"])
+    (case.root / "review-watch.json").write_text(json.dumps({
+        "owner": "worker", "requests": {}, "trusted_repos": {},
+        "installation_check": {"at": 0, "missing": ["acme/docs", "bad", "acme/."]},
+    }))
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert case.state()["installation_missing"] == ["acme/docs"]
+
+
+def test_auto_expansion_cache_is_invalidated_on_scope_change(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/*"], trusted_repos=[])
+    calls = []
+    case.github.owner_repos = lambda owner: calls.append(owner) or ["acme/lib"]
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert calls == ["acme"]
+    case.config["allowed_repos"] = ["acme/*", "other/*"]
+    case.poll(1)
+    assert calls == ["acme", "acme"]
+
+
 @pytest.mark.parametrize("author", ["dev", "Worker"])
 def test_auto_review_discovers_open_pr_without_request_and_posts_as_app(auto_case, author):
     case = auto_case
