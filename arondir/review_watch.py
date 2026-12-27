@@ -258,11 +258,14 @@ class ReviewWatch:
                 row.pop("last_event", None)
         filters = [self.auto_owner, self.auto_self, self.auto_bots, self.auto_drafts, self.publish_checks]
         if (self.state.get("auto_review_repos", []) != self.auto_repos
+                or self.state.get("auto_patterns") != self.auto_patterns
                 or self.state.get("auto_filters") != filters):
             self.state["auto_review_repos"] = self.auto_repos
+            self.state["auto_patterns"] = self.auto_patterns
             self.state["auto_filters"] = filters
             self.state.pop("discovery", None)
             self.state.pop("auto_scan", None)
+            self.state.pop("auto_expansion", None)
             for row in self.rows.values():
                 row.pop("idle", None)
                 row.pop("change", None)
@@ -423,22 +426,26 @@ class ReviewWatch:
         if not getattr(self.worker, "github_app", None):
             return []
         cache = self.state.get("installation_check")
-        if (isinstance(cache, dict) and isinstance(cache.get("missing"), list)
+        exact = [repo for repo in dict.fromkeys(
+            pattern.lower() for pattern in self.policy["trusted_repos"] + self.auto_patterns
+            if not pattern.endswith("/*")) if self.allowed(repo)]
+        app = getattr(self.worker, "github_app", None)
+        key = digest([exact, self.config.get("allowed_repos"),
+                      [app.app_id, app.installation_id] if app else None])
+        if (isinstance(cache, dict) and cache.get("key") == key
+                and isinstance(cache.get("missing"), list)
                 and 0 <= self.now - cache.get("at", -1) < _DISCOVERY_SECONDS):
             return [repo for repo in cache["missing"] if self._valid_repo(repo)]
-        exact = list(dict.fromkeys(
-            pattern.lower() for pattern in self.policy["trusted_repos"] + self.auto_patterns
-            if not pattern.endswith("/*")))
         try:
             visible = set()
             for owner in dict.fromkeys(repo.split("/")[0] for repo in exact):
                 visible.update(repo.lower() for repo in self.github.owner_repos(owner))
         except GitHubError:
-            if isinstance(cache, dict) and isinstance(cache.get("missing"), list):
+            if isinstance(cache, dict) and cache.get("key") == key and isinstance(cache.get("missing"), list):
                 return [repo for repo in cache["missing"] if self._valid_repo(repo)]
             return []
         missing = [repo for repo in exact if repo not in visible]
-        self.state["installation_check"] = {"at": self.now, "missing": missing}
+        self.state["installation_check"] = {"at": self.now, "missing": missing, "key": key}
         self.save()
         return missing
 

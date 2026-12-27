@@ -401,7 +401,10 @@ class GitHub:
             try:
                 items = self._items(path, endpoint=endpoint, sort="full_name", direction="asc")
                 break
-            except GitHubError:
+            except GitHubError as error:
+                # Only a 404 means "not an org"; other failures must surface.
+                if "HTTP 404" not in str(error):
+                    raise
                 continue
         if items is None:
             raise GitHubError(f"GitHub owner_repos failed for {owner}")

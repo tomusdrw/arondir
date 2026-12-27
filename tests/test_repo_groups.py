@@ -138,7 +138,7 @@ def test_owner_repos_lists_org_repos_and_filters(monkeypatch):
 
 def test_owner_repos_falls_back_to_users(monkeypatch):
     run = Mock(side_effect=[
-        subprocess.CompletedProcess([], 1, "", "404 Not Found"),
+        subprocess.CompletedProcess([], 1, "", "HTTP 404 Not Found"),
         _page([{"id": 1, "full_name": "Worker/Repo"}]),
     ])
     monkeypatch.setattr(subprocess, "run", run)
@@ -150,3 +150,11 @@ def test_owner_repos_raises_when_both_endpoints_fail(monkeypatch):
     monkeypatch.setattr(subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 1, "", "404")))
     with pytest.raises(GitHubError):
         GitHub().owner_repos("Nobody")
+
+
+def test_owner_repos_does_not_fall_back_on_403(monkeypatch):
+    run = Mock(return_value=subprocess.CompletedProcess([], 1, "", "HTTP 403 Forbidden"))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(GitHubError, match="HTTP 403"):
+        GitHub().owner_repos("Acme")
+    assert run.call_count == 1

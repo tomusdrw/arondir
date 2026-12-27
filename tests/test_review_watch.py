@@ -1484,6 +1484,7 @@ def test_installation_missing_cache_filters_invalid_entries(app_case):
         "owner": "worker", "requests": {}, "trusted_repos": {},
         "installation_check": {"at": 0, "missing": ["acme/docs", "bad", "acme/."]},
     }))
+    case.github.owner_repos = lambda owner: ["acme/lib"]
     case.github.review_command_pulls = lambda slug: []
     case.github.open_review_pulls = lambda repos, **kw: ([], set())
     case.poll()
@@ -1502,6 +1503,48 @@ def test_auto_expansion_cache_is_invalidated_on_scope_change(app_case):
     case.config["allowed_repos"] = ["acme/*", "other/*"]
     case.poll(1)
     assert calls == ["acme", "acme"]
+
+
+def test_auto_pattern_change_invalidates_discovery_cache(app_case):
+    case = app_case
+    case.config["allowed_repos"] = ["acme/*", "other/*"]
+    case.config["reviews"].update(auto_review_repos=["acme/*"], trusted_repos=[])
+    case.github.owner_repos = lambda owner: ["acme/lib"] if owner == "acme" else ["other/lib"]
+    seen = []
+    case.github.open_review_pulls = lambda repos, **kw: seen.append(list(repos)) or ([], set())
+    case.github.review_command_pulls = lambda slug: []
+    case.poll()
+    assert seen == [["acme/lib"]]
+    case.config["reviews"]["auto_review_repos"] = ["other/*"]
+    case.poll(1)
+    assert seen == [["acme/lib"], ["other/lib"]]
+
+
+def test_installation_missing_cache_is_keyed_by_opt_ins(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/docs"])
+    case.github.owner_repos = lambda owner: []
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert case.state()["installation_missing"] == ["acme/docs"]
+    case.config["reviews"]["trusted_repos"] = ["acme/other"]
+    case.poll(1)
+    assert case.state()["installation_missing"] == ["acme/other"]
+
+
+def test_installation_missing_filters_outside_ceiling(tmp_path):
+    from arondir.review_watch import ReviewWatch
+    from types import SimpleNamespace
+
+    worker = Mock()
+    worker.github_app = SimpleNamespace(app_id=42, installation_id=88)
+    worker.github.owner_repos.return_value = ["acme/docs"]
+    config = {"owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["acme/*"],
+              "reviews": {"auto_review_repos": [], "trusted_repos": ["other/lib", "acme/docs"]}}
+    watch = ReviewWatch(config, worker, {"trusted_repos": ["other/lib", "acme/docs"]}, now=0)
+    assert watch._installation_missing() == []
+    worker.github.owner_repos.assert_called_once_with("acme")
 
 
 @pytest.mark.parametrize("author", ["dev", "Worker"])
