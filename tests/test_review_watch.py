@@ -242,7 +242,7 @@ def test_review_edits_only_author_text_and_recovers_the_accepted_review(case):
     }
     submission, = case.github.submissions
     assert submission["state"] == "APPROVED"
-    assert submission["body"].startswith(final + "\n\n<!-- arondir-review:")
+    assert submission["body"].startswith("## ✅ Approved") and (final + "\n\n<!-- arondir-review:") in submission["body"]
 
 
 @pytest.mark.parametrize("reply", [
@@ -286,7 +286,7 @@ def test_review_rewrites_confirmed_findings_without_moving_them(case):
         "reasons": ["process_or_environment_narration"],
     }]
     payload = case.github.review.call_args.args[-1]
-    assert payload["event"] == "REQUEST_CHANGES" and payload["body"].startswith(summary)
+    assert payload["event"] == "REQUEST_CHANGES" and payload["body"].startswith("## 🔴 Changes requested") and summary in payload["body"]
     assert payload["comments"] == [{"path": "lib.py", "line": 1, "side": "RIGHT", "body": final}]
 
 
@@ -296,7 +296,7 @@ def test_review_preserves_specific_questions_and_omits_internal_deliberation(cas
     case.reason = Mock(return_value={"texts": [question]})
     case.poll()
     submission, = case.github.submissions
-    assert submission["state"] == "COMMENTED" and submission["body"].startswith(question + "\n\n")
+    assert submission["state"] == "COMMENTED" and submission["body"].startswith("## 💬 Comment") and "**Next step:** Answer the question above." in submission["body"] and question in submission["body"]
 
 
 def test_review_does_not_invent_a_question(case):
@@ -1401,7 +1401,7 @@ def test_auto_review_discovers_open_pr_without_request_and_posts_as_app(auto_cas
     assert len(case.prompts) == len(gh.submissions) == 1
     assert "Repository auto-review" in case.prompts[0]
     assert gh.submissions[0]["user"]["login"] == "green-elf[bot]"
-    assert gh.submissions[0]["body"].startswith("The counter now starts at two.")
+    assert gh.submissions[0]["body"].startswith("## ✅ Approved") and "The counter now starts at two." in gh.submissions[0]["body"]
     assert case.state()["configured_repos"] == ["acme/lib"]
     gh.data["head"]["sha"] = "c" * 40
     case.poll(122)

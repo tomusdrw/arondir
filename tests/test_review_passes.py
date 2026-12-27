@@ -494,7 +494,7 @@ def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_
             "body": "**[advisory · duplication]** Reuse existing helper.",
         }
     ]
-    assert "### Suggestions & review notes" in payload["body"]
+    assert "Suggestions & review notes" in payload["body"]
     assert "[alternatives]" in payload["body"]
     assert "Consider returning a dataclass" in payload["body"]
 
@@ -610,7 +610,7 @@ def test_multi_pass_execution_merges_and_blocks_question_on_secondary_pass(tmp_p
 
     payload = github.review.call_args.args[2]
     assert payload["event"] == "APPROVE"
-    assert "### Suggestions & review notes" in payload["body"]
+    assert "Suggestions & review notes" in payload["body"]
     assert "[alternatives]" in payload["body"]
     assert "Consider enum type" in payload["body"]
 
@@ -707,11 +707,11 @@ def test_generalized_pass2_verifies_closing_issue_blocker_reconciles_body_and_pr
         assert payload["comments"] == []
     else:
         assert payload["event"] == "REQUEST_CHANGES"
-        assert "### Blocking issues" in payload["body"]
+        assert "Blocking issues" in payload["body"]
         assert "[closing-issues]" in payload["body"]
         assert "Missing --dry-run flag" in payload["body"]
         assert payload["comments"] == []
-    assert "### Suggestions & review notes" in payload["body"]
+    assert "Suggestions & review notes" in payload["body"]
     assert "[alternatives]" in payload["body"]
     assert "Use argparse subcommands" in payload["body"]
 
@@ -971,8 +971,8 @@ def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
         }
     ]
     assert "**[blocking" not in payload["comments"][0]["body"]
-    assert "### Blocking issues" not in payload["body"]
-    assert "### Suggestions & review notes" in payload["body"]
+    assert "Blocking issues" not in payload["body"]
+    assert "Suggestions & review notes" in payload["body"]
     assert "[closing-issues] Missing flag handling" in payload["body"]
 
 
@@ -1124,7 +1124,9 @@ def test_length_only_summary_falls_back_cleanly_while_process_narration_still_bl
 
     payload = github.review.call_args.args[2]
     assert payload["event"] == "APPROVE"
-    assert payload["body"].startswith(long_clean.strip())
+    # Header comes first; the length-only fallback keeps the prose verbatim below it.
+    assert payload["body"].startswith("## ✅ Approved")
+    assert long_clean.strip() in payload["body"]
     assert any(
         event == "workflow" and fields.get("stage") == "review_wording_fallback" and fields.get("reason") == "edit_failed"
         for event, fields in events
@@ -1195,9 +1197,9 @@ def test_out_of_diff_finding_demotes_to_pr_findings(tmp_path):
     payload = github.review.call_args.args[2]
     assert payload["event"] == "REQUEST_CHANGES"
     assert payload["comments"] == []
-    assert "### Blocking issues" in payload["body"]
+    assert "Blocking issues" in payload["body"]
     assert "app.py:99" in payload["body"]
-    assert "### Suggestions & review notes" in payload["body"]
+    assert "Suggestions & review notes" in payload["body"]
     assert "other.py:12" in payload["body"]
     assert any(
         event == "workflow" and fields.get("stage") == "review_finding_demoted_to_pr" and fields.get("count") == 2
@@ -1346,8 +1348,105 @@ def test_summary_validation_catches_cross_paragraph_narration_and_cleans_section
         ("finding", "**[duplication] a.ts:2**: Reuse helper."),
         ("finding", "Inline finding."),
     ]
-    assert "### Blocking issues\n- " in rebuilt
+    assert "### Blocking issues\n- " in rebuilt  # legacy body without counts
     assert "### Suggestions & review notes\n- " in rebuilt
+
+
+def _format_dummy(captured):
+    from arondir.review import ReviewMixin
+
+    class FormatDummy(ReviewMixin):
+        def _partition_findings(self, target, base, sha, findings):
+            return [
+                {"path": item["path"], "line": item["line"], "side": "RIGHT", "body": item["body"]}
+                for item in findings
+            ], []
+
+        def _review_texts(self, job, fields, *, stage="reviewing", extra_private=()):
+            captured.append(list(fields))
+            return [text for _, text in fields]
+
+        def _public(self, job, text):
+            return text
+
+        def _private_content(self, job, text, extra_private=()):
+            pass
+
+    return FormatDummy()
+
+
+def test_format_review_output_prepends_triage_header_for_changes_requested():
+    captured = []
+    dummy = _format_dummy(captured)
+    merged = {
+        "verdict": "REQUEST_CHANGES",
+        "blocking_summaries": ["Blocking prose."],
+        "findings": [
+            {"path": "app.py", "line": 2, "severity": "blocking", "rule_id": "defects", "body": "Overflow."},
+        ],
+        "pr_findings": [
+            {"title": "Missing flag", "body": "Issue #42 requires it.", "rule_id": "closing-issues", "severity": "blocking"},
+            {"title": "Use dataclass", "body": "Clarifies callers.", "rule_id": "alternatives", "severity": "advisory"},
+        ],
+    }
+    summary, comments = dummy._format_review_output(object(), object(), "base", "sha", merged)
+    assert summary.startswith(
+        "## 🔴 Changes requested\n\n"
+        "**Risk:** 🔴 High · **Blocking:** 2 · **Advisory:** 1 · **Inline comments:** 1\n"
+        "**Next step:** Fix the blocking issues below before merging. Advisory notes are optional.\n\n"
+        "Blocking prose.\n\n"
+        "### 🔴 Blocking issues (1)\n"
+    )
+    assert "### 💡 Suggestions & review notes (1)\n" in summary
+    assert len(comments) == 1
+
+
+def test_format_review_output_header_for_approve_and_advisory_comment():
+    dummy = _format_dummy([])
+    approve, _ = dummy._format_review_output(object(), object(), "base", "sha", {
+        "verdict": "APPROVE", "blocking_summaries": ["Clean."],
+        "findings": [], "pr_findings": [],
+    })
+    assert approve.startswith(
+        "## ✅ Approved\n\n"
+        "**Risk:** 🟢 Low · **Blocking:** 0 · **Advisory:** 0 · **Inline comments:** 0\n"
+        "**Next step:** No issues found in this review."
+    )
+
+    comment, _ = dummy._format_review_output(object(), object(), "base", "sha", {
+        "verdict": "COMMENT", "advisory_summaries": ["Design note."],
+        "findings": [
+            {"path": "app.py", "line": 1, "severity": "advisory", "rule_id": "duplication", "body": "Reuse helper."},
+        ],
+        "pr_findings": [],
+    })
+    assert "**Risk:** 🟡 Medium · **Blocking:** 0 · **Advisory:** 1 · **Inline comments:** 1" in comment
+    assert "**Next step:** Worth a look: advisory notes below, nothing blocking." in comment
+
+
+def test_review_copy_preserves_triage_header_and_new_section_headings():
+    from arondir.review import ReviewMixin, _split_review_body_sections
+
+    captured = []
+    dummy = _format_dummy(captured)
+    body = (
+        "## 🔴 Changes requested\n\n"
+        "**Risk:** 🔴 High · **Blocking:** 1 · **Advisory:** 0 · **Inline comments:** 0\n"
+        "**Next step:** Fix the blocking issues below before merging. Advisory notes are optional.\n\n"
+        "Short overview.\n\n"
+        "### 🔴 Blocking issues (1)\n"
+        "- **[defects] app.py:1**: Overflow."
+    )
+    prose, sections = _split_review_body_sections(body)
+    assert prose == "Short overview."
+    assert sections == [("### 🔴 Blocking issues (1)", ["- **[defects] app.py:1**: Overflow."])]
+    assert ReviewMixin._summary_needs_edit(body) is False
+    rebuilt = dummy._review_copy(object(), body, [])
+    assert rebuilt == body
+    assert captured[-1] == [
+        ("summary", "Short overview."),
+        ("finding", "**[defects] app.py:1**: Overflow."),
+    ]
 
 
 
