@@ -18,8 +18,9 @@ from arondir.workflow import Workflow
 
 BASE = '''owner = "Worker"
 allowed_repos = ["example/*"]
-model = "test"
-endpoint = "http://localhost:8000/v1"
+endpoints = { default = { url = "http://localhost:8000/v1" } }
+models = { default = { endpoint = "default", model = "test" } }
+routing = { default = "default" }
 '''
 REPO = "example/project"
 URL = f"https://github.com/{REPO}/pull/12"

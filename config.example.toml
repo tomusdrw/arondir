@@ -13,18 +13,13 @@ specs_branch = "main"
 # legacy_owner = "<stable-owner-id>"
 data_dir = "~/.local/state/arondir"
 
-# OpenAI-compatible local model server listening on loopback.
-endpoint = "http://127.0.0.1:8080/v1"
-model = "local-coder"
-# Applies to OpenCode, Pi and both chat assistants. Use "default" to omit
-# the request parameter on servers without reasoning effort support.
-reasoning_effort = "high"  # default, low, medium, high
 # Arondir czyta plik UTF-8 na hoście przed każdym zadaniem OpenCode, także recenzją.
 # Ścieżki względne liczy od katalogu tego pliku TOML.
 # Pusty ciąg "" lub same białe znaki wyłączają reguły.
 # Jeśli pliku brakuje lub przekracza 16 KiB,
 # Arondir zapisze ostrzeżenie i przekaże zadanie bez reguł.
 rules_file = "~/.config/agents/AGENTS.md"
+# Default timeout in seconds for sandbox checks and model profiles without their own timeout.
 timeout = 900
 # Accepts 1–64. Set to 2 to run two independent jobs in one arondir serve process.
 workers = 1
@@ -39,6 +34,49 @@ project_cache_limit_mib = 10240
 
 # Optional directory names beneath data_dir/toolchains, in sandbox PATH order.
 toolchains = []
+
+# Named OpenAI-compatible endpoints (pinned to the host when config sync is enabled).
+# Loopback endpoints allow http or https; remote endpoints require https.
+# Supply API keys via host environment variables referenced by api_key_env, never in TOML.
+[endpoints.local]
+url = "http://127.0.0.1:8080/v1"
+
+# Example remote endpoint (OpenRouter):
+# [endpoints.openrouter]
+# url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+
+# Named model profiles referenced by [routing] and review rules.
+# reasoning_effort: default (omit parameter), low, medium, high.
+# Optional timeout applies only to model calls/stages, never to verification checks.
+[models.local-coder]
+endpoint = "local"
+model = "local-coder"
+reasoning_effort = "high"
+
+# [models.or-fast]
+# endpoint = "openrouter"
+# model = "anthropic/claude-haiku-4.5"
+# reasoning_effort = "low"
+# timeout = 180
+#
+# [models.or-smart]
+# endpoint = "openrouter"
+# model = "anthropic/claude-sonnet-4.6"
+# reasoning_effort = "high"
+# timeout = 300
+
+# Task-to-model routing. default is required; other keys override specific tasks.
+[routing]
+default = "local-coder"
+# implementation = "local-coder"
+# autoresearch = "local-coder"
+# pr_review = "or-fast"
+# pr_review_verify = "or-smart"
+# pr_maintenance = "local-coder"
+# chat = "or-fast"
+# config_editor = "or-fast"
+# diagnostics = "or-fast"
 
 # Optional GitHub identity per task. Omit this section for user-only operation.
 # Uncomment both tables to publish reviews as the app and implement as owner.

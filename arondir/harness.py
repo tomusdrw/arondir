@@ -1,6 +1,7 @@
 """Run OpenCode and verification in separate Linux sandboxes."""
 
 import contextlib
+from contextvars import ContextVar
 import http.client
 import json
 import os
@@ -14,9 +15,10 @@ import tempfile
 import time
 from pathlib import Path
 
-from .config import DEFAULT_REASONING_EFFORT, DEFAULT_RULES_FILE
+from .config import DEFAULT_RULES_FILE
 from .discovery import PreparationBlocked, ProjectMetadataError
 from .local_model import InvalidReply, ModelHTTPError, json_object, request_json
+from .models import MODEL_ID_RE, ResolvedModel, resolve_model, sandbox_model_id
 from .sandbox import (
     _LAUNCH,
     _PROJECT_RUNTIME,
@@ -228,10 +230,9 @@ def verification_checkout(checkout):
 class Harness:
     def __init__(self, config, emit, *, session=None):
         self.session = session
-        self.endpoint = _endpoint(config["endpoint"])
-        self._endpoint_url = config["endpoint"]
-        self.model = config["model"]
-        self.reasoning_effort = config.get("reasoning_effort", DEFAULT_REASONING_EFFORT)
+        self._default_model = resolve_model(config)
+        self._validate_profile(self._default_model)
+        self._active_model: ContextVar[ResolvedModel | None] = ContextVar("arondir_active_model", default=None)
         self.timeout = config["timeout"]
         self.rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
         self._rules_file_explicit = bool(config.get(
@@ -240,8 +241,6 @@ class Harness:
         ))
         self.emit = emit
         self.toolchains = []
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", self.model):
-            raise HarnessError("Invalid local model identifier")
         names = config.get("toolchains", [])
         if (not isinstance(names, list) or
                 any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name)
@@ -257,6 +256,57 @@ class Harness:
                     raise HarnessError(f"Missing prepared toolchain directory {name}")
                 self._check_toolchain(root)
                 self.toolchains.append((name, root))
+
+    @staticmethod
+    def _validate_profile(profile: ResolvedModel) -> None:
+        _endpoint(profile.endpoint_url)
+        if not MODEL_ID_RE.fullmatch(profile.model):
+            raise HarnessError("Invalid model identifier")
+
+    @property
+    def active_model(self) -> ResolvedModel:
+        return self._active_model.get() or self._default_model
+
+    @property
+    def endpoint(self):
+        return _endpoint(self.active_model.endpoint_url)
+
+    @property
+    def _endpoint_url(self) -> str:
+        return self.active_model.endpoint_url
+
+    @property
+    def model(self) -> str:
+        return self.active_model.model
+
+    @property
+    def sandbox_model(self) -> str:
+        return sandbox_model_id(self.active_model)
+
+    @property
+    def reasoning_effort(self) -> str:
+        return self.active_model.reasoning_effort
+
+    @property
+    def api_key_env(self) -> str | None:
+        return self.active_model.api_key_env
+
+    @property
+    def model_label(self) -> str:
+        return self.active_model.label
+
+    @property
+    def model_timeout(self) -> int:
+        return self.active_model.timeout
+
+    @contextlib.contextmanager
+    def model_context(self, profile: ResolvedModel):
+        self._validate_profile(profile)
+        token = self._active_model.set(profile)
+        try:
+            yield profile
+        finally:
+            self._active_model.reset(token)
 
     @staticmethod
     def _check_toolchain(root):
@@ -288,26 +338,36 @@ class Harness:
         return f"# Reguły agentów (globalne)\n\n{rules}\n\n---\n\n{prompt}"
 
     def reason(self, stage, instructions, data):
-        """One local interpretation without tools, repository, history or global agent rules."""
-        active = dict(endpoint=self._endpoint_url, model=self.model, timeout=self.timeout,
-                      reasoning_effort=self.reasoning_effort)
+        """One model interpretation without tools, repository, history or global agent rules."""
+        active = self.active_model
         messages = [{"role": "system", "content": instructions},
                     {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
-        self.emit("model_request", stage=stage)
+        self.emit(
+            "model_request",
+            stage=stage,
+            model_label=active.label,
+            model=active.model,
+            endpoint=active.endpoint_name,
+        )
         try:
-            return request_json(active, messages, timeout_limit=self.timeout, max_bytes=256 * 1024,
+            return request_json(active, messages, timeout_limit=active.timeout, max_bytes=256 * 1024,
                                 retry_format=stage != "format_report")
+        except HarnessError:
+            raise
         except ModelHTTPError as exc:
-            raise HarnessError(f"Local model returned HTTP {exc.status} during {stage}.") from None
+            raise HarnessError(f"Model returned HTTP {exc.status} during {stage}.") from None
         except TimeoutError:
-            raise HarnessError(f"Local model timed out during {stage}.") from None
+            raise HarnessError(f"Model timed out during {stage}.") from None
         except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError):
-            raise HarnessError(f"Could not obtain a complete local model reply during {stage}.") from None
+            raise HarnessError(f"Could not obtain a complete model reply during {stage}.") from None
 
     def ask(self, stage, checkout, prompt, *, runtime: Path | None = None, attachments: Path | None = None):
         opencode = shutil.which("opencode")
         if not opencode:
             raise HarnessError("OpenCode must be installed for model stages")
+        active = self.active_model
+        endpoint = _endpoint(active.endpoint_url)
+        sandbox_model = sandbox_model_id(active)
         permissions = {"*": "deny", "read": "allow", "list": "allow", "glob": "allow",
                        "grep": "allow", "edit": "allow", "write": "allow",
                        "bash": "allow", "shell": "allow",
@@ -321,9 +381,9 @@ class Harness:
         attachment_mounts = self._attachment_mounts(attachments) if attachments is not None else []
         provider = {
             "npm": "@ai-sdk/openai-compatible",
-            "name": "Arondir local model",
+            "name": "Arondir model",
             "options": {"baseURL": "http://127.0.0.1:18491/v1"},
-            "models": {self.model: {"name": self.model}},
+            "models": {sandbox_model: {"name": sandbox_model}},
         }
         config = {"enabled_providers": ["arondir"], "provider": {"arondir": provider},
                   "permission": permissions, "autoupdate": False, "share": "disabled",
@@ -341,8 +401,15 @@ class Harness:
             prompt_path = private / "assignment.md"
             prompt_path.write_text(self._with_rules(stage, prompt), encoding="utf-8")
             sock_path = private / "model.sock"
-            with _model_socket(sock_path, self.endpoint, self.model, self.timeout,
-                               reasoning_effort=self.reasoning_effort) as broker:
+            with _model_socket(
+                sock_path,
+                endpoint,
+                active.model,
+                active.timeout,
+                reasoning_effort=active.reasoning_effort,
+                api_key_env=active.api_key_env,
+                sandbox_model=sandbox_model,
+            ) as broker:
                 mounts = [
                     "--ro-bind", str(Path(opencode).resolve()), "/opt/opencode",
                     "--ro-bind", str(config_path), "/model/config.json",
@@ -362,7 +429,7 @@ class Harness:
                 ]
                 command = [
                     "/usr/bin/python3", "-I", "-c", _LAUNCH, "/opt/opencode", "run",
-                    "--standalone", "--format", "json", "--model", f"arondir/{self.model}",
+                    "--standalone", "--format", "json", "--model", f"arondir/{sandbox_model}",
                     "--file", "/model/assignment.md", "--",
                     "Read the attached assignment and carry it out in /workspace. "
                     "Follow the exact final output format requested in the assignment without extra prose.",
@@ -370,8 +437,21 @@ class Harness:
                 try:
                     answer = _OpenCodeAnswer(lambda event, **fields: self.emit(event, stage=stage, **fields),
                                              session=self.session, stage=stage)
-                    self._run(stage, checkout, mounts, command, limit=4 * 1024 * 1024,
-                              readonly=readonly, on_line=answer.consume)
+                    self._run(
+                        stage,
+                        checkout,
+                        mounts,
+                        command,
+                        limit=4 * 1024 * 1024,
+                        readonly=readonly,
+                        on_line=answer.consume,
+                        timeout=active.timeout,
+                        event_fields={
+                            "model_label": active.label,
+                            "model": active.model,
+                            "endpoint": active.endpoint_name,
+                        },
+                    )
                 except HarnessError as exc:
                     if broker.diagnostics:
                         raise HarnessError(f"{exc}\n{broker.diagnostics[-1]}") from exc
@@ -510,12 +590,25 @@ class Harness:
 
         return ignore
 
-    def _run(self, stage, checkout, mounts, command, *, limit, readonly=False, on_line=None):
+    def _run(
+        self,
+        stage,
+        checkout,
+        mounts,
+        command,
+        *,
+        limit,
+        readonly=False,
+        on_line=None,
+        timeout=None,
+        event_fields=None,
+    ):
         bwrap = shutil.which("bwrap")
         if not bwrap:
             raise HarnessError("Bubblewrap must be installed for sandboxed execution")
+        effective_timeout = self.timeout if timeout is None else timeout
         sandbox, _ = build_base_bwrap(bwrap, checkout, self.toolchains, readonly=readonly, mask_git=True)
-        self.emit("sandbox_started", stage=stage)
+        self.emit("sandbox_started", stage=stage, **(event_fields or {}))
         start = time.monotonic()
         with subprocess.Popen(
             [*sandbox, *mounts, "--", *command], stdin=subprocess.DEVNULL,
@@ -531,9 +624,9 @@ class Harness:
                     for pipe in output:
                         selector.register(pipe, selectors.EVENT_READ)
                     while selector.get_map():
-                        remaining = self.timeout - (time.monotonic() - start)
+                        remaining = effective_timeout - (time.monotonic() - start)
                         if remaining <= 0:
-                            raise subprocess.TimeoutExpired(command, self.timeout)
+                            raise subprocess.TimeoutExpired(command, effective_timeout)
                         for key, _ in selector.select(remaining):
                             chunk = os.read(key.fd, 8192)
                             if not chunk:
@@ -558,7 +651,7 @@ class Harness:
                                     offset = start_at = end + 1
                 if on_line and offset < len(output[process.stdout]):
                     on_line(output[process.stdout][offset:].decode("utf-8", errors="replace"))
-                status = process.wait(timeout=max(0, self.timeout - (time.monotonic() - start)))
+                status = process.wait(timeout=max(0, effective_timeout - (time.monotonic() - start)))
             except subprocess.TimeoutExpired as exc:
                 status = "timeout"
                 raise HarnessError(f"Sandbox {stage} exceeded its timeout") from exc

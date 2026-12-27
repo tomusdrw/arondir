@@ -30,11 +30,18 @@ def test_never_extract_a_decision_from_ambiguous_or_malformed_output(answer):
 
 
 def test_correction_sandbox_is_read_only_without_tools(tmp_path, monkeypatch):
-    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="fixture", timeout=5,
-                           data_dir=str(tmp_path), rules_file=""), Mock())
+    cfg = {
+        "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "fixture"}},
+        "routing": {"default": "default"},
+        "timeout": 5,
+        "data_dir": str(tmp_path),
+        "rules_file": "",
+    }
+    harness = Harness(cfg, Mock())
     monkeypatch.setattr("arondir.harness.shutil.which", lambda name: f"/usr/bin/{name}")
 
-    def capture(stage, checkout, mounts, command, *, limit, readonly, on_line):
+    def capture(stage, checkout, mounts, command, *, limit, readonly, on_line, **kwargs):
         assert readonly
         config = json.loads(Path(mounts[mounts.index("/model/config.json") - 1]).read_text())
         assert config["permission"] == {"*": "deny"}

@@ -21,7 +21,9 @@ from .conversations import (
 from .coordination import WORK_TYPES, _source
 from .inbox import InboxClient, _repo_from_pr_url, is_session_revoked
 from .local_model import ModelHTTPError, request_json
+from .models import resolve_model
 from .run_diagnostics import process_diagnosis
+from .sandbox import HarnessError
 from .task_plans import MAX_PLAN_TASKS, PlanError, planning_context, validate_plan
 from .task_specs import ALIASES, PR_TYPES, TaskPolicyError, checked_job_type, draft_text
 
@@ -122,7 +124,9 @@ def _complete_pr_link(tasks, links: set[str]):
 
 
 def _chat_completion(config: dict, messages: list[dict]) -> dict:
-    return request_json(config, messages, timeout_limit=_ATTEMPT_TIMEOUT, max_bytes=256 * 1024)
+    profile = resolve_model(config, "chat")
+    limit = min(config.get("_attempt_timeout", _ATTEMPT_TIMEOUT), _ATTEMPT_TIMEOUT)
+    return request_json(profile, messages, timeout_limit=limit, max_bytes=256 * 1024)
 
 
 def _proposal(config, messages, links, repos, caps):
@@ -222,13 +226,15 @@ def _answer(config: dict, chat: dict, root: Path) -> None:
         messages = _draft_messages(chat)
 
     max_wait = _MAX_ATTEMPTS * _ATTEMPT_TIMEOUT
-    remaining = min(config.get("timeout", max_wait), max_wait)
+    has_models = all(key in config for key in ("endpoints", "models", "routing"))
+    configured_timeout = resolve_model(config, "chat").timeout if has_models else config.get("timeout", max_wait)
+    remaining = min(configured_timeout, max_wait)
     deadline = time.monotonic() + remaining
     instructions = messages[0]["content"]
     errors = []
     while True:
         try:
-            attempt = config | {"timeout": min(remaining, _ATTEMPT_TIMEOUT)}
+            attempt = config | {"_attempt_timeout": min(remaining, _ATTEMPT_TIMEOUT)}
             reply, result = _attempt(attempt, messages, chat, caps, links)
             break
         except (PlanError, TimeoutError) as exc:
@@ -271,6 +277,8 @@ def _explanation(exc: Exception) -> str:
             429: "Wait before retrying.",
         }.get(exc.status, "Check the model service and retry here.")
         return f"The local model returned HTTP {exc.status}. {hint}"
+    if isinstance(exc, HarnessError):
+        return "The model configuration or API key environment variable is unavailable. Check Config and the worker environment."
     if isinstance(exc, TimeoutError):
         return "The local model timed out. Retry here when it is less busy or shorten the request."
     if isinstance(exc, (OSError, http.client.HTTPException)):

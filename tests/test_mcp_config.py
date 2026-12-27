@@ -8,8 +8,9 @@ def _base_config(tmp_path, extra=""):
         f'data_dir = "{tmp_path / "state"}"\n'
         'owner = "example-bot"\n'
         'allowed_repos = ["example/*"]\n'
-        'model = "test"\n'
-        'endpoint = "http://localhost:8000/v1"\n'
+        'endpoints = { default = { url = "http://localhost:8000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "test" } }\n'
+        'routing = { default = "default" }\n'
         + extra,
         encoding="utf-8",
     )

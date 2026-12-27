@@ -8,7 +8,9 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import socketserver
+import ssl
 import stat
 import threading
 import time
@@ -71,6 +73,38 @@ with socketserver.ThreadingTCPServer(('127.0.0.1', 18491), Relay) as listener:
 """
 
 
+_HOST_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+
+
+def _valid_remote_host(host: str) -> bool:
+    if not host or len(host) > 253 or "%" in host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if host.startswith(".") or host.endswith(".") or ".." in host:
+            return False
+        # Reject legacy non-dotted/octal/hex IPv4 forms (e.g. 2852039166, 0xa9fea9fe, 0251.0376...).
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            pass
+        else:
+            return False
+        labels = host.split(".")
+        return all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
+    return not (ip.is_unspecified or ip.is_link_local or ip.is_multicast)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _endpoint(value):
     try:
         url = urlsplit(value)
@@ -78,14 +112,24 @@ def _endpoint(value):
         if host == "localhost":
             host = "127.0.0.1"
         if (url.scheme not in {"http", "https"} or not host or "%" in host or
-                not ipaddress.ip_address(host).is_loopback or url.username is not None or
+                url.username is not None or url.password is not None or
                 url.query or url.fragment or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", url.path or "/")):
             raise ValueError
         if any(segment in {".", ".."} for segment in url.path.split("/")):
             raise ValueError
+        is_loopback = False
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            pass
+        if not is_loopback:
+            if url.scheme != "https" or not _valid_remote_host(host):
+                raise ValueError
         return url.scheme, host, url.port, url.path.rstrip("/") + "/chat/completions"
     except (TypeError, ValueError) as exc:
-        raise HarnessError("The model endpoint must be a loopback HTTP OpenAI-compatible base URL") from exc
+        raise HarnessError(
+            "Model endpoint must be a loopback HTTP(S) or remote HTTPS OpenAI-compatible base URL"
+        ) from exc
 
 
 def apply_reasoning(payload, effort):
@@ -116,37 +160,65 @@ class _ModelRequest(BaseHTTPRequestHandler):
         if not 0 < size <= 32 * 1024 * 1024 or self.headers.get("Transfer-Encoding"):
             self.send_error(413)
             return
+        from .models import resolve_api_key
+
         scheme, host, port, path = self.server.endpoint
         client_type = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-        timeout = max(0.01, self.server.deadline - time.monotonic())
-        client = client_type(host, port=port, timeout=timeout)
+        session_remaining = max(0.01, self.server.deadline - time.monotonic())
+        req_timeout = (
+            session_remaining
+            if self.server.request_timeout is None
+            else min(session_remaining, max(0.01, float(self.server.request_timeout)))
+        )
+        req_deadline = time.monotonic() + req_timeout
+        client = (
+            client_type(host, port=port, timeout=req_timeout, context=ssl.create_default_context())
+            if scheme == "https"
+            else client_type(host, port=port, timeout=req_timeout)
+        )
         try:
             payload = json.loads(self.rfile.read(size))
             if (time.monotonic() >= self.server.deadline or not isinstance(payload, dict) or
-                    payload.get("model") != self.server.model):
+                    payload.get("model") != self.server.sandbox_model):
                 self.send_error(400)
                 return
+            try:
+                api_key = resolve_api_key(self.server.api_key_env)
+            except HarnessError as exc:
+                self.server.diagnostics.append(str(exc))
+                self.send_error(502)
+                return
+            if api_key is not None and scheme != "https" and not _is_loopback_host(host):
+                self.server.diagnostics.append("Refusing to send an API key over non-loopback plain HTTP")
+                self.send_error(502)
+                return
+            payload["model"] = self.server.model
             apply_reasoning(payload, self.server.reasoning_effort)
-            client.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
+            headers = {"Content-Type": "application/json"}
+            if api_key is not None:
+                headers["Authorization"] = f"Bearer {api_key}"
+            client.request("POST", path, json.dumps(payload), headers)
             with client.getresponse() as upstream:
                 if upstream.status >= 300:
-                    self.server.diagnostics.append(f"Local model endpoint returned HTTP {upstream.status}")
+                    self.server.diagnostics.append(f"Model endpoint returned HTTP {upstream.status}")
                 self.send_response(upstream.status)
                 self.send_header("Content-Type", upstream.getheader("Content-Type", "application/json"))
                 self.end_headers()
                 remaining = 32 * 1024 * 1024
-                while remaining and time.monotonic() < self.server.deadline:
+                while remaining and time.monotonic() < req_deadline:
                     chunk = upstream.read1(min(65536, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
+                if remaining and time.monotonic() >= req_deadline:
+                    self.server.diagnostics.append("Model endpoint request timed out")
         except ConnectionRefusedError:
-            self.server.diagnostics.append("Local model endpoint refused the connection")
+            self.server.diagnostics.append("Model endpoint refused the connection")
         except TimeoutError:
-            self.server.diagnostics.append("Local model endpoint request timed out")
+            self.server.diagnostics.append("Model endpoint request timed out")
         except (OSError, ValueError, http.client.HTTPException):
-            self.server.diagnostics.append("Local model endpoint request or response could not be read")
+            self.server.diagnostics.append("Model endpoint request or response could not be read")
         finally:
             client.close()
 
@@ -179,11 +251,24 @@ class _ModelSocket(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 
 @contextlib.contextmanager
-def _model_socket(path, endpoint, model, timeout, *, reasoning_effort=DEFAULT_REASONING_EFFORT):
+def _model_socket(
+    path,
+    endpoint,
+    model,
+    timeout,
+    *,
+    reasoning_effort=DEFAULT_REASONING_EFFORT,
+    api_key_env=None,
+    sandbox_model=None,
+    request_timeout=None,
+):
     with _ModelSocket(str(path), _ModelRequest) as server:
         server.endpoint = endpoint
         server.model = model
+        server.sandbox_model = sandbox_model or model
+        server.api_key_env = api_key_env
         server.reasoning_effort = reasoning_effort
+        server.request_timeout = request_timeout
         server.deadline = time.monotonic() + timeout
         server.diagnostics = deque(maxlen=8)
         worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)

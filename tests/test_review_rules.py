@@ -600,3 +600,101 @@ def test_referenced_md_lookup_uses_non_recursive_ls_tree_and_ignores_directories
     assert "-rlz" not in ref_calls[0]
     assert "-lz" in ref_calls[0]
 
+
+def test_rule_model_field_precedence_locked_reset_and_unknown_fallback(tmp_path):
+    from arondir.review_rules import resolve_review_rules
+
+    rules_dir = tmp_path / "global-rules"
+    rules_dir.mkdir()
+    (rules_dir / "review.toml").write_text(
+        '[rules.defects]\nmodel = "or-smart"\nlocked = true\n'
+        '[rules.consistency]\nmodel = "or-medium"\n',
+        encoding="utf-8",
+    )
+    (rules_dir / "security.md").write_text(
+        "---\nid: security\ntitle: Security\nseverity: blocking\npass: security\nmodel: or-smart\n---\nCheck auth.\n",
+        encoding="utf-8",
+    )
+
+    git, base, head = _git_fixture(
+        tmp_path,
+        {
+            ".arondir/review.toml": (
+                '[rules.defects]\nmodel = "or-fast"\n'
+                '[rules.consistency]\nmodel = ""\n'
+                '[rules.duplication]\nmodel = "or-fast"\n'
+                '[rules.alternatives]\nmodel = "missing-label"\n'
+            ),
+            ".arondir/reviews/custom.md": (
+                "---\nid: custom-check\npass: default\nmodel: or-smart\n---\nCheck edge cases.\n"
+            ),
+            "src/app.py": "x = 1\n",
+        },
+        {"src/app.py": "x = 2\n"},
+    )
+    resolved = resolve_review_rules(
+        git,
+        base,
+        head,
+        rules_dir=str(rules_dir),
+        available_models={"or-fast", "or-medium", "or-smart"},
+    )
+    by_id = {rule.id: rule for rule in resolved.rules}
+    # Locked global rule kept its model despite repo override.
+    assert by_id["defects"].model == "or-smart"
+    assert any(ev == "review_rule_locked_override_ignored" and payload["rule_id"] == "defects"
+               for ev, payload in resolved.warnings)
+    # Unlocked global rule was reset to default (None) via empty string "".
+    assert by_id["consistency"].model is None
+    # Repo TOML override and repo Markdown frontmatter applied.
+    assert by_id["duplication"].model == "or-fast"
+    assert by_id["custom-check"].model == "or-smart"
+    assert by_id["security"].model == "or-smart"
+    # Unknown label emitted warning and fell back to None.
+    assert by_id["alternatives"].model is None
+    assert any(
+        ev == "review_rules_warning"
+        and payload.get("rule_id") == "alternatives"
+        and "missing-label" in payload.get("reason", "")
+        for ev, payload in resolved.warnings
+    )
+
+
+def test_plan_review_passes_groups_by_pass_and_model_dedupes_default_and_caps():
+    from arondir.review_rules import ReviewRule, plan_review_passes
+
+    def mk(rule_id, *, pass_name="default", model=None):
+        return ReviewRule(
+            id=rule_id, title=rule_id, enabled=True, severity="advisory", scope="diff",
+            pass_name=pass_name, paths=["**"], exclude=[], locked=False,
+            requires_issues=False, body="Check.", trusted=True, source="builtin", model=model,
+        )
+
+    rules = [
+        mk("r-default-none", pass_name="default", model=None),
+        mk("r-default-explicit", pass_name="default", model="or-fast"),
+        mk("r-default-smart", pass_name="default", model="or-smart"),
+        mk("r-sec-smart", pass_name="security", model="or-smart"),
+        mk("r-sec-fast", pass_name="security", model="or-fast"),
+    ]
+    passes, capped = plan_review_passes(rules, max_passes=6, default_model="or-fast")
+    assert capped is False
+    # r-default-none and r-default-explicit share the same effective model ("or-fast") -> 1 pass!
+    assert [(name, [r.id for r in rs]) for name, rs in passes] == [
+        ("default", ["r-default-none", "r-default-explicit"]),
+        ("default", ["r-default-smart"]),
+        ("security", ["r-sec-fast"]),
+        ("security", ["r-sec-smart"]),
+    ]
+
+    # Overflow cap merges extra (pass, model) groups into default bucket with model cleared.
+    capped_passes, was_capped = plan_review_passes(rules, max_passes=2, default_model="or-fast")
+    assert was_capped is True
+    assert len(capped_passes) == 2
+    assert capped_passes[0][0] == "default"
+    assert {r.id for r in capped_passes[0][1]} == {"r-default-none", "r-default-explicit", "r-sec-fast", "r-sec-smart"}
+    assert all(r.model in (None, "or-fast") for r in capped_passes[0][1])
+    assert capped_passes[1][0] == "default"
+    assert [r.id for r in capped_passes[1][1]] == ["r-default-smart"]
+
+

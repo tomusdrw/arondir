@@ -37,8 +37,9 @@ def test_manual_implementation_recovers_after_pr_creation(tmp_path, monkeypatch,
     config.write_text(f'''owner = "example-bot"
 allowed_repos = ["{target_repo}"]
 data_dir = "{data}"
-model = "fixture"
-endpoint = "http://127.0.0.1:8000/v1"
+endpoints = {{ default = {{ url = "http://127.0.0.1:8000/v1" }} }}
+models = {{ default = {{ endpoint = "default", model = "fixture" }} }}
+routing = {{ default = "default" }}
 [checks]
 "*" = ["test -f greeting.txt"]
 ''')

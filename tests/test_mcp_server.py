@@ -51,6 +51,10 @@ def _make_env(
     worker = InboxWorker(data_dir)
     worker.ensure_dirs()
     config = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": 900,
         "data_dir": str(data_dir),
         "owner": "controller",
         "specs_url": "",

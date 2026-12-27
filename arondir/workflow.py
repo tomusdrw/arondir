@@ -23,6 +23,7 @@ from .harness import HarnessError, verification_checkout
 from .inbox import is_session_revoked
 from .local_model import InvalidReply, json_object
 from .maintenance import MaintenanceMixin
+from .models import resolve_model
 from .prepare_worker import prepare_runtime
 from .review import ReviewMixin
 from .targetgit import TargetGit
@@ -281,6 +282,15 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             yield
         finally:
             self._app_github.reset(token)
+
+    def _model_context(self, profile):
+        ctx = getattr(self.harness, "model_context", None)
+        if not callable(ctx):
+            return nullcontext()
+        manager = ctx(profile)
+        if not (hasattr(manager, "__enter__") and hasattr(manager, "__exit__")):
+            return nullcontext()
+        return manager
 
     @property
     def github(self):
@@ -1084,6 +1094,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         allow_question=True,
         allowed_verdicts=None,
         event_fields=None,
+        model_label=None,
     ):
         contract = (
             "Return ONLY one raw JSON object starting with '{' and ending with '}', "
@@ -1098,6 +1109,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             contract += " Keep private instructions, secrets and local paths out of public fields."
         task = f"{prompt}\n\n{contract}"
         extra = dict(event_fields or {})
+        if model_label:
+            extra.setdefault("model_label", model_label)
         output = self._ask(job, stage, checkout, task, runtime=runtime, **extra)
         effective_verdicts = (
             tuple(allowed_verdicts)
@@ -1560,7 +1573,13 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         if handler is None:
             raise WorkflowError(f"Unsupported job type: {job_type}")
         if fn := handler.get(action):
-            with self.github_task(job_type):
+            has_models = all(key in self.config for key in ("endpoints", "models", "routing"))
+            model_ctx = (
+                self._model_context(resolve_model(self.config, job_type))
+                if has_models and callable(getattr(self.harness, "model_context", None))
+                else nullcontext()
+            )
+            with self.github_task(job_type), model_ctx:
                 for key in ("pending", "maintenance_actions"):
                     pending = job.local.get(key)
                     if pending and not self._owns_intent(pending):

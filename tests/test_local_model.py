@@ -1,4 +1,4 @@
-"""Both drafting assistants share one bounded, loopback-only transport."""
+"""Both drafting assistants share one bounded model transport."""
 
 import json
 import threading
@@ -11,6 +11,25 @@ from arondir import config_editor, draft_agent, local_model
 from arondir.autoresearch_validation import interpret_goal
 from arondir.harness import Harness, HarnessError
 from arondir.local_model import ModelHTTPError, request_json
+from arondir.models import resolve_model
+
+
+def model_config(endpoint: str, model: str, *, timeout: int = 3) -> dict:
+    return {
+        "endpoints": {"default": {"url": endpoint}},
+        "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": timeout,
+    }
+
+
+def model_toml(endpoint: str, model: str, *, reasoning_effort: str | None = None) -> str:
+    effort = f'reasoning_effort = {json.dumps(reasoning_effort)}\n' if reasoning_effort is not None else ""
+    return (
+        f'[endpoints.default]\nurl = {json.dumps(endpoint)}\n\n'
+        f'[models.default]\nendpoint = "default"\nmodel = {json.dumps(model)}\n{effort}\n'
+        '[routing]\ndefault = "default"\n'
+    )
 
 
 @pytest.fixture
@@ -23,12 +42,15 @@ def model():
             self.end_headers()
             self.wfile.write(self.server.replies.pop(0) if self.server.replies else self.server.reply)
 
+        def log_message(self, *args):
+            pass
+
     with HTTPServer(("127.0.0.1", 0), Model) as server:
         server.code = 200
         server.requests = []
         server.replies = []
         server.reply = b"private provider response"
-        config = {"endpoint": f"http://127.0.0.1:{server.server_port}/v1", "model": "test", "timeout": 3}
+        config = model_config(f"http://127.0.0.1:{server.server_port}/v1", "test", timeout=3)
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         try:
@@ -48,12 +70,25 @@ def test_diagnostics_keep_only_http_status(model):
     assert error.value.status == 502 and str(error.value) == "The local model returned HTTP 503."
 
 
+def test_config_editor_complete_maps_missing_api_key_env_to_editor_error_502(model, monkeypatch):
+    config, _ = model
+    config["endpoints"]["default"]["api_key_env"] = "MISSING_ROUTER_KEY"
+    monkeypatch.delenv("MISSING_ROUTER_KEY", raising=False)
+    with pytest.raises(config_editor.EditorError) as error:
+        config_editor._complete(config, [])
+    assert error.value.status == 502
+    assert "MISSING_ROUTER_KEY" in str(error.value)
+
+
 @pytest.mark.parametrize(("setting", "expected"), [
     ({}, "high"), ({"reasoning_effort": "medium"}, "medium"), ({"reasoning_effort": "default"}, None),
 ])
 def test_task_chat_and_config_editor_share_reasoning_policy(model, setting, expected):
     config, server = model
-    config.update(setting)
+    if setting:
+        config["models"]["default"].update(setting)
+    else:
+        config["models"]["default"].pop("reasoning_effort", None)
     message = {"content": json.dumps({"reply": "Ready", "draft": "Task", "text": None})}
     server.reply = json.dumps({"choices": [{"message": message}]}).encode()
     assert draft_agent.ask_agent(config, []) == ("Ready", "Task")
@@ -64,15 +99,45 @@ def test_task_chat_and_config_editor_share_reasoning_policy(model, setting, expe
         assert "reasoning_effort" not in server.payload
 
 
+def test_task_chat_and_config_editor_route_to_dedicated_profiles(model):
+    config, server = model
+    url = config["endpoints"]["default"]["url"]
+    config["endpoints"]["alt"] = {"url": url}
+    config["models"]["chat-fast"] = {"endpoint": "alt", "model": "chat-model", "reasoning_effort": "low"}
+    config["models"]["cfg-smart"] = {"endpoint": "alt", "model": "cfg-model", "reasoning_effort": "medium"}
+    config["routing"]["chat"] = "chat-fast"
+    config["routing"]["config_editor"] = "cfg-smart"
+    message = {"content": json.dumps({"reply": "Ready", "draft": "Task", "text": None})}
+    server.reply = json.dumps({"choices": [{"message": message}]}).encode()
+
+    assert draft_agent.ask_agent(config, []) == ("Ready", "Task")
+    assert server.requests[-1]["model"] == "chat-model"
+    assert server.requests[-1]["reasoning_effort"] == "low"
+
+    assert config_editor._complete(config, []) == ("Ready", None)
+    assert server.requests[-1]["model"] == "cfg-model"
+    assert server.requests[-1]["reasoning_effort"] == "medium"
+
+
 def test_reasoning_effort_is_validated_for_worker_and_editor(tmp_path):
     from arondir.config import parse
 
-    text = 'owner = "bot"\nallowed_repos = ["o/r"]\nmodel = "local"\nendpoint = "http://localhost:8080/v1"\n'
+    base = 'owner = "bot"\nallowed_repos = ["o/r"]\n'
     for strict in (False, True):
-        assert parse(text, tmp_path / "config.toml", strict=strict)["reasoning_effort"] == "high"
-        assert parse(text + 'reasoning_effort = "low"', tmp_path / "config.toml", strict=strict)["reasoning_effort"] == "low"
+        cfg = parse(base + model_toml("http://localhost:8080/v1", "local"), tmp_path / "config.toml", strict=strict)
+        assert cfg["models"]["default"]["reasoning_effort"] == "high"
+        cfg_low = parse(
+            base + model_toml("http://localhost:8080/v1", "local", reasoning_effort="low"),
+            tmp_path / "config.toml",
+            strict=strict,
+        )
+        assert cfg_low["models"]["default"]["reasoning_effort"] == "low"
         with pytest.raises(ValueError, match="reasoning_effort"):
-            parse(text + 'reasoning_effort = "bogus"', tmp_path / "config.toml", strict=strict)
+            parse(
+                base + model_toml("http://localhost:8080/v1", "local", reasoning_effort="bogus"),
+                tmp_path / "config.toml",
+                strict=strict,
+            )
 
 
 def test_complete_fenced_json_is_accepted_only_within_the_byte_limit(model):
@@ -82,7 +147,7 @@ def test_complete_fenced_json_is_accepted_only_within_the_byte_limit(model):
     assert draft_agent.ask_agent(config, []) == ("Ready", "Task")
     assert config_editor._complete(config, []) == ("Ready", None)
     with pytest.raises(ValueError, match="too large"):
-        request_json(config, [], timeout_limit=3, max_bytes=len(server.reply) - 1)
+        request_json(resolve_model(config), [], timeout_limit=3, max_bytes=len(server.reply) - 1)
     server.reply = json.dumps({"choices": [{"message": message, "finish_reason": "length"}]}).encode()
     with pytest.raises(ValueError, match="Incomplete"):
         draft_agent.ask_agent(config, [])
@@ -107,8 +172,9 @@ def test_tool_free_goal_call_uses_only_the_goal_and_retries_bad_format_once(mode
     assert "untrusted response" not in str(retry)
     assert "private reasoning" not in str(retry) + str(events)
     assert "Open sooner" not in str(events)
+    assert any(ev == "model_request" and fields.get("model_label") == "default" for ev, fields in events)
     server.reply = _reply("private partial", "length")
-    with pytest.raises(HarnessError, match="complete local model reply") as exc:
+    with pytest.raises(HarnessError, match="complete model reply") as exc:
         interpret_goal(harness, "Open sooner")
     assert "private" not in str(exc.value) and len(server.requests) == 3
 

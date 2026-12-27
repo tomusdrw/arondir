@@ -1,12 +1,15 @@
-"""Shared model replies and bounded, tool-free calls to the worker's local endpoint."""
+"""Shared model replies and bounded, tool-free calls to configured model endpoints."""
+
+from __future__ import annotations
 
 import http.client
 import json
 import re
+import ssl
 import time
 
-from .config import DEFAULT_REASONING_EFFORT
-from .sandbox import _endpoint, apply_reasoning
+from .models import ResolvedModel, resolve_api_key
+from .sandbox import _endpoint, _is_loopback_host, apply_reasoning
 
 
 class ModelHTTPError(Exception):
@@ -53,11 +56,17 @@ def json_object(output: str) -> dict:
     return data
 
 
-def request_json(active: dict, messages: list[dict], *, timeout_limit: int, max_bytes: int,
-                 retry_format: bool = False) -> dict:
-    """Use only the active loopback endpoint. Never forward credentials or follow redirects."""
-    deadline = time.monotonic() + min(active["timeout"], timeout_limit)
-    content = _complete(active, messages, deadline, max_bytes)
+def request_json(
+    profile: ResolvedModel,
+    messages: list[dict],
+    *,
+    timeout_limit: int,
+    max_bytes: int,
+    retry_format: bool = False,
+) -> dict:
+    """Call a configured model endpoint without tools and without following redirects."""
+    deadline = time.monotonic() + min(profile.timeout, timeout_limit)
+    content = _complete(profile, messages, deadline, max_bytes)
     try:
         return json_object(content)
     except InvalidReply:
@@ -70,20 +79,28 @@ def request_json(active: dict, messages: list[dict], *, timeout_limit: int, max_
         retry[0] = retry[0] | {"content": retry[0]["content"] + "\n" + feedback}
     else:
         retry.insert(0, {"role": "system", "content": feedback})
-    return json_object(_complete(active, retry, deadline, max_bytes))
+    return json_object(_complete(profile, retry, deadline, max_bytes))
 
 
-def _complete(active, messages, deadline, max_bytes):
-    scheme, host, port, path = _endpoint(active["endpoint"])
-    connection = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+def _complete(profile: ResolvedModel, messages: list[dict], deadline: float, max_bytes: int) -> str:
+    scheme, host, port, path = _endpoint(profile.endpoint_url)
+    api_key = resolve_api_key(profile.api_key_env)
     timeout = deadline - time.monotonic()
     if timeout <= 0:
         raise TimeoutError
-    client = connection(host, port=port, timeout=timeout)
-    payload = {"model": active["model"], "messages": messages, "stream": False}
-    apply_reasoning(payload, active.get("reasoning_effort", DEFAULT_REASONING_EFFORT))
+    if scheme == "https":
+        client = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl.create_default_context())
+    else:
+        client = http.client.HTTPConnection(host, port=port, timeout=timeout)
+    payload = {"model": profile.model, "messages": messages, "stream": False}
+    apply_reasoning(payload, profile.reasoning_effort)
+    headers = {"Content-Type": "application/json"}
+    if api_key is not None:
+        if scheme != "https" and not _is_loopback_host(host):
+            raise ValueError("Refusing to send an API key over non-loopback plain HTTP")
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
-        client.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
+        client.request("POST", path, json.dumps(payload), headers)
         with client.getresponse() as response:
             if response.status != 200:
                 raise ModelHTTPError(response.status)

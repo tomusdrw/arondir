@@ -20,7 +20,16 @@ HANDOFF = dict(job_type="pr_maintenance", title="Follow CI", draft="Monitor CI."
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    cfg = {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["example/*"], "mcp": {"enabled": True}}
+    cfg = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": 900,
+        "data_dir": str(tmp_path),
+        "owner": "worker",
+        "allowed_repos": ["example/*"],
+        "mcp": {"enabled": True},
+    }
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()
     worker.write_capabilities(cfg, sorted(WORK_TYPES))
@@ -272,8 +281,8 @@ def test_repairs_share_the_original_turn_deadline(env, monkeypatch):
     monkeypatch.setattr(draft_agent, "time", SimpleNamespace(monotonic=lambda: clock.now))
     budgets = []
 
-    def malformed(config, messages, *, timeout_limit, **kwargs):
-        budgets.append(min(config["timeout"], timeout_limit))
+    def malformed(profile, messages, *, timeout_limit, **kwargs):
+        budgets.append(min(profile.timeout, timeout_limit))
         clock.now += 10
         return {"reply": "Invalid", "tasks": [IMPLEMENT | {"draft": ""}]}
 
@@ -293,8 +302,8 @@ def test_busy_model_can_recover_after_a_timeout_and_a_plan_error(env, monkeypatc
     monkeypatch.setattr(draft_agent, "time", SimpleNamespace(monotonic=lambda: clock.now))
     budgets = []
 
-    def recover(config, messages, *, timeout_limit, **kwargs):
-        budgets.append(min(config["timeout"], timeout_limit))
+    def recover(profile, messages, *, timeout_limit, **kwargs):
+        budgets.append(min(profile.timeout, timeout_limit))
         clock.now += budgets[-1]
         if len(budgets) == 1:
             raise TimeoutError("private provider text")
