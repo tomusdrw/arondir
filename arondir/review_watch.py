@@ -429,7 +429,9 @@ class ReviewWatch:
             pattern.lower() for pattern in self.policy["trusted_repos"] + self.auto_patterns
             if not pattern.endswith("/*")))
         try:
-            visible = {repo.lower() for repo in self.github.owner_repos(self.owner)}
+            visible = set()
+            for owner in dict.fromkeys(repo.split("/")[0] for repo in exact):
+                visible.update(repo.lower() for repo in self.github.owner_repos(owner))
         except GitHubError:
             return cache.get("missing", []) if isinstance(cache, dict) else []
         missing = [repo for repo in exact if repo not in visible]

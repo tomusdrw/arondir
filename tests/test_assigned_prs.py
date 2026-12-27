@@ -82,6 +82,19 @@ def test_wildcard_listing_failure_still_discovers_exact_entries(tmp_path):
     assert [job.url for job in assigned_jobs(worker, set())] == [URL]
 
 
+def test_wildcard_expansion_runs_under_maintenance_identity(tmp_path):
+    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config.update(data_dir=str(tmp_path))
+    gh = Mock(spec=GitHub)
+    order = []
+    gh.login.side_effect = lambda: order.append("login") or "worker"
+    gh.owner_repos.side_effect = lambda owner: order.append("expand") or [REPO]
+    gh.assigned_pull_numbers.return_value = [12]
+    worker = Workflow(config, None, Mock(), github=gh)
+    assert [job.url for job in assigned_jobs(worker, set())] == [URL]
+    assert order == ["login", "expand"]
+
+
 @pytest.fixture
 def monitor(tmp_path, monkeypatch):
     cfg = tmp_path / "worker.toml"

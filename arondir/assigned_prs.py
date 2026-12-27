@@ -127,16 +127,6 @@ def assigned_jobs(worker, managed_prs):
              if _repo_allowed(repo, config["allowed_repos"])]
     if not scoped or not config.get("mcp", {}).get("allow_pr_maintenance", True):
         return
-    # Expand owner/* scopes to the exact repos visible to this identity.
-    repos = []
-    for entry in scoped:
-        if entry.endswith("/*"):
-            try:
-                repos.extend(worker.github.owner_repos(entry[:-2]))
-            except GitHubError as error:
-                worker.emit("assignment_deferred", assignment=entry, reason=str(error))
-        elif entry not in repos:
-            repos.append(entry)
     root = Path(config["data_dir"])
     state = _read_json_file(root / "assigned-prs.json", missing_ok=True) or {}
     state_lock = Lock()
@@ -148,6 +138,16 @@ def assigned_jobs(worker, managed_prs):
         except (GitHubError, WorkflowError) as error:
             worker.emit("assignment_deferred", assignment="assigned-prs", reason=str(error))
             return
+        # Expand owner/* scopes to the exact repos visible to this identity.
+        repos = []
+        for entry in scoped:
+            if entry.endswith("/*"):
+                try:
+                    repos.extend(worker.github.owner_repos(entry[:-2]))
+                except GitHubError as error:
+                    worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+            elif entry not in repos:
+                repos.append(entry)
         for repo in repos:
             try:
                 numbers = set(worker.github.assigned_pull_numbers(repo, worker.owner))

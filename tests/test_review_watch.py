@@ -1409,8 +1409,8 @@ def test_wildcard_auto_review_expands_via_owner_repos_and_caches(app_case):
     case.poll()
     assert seen and seen[-1] == ["acme/lib", "acme/api"]
     case.poll(1)
-    # One expansion listing plus one installation-coverage listing, both cached.
-    assert len(calls) == 2
+    # Only the expansion listing; no exact entries means no installation check.
+    assert len(calls) == 1
 
 
 def test_wildcard_expansion_failure_keeps_exact_entries(app_case):
@@ -1447,6 +1447,34 @@ def test_installation_missing_empty_without_app(case):
     case.config["reviews"].update(trusted_repos=["acme/lib"])
     case.poll()
     assert case.state()["installation_missing"] == []
+
+
+def test_installation_missing_queries_each_repo_owner(app_case):
+    case = app_case
+    case.config["allowed_repos"] = ["acme/*", "other/*"]
+    case.config["reviews"].update(auto_review_repos=["acme/lib"], trusted_repos=["acme/docs", "other/lib"])
+    seen = []
+    def owner_repos(owner):
+        seen.append(owner)
+        return ["acme/lib", "acme/docs"] if owner == "acme" else ["other/lib"]
+    case.github.owner_repos = owner_repos
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert set(seen) == {"acme", "other"}
+    assert case.state()["installation_missing"] == []
+
+
+def test_installation_missing_empty_for_user_identity_with_app_configured(app_case):
+    case = app_case
+    case.config["github"] = {"pr_review": "user", "app": {"id": 42, "installation_id": 88}}
+    case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/lib"])
+    case.github.login = lambda: "worker"
+    calls = Mock(side_effect=AssertionError("owner_repos must not be called for user identity"))
+    case.github.owner_repos = calls
+    case.poll()
+    assert case.state()["installation_missing"] == []
+    calls.assert_not_called()
 
 
 @pytest.mark.parametrize("author", ["dev", "Worker"])
