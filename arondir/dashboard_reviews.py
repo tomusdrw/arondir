@@ -46,6 +46,10 @@ def _repo(value):
     return isinstance(value, str) and REPO.fullmatch(value) and value.split("/")[1] not in {".", ".."}
 
 
+def _pattern(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/\*", value) is not None
+
+
 def snapshot(public_state: Path) -> dict:
     _check_not_symlink(public_state)
     state = _read_json_file(public_state / "reviews.json", missing_ok=True)
@@ -58,6 +62,12 @@ def snapshot(public_state: Path) -> dict:
     for key in ("configured_repos", "trusted_repos"):
         if not isinstance(state.get(key), list) or not all(_repo(repo) for repo in state[key]):
             raise ValueError("Invalid review repositories")
+    if not isinstance(state.get("configured_patterns", []), list) \
+            or not all(_pattern(pattern) for pattern in state.get("configured_patterns", [])):
+        raise ValueError("Invalid review repository patterns")
+    if not isinstance(state.get("installation_missing", []), list) \
+            or not all(_repo(repo) for repo in state.get("installation_missing", [])):
+        raise ValueError("Invalid installation-missing repositories")
     if not isinstance(state.get("requests"), list):
         raise ValueError("Invalid review requests")
     seen = set()
@@ -233,6 +243,13 @@ def _trusted(repo, token, *, configured):
         f'<div class="ui-repo">{icon("repo")}<strong>'
         f'<a class="ui-source-link" href="https://github.com/{escape(repo)}" rel="noopener noreferrer">'
         f'{escape(repo)} {icon("external")}</a></strong>{control}</div>'
+    )
+
+
+def _trusted_pattern(pattern):
+    return (
+        f'<div class="ui-repo">{icon("repo")}<strong>{escape(pattern)}</strong>'
+        '<span class="ui-origin">From configuration</span></div>'
     )
 
 
@@ -440,6 +457,12 @@ def render_view(
     heading = _heading(state.get("delay_seconds"), navigation)
     if error:
         heading += f'<div class="banner error" role="alert">{escape(error)}</div>'
+    if state.get("installation_missing"):
+        heading += (
+            '<div class="banner error" role="alert">GitHub App is not installed on '
+            + escape(", ".join(state["installation_missing"]))
+            + ' — install it on GitHub or remove it from the configuration.</div>'
+        )
     if state.get("error"):
         return heading + f'<div class="banner error" role="alert">{escape(state["error"])}</div>', 0
     if state.get("paused_by_policy"):
@@ -473,6 +496,7 @@ def render_view(
     active = [_active(item, token, now) for item in active_items]
     trusted = [_trusted(repo, token, configured=False) for repo in state["trusted_repos"]]
     trusted.extend(_trusted(repo, token, configured=True) for repo in state["configured_repos"])
+    trusted.extend(_trusted_pattern(pattern) for pattern in state.get("configured_patterns", []))
     if queued:
         heading += (
             '<div class="banner token" role="status">Decision queued. '

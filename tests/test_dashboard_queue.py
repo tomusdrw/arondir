@@ -508,6 +508,31 @@ def test_current_queue_and_slot_take_precedence_over_a_recent_abandoned_attempt(
     assert browser.get(f"/runs/{previous.run_id}").status_code == 200
 
 
+def test_automatic_review_and_queued_job_for_same_pr_are_distinguishable(controller, browser):
+    _, inbox, store = controller
+    queued = submit(inbox, "queued", job_type="pr_review",
+                    pr_url="https://github.com/example/app/pull/289")
+    run = "a" * 32
+    # An automatic review slot carries no queue ref, unlike an MCP job slot.
+    store.inbox.set_worker_busy(True, command="reviews", running=[
+        {"run_id": run, "work_type": "pr_review", "repo": "example/app",
+         "url": "https://github.com/example/app/pull/289"},
+    ])
+    (inbox.logs_dir / f"run-{run}.jsonl").write_text(json.dumps({
+        "event": "workflow", "stage": "reviewing", "command": "reviews", "repo": "example/app",
+        "work_type": "pr_review", "pr": "https://github.com/example/app/pull/289",
+        "pass_index": 1, "pass_total": 2, "pass_name": "default",
+    }) + "\n")
+    page = browser.get("/").text
+    # Same PR, two independent assignments: the live review and the queued job.
+    assert f'href="/runs/{run}"' in page
+    assert f'data-key="{queued}"' in page
+    running_at, automatic_at, waiting_at = (
+        page.index("<h2>Running"), page.index("Automatic review"), page.index("<h2>Waiting"))
+    assert running_at < automatic_at < waiting_at
+    assert f'title="{queued}"' in page[waiting_at:]
+
+
 def test_monitoring_owns_live_checks_and_keeps_cancellation(controller, browser):
     _, inbox, store = controller
     ref = submit(inbox, "live", title="Watch the release")

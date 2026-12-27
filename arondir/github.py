@@ -394,6 +394,28 @@ class GitHub:
     def repository(self, repo):
         return self.api(f"repos/{repo}")
 
+    def owner_repos(self, owner):
+        """Exact repo names visible to this identity, org first then user."""
+        items = None
+        for endpoint, path in (("owner_repos", f"orgs/{owner}/repos"), ("owner_repos", f"users/{owner}/repos")):
+            try:
+                items = self._items(path, endpoint=endpoint, sort="full_name", direction="asc")
+                break
+            except GitHubError as error:
+                # Only a 404 means "not an org"; other failures must surface.
+                if "HTTP 404" not in str(error):
+                    raise
+                continue
+        if items is None:
+            raise GitHubError(f"GitHub owner_repos failed for {owner}")
+        repos = []
+        for item in items:
+            name = item.get("full_name") if isinstance(item, dict) else None
+            if isinstance(name, str) and REPO.fullmatch(name) and name.split("/")[1] not in {".", ".."}:
+                if name.lower() not in repos:
+                    repos.append(name.lower())
+        return repos
+
     def login(self):
         if self.app:
             return self.app.login()

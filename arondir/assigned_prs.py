@@ -59,7 +59,7 @@ class AssignedPull:
 
     def enabled(self):
         config = self.worker.config
-        return (self.repo in config.get("auto_merge_assigned_prs", [])
+        return (_repo_allowed(self.repo, config.get("auto_merge_assigned_prs", []))
                 and _repo_allowed(self.repo, config["allowed_repos"])
                 and config.get("mcp", {}).get("allow_pr_maintenance", True)
                 and self.state["owner"] == self.worker.owner.lower())
@@ -123,9 +123,9 @@ def assigned_jobs(worker, managed_prs):
     from .workflow import WorkflowError
 
     config = worker.config
-    repos = [repo for repo in config.get("auto_merge_assigned_prs", [])
+    scoped = [repo for repo in config.get("auto_merge_assigned_prs", [])
              if _repo_allowed(repo, config["allowed_repos"])]
-    if not repos or not config.get("mcp", {}).get("allow_pr_maintenance", True):
+    if not scoped or not config.get("mcp", {}).get("allow_pr_maintenance", True):
         return
     root = Path(config["data_dir"])
     state = _read_json_file(root / "assigned-prs.json", missing_ok=True) or {}
@@ -138,12 +138,9 @@ def assigned_jobs(worker, managed_prs):
         except (GitHubError, WorkflowError) as error:
             worker.emit("assignment_deferred", assignment="assigned-prs", reason=str(error))
             return
-        for repo in repos:
-            try:
-                numbers = set(worker.github.assigned_pull_numbers(repo, worker.owner))
-            except GitHubError as error:
-                worker.emit("assignment_deferred", assignment=repo, reason=str(error))
-                continue
+        yielded = set()
+
+        def discover_repo(repo, numbers):
             expired = []
             for url, row in state["pulls"].items():
                 match = SOURCE.fullmatch(url)
@@ -165,5 +162,39 @@ def assigned_jobs(worker, managed_prs):
             for number in numbers:
                 if type(number) is int and number > 0:
                     job = AssignedPull(worker, state, repo, number, state_lock=state_lock)
-                    if job.url not in managed_prs:
+                    if job.url not in managed_prs and job.url not in yielded:
+                        yielded.add(job.url)
                         yield job
+
+        for entry in scoped:
+            if entry.endswith("/*"):
+                try:
+                    urls = worker.github.assigned_issue_urls(entry, worker.owner)
+                except GitHubError as error:
+                    worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+                    continue
+                by_repo = {}
+                # Seed tracked repos so discover_repo reconciles (expiry and
+                # accepted-merge reporting) even when the search has no hits.
+                for url in state["pulls"]:
+                    match = SOURCE.fullmatch(url)
+                    if match and match["kind"] == "pull" and _repo_allowed(match["repo"], [entry]) \
+                            and _repo_allowed(match["repo"], config["allowed_repos"]):
+                        by_repo.setdefault(match["repo"].lower(), set())
+                for url in urls:
+                    match = SOURCE.fullmatch(url)
+                    if not match or match["kind"] != "pull":
+                        continue
+                    repo = match["repo"].lower()
+                    if not _repo_allowed(repo, config["allowed_repos"]):
+                        continue
+                    by_repo.setdefault(repo, set()).add(int(match["number"]))
+                for repo, numbers in by_repo.items():
+                    yield from discover_repo(repo, numbers)
+                continue
+            try:
+                numbers = set(worker.github.assigned_pull_numbers(entry, worker.owner))
+            except GitHubError as error:
+                worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+                continue
+            yield from discover_repo(entry, numbers)

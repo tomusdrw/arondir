@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
+GROUP_PREFIX = "group:"
+_GROUP_NAME = re.compile(r"[a-z][a-z0-9_-]*\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
@@ -43,16 +45,61 @@ def _choice_list(value: object, allowed: tuple[str, ...], field: str) -> list[st
     return list(dict.fromkeys(value))
 
 
-def exact_repos(value, allowed, field):
-    from .github import REPO
+def _repo_pattern(value, field):
+    if not isinstance(value, str) or not REPO_NAME.fullmatch(value) or value.split("/")[1] in {".", ".."}:
+        raise ValueError(f"{field} must list owner/repository or owner/* entries")
+    return value.lower()
+
+
+def parse_repo_groups(raw):
+    """Validate a raw [repo_groups] table into normalized name -> patterns."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("repo_groups must be a table mapping names to repository lists")
+    groups = {}
+    for name, entries in raw.items():
+        key = name.lower() if isinstance(name, str) else ""
+        if key in groups:
+            raise ValueError(f"repo_groups.{name} duplicates an earlier group name")
+        if not _GROUP_NAME.fullmatch(key) or not isinstance(entries, list) or not entries:
+            raise ValueError(f"repo_groups.{name} must be a non-empty list under a name like 'core'")
+        seen = []
+        for entry in entries:
+            if isinstance(entry, str) and entry.startswith(GROUP_PREFIX):
+                raise ValueError(f"repo_groups.{name} must not nest group references")
+            pattern = _repo_pattern(entry, f"repo_groups.{name}")
+            if pattern not in seen:
+                seen.append(pattern)
+        groups[key] = seen
+    return groups
+
+
+def expand_groups(value, groups, field, *, ceiling=None):
+    """Expand group: references into a deduplicated, lowercased pattern list."""
     from .inbox import _repo_allowed
 
-    if not isinstance(value, list) or not all(
-        isinstance(repo, str) and REPO.fullmatch(repo) and repo.split("/")[1] not in {".", ".."}
-        and _repo_allowed(repo, allowed) for repo in value
-    ):
-        raise ValueError(f"{field} must list exact repositories within allowed_repos")
-    return list(dict.fromkeys(repo.lower() for repo in value))
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must list owner/repository, owner/* or group: references")
+    expanded = []
+    for entry in value:
+        if isinstance(entry, str) and entry.startswith(GROUP_PREFIX):
+            name = entry[len(GROUP_PREFIX):].lower()
+            if name not in groups:
+                raise ValueError(f"{field} references unknown {entry}")
+            candidates = groups[name]
+        else:
+            candidates = [_repo_pattern(entry, field)]
+        for pattern in candidates:
+            if ceiling is not None:
+                if pattern.endswith("/*"):
+                    if pattern not in {c.lower() for c in ceiling}:
+                        raise ValueError(f"{field} entry {pattern} is outside allowed_repos")
+                elif not _repo_allowed(pattern, ceiling):
+                    raise ValueError(f"{field} entry {pattern} is outside allowed_repos")
+            if pattern not in expanded:
+                expanded.append(pattern)
+    return expanded
 
 
 def _validate_github(settings, directory):
@@ -165,14 +212,14 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     if not LOGIN.fullmatch(config["owner"]):
         raise ValueError("owner must be a GitHub login")
     _validate_github(config.setdefault("github", {}), path.parent)
-    allowed = config.get("allowed_repos")
-    if not isinstance(allowed, list) or not allowed or not all(
-        isinstance(scope, str) and REPO_NAME.fullmatch(scope) and scope.split("/")[1] not in {".", ".."}
-        for scope in allowed
-    ):
+    config["repo_groups"] = parse_repo_groups(config.get("repo_groups"))
+    allowed = expand_groups(config.get("allowed_repos"), config["repo_groups"], "allowed_repos")
+    if not allowed:
         raise ValueError("allowed_repos must list owner/repository or owner/* entries")
-    config["auto_merge_assigned_prs"] = exact_repos(
-        config.get("auto_merge_assigned_prs", []), allowed, "auto_merge_assigned_prs",
+    config["allowed_repos"] = allowed
+    config["auto_merge_assigned_prs"] = expand_groups(
+        config.get("auto_merge_assigned_prs", []), config["repo_groups"],
+        "auto_merge_assigned_prs", ceiling=allowed,
     )
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())

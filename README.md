@@ -345,6 +345,26 @@ Use **Ignore** for a pending request. Expand an **In progress** row to open the 
 
 Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended reviews. A wildcard in `allowed_repos` alone never grants automatic consent. Team assignments and ordinary mentions do not start a review. Feedback on the app's own PRs or drafts requires [repository auto-review](#review-every-pr-in-selected-repositories). The opt-in mode runs independently of manual, queue and MCP assignments.
 
+#### Repo groups
+
+Access control is three layers, in order: **ceiling** (`allowed_repos` — the worker may never go outside it), **opt-in** (`trusted_repos`, `auto_review_repos`, `auto_merge_assigned_prs` — what extra behaviour a repo gets), and **reach** (the GitHub App installation must actually cover the repo, otherwise the Reviews panel warns).
+
+Define a set of repos once and reuse it in `allowed_repos`, `auto_merge_assigned_prs`, `reviews.trusted_repos` and `reviews.auto_review_repos` with a `group:` prefix — adding a repo to a group updates every list that references it:
+
+```toml
+allowed_repos = ["group:core", "group:all_example"]
+auto_merge_assigned_prs = ["group:core"]
+
+[repo_groups]
+core = ["example-org/widget", "example-org/api"]
+all_example = ["example-org/*"]
+
+[reviews]
+trusted_repos = ["group:all_example"]
+```
+
+Groups hold exact repos or `owner/*` patterns. A wildcard in a list is a real grant for the whole owner: `trusted_repos` auto-approves requested reviews, `auto_review_repos` publishes unsolicited reviews (expanded from the owner's visible repositories once per discovery window), and `auto_merge_assigned_prs` auto-merges assigned PRs. Wildcards are only accepted when `allowed_repos` contains the same `owner/*`. The shared review policy may reference groups only for `trusted_repos`. If an exact opted-in repo is not visible to the GitHub App installation, **Tasks → Reviews** shows a warning instead of failing silently.
+
 ### GitHub App review commands
 
 With automatic reviews enabled and `github.pr_review = "app"`, post one command as the entire comment in the PR's **Conversation** tab. Replace `arondir-bot` with your app's slug. Both `@arondir-bot` and `@arondir-bot[bot]` work. You can leave **Reviewers** empty.

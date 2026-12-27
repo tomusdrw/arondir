@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from .autoresearch_store import _atomic_write_json, _read_json_file, _valid_branch
-from .config import exact_repos
+from .config import expand_groups
 from .github import GitHubError, REPO, SHA
 from .github_auth import app_for
 
@@ -55,7 +55,10 @@ def validate_reviews(config: dict, *, config_dir: Path | None = None) -> dict:
     elif not raw_rules_dir.strip():
         settings["rules_dir"] = ""
     for key in ("trusted_repos", "auto_review_repos"):
-        settings[key] = exact_repos(settings[key], config["allowed_repos"], f"reviews.{key}")
+        settings[key] = expand_groups(
+            settings[key], config.get("repo_groups", {}), f"reviews.{key}",
+            ceiling=config["allowed_repos"],
+        )
     github = config.get("github", {})
     if settings["auto_review_repos"] and github.get("pr_review", github.get("default")) != "app":
         raise ValueError('reviews.auto_review_repos requires github.pr_review = "app"')

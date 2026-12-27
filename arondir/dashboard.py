@@ -125,6 +125,10 @@ def _run_row(run, queue, token, action_url, state_dir):
     title = title or goal or repo or kind
     stage = progress or run.progress or ui.humanize_label(run.stage)
     meta = [repo if title != repo else "", kind if title != kind else "", stage if stage != kind else ""]
+    if run.active and run.slot and not run.slot.ref and run.command in ("reviews", "review-events"):
+        # An automatic review occupies a slot without a queue ref, so it can
+        # share a PR with a separate queued MCP job. Label its origin.
+        meta.append("Automatic review")
     labels = "".join(f"<span>{escape(value)}</span>" for value in meta if value)
     if run.source_url:
         labels += (

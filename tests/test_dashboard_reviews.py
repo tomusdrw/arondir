@@ -79,6 +79,33 @@ def test_dashboard_links_to_requests_and_escapes_github_content(client):
         assert f'value="{value}"' in page.text
 
 
+def _rewrite_state(tmp_path, **changes):
+    path = tmp_path / "public-state" / "reviews.json"
+    state = json.loads(path.read_text())
+    state.update(changes)
+    path.write_text(json.dumps(state))
+
+
+def test_configured_pattern_rendered_without_link(client, tmp_path):
+    _rewrite_state(tmp_path, configured_patterns=["acme/*"])
+    page = client.get("/reviews")
+    assert page.status_code == 200
+    assert "acme/*" in page.text
+    assert 'href="https://github.com/acme/*"' not in page.text
+
+
+def test_bad_configured_pattern_rejected(client, tmp_path):
+    _rewrite_state(tmp_path, configured_patterns=["acme"])
+    assert client.get("/reviews").status_code == 503
+
+
+def test_installation_missing_banner(client, tmp_path):
+    _rewrite_state(tmp_path, installation_missing=["acme/orphan"])
+    page = client.get("/reviews")
+    assert page.status_code == 200
+    assert "GitHub App is not installed on acme/orphan" in page.text
+
+
 def test_review_badge_tracks_operator_decisions_without_exposing_request_details(client, tmp_path):
     headers = {"X-Arondir-Refresh": "1"}
     for path in ("/", "/queue", "/monitoring"):

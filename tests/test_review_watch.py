@@ -35,6 +35,9 @@ class GitHub:
     def login(self):
         return "Worker"
 
+    def owner_repos(self, owner):
+        return []
+
     def review_requests(self, login):
         return ["https://github.com/random/lib/pull/7", "https://github.com/Acme/Lib/pull/7"]
 
@@ -1392,6 +1395,156 @@ def auto_case(app_case):
     gh.review_command_pulls = lambda slug: []
     gh.open_review_pulls = lambda repos, **kw: ([f"https://github.com/{repo}/pull/7" for repo in repos], set())
     return app_case
+
+
+def test_wildcard_auto_review_expands_via_owner_repos_and_caches(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/*"], trusted_repos=[])
+    gh = case.github
+    calls = []
+    gh.owner_repos = lambda owner: calls.append(owner) or ["Acme/Lib", "acme/api"]
+    seen = []
+    gh.open_review_pulls = lambda repos, **kw: seen.append(list(repos)) or ([], set())
+    gh.review_command_pulls = lambda slug: []
+    case.poll()
+    assert seen and seen[-1] == ["acme/lib", "acme/api"]
+    case.poll(1)
+    # Only the expansion listing; no exact entries means no installation check.
+    assert len(calls) == 1
+
+
+def test_wildcard_expansion_failure_keeps_exact_entries(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/*", "acme/exact"], trusted_repos=[])
+    gh = case.github
+    gh.owner_repos = Mock(side_effect=GitHubError("boom"))
+    seen = []
+    gh.open_review_pulls = lambda repos, **kw: seen.append(list(repos)) or ([], set())
+    gh.review_command_pulls = lambda slug: []
+    case.poll()
+    assert seen and seen[-1] == ["acme/exact"]
+    assert case.state()["ledger"]["scans"][0]["errors"] >= 1
+
+
+def test_trusted_wildcard_authorizes_requested_review(case):
+    case.config["reviews"]["trusted_repos"] = ["acme/*"]
+    _review_checkout(case)
+    case.poll()
+    assert len(case.github.submissions) == 1
+
+
+def test_installation_missing_lists_exact_repos_outside_app(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/lib"], trusted_repos=["acme/docs"])
+    case.github.owner_repos = lambda owner: ["acme/lib"]
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert case.state()["installation_missing"] == ["acme/docs"]
+
+
+def test_installation_missing_empty_without_app(case):
+    case.config["reviews"].update(trusted_repos=["acme/lib"])
+    case.poll()
+    assert case.state()["installation_missing"] == []
+
+
+def test_installation_missing_queries_each_repo_owner(app_case):
+    case = app_case
+    case.config["allowed_repos"] = ["acme/*", "other/*"]
+    case.config["reviews"].update(auto_review_repos=["acme/lib"], trusted_repos=["acme/docs", "other/lib"])
+    seen = []
+    def owner_repos(owner):
+        seen.append(owner)
+        return ["acme/lib", "acme/docs"] if owner == "acme" else ["other/lib"]
+    case.github.owner_repos = owner_repos
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert set(seen) == {"acme", "other"}
+    assert case.state()["installation_missing"] == []
+
+
+def test_installation_missing_empty_for_user_identity_with_app_configured(app_case):
+    case = app_case
+    case.config["github"] = {"pr_review": "user", "app": {"id": 42, "installation_id": 88}}
+    case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/lib"])
+    case.github.login = lambda: "worker"
+    calls = Mock(side_effect=AssertionError("owner_repos must not be called for user identity"))
+    case.github.owner_repos = calls
+    case.poll()
+    assert case.state()["installation_missing"] == []
+    calls.assert_not_called()
+
+
+def test_installation_missing_cache_filters_invalid_entries(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/lib"], trusted_repos=["acme/docs"])
+    (case.root / "review-watch.json").write_text(json.dumps({
+        "owner": "worker", "requests": {}, "trusted_repos": {},
+        "installation_check": {"at": 0, "missing": ["acme/docs", "bad", "acme/."]},
+    }))
+    case.github.owner_repos = lambda owner: ["acme/lib"]
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert case.state()["installation_missing"] == ["acme/docs"]
+
+
+def test_auto_expansion_cache_is_invalidated_on_scope_change(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/*"], trusted_repos=[])
+    calls = []
+    case.github.owner_repos = lambda owner: calls.append(owner) or ["acme/lib"]
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert calls == ["acme"]
+    case.config["allowed_repos"] = ["acme/*", "other/*"]
+    case.poll(1)
+    assert calls == ["acme", "acme"]
+
+
+def test_auto_pattern_change_invalidates_discovery_cache(app_case):
+    case = app_case
+    case.config["allowed_repos"] = ["acme/*", "other/*"]
+    case.config["reviews"].update(auto_review_repos=["acme/*"], trusted_repos=[])
+    case.github.owner_repos = lambda owner: ["acme/lib"] if owner == "acme" else ["other/lib"]
+    seen = []
+    case.github.open_review_pulls = lambda repos, **kw: seen.append(list(repos)) or ([], set())
+    case.github.review_command_pulls = lambda slug: []
+    case.poll()
+    assert seen == [["acme/lib"]]
+    case.config["reviews"]["auto_review_repos"] = ["other/*"]
+    case.poll(1)
+    assert seen == [["acme/lib"], ["other/lib"]]
+
+
+def test_installation_missing_cache_is_keyed_by_opt_ins(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/docs"])
+    case.github.owner_repos = lambda owner: []
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert case.state()["installation_missing"] == ["acme/docs"]
+    case.config["reviews"]["trusted_repos"] = ["acme/other"]
+    case.poll(1)
+    assert case.state()["installation_missing"] == ["acme/other"]
+
+
+def test_installation_missing_filters_outside_ceiling(tmp_path):
+    from arondir.review_watch import ReviewWatch
+    from types import SimpleNamespace
+
+    worker = Mock()
+    worker.github_app = SimpleNamespace(app_id=42, installation_id=88)
+    worker.github.owner_repos.return_value = ["acme/docs"]
+    config = {"owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["acme/*"],
+              "reviews": {"auto_review_repos": [], "trusted_repos": ["other/lib", "acme/docs"]}}
+    watch = ReviewWatch(config, worker, {"trusted_repos": ["other/lib", "acme/docs"]}, now=0)
+    assert watch._installation_missing() == []
+    worker.github.owner_repos.assert_called_once_with("acme")
 
 
 @pytest.mark.parametrize("author", ["dev", "Worker"])
