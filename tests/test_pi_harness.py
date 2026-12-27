@@ -21,6 +21,16 @@ from arondir.targetgit import TargetGit, TargetGitError
 from arondir.telemetry import Trace
 
 
+def model_config(endpoint: str, model: str, *, reasoning_effort: str = "high", timeout: int = 10, **extra) -> dict:
+    return {
+        "endpoints": {"default": {"url": endpoint}},
+        "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": reasoning_effort}},
+        "routing": {"default": "default"},
+        "timeout": timeout,
+        **extra,
+    }
+
+
 def _git(directory: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
@@ -373,17 +383,17 @@ assert sys.stdin.read() == ""
 
         events = []
         progress_snapshots = []
-        config = {
-            "endpoint": f"http://127.0.0.1:{model_server.server_port}/v1",
-            "model": "fixture-model",
-            "timeout": 10,
-            "data_dir": str(tmp_path / "state"),
-            "toolchains": ["fx"],
-            "autoresearch": {
+        config = model_config(
+            f"http://127.0.0.1:{model_server.server_port}/v1",
+            "fixture-model",
+            timeout=10,
+            data_dir=str(tmp_path / "state"),
+            toolchains=["fx"],
+            autoresearch={
                 "pi_bin": str(pi_script),
                 "extension_path": str(ext_path),
             },
-        }
+        )
         emit = lambda event, **fields: events.append((event, fields))
         harness = Harness(config, emit)
         pi_harness = PiHarness(config, harness, emit, poll_interval=0.05)
@@ -425,12 +435,12 @@ assert sys.stdin.read() == ""
 def test_pi_harness_graceful_cancel_and_timeout_preserve_kept_commit(tmp_path):
     _require_sandbox()
     ext_path = _make_extension(tmp_path / "pi-autoresearch")
-    base_config = {
-        "endpoint": "http://127.0.0.1:9/v1",
-        "model": "fixture-model",
-        "timeout": 10,
-        "data_dir": str(tmp_path / "state"),
-    }
+    base_config = model_config(
+        "http://127.0.0.1:9/v1",
+        "fixture-model",
+        timeout=10,
+        data_dir=str(tmp_path / "state"),
+    )
 
     # 1. Graceful cancellation mid-run preserves kept commit and sends abort.
     target_c, checkout_c, _ = _setup_repo_and_target(tmp_path / "cancel_case")
@@ -614,13 +624,13 @@ def test_pi_harness_missing_binary_raises_harness_error(tmp_path):
     pi_bin = _make_fake_pi(tmp_path / "pi", "import sys\n")
 
     # Missing pi_bin (neither configured, nor /opt/pi/bin/pi, nor on PATH).
-    cfg_no_pi = {
-        "endpoint": "http://127.0.0.1:9/v1",
-        "model": "fixture-model",
-        "timeout": 5,
-        "data_dir": str(tmp_path / "state"),
-        "autoresearch": {"extension_path": str(ext_path)},
-    }
+    cfg_no_pi = model_config(
+        "http://127.0.0.1:9/v1",
+        "fixture-model",
+        timeout=5,
+        data_dir=str(tmp_path / "state"),
+        autoresearch={"extension_path": str(ext_path)},
+    )
     harness = Harness(cfg_no_pi, lambda *a, **k: None)
     pi_harness = PiHarness(cfg_no_pi, harness, lambda *a, **k: None)
 
@@ -815,13 +825,13 @@ print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
     for idx, pi_spec in enumerate(("~/bin/pi", "~/.local/bin/pi")):
         target, checkout, _ = _setup_repo_and_target(tmp_path / f"case_{idx}")
         target.init_disposable_git()
-        cfg = {
-            "endpoint": "http://127.0.0.1:9/v1",
-            "model": "fixture-model",
-            "timeout": 5,
-            "data_dir": str(tmp_path / f"state_{idx}"),
-            "autoresearch": {"pi_bin": pi_spec, "extension_path": str(ext_path)},
-        }
+        cfg = model_config(
+            "http://127.0.0.1:9/v1",
+            "fixture-model",
+            timeout=5,
+            data_dir=str(tmp_path / f"state_{idx}"),
+            autoresearch={"pi_bin": pi_spec, "extension_path": str(ext_path)},
+        )
         harness = Harness(cfg, lambda *a, **k: None)
         result = PiHarness(cfg, harness, lambda *a, **k: None, poll_interval=0.05).run(
             checkout, "Check home isolation", max_iterations=2, max_minutes=1
@@ -832,12 +842,12 @@ print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
 def test_pi_harness_extension_error_and_provider_error_on_zero_exit(tmp_path):
     _require_sandbox()
     ext_path = _make_extension(tmp_path / "pi-autoresearch")
-    base_config = {
-        "endpoint": "http://127.0.0.1:9/v1",
-        "model": "fixture-model",
-        "timeout": 10,
-        "data_dir": str(tmp_path / "state"),
-    }
+    base_config = model_config(
+        "http://127.0.0.1:9/v1",
+        "fixture-model",
+        timeout=10,
+        data_dir=str(tmp_path / "state"),
+    )
 
     # 1. extension_error followed by exit 0 -> stop_reason="error".
     t1, c1, _ = _setup_repo_and_target(tmp_path / "ext_err")
@@ -952,13 +962,13 @@ print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
 """,
     )
     events = []
-    cfg1 = {
-        "endpoint": "http://127.0.0.1:9/v1",
-        "model": "fixture-model",
-        "timeout": 5,
-        "data_dir": str(tmp_path / "state_1"),
-        "autoresearch": {"pi_bin": str(pi1), "extension_path": str(ext_path)},
-    }
+    cfg1 = model_config(
+        "http://127.0.0.1:9/v1",
+        "fixture-model",
+        timeout=5,
+        data_dir=str(tmp_path / "state_1"),
+        autoresearch={"pi_bin": str(pi1), "extension_path": str(ext_path)},
+    )
     emit = lambda event, **fields: events.append((event, fields))
     with pytest.raises(HarnessError):
         PiHarness(cfg1, Harness(cfg1, emit), emit, poll_interval=0.05).run(
@@ -970,13 +980,13 @@ print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
     t2, c2, _ = _setup_repo_and_target(tmp_path / "sym_pre")
     t2.init_disposable_git()
     (c2 / "autoresearch.jsonl").symlink_to(decoy / "log.jsonl")
-    cfg2 = {
-        "endpoint": "http://127.0.0.1:9/v1",
-        "model": "fixture-model",
-        "timeout": 5,
-        "data_dir": str(tmp_path / "state_2"),
-        "autoresearch": {"pi_bin": str(pi1), "extension_path": str(ext_path)},
-    }
+    cfg2 = model_config(
+        "http://127.0.0.1:9/v1",
+        "fixture-model",
+        timeout=5,
+        data_dir=str(tmp_path / "state_2"),
+        autoresearch={"pi_bin": str(pi1), "extension_path": str(ext_path)},
+    )
     with pytest.raises(HarnessError):
         PiHarness(cfg2, Harness(cfg2, lambda *a, **k: None), lambda *a, **k: None).run(
             c2, "Pre symlink", max_iterations=3, max_minutes=1, is_cancelled=lambda: True
@@ -1163,13 +1173,13 @@ def test_real_pi_autoresearch_rpc_smoke_in_sandbox(tmp_path):
         if env_ext:
             autoresearch_cfg["extension_path"] = env_ext
 
-        config = {
-            "endpoint": f"http://127.0.0.1:{model_server.server_port}/v1",
-            "model": "fixture-model",
-            "timeout": 30,
-            "reasoning_effort": "medium",
-            "data_dir": str(tmp_path / "state"),
-        }
+        config = model_config(
+            f"http://127.0.0.1:{model_server.server_port}/v1",
+            "fixture-model",
+            timeout=30,
+            reasoning_effort="medium",
+            data_dir=str(tmp_path / "state"),
+        )
         if autoresearch_cfg:
             config["autoresearch"] = autoresearch_cfg
 
@@ -1286,13 +1296,13 @@ print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
 
         target, checkout, _ = _setup_repo_and_target(tmp_path / f"repo_{case_name}")
         target.init_disposable_git()
-        cfg = {
-            "endpoint": "http://127.0.0.1:9/v1",
-            "model": "fixture-model",
-            "timeout": 10,
-            "data_dir": str(tmp_path / f"state_{case_name}"),
-            "autoresearch": {"pi_bin": str(bundle_pi), "extension_path": str(ext_path)},
-        }
+        cfg = model_config(
+            "http://127.0.0.1:9/v1",
+            "fixture-model",
+            timeout=10,
+            data_dir=str(tmp_path / f"state_{case_name}"),
+            autoresearch={"pi_bin": str(bundle_pi), "extension_path": str(ext_path)},
+        )
         res = PiHarness(cfg, Harness(cfg, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
             checkout, "Check bundled node", max_iterations=2, max_minutes=1, runtime=runtime
         )
@@ -1315,13 +1325,13 @@ print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
     )
     target_py, checkout_py, _ = _setup_repo_and_target(tmp_path / "repo_py")
     target_py.init_disposable_git()
-    cfg_py = {
-        "endpoint": "http://127.0.0.1:9/v1",
-        "model": "fixture-model",
-        "timeout": 10,
-        "data_dir": str(tmp_path / "state_py"),
-        "autoresearch": {"pi_bin": str(py_pi), "extension_path": str(ext_path)},
-    }
+    cfg_py = model_config(
+        "http://127.0.0.1:9/v1",
+        "fixture-model",
+        timeout=10,
+        data_dir=str(tmp_path / "state_py"),
+        autoresearch={"pi_bin": str(py_pi), "extension_path": str(ext_path)},
+    )
     res_py = PiHarness(cfg_py, Harness(cfg_py, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05).run(
         checkout_py, "Check python wrapper", max_iterations=2, max_minutes=1, runtime=runtime
     )
@@ -1333,13 +1343,13 @@ def test_pi_harness_rejects_non_int_and_bool_budgets(tmp_path):
     checkout.mkdir()
     _git(checkout, "init", "--quiet")
 
-    cfg = {
-        "endpoint": "http://127.0.0.1:9/v1",
-        "model": "fixture-model",
-        "timeout": 10,
-        "data_dir": str(tmp_path / "state"),
-        "autoresearch": {},
-    }
+    cfg = model_config(
+        "http://127.0.0.1:9/v1",
+        "fixture-model",
+        timeout=10,
+        data_dir=str(tmp_path / "state"),
+        autoresearch={},
+    )
     pi_h = PiHarness(cfg, Harness(cfg, lambda *a, **k: None), lambda *a, **k: None)
 
     for bad in (True, False, 2.5, 0, -1, "5"):
@@ -1353,6 +1363,96 @@ def test_pi_harness_rejects_non_int_and_bool_budgets(tmp_path):
             pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=1, deadline_seconds=bad_num)
         with pytest.raises(HarnessError, match="grace_seconds"):
             pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=1, grace_seconds=bad_num)
+
+
+def test_pi_model_socket_enforces_per_request_timeout_within_longer_session_deadline(tmp_path, monkeypatch):
+    import http.server
+    from arondir import pi_harness as pi_mod
+    from arondir.sandbox import _model_socket
+
+    unblock = threading.Event()
+
+    class SlowUpstream(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            unblock.wait(timeout=5)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowUpstream) as upstream:
+        worker = threading.Thread(target=upstream.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        try:
+            sock_path = tmp_path / "pi-model.sock"
+            endpoint = ("http", "127.0.0.1", upstream.server_port, "/v1/chat/completions")
+            start = time.monotonic()
+            with _model_socket(
+                sock_path,
+                endpoint,
+                "fixture-model",
+                10.0,
+                request_timeout=0.25,
+            ) as broker:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(sock_path))
+                    body = json.dumps({"model": "fixture-model", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                    )
+                    client.recv(4096)
+            elapsed = time.monotonic() - start
+            assert elapsed < 2.0
+            assert "Model endpoint request timed out" in broker.diagnostics
+        finally:
+            unblock.set()
+            upstream.shutdown()
+            worker.join(timeout=3)
+
+    # Verify PiHarness.run passes profile timeout as request_timeout while keeping session deadline.
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+    pi_script = _make_fake_pi(
+        tmp_path / "fake-pi",
+        """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("type") == "prompt":
+        print(json.dumps({"type": "response", "id": req.get("id"), "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+        break
+""",
+    )
+    cfg = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:9/v1"}},
+        "models": {"fast": {"endpoint": "default", "model": "fixture-model", "reasoning_effort": "low", "timeout": 180}},
+        "routing": {"default": "fast"},
+        "timeout": 900,
+        "data_dir": str(tmp_path / "state"),
+        "autoresearch": {"pi_bin": str(pi_script), "extension_path": str(ext_path)},
+    }
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    _git(checkout, "init", "--quiet")
+    seen_socket_args = []
+    real_socket = pi_mod._model_socket
+
+    def spy_socket(*args, **kwargs):
+        seen_socket_args.append((args[3], kwargs.get("request_timeout")))
+        return real_socket(*args, **kwargs)
+
+    monkeypatch.setattr(pi_mod, "_model_socket", spy_socket)
+    _require_sandbox()
+    pi_h = PiHarness(cfg, Harness(cfg, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05)
+    res = pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=15)
+    assert res.stop_reason == "completed", res.error_detail
+    assert seen_socket_args == [(900.0, 180)]
 
 
 

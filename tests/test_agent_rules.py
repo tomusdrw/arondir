@@ -19,14 +19,16 @@ def worker(tmp_path, monkeypatch):
         config = tmp_path / "config.toml"
         config.write_text(
             'owner = "example-bot"\nallowed_repos = ["example/*"]\n'
-            'model = "test"\nendpoint = "http://127.0.0.1/v1"\n' + extra,
+            'endpoints = { default = { url = "http://127.0.0.1/v1" } }\n'
+            'models = { default = { endpoint = "default", model = "test" } }\n'
+            'routing = { default = "default" }\n' + extra,
             encoding="utf-8",
         )
         events = []
         harness = Harness(load(config), lambda event, **fields: events.append((event, fields)))
         assignments = []
 
-        def capture(stage, checkout, mounts, command, *, limit, readonly, on_line):
+        def capture(stage, checkout, mounts, command, *, limit, readonly, on_line, **kwargs):
             source = Path(mounts[mounts.index("/model/assignment.md") - 1])
             assignments.append(source.read_bytes())
             assert readonly == (stage in {"review", "reviewing"})

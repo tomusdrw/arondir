@@ -1,10 +1,12 @@
 """Pull request review workflow mixin."""
+from contextlib import nullcontext
+from datetime import UTC, datetime
 import json
 import re
-from datetime import UTC, datetime
 
 from . import review_checks, review_text
 from .github import SHA, GitHubError
+from .models import resolve_model
 from .review_commands import acknowledge, clear_manual_pr_reaction, start_manual_pr_reaction, start_pr_reaction
 from .review_rules import (
     global_rules_digest,
@@ -361,9 +363,9 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
         res = entry["result"]
         is_blocking_pass = any(rule.severity == "blocking" for rule in pass_rules)
         is_fallback = len(pass_outputs) == 1 and not pass_rules
-        pass_name = entry.get("pass_name")
+        pass_tag = entry.get("pass_tag") or entry.get("pass_name")
         for item in res.get("findings") or []:
-            all_findings.append({**item, "_pass": pass_name})
+            all_findings.append({**item, "_pass": pass_tag})
         all_pr_findings.extend(res.get("pr_findings") or [])
 
         body = (res.get("body") or "").strip()
@@ -960,6 +962,7 @@ class ReviewMixin:
         merged,
         closing_issues,
         fields,
+        verify_profile=None,
     ):
         if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
             return None
@@ -1031,21 +1034,23 @@ class ReviewMixin:
             check_stage="verifying",
             record_session=True,
         )
-        pass2_raw = self._ask_structured(
-            job,
-            "reviewing",
-            checkout,
-            pass2_prompt,
-            runtime=runtime,
-            comment_only=False,
-            allow_question=False,
-            allowed_verdicts=("REQUEST_CHANGES", "COMMENT"),
-            event_fields={"review_phase": "verifying_findings"},
-            schema=(
-                f"Use verdict REQUEST_CHANGES or COMMENT, {fields} Keep only confirmed blockers. "
-                "Use COMMENT if none remain. Do not approve on the strength of this verification pass alone."
-            ),
-        )
+        with self._model_context(verify_profile) if verify_profile is not None else nullcontext():
+            pass2_raw = self._ask_structured(
+                job,
+                "reviewing",
+                checkout,
+                pass2_prompt,
+                runtime=runtime,
+                comment_only=False,
+                allow_question=False,
+                allowed_verdicts=("REQUEST_CHANGES", "COMMENT"),
+                event_fields={"review_phase": "verifying_findings"},
+                model_label=verify_profile.label if verify_profile is not None else None,
+                schema=(
+                    f"Use verdict REQUEST_CHANGES or COMMENT, {fields} Keep only confirmed blockers. "
+                    "Use COMMENT if none remain. Do not approve on the strength of this verification pass alone."
+                ),
+            )
         pass2_norm, downgraded = _normalize_pass_result(pass2_raw, cited_rules, comment_only=False)
         if downgraded:
             self._event(
@@ -1184,6 +1189,11 @@ class ReviewMixin:
             hide_head_instructions(target, checkout)
             runtime, verification, failure = self._review_checks(job, repo, target, checkout)
 
+            has_models = all(key in self.config for key in ("endpoints", "models", "routing"))
+            default_review_profile = resolve_model(self.config, "pr_review") if has_models else None
+            verify_profile = resolve_model(self.config, "pr_review_verify") if has_models else None
+            available_models = set(self.config["models"].keys()) if has_models else None
+
             resolved = resolve_review_rules(
                 _CompatTarget(target),
                 base,
@@ -1191,12 +1201,17 @@ class ReviewMixin:
                 rules_dir=rules_dir,
                 rules_dir_explicit=bool(self.config.get("_review_rules_dir_explicit")),
                 has_closing_issues=bool(closing_issues),
+                available_models=available_models,
             )
             for event_name, event_payload in resolved.warnings:
                 self._event(job, event_name, **event_payload)
 
             max_passes = reviews_cfg.get("max_passes", 4)
-            passes, capped = plan_review_passes(resolved.rules, max_passes=max_passes)
+            passes, capped = plan_review_passes(
+                resolved.rules,
+                max_passes=max_passes,
+                default_model=default_review_profile.label if default_review_profile is not None else None,
+            )
             if capped:
                 self._event(job, "review_passes_capped", max_passes=max_passes, passes=len(passes))
             is_fallback_pass = not passes
@@ -1211,6 +1226,7 @@ class ReviewMixin:
             pass_outputs = []
             question_result = None
             total_passes = len(passes)
+            seen_default_pass = False
             for pass_index, (pass_name, pass_rules) in enumerate(passes):
                 if pass_index > 0:
                     if self._authorized_review_snapshot(job, repo, number, sha, self._review_base(pull)) is None:
@@ -1223,7 +1239,15 @@ class ReviewMixin:
                 if truncated:
                     self._event(job, "review_rules_truncated", pass_name=pass_name)
 
-                allow_question = pass_name == "default"
+                allow_question = pass_name == "default" and not seen_default_pass
+                if pass_name == "default":
+                    seen_default_pass = True
+                pass_model_label = next((rule.model for rule in pass_rules if rule.model), None)
+                pass_profile = (
+                    resolve_model(self.config, label=pass_model_label)
+                    if (has_models and pass_model_label)
+                    else default_review_profile
+                )
                 advisory_only = bool(pass_rules) and all(rule.severity == "advisory" for rule in pass_rules)
                 if comment_only:
                     verdicts = "COMMENT"
@@ -1297,18 +1321,20 @@ class ReviewMixin:
                     pass_total=total_passes,
                     record_session=True,
                 )
-                raw_result = self._ask_structured(
-                    job,
-                    "reviewing",
-                    checkout,
-                    prompt,
-                    runtime=runtime,
-                    comment_only=comment_only,
-                    allow_question=allow_question,
-                    allowed_verdicts=allowed_verdicts,
-                    event_fields={"pass_name": pass_name, "pass_index": pass_num, "pass_total": total_passes},
-                    schema=f"Use verdict {verdicts}, {fields} {guidance}",
-                )
+                with self._model_context(pass_profile) if pass_profile is not None else nullcontext():
+                    raw_result = self._ask_structured(
+                        job,
+                        "reviewing",
+                        checkout,
+                        prompt,
+                        runtime=runtime,
+                        comment_only=comment_only,
+                        allow_question=allow_question,
+                        allowed_verdicts=allowed_verdicts,
+                        event_fields={"pass_name": pass_name, "pass_index": pass_num, "pass_total": total_passes},
+                        model_label=pass_profile.label if pass_profile is not None else None,
+                        schema=f"Use verdict {verdicts}, {fields} {guidance}",
+                    )
                 if raw_result.get("question"):
                     question, = self._review_texts(
                         job, [("question", raw_result["question"])], extra_private=resolved.private_texts,
@@ -1336,7 +1362,13 @@ class ReviewMixin:
                         from_verdict="REQUEST_CHANGES",
                         to_verdict=normalized["verdict"],
                     )
-                pass_outputs.append({"pass_name": pass_name, "pass_rules": pass_rules, "result": normalized})
+                pass_tag = f"{pass_name}@{pass_profile.label}" if pass_profile is not None else pass_name
+                pass_outputs.append({
+                    "pass_name": pass_name,
+                    "pass_tag": pass_tag,
+                    "pass_rules": pass_rules,
+                    "result": normalized,
+                })
 
             if question_result is not None:
                 merged = question_result
@@ -1360,6 +1392,7 @@ class ReviewMixin:
                         merged,
                         closing_issues,
                         fields,
+                        verify_profile=verify_profile,
                     )
                     if merged is None:
                         return

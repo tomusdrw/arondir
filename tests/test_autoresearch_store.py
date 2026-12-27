@@ -14,8 +14,9 @@ def _write_config(tmp_path: Path, extra: str = "") -> Path:
         f'data_dir = "{tmp_path / "state"}"\n'
         'owner = "example-bot"\n'
         'allowed_repos = ["example/*", "other/special"]\n'
-        'model = "test-model"\n'
-        'endpoint = "http://127.0.0.1:8000/v1"\n'
+        'endpoints = { default = { url = "http://127.0.0.1:8000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "test-model" } }\n'
+        'routing = { default = "default" }\n'
         + extra,
         encoding="utf-8",
     )

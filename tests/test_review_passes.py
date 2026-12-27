@@ -1448,6 +1448,118 @@ def test_review_copy_preserves_triage_header_and_new_section_headings():
         ("finding", "**[defects] app.py:1**: Overflow."),
     ]
 
+def test_review_routes_passes_and_pass2_to_configured_models(tmp_path):
+    from contextlib import contextmanager
+
+    repo = "example/app"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": (
+                '[rules.defects]\nmodel = "or-smart"\n'
+                '[rules.duplication]\nmodel = "or-fast"\n'
+            ),
+            "app.py": "a = 1\nb = 2\n",
+        },
+        {"app.py": "a = 10\nb = 20\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+
+    active_models: list[str] = []
+    prompts: list[tuple[str, str]] = []
+    current_label = ["local-coder"]
+
+    class ModelAwareHarness:
+        @contextmanager
+        def model_context(self, profile):
+            prev = current_label[0]
+            current_label[0] = profile.label
+            try:
+                yield profile
+            finally:
+                current_label[0] = prev
+
+        def ask(self, stage, checkout, prompt, **kwargs):
+            if stage == "discovering_checks":
+                return json.dumps({"checks": []})
+            label = current_label[0]
+            active_models.append(label)
+            prompts.append((label, prompt))
+            if "Perform a read-only verification pass" in prompt:
+                return json.dumps({
+                    "verdict": "REQUEST_CHANGES",
+                    "body": "Verified defect on line 1.",
+                    "findings": [
+                        {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Verified defect on line 1."}
+                    ],
+                })
+            if '"id": "defects"' in prompt:
+                return json.dumps({
+                    "verdict": "REQUEST_CHANGES",
+                    "body": "Defect on line 1.",
+                    "findings": [
+                        {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Defect on line 1."}
+                    ],
+                })
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Advisory pass on fast model.",
+                "findings": [
+                    {"rule_id": "duplication", "severity": "advisory", "path": "app.py", "line": 1, "body": "Advisory suppressed by cross-pass blocker."},
+                    {"rule_id": "duplication", "severity": "advisory", "path": "app.py", "line": 2, "body": "Keep advisory on line 2."},
+                ],
+            })
+
+    cfg = {
+        "data_dir": str(tmp_path),
+        "owner": "worker",
+        "allowed_repos": [repo],
+        "timeout": 900,
+        "endpoints": {
+            "local": {"url": "http://127.0.0.1:8080/v1"},
+            "openrouter": {"url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
+        },
+        "models": {
+            "local-coder": {"endpoint": "local", "model": "qwen3-coder", "reasoning_effort": "high"},
+            "or-fast": {"endpoint": "openrouter", "model": "anthropic/claude-haiku-4.5", "reasoning_effort": "low"},
+            "or-smart": {"endpoint": "openrouter", "model": "anthropic/claude-sonnet-4.6", "reasoning_effort": "high"},
+            "or-verify": {"endpoint": "openrouter", "model": "openai/gpt-5.4", "reasoning_effort": "high"},
+        },
+        "routing": {
+            "default": "local-coder",
+            "pr_review": "or-fast",
+            "pr_review_verify": "or-verify",
+        },
+    }
+    events = []
+    worker = Workflow(
+        cfg,
+        ModelAwareHarness(),
+        lambda event, **fields: events.append((event, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    job = _make_auto_job(repo)
+    worker.run(job)
+
+    # Pass 1a: default pass on or-fast (allow_question=True)
+    # Pass 1b: default pass split for defects on or-smart (allow_question=False!)
+    # Pass 2: verification pass on or-verify
+    assert active_models == ["or-fast", "or-smart", "or-verify"]
+    assert "product decision is required" in prompts[0][1]
+    assert "product decision is required" not in prompts[1][1]
+    assert "Perform a read-only verification pass" in prompts[2][1]
+    # Cross-pass deduplication recognized default@or-fast vs default@or-smart and suppressed line 1 advisory.
+    comments = github.review.call_args.args[2]["comments"]
+    assert [(c["line"], c["body"]) for c in comments] == [
+        (1, "**[blocking · defects]** Verified defect on line 1."),
+        (2, "**[advisory · duplication]** Keep advisory on line 2."),
+    ]
+    assert any(ev == "workflow" and fields.get("model_label") == "or-smart" for ev, fields in events)
+    assert any(ev == "workflow" and fields.get("model_label") == "or-verify" for ev, fields in events)
+
+
 
 
 

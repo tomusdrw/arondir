@@ -98,7 +98,10 @@ def test_workers_can_finish_more_assignments_than_the_git_retry_budget(tmp_path,
     inbox.ensure_dirs()
     config = parse(
         f'data_dir = "{root}"\nspecs_url = "{queue.remote}"\nworkers = 8\n'
-        'owner = "controller"\nallowed_repos = ["example/*"]\nmodel = "test"\nendpoint = "http://localhost:8000/v1"',
+        'owner = "controller"\nallowed_repos = ["example/*"]\n'
+        'endpoints = { default = { url = "http://localhost:8000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "test" } }\n'
+        'routing = { default = "default" }',
         tmp_path / "config.toml",
     )
     ready = threading.Barrier(8, timeout=30)
@@ -1096,7 +1099,10 @@ def test_deferred_git_request_runs_when_conflicting_worker_finishes(tmp_path, mo
     queue.write("project/requirements/second.md", review.replace("custom:", "review_request_id: another\ncustom:"))
     config = parse(
         f'data_dir = "{tmp_path}"\nspecs_url = "{queue.remote}"\nworkers = 2\n'
-        'owner = "controller"\nallowed_repos = ["example/*"]\nmodel = "test"\nendpoint = "http://localhost:8000/v1"',
+        'owner = "controller"\nallowed_repos = ["example/*"]\n'
+        'endpoints = { default = { url = "http://localhost:8000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "test" } }\n'
+        'routing = { default = "default" }',
         tmp_path / "config.toml",
     )
     started = []
@@ -1125,8 +1131,10 @@ def test_serve_picks_up_git_and_inbox_work_together_at_startup(tmp_path, monkeyp
     inbox.ensure_dirs()
     config = parse(
         f'data_dir = "{root}"\nspecs_url = "{queue.remote}"\nworkers = 2\n'
-        'owner = "controller"\nallowed_repos = ["example/*"]\nmodel = "test"\n'
-        'endpoint = "http://localhost:8000/v1"\n[mcp]\nenabled = true',
+        'owner = "controller"\nallowed_repos = ["example/*"]\n'
+        'endpoints = { default = { url = "http://localhost:8000/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "test" } }\n'
+        'routing = { default = "default" }\n[mcp]\nenabled = true',
         tmp_path / "config.toml",
     )
     client = InboxClient(inbox.inbox_dir, inbox.public_state_dir, inbox.logs_dir)

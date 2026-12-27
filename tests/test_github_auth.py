@@ -35,8 +35,13 @@ KEY = "ARONDIR_GITHUB_APP_PRIVATE_KEY"
 
 def settings(root, extra=""):
     path = root / "config.toml"
-    path.write_text(f'owner = "worker"\nallowed_repos = ["acme/*"]\nmodel = "local"\n'
-                    f'endpoint = "http://localhost"\ndata_dir = "{root}"\n' + extra)
+    path.write_text(
+        'owner = "worker"\nallowed_repos = ["acme/*"]\n'
+        'endpoints = { default = { url = "http://localhost" } }\n'
+        'models = { default = { endpoint = "default", model = "local" } }\n'
+        'routing = { default = "default" }\n'
+        f'data_dir = "{root}"\n' + extra
+    )
     return load(path)
 
 

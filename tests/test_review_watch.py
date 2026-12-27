@@ -384,8 +384,14 @@ def test_review_runs_configured_checks_without_discovery_and_isolates_writes(cas
     tool.write_text("#!/bin/sh\nexit 0\n")
     tool.chmod(0o755)
     case.config.update(auto_prepare=False, checks={"*": ["test-lib"]})
-    harness = Harness(dict(endpoint="http://127.0.0.1/v1", model="test", timeout=5,
-                           data_dir=str(case.root), toolchains=["test"]), lambda *a, **k: None)
+    harness = Harness({
+        "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "test"}},
+        "routing": {"default": "default"},
+        "timeout": 5,
+        "data_dir": str(case.root),
+        "toolchains": ["test"],
+    }, lambda *a, **k: None)
     workspaces = []
 
     def verify(stage, workspace, mounts, command, **kwargs):

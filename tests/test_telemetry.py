@@ -25,6 +25,23 @@ def test_trace_scopes_events_and_redacts(tmp_path, monkeypatch):
     assert os.stat(trace.path).st_mode & 0o077 == 0
 
 
+def test_cli_trace_scrubs_configured_endpoint_api_key_envs(tmp_path, monkeypatch):
+    from arondir.cli import _trace
+
+    # Use an env var name that does not match the generic _SENSITIVE regex.
+    monkeypatch.setenv("MY_CUSTOM_OR_CRED", "or-live-value-9911")
+    cfg = {
+        "retention_days": 7,
+        "email": {},
+        "endpoints": {"openrouter": {"url": "https://openrouter.ai/api/v1", "api_key_env": "MY_CUSTOM_OR_CRED"}},
+    }
+    trace = _trace(tmp_path, "run", cfg)
+    trace.emit("model_request", detail="unexpected echo or-live-value-9911")
+    raw = trace.path.read_text(encoding="utf-8")
+    assert "or-live-value-9911" not in raw
+    assert "[redacted]" in raw
+
+
 def test_email_failures_retry_then_deduplicate_until_cleared(tmp_path, monkeypatch):
     trace = Trace(tmp_path, "monitor")
     config = {"enabled": True, "host": "localhost", "from": "worker@example.org",

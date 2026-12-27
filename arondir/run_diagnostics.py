@@ -8,7 +8,7 @@ import json
 import re
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .autoresearch_store import JOB_ID_RE, sanitize_diagnostic_text
@@ -18,6 +18,7 @@ from .dashboard_runs import Run, experiment_state, read_run
 from .github import REPO
 from .inbox import _atomic_write_json, _read_json, _repo_allowed
 from .local_model import request_json
+from .models import resolve_model
 from .session_log import MAX_BODY, verification_output
 
 _CHECK_FAILURE = re.compile(r"Verification check ([1-9][0-9]{0,17}) failed(?: with status (-?[0-9]{1,18}))?")
@@ -208,7 +209,10 @@ def _queue(inbox, logs, run_id, key, *, retry):
 
 
 def _answer(config, failure):
-    answer = request_json({**config, "reasoning_effort": "low"}, [
+    profile = resolve_model(config, "diagnostics")
+    if not profile.explicit_task and profile.reasoning_effort != "default":
+        profile = replace(profile, reasoning_effort="low")
+    answer = request_json(profile, [
         {"role": "system", "content": _INSTRUCTIONS},
         {"role": "user", "content": failure.evidence()},
     ], timeout_limit=120, max_bytes=65536, retry_format=True)

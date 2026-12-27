@@ -308,6 +308,7 @@ class BenchmarkWorkflow(Workflow):
         merged,
         closing_issues,
         fields,
+        verify_profile=None,
     ):
         self.pre_pass2_merged = json.loads(json.dumps(merged, default=str))
         if self.disable_pass2:
@@ -330,6 +331,7 @@ class BenchmarkWorkflow(Workflow):
             merged,
             closing_issues,
             fields,
+            verify_profile=verify_profile,
         )
 
     def _format_review_output(self, job, target, base, sha, merged, *, extra_private=()):
@@ -460,15 +462,25 @@ def _build_bench_config(
     max_passes: int,
     instructions: str,
     rules_file: str,
+    api_key_env: str | None = None,
 ) -> dict:
     resolved_rules_dir = str(Path(rules_dir).resolve()) if rules_dir else ""
+    ep_spec: dict[str, str] = {"url": endpoint}
+    if api_key_env:
+        ep_spec["api_key_env"] = api_key_env
     return {
         "owner": owner,
         "allowed_repos": [repo],
         "data_dir": str(data_dir),
-        "endpoint": endpoint,
-        "model": model,
-        "reasoning_effort": reasoning_effort,
+        "endpoints": {"default": ep_spec},
+        "models": {
+            "default": {
+                "endpoint": "default",
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+            }
+        },
+        "routing": {"default": "default"},
         "timeout": timeout,
         "rules_file": rules_file,
         "auto_prepare": False,
@@ -506,6 +518,7 @@ def run_case(
     max_passes: int = 4,
     instructions: str = "",
     rules_file: str = "",
+    api_key_env: str | None = None,
     skip_checks: bool = True,
     disable_pass2: bool = False,
     dry_run: bool = False,
@@ -539,6 +552,7 @@ def run_case(
             max_passes=max_passes,
             instructions=instructions,
             rules_file=rules_file,
+            api_key_env=api_key_env,
         )
         replay_gh = ReplayGitHub(case, actor=_BENCH_ACTOR)
         job = ReplayJob(case, owner=_BENCH_ACTOR, instructions=instructions)
@@ -570,12 +584,21 @@ def run_case(
                 rules_dir=config["reviews"]["rules_dir"],
                 rules_dir_explicit=config["_review_rules_dir_explicit"],
                 has_closing_issues=bool(closing_issues),
+                available_models=set(config["models"]),
             )
-            passes, capped = plan_review_passes(resolved.rules, max_passes=max_passes)
+            passes, capped = plan_review_passes(
+                resolved.rules,
+                max_passes=max_passes,
+                default_model=config["routing"]["default"],
+            )
             wf = BenchmarkWorkflow(config, None, emit, github=replay_gh, git_factory=git_factory, skip_checks=True)
             pass_plans = []
             leaks = []
+            seen_default_pass = False
             for idx, (pass_name, pass_rules) in enumerate(passes or [("default", [])]):
+                allow_question = pass_name == "default" and not seen_default_pass
+                if pass_name == "default":
+                    seen_default_pass = True
                 t_json, u_json, truncated = render_pass_rules(
                     pass_rules,
                     repo_instructions=resolved.repo_instructions,
@@ -599,7 +622,7 @@ def run_case(
                     u_json,
                     closing_issues,
                     include_closing_issues=include_issues,
-                    allow_question=(pass_name == "default"),
+                    allow_question=allow_question,
                     advisory_only=advisory_only,
                 )
                 leaks.extend(_check_prompt_leakage(case, prompt))
@@ -1002,6 +1025,7 @@ def score_run_with_judge(
     model: str = "local",
     reasoning_effort: str = "high",
     timeout: int = 300,
+    api_key_env: str | None = None,
     mirror: Path | None = None,
     harness=None,
 ) -> dict:
@@ -1009,10 +1033,19 @@ def score_run_with_judge(
     case_map = {c["pr_number"]: c for c in dataset["cases"]}
     if harness is None:
         with tempfile.TemporaryDirectory(prefix="arondir-judge-") as td:
+            ep_spec: dict[str, str] = {"url": endpoint}
+            if api_key_env:
+                ep_spec["api_key_env"] = api_key_env
             cfg = {
-                "endpoint": endpoint,
-                "model": model,
-                "reasoning_effort": reasoning_effort,
+                "endpoints": {"default": ep_spec},
+                "models": {
+                    "default": {
+                        "endpoint": "default",
+                        "model": model,
+                        "reasoning_effort": reasoning_effort,
+                    }
+                },
+                "routing": {"default": "default"},
                 "timeout": timeout,
                 "data_dir": td,
                 "rules_file": "",
@@ -1272,6 +1305,7 @@ def main(argv=None) -> int:
     run_p.add_argument("--mirror", type=Path, required=True)
     run_p.add_argument("--out", type=Path, required=True)
     run_p.add_argument("--endpoint", default="http://127.0.0.1:8080/v1")
+    run_p.add_argument("--api-key-env", default=None)
     run_p.add_argument("--model", default="local")
     run_p.add_argument("--reasoning-effort", default="default")
     run_p.add_argument("--timeout", type=int, default=600)
@@ -1285,6 +1319,7 @@ def main(argv=None) -> int:
     run_p.add_argument("--no-pass2", action="store_true")
     run_p.add_argument("--judge", action="store_true")
     run_p.add_argument("--judge-endpoint", default=None)
+    run_p.add_argument("--judge-api-key-env", default=None)
     run_p.add_argument("--judge-model", default=None)
     run_p.add_argument("--judge-reasoning-effort", default="high")
     run_p.add_argument("--dry-run", action="store_true")
@@ -1295,6 +1330,7 @@ def main(argv=None) -> int:
     score_p.add_argument("--results", type=Path, required=True)
     score_p.add_argument("--out", type=Path, required=True)
     score_p.add_argument("--endpoint", default="http://127.0.0.1:8080/v1")
+    score_p.add_argument("--api-key-env", default=None)
     score_p.add_argument("--model", default="local")
     score_p.add_argument("--reasoning-effort", default="high")
     score_p.add_argument("--timeout", type=int, default=300)
@@ -1318,6 +1354,7 @@ def main(argv=None) -> int:
         run_config = {
             "model": args.model,
             "endpoint": args.endpoint,
+            "api_key_env": args.api_key_env,
             "reasoning_effort": args.reasoning_effort,
             "timeout": args.timeout,
             "rules_dir": args.rules_dir,
@@ -1378,6 +1415,7 @@ def main(argv=None) -> int:
                 max_passes=args.max_passes,
                 instructions=args.instructions,
                 rules_file=args.rules_file,
+                api_key_env=args.api_key_env,
                 skip_checks=args.skip_checks,
                 disable_pass2=args.no_pass2,
                 dry_run=args.dry_run,
@@ -1400,6 +1438,7 @@ def main(argv=None) -> int:
                 model=args.judge_model or args.model,
                 reasoning_effort=args.judge_reasoning_effort,
                 timeout=min(args.timeout, 300),
+                api_key_env=args.judge_api_key_env if args.judge_api_key_env is not None else args.api_key_env,
                 mirror=args.mirror,
             )
         _write_json(args.out, doc)
@@ -1416,6 +1455,7 @@ def main(argv=None) -> int:
             model=args.model,
             reasoning_effort=args.reasoning_effort,
             timeout=args.timeout,
+            api_key_env=args.api_key_env,
             mirror=args.mirror,
         )
         _write_json(args.out, scored)

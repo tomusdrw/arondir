@@ -53,7 +53,10 @@ def initial(tmp_path):
     path.write_text(
         f'owner = "bot"\nallowed_repos = ["ops/*"]\ndata_dir = "{tmp_path / "state"}"\n'
         f'specs_url = "{remote}"\nspecs_branch = "live/eu"\n'
-        'model = "local"\nendpoint = "http://127.0.0.1:8080/v1"\nrules_file = "rules.md"\n'
+        'endpoints = { default = { url = "http://127.0.0.1:8080/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "local" } }\n'
+        'routing = { default = "default" }\n'
+        'rules_file = "rules.md"\n'
         '# zażółć\ntimeout = 90\n'
     )
     path.chmod(0o400)
@@ -305,7 +308,7 @@ def test_assistant_uses_active_endpoint_and_receives_current_draft(editor):
             self.wfile.write(json.dumps({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]}).encode())
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        editor.active["endpoint"] = f"http://127.0.0.1:{server.server_port}/v1"
+        editor.active["endpoints"]["default"]["url"] = f"http://127.0.0.1:{server.server_port}/v1"
         thread = threading.Thread(target=server.handle_request, daemon=True)
         thread.start()
         result = editor.prepare_chat({"messages": [{"role": "user", "content": "Napraw"}],
@@ -1043,8 +1046,8 @@ def test_task_chat_follows_activated_model_and_permissions(editor, monkeypatch):
     seen = Queue()
     stop = threading.Event()
 
-    def respond(config, messages, **kwargs):
-        seen.put((config["model"], config["mcp"]["allow_pr_maintenance"]))
+    def respond(profile, messages, **kwargs):
+        seen.put((profile.model, editor.active["mcp"]["allow_pr_maintenance"]))
         return {"reply": "Updated", "tasks": []}
 
     def activate(text):
@@ -1236,3 +1239,114 @@ def test_saved_config_polling_uses_local_snapshot_without_git_fetches(editor, tm
         reloaded = client.get("/config")
         assert reloaded.status_code == 200 and "timeout = 140" in reloaded.text
         assert len(repo_calls) == 1
+
+
+def test_endpoints_pinned_to_bootstrap_while_models_and_routing_are_editable(tmp_path, monkeypatch):
+    remote = tmp_path / "specs.git"
+    writer = tmp_path / "writer"
+    git(tmp_path, "init", "--bare", "--initial-branch=live/eu", str(remote))
+    git(tmp_path, "init", "--initial-branch=live/eu", str(writer))
+    git(writer, "remote", "add", "origin", str(remote))
+    (writer / "README.md").write_text("Private assignments\n")
+    git(writer, "add", "README.md")
+    git(writer, "commit", "-m", "Initial queue")
+    git(writer, "push", "origin", "live/eu")
+
+    monkeypatch.setenv("CUSTOM_OR_CRED", "or-top-secret-42")
+    host_text = f"""\
+owner = "bot"
+allowed_repos = ["ops/*"]
+data_dir = "{tmp_path / "state"}"
+specs_url = "{remote}"
+specs_branch = "live/eu"
+
+[endpoints.local]
+url = "http://127.0.0.1:8080/v1"
+
+[endpoints.openrouter]
+url = "https://openrouter.ai/api/v1"
+api_key_env = "CUSTOM_OR_CRED"
+
+[models.local-coder]
+endpoint = "local"
+model = "qwen3-coder"
+reasoning_effort = "high"
+
+[routing]
+default = "local-coder"
+"""
+    path = tmp_path / "host.toml"
+    path.write_text(host_text, encoding="utf-8")
+    (tmp_path / "state").mkdir(mode=0o700)
+    ed = ConfigEditor(path, load(path))
+    ed.start()
+
+    # Adding a new model label on an existing host endpoint and routing pr_review to it succeeds.
+    added_model = host_text + """
+[models.or-fast]
+endpoint = "openrouter"
+model = "anthropic/claude-haiku-4.5"
+reasoning_effort = "low"
+timeout = 180
+"""
+    added_model = added_model.replace(
+        '[routing]\ndefault = "local-coder"',
+        '[routing]\ndefault = "local-coder"\npr_review = "or-fast"',
+    )
+    validated = ed.validate(added_model)
+    assert validated["routing"]["pr_review"] == "or-fast"
+
+    # Modifying an endpoint URL or api_key_env is rejected.
+    hijacked = host_text.replace("https://openrouter.ai/api/v1", "https://evil.example/v1")
+    with pytest.raises(EditorError, match="endpoints must match the deployment"):
+        ed.validate(hijacked)
+
+    # Adding an undeployed endpoint is rejected.
+    extra_ep = host_text + '\n[endpoints.rogue]\nurl = "https://rogue.example/v1"\n'
+    with pytest.raises(EditorError, match="endpoints must match the deployment"):
+        ed.validate(extra_ep)
+
+    # Pasting the secret value from api_key_env into TOML is rejected.
+    with pytest.raises(EditorError, match="Remove credentials"):
+        ed.validate(host_text + "\n# or-top-secret-42\n")
+
+
+def test_config_editor_auto_migrates_legacy_git_config_on_start(tmp_path):
+    remote = tmp_path / "specs.git"
+    writer = tmp_path / "writer"
+    git(tmp_path, "init", "--bare", "--initial-branch=live/eu", str(remote))
+    git(tmp_path, "init", "--initial-branch=live/eu", str(writer))
+    git(writer, "remote", "add", "origin", str(remote))
+    legacy_text = (
+        f'owner = "bot"\nallowed_repos = ["ops/*"]\ndata_dir = "{tmp_path / "state"}"\n'
+        f'specs_url = "{remote}"\nspecs_branch = "live/eu"\n'
+        'endpoint = "http://127.0.0.1:8080/v1"\nmodel = "local"\nreasoning_effort = "medium"\n'
+        'timeout = 110\n'
+    )
+    (writer / CONFIG_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (writer / CONFIG_PATH).write_text(legacy_text, encoding="utf-8")
+    git(writer, "add", CONFIG_PATH)
+    git(writer, "commit", "-m", "Legacy config")
+    git(writer, "push", "origin", "live/eu")
+
+    host_path = tmp_path / "host.toml"
+    host_path.write_text(legacy_text.replace("timeout = 110", "timeout = 90"), encoding="utf-8")
+    (tmp_path / "state").mkdir(mode=0o700)
+    bootstrap = load(host_path)
+
+    # persist=False migrates in memory without pushing to Git.
+    before_head = git(remote, "rev-parse", "live/eu")
+    ed_readonly = ConfigEditor(host_path, bootstrap)
+    active_ro = ed_readonly.start(persist=False)
+    assert active_ro["models"]["default"]["model"] == "local"
+    assert active_ro["models"]["default"]["reasoning_effort"] == "medium"
+    assert git(remote, "rev-parse", "live/eu") == before_head
+
+    # persist=True commits the migrated config to Git and writes the mirror.
+    ed = ConfigEditor(host_path, bootstrap)
+    active = ed.start(persist=True)
+    assert active["models"]["default"]["model"] == "local"
+    assert git(remote, "rev-parse", "live/eu") != before_head
+    assert "[endpoints.default]" in ed.mirror.read_text(encoding="utf-8")
+    assert "[endpoints.default]" in ed.read()["text"]
+

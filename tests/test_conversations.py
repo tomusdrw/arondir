@@ -14,6 +14,10 @@ from arondir.inbox import InboxClient, InboxWorker
 @pytest.fixture
 def env(tmp_path):
     config = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": 900,
         "data_dir": str(tmp_path),
         "owner": "worker",
         "allowed_repos": ["example/*"],

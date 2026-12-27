@@ -128,3 +128,143 @@ def test_check_tree_accepts_regular_and_rejects_special_or_unreadable(tmp_path):
                 check_tree(unreadable_root, "unreadable tree")
         finally:
             locked.chmod(0o755)
+
+
+def test_model_socket_injects_bearer_auth_rewrites_alias_and_blocks_redirects(tmp_path, monkeypatch):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from arondir.local_model import ModelHTTPError, request_json
+    from arondir.models import ResolvedModel
+
+    captured = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            captured.append((self.headers.get("Authorization"), body))
+            if self.server.redirect:
+                self.send_response(302)
+                self.send_header("Location", "https://evil.example/steal")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"choices": [{"message": {"content": '{"ok": true}'}}]}).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Upstream) as upstream:
+        upstream.redirect = False
+        thread = threading.Thread(target=upstream.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setenv("TEST_ROUTER_KEY", "sk-or-secret-123")
+            endpoint = ("http", "127.0.0.1", upstream.server_port, "/v1/chat/completions")
+            sock_path = tmp_path / "model.sock"
+            with sandbox._model_socket(
+                sock_path,
+                endpoint,
+                "anthropic/claude-sonnet-4.6",
+                5,
+                reasoning_effort="medium",
+                api_key_env="TEST_ROUTER_KEY",
+                sandbox_model="or-smart",
+            ) as broker:
+                # 1. Valid sandbox alias is rewritten to upstream model ID with Bearer header
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(sock_path))
+                    payload = json.dumps({"model": "or-smart", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                        + payload
+                    )
+                    resp = client.recv(65536).decode()
+                assert "200 OK" in resp
+                assert captured[-1][0] == "Bearer sk-or-secret-123"
+                assert captured[-1][1]["model"] == "anthropic/claude-sonnet-4.6"
+                assert captured[-1][1]["reasoning_effort"] == "medium"
+
+                # 2. Mismatched sandbox model is rejected with 400
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(sock_path))
+                    payload = json.dumps({"model": "anthropic/claude-sonnet-4.6", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                        + payload
+                    )
+                    resp = client.recv(65536).decode()
+                assert "400" in resp
+
+                # 3. Missing env var returns 502 with safe diagnostic (never leaking secret)
+                monkeypatch.delenv("TEST_ROUTER_KEY")
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(sock_path))
+                    payload = json.dumps({"model": "or-smart", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                        + payload
+                    )
+                    resp = client.recv(65536).decode()
+                assert "502" in resp
+                assert any("TEST_ROUTER_KEY" in d for d in broker.diagnostics)
+
+                # 4. Redirect 302 is NOT followed by either relay or request_json
+                monkeypatch.setenv("TEST_ROUTER_KEY", "sk-or-secret-123")
+                upstream.redirect = True
+                count_before = len(captured)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(sock_path))
+                    payload = json.dumps({"model": "or-smart", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                        + payload
+                    )
+                    resp = client.recv(65536).decode()
+                assert "302" in resp
+                assert len(captured) == count_before + 1
+
+            profile = ResolvedModel(
+                label="or-smart",
+                endpoint_name="openrouter",
+                endpoint_url=f"http://127.0.0.1:{upstream.server_port}/v1",
+                api_key_env="TEST_ROUTER_KEY",
+                model="google/gemini-2.5-flash:nitro",
+                reasoning_effort="low",
+                timeout=5,
+            )
+            with pytest.raises(ModelHTTPError, match="^HTTP 302$"):
+                request_json(profile, [{"role": "user", "content": "hi"}], timeout_limit=5, max_bytes=4096)
+
+            upstream.redirect = False
+            result = request_json(profile, [{"role": "user", "content": "hi"}], timeout_limit=5, max_bytes=4096)
+            assert result == {"ok": True}
+            assert captured[-1][0] == "Bearer sk-or-secret-123"
+            assert captured[-1][1]["model"] == "google/gemini-2.5-flash:nitro"
+            assert captured[-1][1]["reasoning_effort"] == "low"
+
+            # 5. Non-loopback plain HTTP with api_key_env is refused inline before sending Authorization.
+            non_loopback_sock = tmp_path / "remote-http.sock"
+            with sandbox._model_socket(
+                non_loopback_sock,
+                ("http", "192.168.1.50", 8080, "/v1/chat/completions"),
+                "remote-model",
+                5,
+                api_key_env="TEST_ROUTER_KEY",
+            ) as remote_broker:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(non_loopback_sock))
+                    payload = json.dumps({"model": "remote-model", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                        + payload
+                    )
+                    resp = client.recv(65536).decode()
+                assert "502" in resp
+                assert any("non-loopback plain HTTP" in d for d in remote_broker.diagnostics)
+        finally:
+            upstream.shutdown()
+            thread.join(timeout=3)

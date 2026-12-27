@@ -25,8 +25,9 @@ ORIGIN = {"Origin": "http://testserver"}
 def controller(tmp_path):
     config = parse(f'''owner = "example-bot"
 allowed_repos = ["example/*"]
-model = "test"
-endpoint = "http://localhost:8000/v1"
+endpoints = {{ default = {{ url = "http://localhost:8000/v1" }} }}
+models = {{ default = {{ endpoint = "default", model = "test" }} }}
+routing = {{ default = "default" }}
 data_dir = "{tmp_path}"
 workers = 2
 [mcp]

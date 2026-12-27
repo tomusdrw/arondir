@@ -62,6 +62,50 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "private"):
                 workflow._public(job, str(Path(root) / "private-plan.md"))
 
+    def test_dispatch_activates_task_model_context_per_work_type(self):
+        from arondir.harness import Harness
+
+        with tempfile.TemporaryDirectory() as root:
+            cfg = {
+                "data_dir": root,
+                "owner": "worker",
+                "allowed_repos": ["example/project"],
+                "timeout": 900,
+                "endpoints": {
+                    "local": {"url": "http://127.0.0.1:8080/v1"},
+                    "openrouter": {"url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
+                },
+                "models": {
+                    "local-coder": {"endpoint": "local", "model": "qwen3-coder", "reasoning_effort": "high"},
+                    "or-fast": {"endpoint": "openrouter", "model": "anthropic/claude-haiku-4.5", "reasoning_effort": "low"},
+                    "local-ar": {"endpoint": "local", "model": "qwen3-research", "reasoning_effort": "medium"},
+                },
+                "routing": {
+                    "default": "local-coder",
+                    "pr_review": "or-fast",
+                    "autoresearch": "local-ar",
+                },
+            }
+            harness = Harness(cfg, lambda *args, **kwargs: None)
+            workflow = Workflow(cfg, harness, lambda *args, **kwargs: None, github=GitHub())
+            observed = {}
+            for work_type in ("implementation", "pr_review", "pr_maintenance", "autoresearch"):
+                workflow.register_handler(
+                    work_type,
+                    run_fn=lambda j, wt=work_type: observed.__setitem__(wt, (harness.model_label, harness.model)),
+                )
+                job = Job()
+                job.local = {}
+                job.meta = {"work_type": work_type, "target_repo": "example/project", "status": "in_progress"}
+                workflow.run(job)
+
+            self.assertEqual(observed["implementation"], ("local-coder", "qwen3-coder"))
+            self.assertEqual(observed["pr_review"], ("or-fast", "anthropic/claude-haiku-4.5"))
+            self.assertEqual(observed["pr_maintenance"], ("local-coder", "qwen3-coder"))
+            self.assertEqual(observed["autoresearch"], ("local-ar", "qwen3-research"))
+            # Context is restored to default outside dispatch.
+            self.assertEqual(harness.model_label, "local-coder")
+
 
 class IntegrationGitHub(GitHub):
     def __init__(self, remote):

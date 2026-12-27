@@ -48,6 +48,7 @@ from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker, _repo_all
 from .job_queue import QueueOrder, queue_lock
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
+from .models import endpoint_secret_envs
 from .run_diagnostics import schedule_failure
 from .telemetry import Alerts, Trace
 
@@ -66,8 +67,17 @@ def components(config, emit):
 
 
 def _trace(root, command, config):
-    return Trace(root, command, config["retention_days"],
-                 [config["email"].get("password_env"), config["email"].get("resend_api_key_env"), APP_KEY_ENV])
+    return Trace(
+        root,
+        command,
+        config["retention_days"],
+        [
+            config["email"].get("password_env"),
+            config["email"].get("resend_api_key_env"),
+            APP_KEY_ENV,
+            *endpoint_secret_envs(config),
+        ],
+    )
 
 
 def missing_intake(config, store, trace):
