@@ -962,3 +962,31 @@ def test_run_case_records_workflow_stage_events_in_events_summary(tmp_path):
     )
     assert res["status"] == "ok"
     assert res["events_summary"].get("review_finding_demoted_to_pr") == 1
+
+
+def test_run_case_supports_named_model_profiles_and_typeberry_v2_dry_run(tmp_path):
+    from arondir.review_benchmark import _parse_model_profiles, _parse_routes
+
+    mirror, case = _make_temp_mirror(tmp_path)
+    profiles = _parse_model_profiles(["fast=remote:low"])
+    routes = _parse_routes(["pr_review_verify=default"])
+    v2_dir = Path(__file__).resolve().parent.parent / "benchmarks" / "typeberry_reviews" / "profiles" / "typeberry_v2"
+    dry = run_case(
+        case,
+        mirror=mirror,
+        model="remote",
+        reasoning_effort="high",
+        rules_dir=str(v2_dir),
+        max_passes=3,
+        model_profiles=profiles,
+        routes=routes,
+        dry_run=True,
+    )
+    assert dry["status"] == "dry_run_ok"
+    assert dry["rule_warnings"] == []
+    by_pass = {p["pass_name"]: p for p in dry["passes"]}
+    assert set(by_pass) == {"default", "conventions", "design"}
+    assert by_pass["conventions"]["model_label"] == "fast"
+    assert by_pass["default"]["model_label"] == "default"
+    assert by_pass["design"]["model_label"] == "default"
+    assert "consistency" not in by_pass["conventions"]["rule_ids"]

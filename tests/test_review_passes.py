@@ -1637,3 +1637,80 @@ def test_review_pass_prompt_excludes_automated_tooling_checks(tmp_path):
     assert prompts
     assert "caught by automated tooling" in prompts[0]
     assert "spelling typos" in prompts[0]
+
+
+def test_large_pr_diff_is_filtered_and_chunked_cleanly_end_to_end(tmp_path):
+    repo = "o/r"
+    big_a = "\n".join(f"export const a{i} = '{'x' * 350}';" for i in range(75)) + "\n"
+    big_b = "\n".join(f"export const b{i} = '{'y' * 350}';" for i in range(75)) + "\n"
+    huge_json = '{"genesis": "' + ("f" * 5000) + '"}\n'
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            "packages/core/alpha/a.ts": "export const a0 = '';\n",
+            "packages/jam/beta/b.ts": "export const b0 = '';\n",
+            "packages/configs/dev-full.json": "{}\n",
+        },
+        {
+            "packages/core/alpha/a.ts": big_a,
+            "packages/jam/beta/b.ts": big_b,
+            "packages/configs/dev-full.json": huge_json,
+        },
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    events = []
+
+    def ask(stage, checkout, prompt, idx):
+        if "Pull request diff chunk 1/2" in prompt:
+            return json.dumps({
+                "verdict": "APPROVE",
+                "body": "Alpha chunk looks clean.",
+                "findings": [],
+            })
+        if "Pull request diff chunk 2/2" in prompt:
+            return json.dumps({
+                "verdict": "REQUEST_CHANGES",
+                "body": "Beta chunk leaks handle on error.",
+                "findings": [{
+                    "rule_id": "defects",
+                    "severity": "blocking",
+                    "path": "packages/jam/beta/b.ts",
+                    "line": 1,
+                    "body": "Beta leaks handle when initialization fails.",
+                }],
+            })
+        # Pass 2 verification
+        return json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "body": "Beta leaks handle when initialization fails.",
+            "findings": [{
+                "rule_id": "defects",
+                "severity": "blocking",
+                "path": "packages/jam/beta/b.ts",
+                "line": 1,
+                "body": "Beta leaks handle when initialization fails.",
+            }],
+        })
+
+    harness, prompts = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda event, **fields: events.append((event, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_auto_job(repo))
+
+    assert len(prompts) == 3
+    assert "Pull request diff chunk 1/2" in prompts[0]
+    assert "Pull request diff chunk 2/2" in prompts[1]
+    assert "dev-full.json" in prompts[0] and ("f" * 5000) not in prompts[0]
+    assert "dev-full.json" in prompts[2] and ("f" * 5000) not in prompts[2]
+    assert "Alpha chunk looks clean." not in prompts[2]
+    assert any(ev == "workflow" and f.get("stage") == "review_diff_filtered" for ev, f in events)
+    assert any(ev == "workflow" and f.get("stage") == "review_pass_chunked" and f.get("chunks") == 2 for ev, f in events)
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert len(payload["comments"]) == 1 and payload["comments"][0]["path"] == "packages/jam/beta/b.ts"

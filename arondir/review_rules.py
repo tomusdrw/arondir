@@ -555,6 +555,14 @@ def _changed_paths(target, base: str, head: str) -> list[list[str]]:
     return [name.split("/") for name in changes.split("\0")[1:2048:2] if name and len(name) <= 1024]
 
 
+def rule_matches_path(rule: ReviewRule, path: str) -> bool:
+    """Return True if a relative POSIX path matches a rule's paths and not its excludes."""
+    parts = [part for part in path.split("/") if part]
+    if not parts:
+        return False
+    return any(_matches(parts, p) for p in rule.paths) and not any(_matches(parts, p) for p in rule.exclude)
+
+
 def _rule_matches_paths(rule: ReviewRule, paths: list[list[str]]) -> bool:
     for path in paths:
         if any(_matches(path, p) for p in rule.paths) and not any(_matches(path, p) for p in rule.exclude):
