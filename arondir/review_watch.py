@@ -417,6 +417,26 @@ class ReviewWatch:
     def _review_after(self, row):
         return row["changed_at"] + self.policy["delay_seconds"]
 
+    def _installation_missing(self):
+        """Exact opted-in repos invisible to the App installation (warning only)."""
+        if not getattr(self.worker, "github_app", None):
+            return []
+        cache = self.state.get("installation_check")
+        if (isinstance(cache, dict) and isinstance(cache.get("missing"), list)
+                and 0 <= self.now - cache.get("at", -1) < _DISCOVERY_SECONDS):
+            return cache["missing"]
+        exact = list(dict.fromkeys(
+            pattern.lower() for pattern in self.policy["trusted_repos"] + self.auto_patterns
+            if not pattern.endswith("/*")))
+        try:
+            visible = {repo.lower() for repo in self.github.owner_repos(self.owner)}
+        except GitHubError:
+            return cache.get("missing", []) if isinstance(cache, dict) else []
+        missing = [repo for repo in exact if repo not in visible]
+        self.state["installation_check"] = {"at": self.now, "missing": missing}
+        self.save()
+        return missing
+
     def publish(self, *, reviewing=None):
         requests = []
         for row in self.rows.values():
@@ -465,6 +485,7 @@ class ReviewWatch:
             "configured_patterns": list(dict.fromkeys(
                 pattern for pattern in self.policy["trusted_repos"] + self.auto_patterns
                 if pattern.endswith("/*"))),
+            "installation_missing": self._installation_missing(),
         })
 
     def decisions(self):

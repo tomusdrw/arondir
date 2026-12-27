@@ -1409,7 +1409,8 @@ def test_wildcard_auto_review_expands_via_owner_repos_and_caches(app_case):
     case.poll()
     assert seen and seen[-1] == ["acme/lib", "acme/api"]
     case.poll(1)
-    assert len(calls) == 1
+    # One expansion listing plus one installation-coverage listing, both cached.
+    assert len(calls) == 2
 
 
 def test_wildcard_expansion_failure_keeps_exact_entries(app_case):
@@ -1430,6 +1431,22 @@ def test_trusted_wildcard_authorizes_requested_review(case):
     _review_checkout(case)
     case.poll()
     assert len(case.github.submissions) == 1
+
+
+def test_installation_missing_lists_exact_repos_outside_app(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/lib"], trusted_repos=["acme/docs"])
+    case.github.owner_repos = lambda owner: ["acme/lib"]
+    case.github.review_command_pulls = lambda slug: []
+    case.github.open_review_pulls = lambda repos, **kw: ([], set())
+    case.poll()
+    assert case.state()["installation_missing"] == ["acme/docs"]
+
+
+def test_installation_missing_empty_without_app(case):
+    case.config["reviews"].update(trusted_repos=["acme/lib"])
+    case.poll()
+    assert case.state()["installation_missing"] == []
 
 
 @pytest.mark.parametrize("author", ["dev", "Worker"])
