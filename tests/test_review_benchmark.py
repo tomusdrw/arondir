@@ -301,6 +301,15 @@ def test_run_case_and_score_forward_api_key_env(tmp_path, monkeypatch):
     )
     assert seen_configs[-1]["endpoints"]["default"]["api_key_env"] == "JUDGE_OR_KEY"
 
+    # Dry run mirrors _review_pull: unknown rule model labels warn and fall back to default pass.
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    (rules_dir / "review.toml").write_text('[rules.defects]\nmodel = "or-smart"\n', encoding="utf-8")
+    dry = run_case(case, mirror=mirror, rules_dir=str(rules_dir), dry_run=True)
+    assert dry["status"] == "dry_run_ok"
+    assert [p["pass_name"] for p in dry["passes"]] == ["default"]
+    assert any("or-smart" in w.get("reason", "") for w in dry["rule_warnings"])
+
 
 def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):
     mirror, case = _make_temp_mirror(tmp_path)

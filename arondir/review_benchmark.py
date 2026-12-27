@@ -584,12 +584,21 @@ def run_case(
                 rules_dir=config["reviews"]["rules_dir"],
                 rules_dir_explicit=config["_review_rules_dir_explicit"],
                 has_closing_issues=bool(closing_issues),
+                available_models=set(config["models"]),
             )
-            passes, capped = plan_review_passes(resolved.rules, max_passes=max_passes)
+            passes, capped = plan_review_passes(
+                resolved.rules,
+                max_passes=max_passes,
+                default_model=config["routing"]["default"],
+            )
             wf = BenchmarkWorkflow(config, None, emit, github=replay_gh, git_factory=git_factory, skip_checks=True)
             pass_plans = []
             leaks = []
+            seen_default_pass = False
             for idx, (pass_name, pass_rules) in enumerate(passes or [("default", [])]):
+                allow_question = pass_name == "default" and not seen_default_pass
+                if pass_name == "default":
+                    seen_default_pass = True
                 t_json, u_json, truncated = render_pass_rules(
                     pass_rules,
                     repo_instructions=resolved.repo_instructions,
@@ -613,7 +622,7 @@ def run_case(
                     u_json,
                     closing_issues,
                     include_closing_issues=include_issues,
-                    allow_question=(pass_name == "default"),
+                    allow_question=allow_question,
                     advisory_only=advisory_only,
                 )
                 leaks.extend(_check_prompt_leakage(case, prompt))
