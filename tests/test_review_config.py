@@ -67,8 +67,27 @@ def test_auto_review_filters_are_local_booleans(tmp_path, key):
         review_config._apply_shared(config, config["reviews"], f"[reviews]\n{key} = false")
 
 
-@pytest.mark.parametrize("target", ["org/*", "team/other", "org/.."])
-def test_auto_review_requires_exact_allowed_targets(tmp_path, target):
+def test_shared_policy_trusted_repos_resolves_local_groups(tmp_path):
+    config = config_for(tmp_path, '[repo_groups]\ncore = ["org/app", "team/app"]\n[reviews]\nenabled = true\n')
+    assert review_config._apply_shared(
+        config, config["reviews"], '[reviews]\ntrusted_repos = ["group:core"]')["trusted_repos"] == ["org/app", "team/app"]
+
+
+def test_shared_policy_cannot_set_auto_review_repos(tmp_path):
+    config = config_for(tmp_path, '[repo_groups]\ncore = ["org/app"]\n[reviews]\nenabled = true\n')
+    with pytest.raises(ValueError, match="Shared policy"):
+        review_config._apply_shared(config, config["reviews"], '[reviews]\nauto_review_repos = ["group:core"]')
+
+
+def test_auto_review_accepts_owner_wildcard_within_ceiling(tmp_path):
+    cfg = config_for(tmp_path, APP + '[reviews]\nauto_review_repos = ["Org/*"]')
+    assert cfg["reviews"]["auto_review_repos"] == ["org/*"]
+    cfg = config_for(tmp_path, '[reviews]\ntrusted_repos = ["Org/*"]')
+    assert cfg["reviews"]["trusted_repos"] == ["org/*"]
+
+
+@pytest.mark.parametrize("target", ["team/other", "org/.."])
+def test_auto_review_requires_allowed_targets(tmp_path, target):
     with pytest.raises(ValueError, match="reviews.auto_review_repos"):
         config_for(tmp_path, APP + f'[reviews]\nauto_review_repos = ["{target}"]')
 
@@ -78,7 +97,7 @@ def test_auto_review_requires_exact_allowed_targets(tmp_path, target):
     "reviews = false", "[reviews]\nenabled = 1", "[reviews]\nunknown = 3",
     "[reviews]\npoll_seconds = false", "[reviews]\npoll_seconds = 0",
     "[reviews]\ndelay_seconds = -1", "[reviews]\ninstructions = []",
-    '[reviews]\ntrusted_repos = ["org/*"]', '[reviews]\ntrusted_repos = ["team/other"]',
+    '[reviews]\ntrusted_repos = ["team/other"]',
     '[reviews]\ntrusted_repos = ["org/.."]', '[reviews]\nconfig_repo = "org/*"',
     '[reviews]\nconfig_repo = "org/.."', '[reviews]\nconfig_repo = "x@y.test/r"',
     '[reviews]\nconfig_branch = "../other"', '[reviews]\nconfig_path = "/config.toml"',

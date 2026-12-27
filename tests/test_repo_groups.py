@@ -1,6 +1,7 @@
 """Repo groups: one definition, referenced with a group: prefix from every repo list."""
 import pytest
 
+from arondir import review_config
 from arondir.config import parse, parse_repo_groups
 
 BASE = '''owner = "Worker"
@@ -75,3 +76,37 @@ def test_exact_opt_in_outside_ceiling_is_rejected(tmp_path):
 def test_empty_allowed_after_group_expansion_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="allowed_repos"):
         parse(BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = []') + GROUPS, tmp_path / "cfg")
+
+
+def test_review_lists_expand_groups_to_patterns(tmp_path):
+    config = parse(BASE + GROUPS + '''
+[github]
+pr_review = "app"
+[github.app]
+id = 42
+installation_id = 88
+[reviews]
+enabled = true
+trusted_repos = ["group:all_example"]
+auto_review_repos = ["group:core", "group:all_example"]
+''', tmp_path / "cfg")
+    assert config["reviews"]["trusted_repos"] == ["example/*"]
+    assert config["reviews"]["auto_review_repos"] == ["example/project", "example/api", "example/*"]
+
+
+def test_review_list_opt_in_outside_ceiling_is_rejected(tmp_path):
+    text = BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["example/project"]') + GROUPS \
+        + '[reviews]\nenabled = true\ntrusted_repos = ["group:all_example"]\n'
+    with pytest.raises(ValueError, match="reviews.trusted_repos"):
+        parse(text, tmp_path / "cfg")
+
+
+def test_validate_reviews_is_idempotent_on_expanded_patterns(tmp_path):
+    config = parse(BASE + GROUPS + '[reviews]\nenabled = true\ntrusted_repos = ["group:core"]\n', tmp_path / "cfg")
+    assert config["reviews"]["trusted_repos"] == ["example/project", "example/api"]
+    assert review_config.validate_reviews(config)["trusted_repos"] == ["example/project", "example/api"]
+
+
+def test_validate_reviews_without_groups_still_accepts_patterns(tmp_path):
+    config = parse(BASE + '[reviews]\nenabled = true\ntrusted_repos = ["example/*"]\n', tmp_path / "cfg")
+    assert config["reviews"]["trusted_repos"] == ["example/*"]
