@@ -1,8 +1,13 @@
 """Repo groups: one definition, referenced with a group: prefix from every repo list."""
+import json
+import subprocess
+from unittest.mock import Mock
+
 import pytest
 
 from arondir import review_config
 from arondir.config import parse, parse_repo_groups
+from arondir.github import GitHub, GitHubError
 
 BASE = '''owner = "Worker"
 allowed_repos = ["example/*"]
@@ -110,3 +115,32 @@ def test_validate_reviews_is_idempotent_on_expanded_patterns(tmp_path):
 def test_validate_reviews_without_groups_still_accepts_patterns(tmp_path):
     config = parse(BASE + '[reviews]\nenabled = true\ntrusted_repos = ["example/*"]\n', tmp_path / "cfg")
     assert config["reviews"]["trusted_repos"] == ["example/*"]
+
+
+def _page(body):
+    return subprocess.CompletedProcess([], 0, "HTTP/2.0 200 OK\n\n" + json.dumps(body), "")
+
+
+def test_owner_repos_lists_org_repos_and_filters(monkeypatch):
+    run = Mock(return_value=_page([
+        {"id": 1, "full_name": "Acme/Lib"}, {"id": 2, "full_name": "acme/."}, {"id": 3},
+    ]))
+    monkeypatch.setattr(subprocess, "run", run)
+    assert GitHub().owner_repos("Acme") == ["acme/lib"]
+    assert run.call_args.args[0][4].startswith("orgs/Acme/repos?")
+
+
+def test_owner_repos_falls_back_to_users(monkeypatch):
+    run = Mock(side_effect=[
+        subprocess.CompletedProcess([], 1, "", "404 Not Found"),
+        _page([{"id": 1, "full_name": "Worker/Repo"}]),
+    ])
+    monkeypatch.setattr(subprocess, "run", run)
+    assert GitHub().owner_repos("Worker") == ["worker/repo"]
+    assert run.call_args.args[0][4].startswith("users/Worker/repos?")
+
+
+def test_owner_repos_raises_when_both_endpoints_fail(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 1, "", "404")))
+    with pytest.raises(GitHubError):
+        GitHub().owner_repos("Nobody")

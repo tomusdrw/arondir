@@ -35,6 +35,9 @@ class GitHub:
     def login(self):
         return "Worker"
 
+    def owner_repos(self, owner):
+        return []
+
     def review_requests(self, login):
         return ["https://github.com/random/lib/pull/7", "https://github.com/Acme/Lib/pull/7"]
 
@@ -1392,6 +1395,41 @@ def auto_case(app_case):
     gh.review_command_pulls = lambda slug: []
     gh.open_review_pulls = lambda repos, **kw: ([f"https://github.com/{repo}/pull/7" for repo in repos], set())
     return app_case
+
+
+def test_wildcard_auto_review_expands_via_owner_repos_and_caches(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/*"], trusted_repos=[])
+    gh = case.github
+    calls = []
+    gh.owner_repos = lambda owner: calls.append(owner) or ["Acme/Lib", "acme/api"]
+    seen = []
+    gh.open_review_pulls = lambda repos, **kw: seen.append(list(repos)) or ([], set())
+    gh.review_command_pulls = lambda slug: []
+    case.poll()
+    assert seen and seen[-1] == ["acme/lib", "acme/api"]
+    case.poll(1)
+    assert len(calls) == 1
+
+
+def test_wildcard_expansion_failure_keeps_exact_entries(app_case):
+    case = app_case
+    case.config["reviews"].update(auto_review_repos=["acme/*", "acme/exact"], trusted_repos=[])
+    gh = case.github
+    gh.owner_repos = Mock(side_effect=GitHubError("boom"))
+    seen = []
+    gh.open_review_pulls = lambda repos, **kw: seen.append(list(repos)) or ([], set())
+    gh.review_command_pulls = lambda slug: []
+    case.poll()
+    assert seen and seen[-1] == ["acme/exact"]
+    assert case.state()["ledger"]["scans"][0]["errors"] >= 1
+
+
+def test_trusted_wildcard_authorizes_requested_review(case):
+    case.config["reviews"]["trusted_repos"] = ["acme/*"]
+    _review_checkout(case)
+    case.poll()
+    assert len(case.github.submissions) == 1
 
 
 @pytest.mark.parametrize("author", ["dev", "Worker"])

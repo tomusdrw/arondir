@@ -234,9 +234,12 @@ class ReviewWatch:
         # Discovery and unsolicited publication are local grants, even when a
         # separate repository controls the effective review instructions.
         local = config.get("reviews", {})
-        self.auto_repos = list(dict.fromkeys(
-            repo.lower() for repo in local.get("auto_review_repos", []) if self.allowed(repo)
+        self.auto_patterns = list(dict.fromkeys(
+            pattern.lower() for pattern in local.get("auto_review_repos", [])
+            if isinstance(pattern, str) and self._within_ceiling(pattern)
         )) if app else []
+        # Exact entries only until discover() expands owner/* patterns.
+        self.auto_repos = [pattern for pattern in self.auto_patterns if not pattern.endswith("/*")]
         self.auto_owner = local.get("auto_review_owner", True) is True
         self.auto_self = local.get("auto_review_self", True) is True
         self.auto_bots = local.get("auto_review_bots") is True
@@ -322,7 +325,19 @@ class ReviewWatch:
                 and _repo_allowed(repo, self.config["allowed_repos"]))
 
     def auto_granted(self, row):
-        return row["repo"] in self.auto_repos and not row.get("request_only")
+        return self.is_auto_repo(row["repo"]) and not row.get("request_only")
+
+    def is_auto_repo(self, repo):
+        return _repo_allowed(repo, self.auto_patterns)
+
+    def _within_ceiling(self, pattern):
+        # Exact repos match a ceiling pattern; owner/* requires the same
+        # wildcard in the ceiling.
+        if not isinstance(pattern, str) or "/" not in pattern:
+            return False
+        if pattern.endswith("/*"):
+            return pattern in {c.lower() for c in self.config.get("allowed_repos", [])}
+        return _repo_allowed(pattern, self.config.get("allowed_repos", []))
 
     def request_active(self, row, pull):
         # GitHub can clear the reviewer on submission. A later explicit
@@ -344,7 +359,7 @@ class ReviewWatch:
         repo = row["repo"]
         return (self.policy["enabled"] and self.allowed(repo) and not row.get("ignored") and not stopped(row)
                 and not row.get("author_paused")
-                and (row.get("approved") or self.auto_granted(row) or repo in self.policy["trusted_repos"]
+                and (row.get("approved") or self.auto_granted(row) or _repo_allowed(repo, self.policy["trusted_repos"])
                      or self.trusted.get(repo) == row["repo_id"]))
 
     def own_pr(self, pull):
@@ -352,12 +367,12 @@ class ReviewWatch:
 
     def request_only(self, repo, pull):
         # A filtered bot still supports the normal request and operator-consent flow.
-        return (repo in self.auto_repos and not self.auto_bots and _bot(pull["user"])
+        return (self.is_auto_repo(repo) and not self.auto_bots and _bot(pull["user"])
                 and not self.own_pr(pull))
 
     def excluded(self, repo, pull):
         """Only a local repository grant can change the normal draft and author rules."""
-        if repo in self.auto_repos:
+        if self.is_auto_repo(repo):
             user = pull["user"]
             if self.own_pr(pull):
                 if not self.auto_self:
@@ -370,7 +385,7 @@ class ReviewWatch:
 
     def matches_review(self, row, pull, snapshot):
         repo = row["repo"]
-        return (_valid_pull(pull, repo, row["number"], self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
+        return (_valid_pull(pull, repo, row["number"], self.owner, self.worker.actor, auto_review=self.is_auto_repo(repo))
                 and pull["id"] == row["pull_id"] and pull["base"]["repo"]["id"] == row["repo_id"]
                 and self.request_only(repo, pull) == bool(row.get("request_only"))
                 and not self.excluded(repo, pull) and pull["head"]["sha"] == snapshot["head"]
@@ -444,7 +459,12 @@ class ReviewWatch:
             },
             "paused_by_policy": not self.policy["enabled"] and self.config.get("reviews", {}).get("enabled", False),
             "trusted_repos": sorted(self.trusted),
-            "configured_repos": list(dict.fromkeys(self.policy["trusted_repos"] + self.auto_repos)),
+            "configured_repos": list(dict.fromkeys(
+                pattern for pattern in self.policy["trusted_repos"] + self.auto_patterns
+                if not pattern.endswith("/*"))),
+            "configured_patterns": list(dict.fromkeys(
+                pattern for pattern in self.policy["trusted_repos"] + self.auto_patterns
+                if pattern.endswith("/*"))),
         })
 
     def decisions(self):
@@ -476,6 +496,32 @@ class ReviewWatch:
                         break
             self.save()
             path.unlink(missing_ok=True)
+
+    def _expand_auto(self):
+        """Expand owner/* auto patterns to exact repos, cached per discovery window."""
+        exact = [pattern for pattern in self.auto_patterns if not pattern.endswith("/*")]
+        wildcards = [pattern for pattern in self.auto_patterns if pattern.endswith("/*")]
+        if not wildcards:
+            self.auto_repos = exact
+            return
+        cache = self.state.get("auto_expansion")
+        if (isinstance(cache, dict) and cache.get("patterns") == wildcards
+                and isinstance(cache.get("repos"), list) and 0 <= self.now - cache.get("at", -1) < _DISCOVERY_SECONDS):
+            self.auto_repos = list(dict.fromkeys(exact + cache["repos"]))
+            return
+        try:
+            expanded = []
+            for wildcard in wildcards:
+                for repo in self.github.owner_repos(wildcard.split("/")[0]):
+                    if _repo_allowed(repo, [wildcard]) and repo.lower() not in expanded:
+                        expanded.append(repo.lower())
+        except GitHubError:
+            self.auto_repos = exact
+            self.scan["errors"] += 1
+            self.worker.emit("review_discovery_failed", reason="Cannot list owner repositories for auto-review expansion")
+            return
+        self.state["auto_expansion"] = {"patterns": wildcards, "at": self.now, "repos": expanded}
+        self.auto_repos = list(dict.fromkeys(exact + expanded))
 
     def _discover_auto(self, found):
         """Resume a repository only when there is room for the next page of hints."""
@@ -540,7 +586,8 @@ class ReviewWatch:
                     continue
                 repo, number = match["repo"].lower(), int(match["number"])
                 found[f"{repo}#{number}"] = [repo, number]
-            if self.slug and self.auto_repos:
+            if self.slug and self.auto_patterns:
+                self._expand_auto()
                 self._discover_auto(found)
             if self.scan["errors"]:
                 self.scan.update(source="search_failed", found=len(found), excluded=excluded)
@@ -629,7 +676,7 @@ class ReviewWatch:
             self.record("identity_changed", repo, number)
             row.update(status="blocked", detail="Restore the previous GitHub identity to reconcile the pending review.")
             return
-        valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=repo in self.auto_repos)
+        valid = _valid_pull(pull, repo, number, self.owner, self.worker.actor, auto_review=self.is_auto_repo(repo))
         excluded = self.excluded(repo, pull) if valid else None
         paused = valid and (excluded == "author" or bool(row and row.get("ignored")))
         if paused and row and row.get("pr_reaction"):
@@ -707,7 +754,7 @@ class ReviewWatch:
     def _inspect_pull(self, key, repo, number, pull, force, excluded):
         row = self.rows.get(key)
         request_only = self.request_only(repo, pull)
-        auto_review = repo in self.auto_repos and not request_only
+        auto_review = self.is_auto_repo(repo) and not request_only
         requested = _requested(pull, self.owner)
         repo_id = pull["base"]["repo"]["id"]
         if row and (row["pull_id"] != pull["id"] or row["repo_id"] != repo_id):
