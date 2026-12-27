@@ -4,7 +4,7 @@ owner = "example-worker"
 allowed_repos = ["example-org/widget"]
 # Optional. In these exact repositories, assigning a PR to owner authorizes
 # verified fixes and automatic merging. Includes PRs already assigned.
-auto_merge_assigned_prs = []  # Example: ["example-org/widget"]
+auto_merge_assigned_prs = []  # Example: ["example-org/widget", "group:core"]
 specs_url = "https://github.com/example-org/private-assignments.git"
 specs_branch = "main"
 # Set ARONDIR_CONFIG_SYNC=1 on the worker to edit arondir/config.toml
@@ -38,6 +38,14 @@ toolchains = []
 # Named OpenAI-compatible endpoints (pinned to the host when config sync is enabled).
 # Loopback endpoints allow http or https; remote endpoints require https.
 # Supply API keys via host environment variables referenced by api_key_env, never in TOML.
+# Named repo groups, referenced as group:<name> in allowed_repos,
+# auto_merge_assigned_prs, reviews.trusted_repos and reviews.auto_review_repos.
+# Entries are exact repos or owner/* patterns; a wildcard opt-in is only
+# accepted when allowed_repos contains the same owner/* pattern.
+[repo_groups]
+# core = ["example-org/widget", "example-org/api"]
+# all_example = ["example-org/*"]
+
 [endpoints.local]
 url = "http://127.0.0.1:8080/v1"
 
