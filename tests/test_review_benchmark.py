@@ -931,3 +931,34 @@ def test_compare_runs_rejects_dry_run_and_disjoint_common_only_and_resume_reject
     ])
     assert rc == 2
 
+
+def test_run_case_records_workflow_stage_events_in_events_summary(tmp_path):
+    mirror, case = _make_temp_mirror(tmp_path)
+
+    class DemoteHarness:
+        def __init__(self, cfg, emit):
+            self.emit = emit
+
+        def ask(self, stage, checkout, prompt, **kwargs):
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Observation recorded.",
+                "terminal": False,
+                "findings": [{
+                    "rule_id": "defects",
+                    "severity": "advisory",
+                    "path": "src/unrelated.ts",
+                    "line": 1,
+                    "body": "Out-of-diff finding triggers demotion event.",
+                }],
+                "pr_findings": [],
+            })
+
+    res = run_case(
+        case,
+        mirror=mirror,
+        max_passes=1,
+        harness_factory=DemoteHarness,
+    )
+    assert res["status"] == "ok"
+    assert res["events_summary"].get("review_finding_demoted_to_pr") == 1

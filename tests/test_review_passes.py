@@ -1560,6 +1560,80 @@ def test_review_routes_passes_and_pass2_to_configured_models(tmp_path):
     assert any(ev == "workflow" and fields.get("model_label") == "or-verify" for ev, fields in events)
 
 
+def test_review_text_allows_html_comment_markers_only_inside_closed_code_and_never_arondir_markers():
+    from arondir import review_text
+
+    # Quoted inline code and fenced suggestion blocks containing non-arondir HTML comment markers pass.
+    inline_ok = "Update `<!-- example:basic-import -->` matching in `extract-examples.mjs`."
+    assert review_text._edit_reasons("finding", inline_ok) == []
+    assert review_text.has_unsuitable_content("finding", inline_ok) is False
+
+    fenced_ok = (
+        "Add the missing import inside the example block:\n"
+        "```suggestion\n"
+        "// <!-- example:codec-basic -->\n"
+        "import assert from 'node:assert';\n"
+        "// <!-- /example:codec-basic -->\n"
+        "```"
+    )
+    assert review_text._edit_reasons("finding", fenced_ok) == []
+    assert review_text.has_unsuitable_content("finding", fenced_ok) is False
+
+    double_tick_ok = "Regex `` /<!-- example:(\\w+) -->/ `` misses nested markers."
+    assert review_text._edit_reasons("finding", double_tick_ok) == []
+
+    # Raw HTML comments outside code remain rejected with a clear reason.
+    assert review_text._edit_reasons("finding", "Marker <!-- example:basic --> is broken.") == [
+        "raw_html_comment_outside_code"
+    ]
+    assert review_text.has_unsuitable_content("finding", "<!-- hidden -->") is True
+
+    # Backslash-escaped backticks and unclosed fences fail closed.
+    assert review_text._edit_reasons("finding", r"\`<!-- hidden -->\`") == ["raw_html_comment_outside_code"]
+    assert review_text._edit_reasons("finding", "```ts\n// <!-- unclosed fence -->") == [
+        "raw_html_comment_outside_code"
+    ]
+    assert review_text._edit_reasons("finding", "`unclosed\n\n<!-- next paragraph -->`") == [
+        "raw_html_comment_outside_code"
+    ]
+    assert review_text._edit_reasons("finding", "`line1\n# heading\n<!-- hidden -->`") == [
+        "raw_html_comment_outside_code"
+    ]
+
+    # Forged Arondir markers are rejected everywhere, including inside code spans and fenced blocks.
+    assert review_text._edit_reasons("finding", "Do not emit `<!-- arondir-review:abc -->`.") == [
+        "reserved_internal_marker"
+    ]
+    assert review_text._edit_reasons("finding", "```\n<!-- ARONDIR-QUESTION:xyz -->\n```") == [
+        "reserved_internal_marker"
+    ]
+    assert review_text.has_unsuitable_content("summary", "<!-- arondir-review:bogus -->") is True
 
 
-
+def test_review_pass_prompt_excludes_automated_tooling_checks(tmp_path):
+    repo = "o/r"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {"app.py": "a = 1\n"},
+        {"app.py": "a = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    harness, prompts = _make_review_harness(
+        lambda stage, checkout, prompt, idx: json.dumps({
+            "verdict": "APPROVE",
+            "body": "The constant update is clean.",
+            "findings": [],
+        })
+    )
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_auto_job(repo))
+    assert prompts
+    assert "caught by automated tooling" in prompts[0]
+    assert "spelling typos" in prompts[0]

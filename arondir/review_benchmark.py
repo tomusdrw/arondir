@@ -689,7 +689,10 @@ def run_case(
         elif final:
             verdict = final.get("verdict")
 
-        event_counts = Counter(item["event"] for item in events)
+        def _event_key(item: dict) -> str:
+            return str(item.get("stage") or item.get("event") or "") if item.get("event") == "workflow" else str(item.get("event") or "")
+
+        event_counts = Counter(_event_key(item) for item in events)
         return {
             "pr_number": pr_num,
             "is_clean_control": bool(case.get("is_clean_control")),
@@ -721,7 +724,7 @@ def run_case(
                 }
             },
             "rule_warnings": [
-                item for item in events if item["event"] in {"review_rules_warning", "review_rule_locked_override_ignored"}
+                item for item in events if _event_key(item) in {"review_rules_warning", "review_rule_locked_override_ignored"}
             ],
             "judge": None,
         }
