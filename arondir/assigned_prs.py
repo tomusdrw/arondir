@@ -59,7 +59,7 @@ class AssignedPull:
 
     def enabled(self):
         config = self.worker.config
-        return (self.repo in config.get("auto_merge_assigned_prs", [])
+        return (_repo_allowed(self.repo, config.get("auto_merge_assigned_prs", []))
                 and _repo_allowed(self.repo, config["allowed_repos"])
                 and config.get("mcp", {}).get("allow_pr_maintenance", True)
                 and self.state["owner"] == self.worker.owner.lower())
@@ -123,10 +123,20 @@ def assigned_jobs(worker, managed_prs):
     from .workflow import WorkflowError
 
     config = worker.config
-    repos = [repo for repo in config.get("auto_merge_assigned_prs", [])
+    scoped = [repo for repo in config.get("auto_merge_assigned_prs", [])
              if _repo_allowed(repo, config["allowed_repos"])]
-    if not repos or not config.get("mcp", {}).get("allow_pr_maintenance", True):
+    if not scoped or not config.get("mcp", {}).get("allow_pr_maintenance", True):
         return
+    # Expand owner/* scopes to the exact repos visible to this identity.
+    repos = []
+    for entry in scoped:
+        if entry.endswith("/*"):
+            try:
+                repos.extend(worker.github.owner_repos(entry[:-2]))
+            except GitHubError as error:
+                worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+        elif entry not in repos:
+            repos.append(entry)
     root = Path(config["data_dir"])
     state = _read_json_file(root / "assigned-prs.json", missing_ok=True) or {}
     state_lock = Lock()

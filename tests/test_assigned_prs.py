@@ -59,6 +59,29 @@ def test_discovery_checks_runtime_scope_before_reading_assignments(tmp_path):
     gh.assigned_pull_numbers.assert_called_once_with(REPO, "Worker")
 
 
+def test_wildcard_discovery_expands_owner_repos(tmp_path):
+    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config.update(data_dir=str(tmp_path))
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "worker"
+    gh.owner_repos.return_value = [REPO, "example/other"]
+    gh.assigned_pull_numbers.side_effect = lambda repo, login: [12] if repo == REPO else []
+    worker = Workflow(config, None, Mock(), github=gh)
+    assert [job.url for job in assigned_jobs(worker, set())] == [URL]
+    gh.owner_repos.assert_called_once_with("example")
+
+
+def test_wildcard_listing_failure_still_discovers_exact_entries(tmp_path):
+    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*", "example/project"]', tmp_path / "cfg")
+    config.update(data_dir=str(tmp_path))
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "worker"
+    gh.owner_repos.side_effect = GitHubError("boom")
+    gh.assigned_pull_numbers.return_value = [12]
+    worker = Workflow(config, None, Mock(), github=gh)
+    assert [job.url for job in assigned_jobs(worker, set())] == [URL]
+
+
 @pytest.fixture
 def monitor(tmp_path, monkeypatch):
     cfg = tmp_path / "worker.toml"
