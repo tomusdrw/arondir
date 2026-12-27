@@ -1,0 +1,77 @@
+"""Repo groups: one definition, referenced with a group: prefix from every repo list."""
+import pytest
+
+from arondir.config import parse, parse_repo_groups
+
+BASE = '''owner = "Worker"
+allowed_repos = ["example/*"]
+endpoints = { default = { url = "http://localhost:8000/v1" } }
+models = { default = { endpoint = "default", model = "test" } }
+routing = { default = "default" }
+'''
+
+GROUPS = '''
+[repo_groups]
+core = ["example/project", "example/api"]
+all_example = ["example/*"]
+'''
+
+
+def test_group_expansion_in_allowed_and_auto_merge(tmp_path):
+    config = parse(BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["group:core", "group:all_example"]')
+                   + 'auto_merge_assigned_prs = ["group:core"]\n' + GROUPS, tmp_path / "cfg")
+    assert config["allowed_repos"] == ["example/project", "example/api", "example/*"]
+    assert config["auto_merge_assigned_prs"] == ["example/project", "example/api"]
+
+
+def test_groups_mixed_with_direct_entries_and_case_insensitive_names(tmp_path):
+    config = parse(BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["group:Core", "example/extra"]')
+                   + GROUPS, tmp_path / "cfg")
+    assert config["allowed_repos"] == ["example/project", "example/api", "example/extra"]
+
+
+def test_repo_groups_retained_normalized(tmp_path):
+    config = parse(BASE + GROUPS, tmp_path / "cfg")
+    assert config["repo_groups"] == {
+        "core": ["example/project", "example/api"], "all_example": ["example/*"],
+    }
+
+
+def test_parse_repo_groups_deduplicates_and_lowercases():
+    assert parse_repo_groups({"Core": ["Example/Project", "example/project", "EXAMPLE/*"]}) == {
+        "core": ["example/project", "example/*"],
+    }
+
+
+def test_unknown_group_is_an_error(tmp_path):
+    with pytest.raises(ValueError, match="group:missing"):
+        parse(BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["group:missing"]') + GROUPS,
+              tmp_path / "cfg")
+
+
+@pytest.mark.parametrize("bad", [
+    'empty = []', 'nested = ["group:core"]', '1core = ["example/app"]',
+    '"bad!" = ["example/app"]', 'dot = ["example/.."]', 'plain = "example/app"',
+])
+def test_invalid_group_definitions_are_errors(tmp_path, bad):
+    with pytest.raises(ValueError, match="repo_groups"):
+        parse(BASE + f"[repo_groups]\n{bad}\n", tmp_path / "cfg")
+
+
+def test_wildcard_opt_in_requires_ceiling_wildcard(tmp_path):
+    text = BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["example/project"]') \
+        + 'auto_merge_assigned_prs = ["group:all_example"]\n' + GROUPS
+    with pytest.raises(ValueError, match="auto_merge_assigned_prs"):
+        parse(text, tmp_path / "cfg")
+
+
+def test_exact_opt_in_outside_ceiling_is_rejected(tmp_path):
+    text = BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["example/project"]') \
+        + 'auto_merge_assigned_prs = ["example/api"]\n' + GROUPS
+    with pytest.raises(ValueError, match="auto_merge_assigned_prs"):
+        parse(text, tmp_path / "cfg")
+
+
+def test_empty_allowed_after_group_expansion_is_rejected(tmp_path):
+    with pytest.raises(ValueError, match="allowed_repos"):
+        parse(BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = []') + GROUPS, tmp_path / "cfg")

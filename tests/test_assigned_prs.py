@@ -27,14 +27,15 @@ URL = f"https://github.com/{REPO}/pull/12"
 HEAD = "a" * 40
 
 
-def test_opt_in_is_exact_and_scoped(tmp_path):
+def test_opt_in_is_pattern_and_scoped(tmp_path):
     path = tmp_path / "worker.toml"
     assert parse(BASE, path)["auto_merge_assigned_prs"] == []
-    for value in ('true', '"example/project"', '["example/*"]', '["other/project"]', '["example/.."]', '[42]'):
+    for value in ('true', '"example/project"', '["other/project"]', '["other/*"]', '["example/.."]', '[42]'):
         with pytest.raises(ValueError, match="auto_merge_assigned_prs"):
             parse(BASE + f'auto_merge_assigned_prs = {value}', path)
     config = parse(BASE + 'auto_merge_assigned_prs = ["Example/Project", "example/project"]', path, strict=True)
     assert config["auto_merge_assigned_prs"] == [REPO]
+    assert parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', path)["auto_merge_assigned_prs"] == ["example/*"]
 
 
 def test_assignment_discovery_is_paginated_and_excludes_issues(monkeypatch):

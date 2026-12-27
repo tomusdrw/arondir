@@ -31,9 +31,16 @@ def _identity(description, default=None):
 
 SCHEMA = _table(
     owner=_field("string", "GitHub login that claims work. Must match the deployed identity."),
-    allowed_repos=_field("array", 'Allowed targets, e.g. ["org/app", "team/*"].', minItems=1),
+    repo_groups={
+        "type": "object",
+        "description": "Named sets of exact repositories or owner/* patterns, referenced as group:<name> from "
+                       "allowed_repos, auto_merge_assigned_prs, reviews.trusted_repos and reviews.auto_review_repos.",
+        "additionalProperties": _field("array", 'Exact repositories or owner/* patterns, e.g. ["org/app", "team/*"].', minItems=1),
+    },
+    allowed_repos=_field("array", 'Allowed targets, e.g. ["org/app", "team/*", "group:core"].', minItems=1),
     auto_merge_assigned_prs=_field(
-        "array", "Exact allowed repositories where assigning a PR to owner authorizes fixes and automatic merge.", [],
+        "array", "Allowed repositories (or group: references) where assigning a PR to owner authorizes fixes and "
+                 "automatic merge. owner/* entries discover assigned PRs across the owner.", [],
     ),
     legacy_owner=_field("string", "Previous owner ID for resuming existing claims."),
     specs_url=_field("string", "Private specifications repository for assignments and this file. Set in the deployment.", ""),
@@ -116,10 +123,12 @@ SCHEMA = _table(
         enabled=_field("boolean", "Watch GitHub review requests, commands and opted-in repositories.", False),
         poll_seconds=_field("integer", "Seconds between review scans.", 30, maximum=86400),
         delay_seconds=_field("integer", "Wait after the latest push, in seconds.", 1800, minimum=0, maximum=86400),
-        trusted_repos=_field("array", "Approve requested reviews in these exact allowed repositories.", []),
+        trusted_repos=_field("array", "Approve requested reviews in these allowed repositories, or group: references. "
+                                     "owner/* entries approve requested reviews for the whole owner.", []),
         auto_review_repos=_field(
-            "array", "Publish reviews of open PRs without a request in these exact allowed repositories. "
-            "Requires github.pr_review set to app.", [],
+            "array", "Publish reviews of open PRs without a request in these allowed repositories, or group: references. "
+                     "owner/* entries publish unsolicited reviews across the owner. "
+                     "Requires github.pr_review set to app.", [],
         ),
         auto_review_owner=_field("boolean", "Include PRs by the configured owner in auto_review_repos.", True),
         auto_review_self=_field(
