@@ -1365,4 +1365,94 @@ def test_pi_harness_rejects_non_int_and_bool_budgets(tmp_path):
             pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=1, grace_seconds=bad_num)
 
 
+def test_pi_model_socket_enforces_per_request_timeout_within_longer_session_deadline(tmp_path, monkeypatch):
+    import http.server
+    from arondir import pi_harness as pi_mod
+    from arondir.sandbox import _model_socket
+
+    unblock = threading.Event()
+
+    class SlowUpstream(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            unblock.wait(timeout=5)
+            try:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowUpstream) as upstream:
+        worker = threading.Thread(target=upstream.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        try:
+            sock_path = tmp_path / "pi-model.sock"
+            endpoint = ("http", "127.0.0.1", upstream.server_port, "/v1/chat/completions")
+            start = time.monotonic()
+            with _model_socket(
+                sock_path,
+                endpoint,
+                "fixture-model",
+                10.0,
+                request_timeout=0.25,
+            ) as broker:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(sock_path))
+                    body = json.dumps({"model": "fixture-model", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                    )
+                    client.recv(4096)
+            elapsed = time.monotonic() - start
+            assert elapsed < 2.0
+            assert "Model endpoint request timed out" in broker.diagnostics
+        finally:
+            unblock.set()
+            upstream.shutdown()
+            worker.join(timeout=3)
+
+    # Verify PiHarness.run passes profile timeout as request_timeout while keeping session deadline.
+    ext_path = _make_extension(tmp_path / "pi-autoresearch")
+    pi_script = _make_fake_pi(
+        tmp_path / "fake-pi",
+        """
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("type") == "prompt":
+        print(json.dumps({"type": "response", "id": req.get("id"), "command": "prompt", "success": True}), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+        break
+""",
+    )
+    cfg = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:9/v1"}},
+        "models": {"fast": {"endpoint": "default", "model": "fixture-model", "reasoning_effort": "low", "timeout": 180}},
+        "routing": {"default": "fast"},
+        "timeout": 900,
+        "data_dir": str(tmp_path / "state"),
+        "autoresearch": {"pi_bin": str(pi_script), "extension_path": str(ext_path)},
+    }
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    _git(checkout, "init", "--quiet")
+    seen_socket_args = []
+    real_socket = pi_mod._model_socket
+
+    def spy_socket(*args, **kwargs):
+        seen_socket_args.append((args[3], kwargs.get("request_timeout")))
+        return real_socket(*args, **kwargs)
+
+    monkeypatch.setattr(pi_mod, "_model_socket", spy_socket)
+    _require_sandbox()
+    pi_h = PiHarness(cfg, Harness(cfg, lambda *a, **k: None), lambda *a, **k: None, poll_interval=0.05)
+    res = pi_h.run(checkout, "Optimize", max_iterations=1, max_minutes=15)
+    assert res.stop_reason == "completed", res.error_detail
+    assert seen_socket_args == [(900.0, 180)]
+
+
 

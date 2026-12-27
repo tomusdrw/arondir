@@ -250,8 +250,56 @@ def test_default_bench_config_leaves_rules_file_empty(tmp_path):
         max_passes=4,
         instructions="",
         rules_file="",
+        api_key_env="BENCH_OR_KEY",
     )
     assert cfg["rules_file"] == ""
+    assert cfg["endpoints"]["default"]["api_key_env"] == "BENCH_OR_KEY"
+
+
+def test_run_case_and_score_forward_api_key_env(tmp_path, monkeypatch):
+    from arondir import review_benchmark
+
+    mirror, case = _make_temp_mirror(tmp_path)
+    seen_configs = []
+
+    class CapturingHarness:
+        def __init__(self, cfg, emit):
+            seen_configs.append(cfg)
+            self.emit = emit
+
+        def ask(self, stage, checkout, prompt, **kwargs):
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Minor cleanup suggested for calculation path.",
+                "terminal": True,
+                "findings": [],
+                "pr_findings": [],
+            })
+
+        def reason(self, stage, instructions, data):
+            return {"ground_truth_matches": [], "finding_labels": []}
+
+    res = run_case(
+        case,
+        mirror=mirror,
+        endpoint="https://openrouter.ai/api/v1",
+        model="anthropic/claude-haiku-4.5",
+        api_key_env="BENCH_OR_KEY",
+        harness_factory=CapturingHarness,
+    )
+    assert res["status"] == "ok"
+    assert seen_configs[-1]["endpoints"]["default"]["api_key_env"] == "BENCH_OR_KEY"
+
+    monkeypatch.setattr(review_benchmark, "Harness", CapturingHarness)
+    score_run_with_judge(
+        {"cases": [case]},
+        {"results": [res], "metrics": {}},
+        endpoint="https://openrouter.ai/api/v1",
+        model="anthropic/claude-sonnet-4.6",
+        api_key_env="JUDGE_OR_KEY",
+        mirror=mirror,
+    )
+    assert seen_configs[-1]["endpoints"]["default"]["api_key_env"] == "JUDGE_OR_KEY"
 
 
 def test_run_case_dry_run_and_multi_pass_and_pass2_downgrade(tmp_path):

@@ -245,6 +245,26 @@ def test_model_socket_injects_bearer_auth_rewrites_alias_and_blocks_redirects(tm
             assert captured[-1][0] == "Bearer sk-or-secret-123"
             assert captured[-1][1]["model"] == "google/gemini-2.5-flash:nitro"
             assert captured[-1][1]["reasoning_effort"] == "low"
+
+            # 5. Non-loopback plain HTTP with api_key_env is refused inline before sending Authorization.
+            non_loopback_sock = tmp_path / "remote-http.sock"
+            with sandbox._model_socket(
+                non_loopback_sock,
+                ("http", "192.168.1.50", 8080, "/v1/chat/completions"),
+                "remote-model",
+                5,
+                api_key_env="TEST_ROUTER_KEY",
+            ) as remote_broker:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(non_loopback_sock))
+                    payload = json.dumps({"model": "remote-model", "messages": []}).encode()
+                    client.sendall(
+                        f"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                        + payload
+                    )
+                    resp = client.recv(65536).decode()
+                assert "502" in resp
+                assert any("non-loopback plain HTTP" in d for d in remote_broker.diagnostics)
         finally:
             upstream.shutdown()
             thread.join(timeout=3)

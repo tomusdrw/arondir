@@ -9,7 +9,7 @@ import ssl
 import time
 
 from .models import ResolvedModel, resolve_api_key
-from .sandbox import _endpoint, apply_reasoning
+from .sandbox import _endpoint, _is_loopback_host, apply_reasoning
 
 
 class ModelHTTPError(Exception):
@@ -96,6 +96,8 @@ def _complete(profile: ResolvedModel, messages: list[dict], deadline: float, max
     apply_reasoning(payload, profile.reasoning_effort)
     headers = {"Content-Type": "application/json"}
     if api_key is not None:
+        if scheme != "https" and not _is_loopback_host(host):
+            raise ValueError("Refusing to send an API key over non-loopback plain HTTP")
         headers["Authorization"] = f"Bearer {api_key}"
     try:
         client.request("POST", path, json.dumps(payload), headers)

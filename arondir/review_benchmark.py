@@ -518,6 +518,7 @@ def run_case(
     max_passes: int = 4,
     instructions: str = "",
     rules_file: str = "",
+    api_key_env: str | None = None,
     skip_checks: bool = True,
     disable_pass2: bool = False,
     dry_run: bool = False,
@@ -551,6 +552,7 @@ def run_case(
             max_passes=max_passes,
             instructions=instructions,
             rules_file=rules_file,
+            api_key_env=api_key_env,
         )
         replay_gh = ReplayGitHub(case, actor=_BENCH_ACTOR)
         job = ReplayJob(case, owner=_BENCH_ACTOR, instructions=instructions)
@@ -1014,6 +1016,7 @@ def score_run_with_judge(
     model: str = "local",
     reasoning_effort: str = "high",
     timeout: int = 300,
+    api_key_env: str | None = None,
     mirror: Path | None = None,
     harness=None,
 ) -> dict:
@@ -1021,8 +1024,11 @@ def score_run_with_judge(
     case_map = {c["pr_number"]: c for c in dataset["cases"]}
     if harness is None:
         with tempfile.TemporaryDirectory(prefix="arondir-judge-") as td:
+            ep_spec: dict[str, str] = {"url": endpoint}
+            if api_key_env:
+                ep_spec["api_key_env"] = api_key_env
             cfg = {
-                "endpoints": {"default": {"url": endpoint}},
+                "endpoints": {"default": ep_spec},
                 "models": {
                     "default": {
                         "endpoint": "default",
@@ -1290,6 +1296,7 @@ def main(argv=None) -> int:
     run_p.add_argument("--mirror", type=Path, required=True)
     run_p.add_argument("--out", type=Path, required=True)
     run_p.add_argument("--endpoint", default="http://127.0.0.1:8080/v1")
+    run_p.add_argument("--api-key-env", default=None)
     run_p.add_argument("--model", default="local")
     run_p.add_argument("--reasoning-effort", default="default")
     run_p.add_argument("--timeout", type=int, default=600)
@@ -1303,6 +1310,7 @@ def main(argv=None) -> int:
     run_p.add_argument("--no-pass2", action="store_true")
     run_p.add_argument("--judge", action="store_true")
     run_p.add_argument("--judge-endpoint", default=None)
+    run_p.add_argument("--judge-api-key-env", default=None)
     run_p.add_argument("--judge-model", default=None)
     run_p.add_argument("--judge-reasoning-effort", default="high")
     run_p.add_argument("--dry-run", action="store_true")
@@ -1313,6 +1321,7 @@ def main(argv=None) -> int:
     score_p.add_argument("--results", type=Path, required=True)
     score_p.add_argument("--out", type=Path, required=True)
     score_p.add_argument("--endpoint", default="http://127.0.0.1:8080/v1")
+    score_p.add_argument("--api-key-env", default=None)
     score_p.add_argument("--model", default="local")
     score_p.add_argument("--reasoning-effort", default="high")
     score_p.add_argument("--timeout", type=int, default=300)
@@ -1336,6 +1345,7 @@ def main(argv=None) -> int:
         run_config = {
             "model": args.model,
             "endpoint": args.endpoint,
+            "api_key_env": args.api_key_env,
             "reasoning_effort": args.reasoning_effort,
             "timeout": args.timeout,
             "rules_dir": args.rules_dir,
@@ -1396,6 +1406,7 @@ def main(argv=None) -> int:
                 max_passes=args.max_passes,
                 instructions=args.instructions,
                 rules_file=args.rules_file,
+                api_key_env=args.api_key_env,
                 skip_checks=args.skip_checks,
                 disable_pass2=args.no_pass2,
                 dry_run=args.dry_run,
@@ -1418,6 +1429,7 @@ def main(argv=None) -> int:
                 model=args.judge_model or args.model,
                 reasoning_effort=args.judge_reasoning_effort,
                 timeout=min(args.timeout, 300),
+                api_key_env=args.judge_api_key_env if args.judge_api_key_env is not None else args.api_key_env,
                 mirror=args.mirror,
             )
         _write_json(args.out, doc)
@@ -1434,6 +1446,7 @@ def main(argv=None) -> int:
             model=args.model,
             reasoning_effort=args.reasoning_effort,
             timeout=args.timeout,
+            api_key_env=args.api_key_env,
             mirror=args.mirror,
         )
         _write_json(args.out, scored)

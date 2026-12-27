@@ -858,6 +858,7 @@ class PiHarness:
             argv = self._build_sandbox_argv(resolved_checkout, models_path, sock_path, runtime, resolved_inputs)
 
             active_profile = getattr(self.harness, "active_model", None)
+            request_timeout = getattr(self.harness, "model_timeout", self.harness.timeout)
             with _model_socket(
                 sock_path,
                 self.harness.endpoint,
@@ -866,6 +867,7 @@ class PiHarness:
                 reasoning_effort=self.harness.reasoning_effort,
                 api_key_env=getattr(self.harness, "api_key_env", None),
                 sandbox_model=sandbox_model,
+                request_timeout=request_timeout,
             ) as broker:
                 started_fields = {}
                 if active_profile is not None:

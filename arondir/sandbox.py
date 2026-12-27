@@ -96,6 +96,15 @@ def _valid_remote_host(host: str) -> bool:
     return not (ip.is_unspecified or ip.is_link_local or ip.is_multicast)
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _endpoint(value):
     try:
         url = urlsplit(value)
@@ -155,11 +164,17 @@ class _ModelRequest(BaseHTTPRequestHandler):
 
         scheme, host, port, path = self.server.endpoint
         client_type = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-        timeout = max(0.01, self.server.deadline - time.monotonic())
+        session_remaining = max(0.01, self.server.deadline - time.monotonic())
+        req_timeout = (
+            session_remaining
+            if self.server.request_timeout is None
+            else min(session_remaining, max(0.01, float(self.server.request_timeout)))
+        )
+        req_deadline = time.monotonic() + req_timeout
         client = (
-            client_type(host, port=port, timeout=timeout, context=ssl.create_default_context())
+            client_type(host, port=port, timeout=req_timeout, context=ssl.create_default_context())
             if scheme == "https"
-            else client_type(host, port=port, timeout=timeout)
+            else client_type(host, port=port, timeout=req_timeout)
         )
         try:
             payload = json.loads(self.rfile.read(size))
@@ -171,6 +186,10 @@ class _ModelRequest(BaseHTTPRequestHandler):
                 api_key = resolve_api_key(self.server.api_key_env)
             except HarnessError as exc:
                 self.server.diagnostics.append(str(exc))
+                self.send_error(502)
+                return
+            if api_key is not None and scheme != "https" and not _is_loopback_host(host):
+                self.server.diagnostics.append("Refusing to send an API key over non-loopback plain HTTP")
                 self.send_error(502)
                 return
             payload["model"] = self.server.model
@@ -186,12 +205,14 @@ class _ModelRequest(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", upstream.getheader("Content-Type", "application/json"))
                 self.end_headers()
                 remaining = 32 * 1024 * 1024
-                while remaining and time.monotonic() < self.server.deadline:
+                while remaining and time.monotonic() < req_deadline:
                     chunk = upstream.read1(min(65536, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
+                if remaining and time.monotonic() >= req_deadline:
+                    self.server.diagnostics.append("Model endpoint request timed out")
         except ConnectionRefusedError:
             self.server.diagnostics.append("Model endpoint refused the connection")
         except TimeoutError:
@@ -239,6 +260,7 @@ def _model_socket(
     reasoning_effort=DEFAULT_REASONING_EFFORT,
     api_key_env=None,
     sandbox_model=None,
+    request_timeout=None,
 ):
     with _ModelSocket(str(path), _ModelRequest) as server:
         server.endpoint = endpoint
@@ -246,6 +268,7 @@ def _model_socket(
         server.sandbox_model = sandbox_model or model
         server.api_key_env = api_key_env
         server.reasoning_effort = reasoning_effort
+        server.request_timeout = request_timeout
         server.deadline = time.monotonic() + timeout
         server.diagnostics = deque(maxlen=8)
         worker = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
