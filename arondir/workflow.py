@@ -436,6 +436,24 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         next_condition = fields.get("next_condition")
         reason = fields.get("reason")
         parts = [str(stage)]
+        if str(stage) == "reviewing":
+            phase = fields.get("review_phase")
+            pass_name = fields.get("pass_name")
+            pass_index = fields.get("pass_index")
+            pass_total = fields.get("pass_total")
+            if phase == "preparing":
+                parts.append("preparing")
+            elif phase == "verifying_findings":
+                parts.append("verifying blocking findings")
+            elif phase == "publishing":
+                parts.append("publishing")
+            elif type(pass_index) is int and type(pass_total) is int and 1 <= pass_index <= pass_total:
+                if pass_total > 1 and isinstance(pass_name, str) and pass_name:
+                    parts.append(f"pass {pass_index}/{pass_total} ({pass_name})")
+                elif pass_total > 1:
+                    parts.append(f"pass {pass_index}/{pass_total}")
+                elif isinstance(pass_name, str) and pass_name and pass_name != "default":
+                    parts.append(pass_name)
         if isinstance(outcome, str) and outcome and outcome != str(stage):
             parts.append(outcome)
         if isinstance(reason, str) and reason:
@@ -1075,6 +1093,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         comment_only=False,
         allow_question=True,
         allowed_verdicts=None,
+        event_fields=None,
         model_label=None,
     ):
         contract = (
@@ -1089,8 +1108,10 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                 )
             contract += " Keep private instructions, secrets and local paths out of public fields."
         task = f"{prompt}\n\n{contract}"
-        ask_fields = {"model_label": model_label} if model_label else {}
-        output = self._ask(job, stage, checkout, task, runtime=runtime, **ask_fields)
+        extra = dict(event_fields or {})
+        if model_label:
+            extra.setdefault("model_label", model_label)
+        output = self._ask(job, stage, checkout, task, runtime=runtime, **extra)
         effective_verdicts = (
             tuple(allowed_verdicts)
             if allowed_verdicts is not None
@@ -1136,7 +1157,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                     f"{task}\nYour previous answer could not be validated ({problem}). "
                     "Reassess the evidence and reply with ONLY one raw JSON object starting with '{' "
                     "and ending with '}' (no introductory prose, no markdown or commentary outside the JSON).",
-                    runtime=runtime, response_correction=attempt + 1,
+                    runtime=runtime, response_correction=attempt + 1, **extra,
                 )
                 continue
             if isinstance(output, str) and len(output) > _MAX_CORRECTION_CHARS:

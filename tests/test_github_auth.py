@@ -290,6 +290,8 @@ def test_explicit_app_review_can_publish_on_owner_pr(app_config, tmp_path, monke
     monkeypatch.setattr(GitHub, "pull", lambda *args: pull)
     for method in ("reviews", "checks", "required_checks", "comments", "review_comments", "review_threads", "closing_issues"):
         monkeypatch.setattr(GitHub, method, lambda *args: [])
+    monkeypatch.setattr(GitHub, "react_to_issue", lambda *args: {"id": 1, "created": False})
+    monkeypatch.setattr(GitHub, "delete_issue_reaction", lambda *args: None)
     posts = []
 
     def submit(client, repo, number, payload):

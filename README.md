@@ -321,7 +321,9 @@ Arondir posts a GitHub review with a summary and inline comments for findings on
 
 To show an optional **Arondir Review** check on the reviewed commit, grant the app [**Checks → Read and write**](https://docs.github.com/en/rest/checks/runs#create-a-check-run), [approve the permission change on the installation](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration) and set `publish_checks = true` under `[reviews]`. This covers opted-in repositories, authorized commands and direct GitHub requests handled by the app. You can leave `auto_review_repos` empty to use checks only on request.
 
-The check starts as `in_progress` after consent and before the model runs. It stays open while the review waits for required CI. The completed check links to the submitted review. Approval reports success, comments report neutral and requested changes report failure. Stopping a review cancels the running check. Check write errors appear in **Tasks → Reviews** and leave review submission enabled.
+The check starts as `in_progress` after consent and before the model runs, and stays open while the review waits for required CI. While running, Arondir updates its output with the current public-safe stage (`Preparing review`, `Running local checks`, `Reviewing changes (pass X of Y)`, `Verifying findings`, `Publishing review`, or `Waiting for required checks`). Progress updates are best effort and never include private rule names, local commands, or raw errors. The completed check links to the submitted review. Approval reports success, comments report neutral and requested changes report failure. Stopping a review cancels the running check. Check write errors appear in **Tasks → Reviews** and leave review submission enabled.
+
+When the reviewing account has **Issues → Read and write** permission, Arondir also adds a temporary 👀 reaction to the PR itself when a public review begins and removes it once the review finishes, stops, fails, or waits for required checks. No status comment is posted to the PR thread. In **Tasks → Reviews**, the panel auto-refreshes every 5 seconds while a review or scan is running (15 seconds when idle), shows the live stage and **View run** link on active rows, and displays per-pass progress on **Tasks → Overview** and `/runs/<id>`.
 
 ### Review on request
 
@@ -370,9 +372,9 @@ Without a webhook, the worker checks known PRs every `poll_seconds` using batche
 
 ### If a review appears stuck
 
-Open **Tasks → Reviews → Review ledger** and compare **Last GitHub search** with the time you requested review. **Last scan** can be more recent because the worker also checks known PRs using cached results or processes inbox updates. **Refresh** fetches the latest snapshot in the background. It does not force a GitHub search.
+Open **Tasks → Reviews → Review ledger** and compare **Last GitHub search** with the time you requested review. **Last scan** can be more recent because the worker also checks known PRs using cached results or processes inbox updates. The page auto-refreshes every 5 seconds while a review or scan is active (15 seconds when idle). **Refresh** fetches the latest snapshot in the background. It does not force a GitHub search.
 
-- **Worker busy** identifies the task occupying the worker. **Scanning** means the worker is checking requests. Use **View run** in either state to inspect the live log. A successful scan with no work discards its log.
+- **Reviewing** shows the active PR review stage or pass and links to its live log with **View run**. **Worker busy** identifies another task occupying the worker. **Scanning** means the worker is checking requests. Use **View run** in any of these states to inspect the live log. A successful scan with no work discards its log.
 - **Scan history** lists the start times of the last 30 scans, the repository rules and how many candidates were selected. Excluded requests appear as counts only. **Scan overdue** appears when the worker is idle and the last scan finished more than two polling intervals or a minute ago, whichever is longer.
 - **PR history** shows the last 100 changes, including approval decisions, skipped requests, CI waits, verdicts and closures. Failed scans and individual review problems link to their run logs while retained. Times are in UTC. History starts with the first scan by the updated worker, survives restarts and resets when the owner, repository scope or GitHub installation changes.
 

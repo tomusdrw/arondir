@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from . import ui
-from .dashboard_runs import _event_time
+from .dashboard_runs import _event_time, review_step_label
 from .github import REPO
 from .ui import escape, format_duration_ms, format_time, icon, section_heading
 
@@ -30,7 +30,7 @@ _OUTCOMES = {
     "awaiting_input": "Waiting for input",
     "cancelled": "Task cancelled",
 }
-_STEP_LIMIT = 8
+_STEP_LIMIT = 10
 
 
 def _number(value):
@@ -46,6 +46,8 @@ class _Step:
     check: int | None = None
     retry: bool = False
     repair_round: int | None = None
+    label: str = ""
+    phase_only: bool = False
 
     @property
     def failed(self):
@@ -53,6 +55,8 @@ class _Step:
 
     @property
     def title(self):
+        if self.label:
+            return self.label
         if self.repair_round:
             return f"Repair round {self.repair_round}"
         if self.check:
@@ -86,8 +90,20 @@ def _steps(events, active):
     """Match sandbox timings to check results without folding retries together."""
     steps = []
     failed_checks = set()
+    review_label = ""
+
+    def settle_phase():
+        nonlocal review_label
+        if steps and steps[-1].phase_only and steps[-1].status == "started":
+            steps[-1].status = 0
+            review_label = ""
+
     for event in events:
         name, stage = event.get("event"), event.get("stage")
+        if name == "job.finished":
+            if stage not in ("failed", "blocked") and not event.get("blocker"):
+                settle_phase()
+            continue
         if not isinstance(stage, str) or not stage:
             continue
         stamp = event.get("time") if isinstance(event.get("time"), str) else None
@@ -95,17 +111,41 @@ def _steps(events, active):
         if stage == "repairing":
             # One round can include several sandbox processes for tools and the agent.
             if name in ("workflow", "repair.finished"):
+                settle_phase()
                 if last and last.status == "started":
                     steps.pop()
                 status = event.get("outcome") if name == "repair.finished" else "started"
                 steps.append(_Step(stage, stamp, status if isinstance(status, str) else None,
                                    _number(event.get("duration_ms")), repair_round=_number(event.get("repair_round"))))
             continue
+        if name == "workflow" and stage == "reviewing":
+            step_label = review_step_label(event)
+            review_label = step_label
+            if event.get("review_phase") in ("preparing", "publishing"):
+                if not (last and last.status == "started" and last.label == step_label):
+                    settle_phase()
+                    steps.append(_Step(stage, stamp, "started", label=step_label, phase_only=True))
+            elif step_label:
+                if not (last and last.status == "started" and last.label == step_label):
+                    settle_phase()
+                    steps.append(_Step(stage, stamp, "started", label=step_label))
+            elif not last:
+                settle_phase()
+                steps.append(_Step(stage, stamp, "started"))
+            continue
         if name == "sandbox_finished":
+            if steps and steps[-1].phase_only and steps[-1].status == "started":
+                settle_phase()
+                last = steps[-1] if steps and steps[-1].stage == stage else None
             status = event.get("status")
-            step = _Step(stage, stamp, status if type(status) in (str, int) else None, _number(event.get("duration_ms")))
+            label = ""
             if last and last.status == "started":
-                steps.pop()
+                popped = steps.pop()
+                label = popped.label
+            if not label and stage == "reviewing":
+                label = review_label
+            step = _Step(stage, stamp, status if type(status) in (str, int) else None,
+                         _number(event.get("duration_ms")), label=label)
             # The runtime check and dependency install are one setup step.
             if stage == "project_setup" and steps and steps[-1].stage == stage and steps[-1].status == 0:
                 first = steps.pop()
@@ -115,6 +155,8 @@ def _steps(events, active):
                     step.duration = None
             steps.append(step)
         elif name == "workflow" and stage == "verification" and (number := _number(event.get("check_number"))):
+            settle_phase()
+            last = steps[-1] if steps and steps[-1].stage == stage else None
             if not last or last.check:
                 steps.append(_Step(stage, stamp, None))
             check = steps[-1]
@@ -127,9 +169,14 @@ def _steps(events, active):
                 check.status = "error"
             if check.failed:
                 failed_checks.add(number)
-        elif name == "sandbox_started" or (name == "workflow" and stage in _STAGES and not last):
+        elif name == "sandbox_started":
+            settle_phase()
+            last = steps[-1] if steps and steps[-1].stage == stage else None
             if not last or last.status != "started":
-                steps.append(_Step(stage, stamp, "started"))
+                steps.append(_Step(stage, stamp, "started", label=review_label if stage == "reviewing" else ""))
+        elif name == "workflow" and stage in _STAGES and not last:
+            settle_phase()
+            steps.append(_Step(stage, stamp, "started"))
     if active and steps and steps[-1].status == "started":
         steps[-1].status = "running"
     return steps
@@ -165,6 +212,8 @@ def _result(run, report, steps, failure):
     if run.status == "Incomplete":
         return "No final result recorded", "The worker stopped reporting before the run finished."
     if run.active:
+        if run.stage == "reviewing" and steps and steps[-1].stage == "reviewing" and steps[-1].label:
+            return steps[-1].label, ""
         if run.stage in _STAGES:
             return _STAGES[run.stage][1], ""
         return ui.humanize_label(run.stage) or "Run in progress", ""

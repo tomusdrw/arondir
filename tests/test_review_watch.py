@@ -2251,6 +2251,7 @@ def checked_case(auto_case):
     gh = case.github
     gh.runs = []
     gh.updates = []
+    gh.progress_updates = []
     gh.payloads = []
     submit = gh.review
     checks = gh.checks
@@ -2269,7 +2270,10 @@ def checked_case(auto_case):
         else:
             assert method == "PATCH"
             run = next(run for run in gh.runs if path == f'repos/acme/lib/check-runs/{run["id"]}')
-            gh.updates.append(run["id"])
+            if payload.get("status") == "completed":
+                gh.updates.append(run["id"])
+            else:
+                gh.progress_updates.append((run["id"], payload.get("output")))
             run.update(payload)
         return run.copy()
 
@@ -2915,7 +2919,8 @@ def test_check_update_backlog_and_retry_work_are_bounded(checked_case):
     requests = []
     def unavailable(path, *args, **kwargs):
         if kwargs.get("method") == "PATCH":
-            requests.append(path)
+            if args and isinstance(args[0], dict) and args[0].get("status") == "completed":
+                requests.append(path)
             raise GitHubError("HTTP 502")
         return original(path, *args, **kwargs)
     gh.api = unavailable
@@ -3497,3 +3502,373 @@ def test_late_receipt_belongs_to_original_round(app_case, monkeypatch, command, 
     assert len(case.github.submissions) == len(case.prompts) == 2
     assert "Prioritize security" in case.prompts[-1]
     assert case.state()["requests"][0]["review_round"] == 2
+
+
+def test_live_check_run_progress_and_private_pass_name_stay_safe(checked_case, tmp_path):
+    case = checked_case
+    gh = case.github
+    rules_dir = tmp_path / "global-rules"
+    rules_dir.mkdir()
+    (rules_dir / "secret-audit.md").write_text(
+        "---\n"
+        "id: secret-audit\n"
+        "title: Internal secret audit\n"
+        "severity: blocking\n"
+        "pass: internal-secret-pass\n"
+        "---\n"
+        "Check for internal secret handling issues across modified modules.\n",
+        encoding="utf-8",
+    )
+    case.config["reviews"]["rules_dir"] = str(rules_dir)
+    case.config["checks"] = {"acme/lib": ["pytest -q"]}
+
+    def ask(stage, checkout, prompt):
+        if stage == "discovering_checks":
+            return '{"checks":[]}'
+        assert stage == "reviewing"
+        case.prompts.append(prompt)
+        if "Review pass: default" in prompt:
+            return json.dumps({
+                "verdict": "REQUEST_CHANGES",
+                "body": "Potential issue.",
+                "findings": [{"path": "lib.py", "line": 1, "body": "Check value.", "rule_id": "defects", "severity": "blocking"}],
+            })
+        if "Review pass: internal-secret-pass" in prompt:
+            return json.dumps({"verdict": "APPROVE", "body": "No secret issues."})
+        return json.dumps({
+            "verdict": "COMMENT",
+            "body": "Verified non-blocking.",
+            "findings": [{"path": "lib.py", "line": 1, "body": "Check value.", "rule_id": "defects", "severity": "advisory"}],
+        })
+
+    case.ask = ask
+    progress_seen = []
+
+    def observe_publish(orig_publish):
+        def wrapped(*args, **kwargs):
+            orig_publish(*args, **kwargs)
+            if kwargs.get("reviewing") is not None:
+                item, = case.state()["requests"]
+                if "progress" in item:
+                    progress_seen.append(item["progress"])
+                private = json.loads((case.root / "review-watch.json").read_text())
+                assert "progress" not in private["requests"]["acme/lib#7"]
+        return wrapped
+
+    from arondir.review_watch import ReviewWatch
+    orig_publish = ReviewWatch.publish
+    ReviewWatch.publish = observe_publish(orig_publish)
+    try:
+        orig_review_checks = Workflow._review_checks
+
+        def fake_review_checks(self, job, repo, target, checkout):
+            self._review_stage(job, label="Running local checks", check_stage="checks")
+            return None, "1 passed.", None
+
+        Workflow._review_checks = fake_review_checks
+        try:
+            assert case.poll()
+        finally:
+            Workflow._review_checks = orig_review_checks
+    finally:
+        ReviewWatch.publish = orig_publish
+
+    check, = gh.runs
+    titles = [out["title"] for _, out in gh.progress_updates]
+    summaries = [out["summary"] for _, out in gh.progress_updates]
+    assert titles == [
+        "Preparing review",
+        "Running local checks",
+        "Reviewing changes (pass 1 of 2)",
+        "Reviewing changes (pass 2 of 2)",
+        "Verifying findings",
+        "Publishing review",
+    ]
+    all_output = " ".join(titles + summaries)
+    assert "internal-secret-pass" not in all_output
+    assert "pytest -q" not in all_output
+    assert check["status"] == "completed" and check["conclusion"] == "neutral"
+    assert "Review pass 1/2 · default" in progress_seen
+    assert "Review pass 2/2 · internal-secret-pass" in progress_seen
+    assert "Verifying blocking findings" in progress_seen
+    assert "Publishing review" in progress_seen
+    final_item, = case.state()["requests"]
+    assert "progress" not in final_item
+
+
+def test_failed_check_progress_patch_trips_circuit_breaker_without_warning(checked_case):
+    case = checked_case
+    gh = case.github
+    original = gh.api
+    emitted = []
+    progress_attempts = []
+
+    def api(path, payload, *, method="POST", **kwargs):
+        if method == "PATCH" and payload.get("status") == "in_progress":
+            progress_attempts.append(payload.get("output", {}).get("title"))
+            raise GitHubError("HTTP 502")
+        return original(path, payload, method=method, **kwargs)
+
+    gh.api = api
+    from arondir.review_watch import poll_reviews
+    worker = Workflow(case.config, case, lambda event, **kw: emitted.append((event, kw)), github=gh,
+                      git_factory=lambda *a: Checkout(), now=lambda: 0)
+    assert poll_reviews(case.config, worker, lambda job: (worker.monitor(job) or True), now=0)
+    assert len(progress_attempts) == 1
+    assert any(event == "review_check_progress_failed" for event, _ in emitted)
+    assert len(gh.submissions) == 1
+    assert gh.runs[0]["status"] == "completed" and gh.runs[0]["conclusion"] == "success"
+    row = _saved_review(case)
+    assert not row.get("check_warning") and not row.get("check_updates")
+
+
+def test_ci_wait_updates_in_progress_check_output(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+    assert case.poll()
+    check, = gh.runs
+    assert check["status"] == "in_progress"
+    assert check["output"]["title"] == "Waiting for required checks"
+    assert "progress" not in case.state()["requests"][0]
+
+
+def test_temporary_pr_reaction_lifecycle_for_app_and_user(checked_case):
+    case = checked_case
+    gh = case.github
+    events = []
+    reactions = {}
+    next_id = [100]
+
+    def react_to_issue(repo, number, content):
+        events.append(("add", repo, number, content))
+        if (repo, number, gh.login().lower()) in reactions:
+            return {"id": reactions[(repo, number, gh.login().lower())], "created": False}
+        rid = next_id[0]
+        next_id[0] += 1
+        reactions[(repo, number, gh.login().lower())] = rid
+        return {"id": rid, "created": True}
+
+    def delete_issue_reaction(repo, number, reaction_id):
+        events.append(("delete", repo, number, reaction_id))
+        for key, value in list(reactions.items()):
+            if value == reaction_id:
+                del reactions[key]
+
+    gh.react_to_issue = react_to_issue
+    gh.delete_issue_reaction = delete_issue_reaction
+    gh.issue_reactions = lambda repo, number, content="eyes": [
+        {"id": rid, "user": {"login": login}} for (r, n, login), rid in reactions.items() if (r, n) == (repo, number)
+    ]
+
+    # Draft PR does not get an eyes reaction.
+    gh.data["draft"] = True
+    assert case.poll()
+    assert not events
+    gh.data["draft"] = False
+
+    def observe():
+        assert events == [("add", "acme/lib", 7, "eyes")]
+        assert gh.runs[0]["status"] == "in_progress"
+
+    case.during_review = observe
+    assert case.poll(1)
+    assert events == [("add", "acme/lib", 7, "eyes"), ("delete", "acme/lib", 7, 100)]
+    assert "pr_reaction" not in _saved_review(case)
+
+    # Unchanged fingerprint does not add another reaction.
+    events.clear()
+    assert case.poll(2)
+    assert not events
+
+    # Operator ignore during review prevents starting reaction if not authorized.
+    case.during_review = lambda: None
+    gh.data["head"]["sha"] = "c" * 40
+    assert case.poll(3)
+    case.command("ignore")
+    assert case.poll(95)
+    assert not events
+
+
+def test_pr_reaction_preserves_preexisting_user_reaction(case):
+    user_gh = case.github
+    user_events = []
+    user_gh.react_to_issue = lambda repo, number, content: (user_events.append("add") or {"id": 55, "created": False})
+    user_gh.delete_issue_reaction = lambda repo, number, rid: user_events.append(("delete", rid))
+    assert case.poll()
+    assert user_events == ["add"]
+
+
+def test_pr_reaction_recovers_app_reaction_and_wakes_idle(checked_case):
+    gh = checked_case.github
+    gh.data["node_id"] = "PR1"
+    gh.review_activity = lambda ids, owner: {"PR1": _saved_review(checked_case)["idle"]["signal"]}
+    deleted = []
+    gh.react_to_issue = lambda repo, number, content: (_ for _ in ()).throw(GitHubError("HTTP 502"))
+    gh.issue_reactions = lambda repo, number, content="eyes": [{"id": 88, "user": {"login": "green-elf[bot]"}}]
+
+    def fail_then_delete(repo, number, rid):
+        deleted.append(rid)
+        if len(deleted) < 2:
+            raise GitHubError("HTTP 502")
+
+    gh.delete_issue_reaction = fail_then_delete
+    assert checked_case.poll(100)
+    assert _saved_review(checked_case)["pr_reaction"]["id"] == 88
+    assert _saved_review(checked_case)["pr_reaction"]["attempts"] == 1
+    assert checked_case.poll(101)
+    assert deleted == [88, 88]
+    assert "pr_reaction" not in _saved_review(checked_case)
+
+
+def test_pr_reaction_cleanup_gives_up_after_three_failures(checked_case):
+    case = checked_case
+    gh = case.github
+    attempts = []
+    gh.react_to_issue = lambda repo, number, content: {"id": 77, "created": True}
+    gh.delete_issue_reaction = lambda repo, number, rid: (attempts.append(rid), (_ for _ in ()).throw(GitHubError("HTTP 502")))[1]
+    assert case.poll(0)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 1
+    assert case.poll(1)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 2
+    assert case.poll(2)
+    assert "pr_reaction" not in _saved_review(case)
+    assert attempts == [77, 77, 77]
+
+
+def test_pr_reaction_by_other_actor_keeps_idle_cache_active(checked_case):
+    from arondir.review_config import validate_reviews
+    from arondir.review_watch import ReviewWatch
+
+    case = checked_case
+    gh = case.github
+    gh.data["node_id"] = "PR1"
+    assert case.poll(0)
+    assert case.poll(1)
+    state_path = case.root / "review-watch.json"
+    saved = json.loads(state_path.read_text())
+    row = saved["requests"]["acme/lib#7"]
+    row["pr_reaction"] = {"id": 99, "actor": "other-actor"}
+    state_path.write_text(json.dumps(saved))
+
+    worker = Workflow(case.config, case, lambda *a, **k: None, github=gh)
+    with worker.github_task("pr_review"):
+        watch = ReviewWatch(case.config, worker, validate_reviews(case.config), 10)
+        assert watch.idle("acme/lib#7") is not None
+
+
+def test_paused_pr_with_pending_review_and_check_clears_leftover_reaction(checked_case):
+    case = checked_case
+    gh = case.github
+    deleted = []
+    gh.react_to_issue = lambda repo, number, content: {"id": 66, "created": True}
+    gh.delete_issue_reaction = lambda repo, number, rid: deleted.append(rid)
+    gh.lose_response = True
+    assert not case.poll(supervised=True)
+    # Simulate a leftover reaction saved before crash while both pending and check exist.
+    state_path = case.root / "review-watch.json"
+    saved = json.loads(state_path.read_text())
+    saved["requests"]["acme/lib#7"]["pr_reaction"] = {"id": 66, "actor": "green-elf[bot]"}
+    state_path.write_text(json.dumps(saved))
+    case.command("ignore")
+    # Fail receipt lookup while check is active so the early return inside pending+paused triggers.
+    orig_reviews = gh.reviews
+    gh.reviews = lambda repo, number: (_ for _ in ()).throw(GitHubError("HTTP 502"))
+    assert not case.poll(1)
+    assert deleted == [66, 66]
+    assert "pr_reaction" not in _saved_review(case)
+    gh.reviews = orig_reviews
+
+
+def test_recreated_check_while_ci_waiting_starts_with_ci_waiting_output(checked_case):
+    case = checked_case
+    gh = case.github
+    gh.fail_ci = True
+    original_api = gh.api
+
+    def unavailable(*args, **kwargs):
+        raise GitHubError("HTTP 502")
+
+    gh.api = unavailable
+    assert case.poll(0)
+    assert _saved_review(case)["local"].get("ci_waiting")
+    gh.api = original_api
+    assert case.poll(60)
+    check, = gh.runs
+    assert check["status"] == "in_progress"
+    assert check["output"]["title"] == "Waiting for required checks"
+    assert _saved_review(case)["check"]["progress_stage"] == "ci_waiting"
+
+
+def test_ci_waiting_check_progress_patch_is_not_repeated_across_polls(checked_case):
+    case = checked_case
+    case.config["reviews"]["delay_seconds"] = 0
+    gh = case.github
+    gh.fail_ci = True
+    assert case.poll(0)
+    ci_patches = [out["title"] for _, out in gh.progress_updates if out["title"] == "Waiting for required checks"]
+    assert ci_patches == ["Waiting for required checks"]
+    assert _saved_review(case)["check"]["progress_stage"] == "ci_waiting"
+    # Subsequent due CI polls must not repeat the same PATCH.
+    for now in (35, 100, 230, 500):
+        assert case.poll(now)
+    ci_patches_after = [out["title"] for _, out in gh.progress_updates if out["title"] == "Waiting for required checks"]
+    assert ci_patches_after == ["Waiting for required checks"]
+
+    # If a ci_waiting PATCH fails, persist the disabled state so it does not retry every CI poll.
+    gh.data["head"]["sha"] = "c" * 40
+    original_api = gh.api
+    failed_ci_patches = []
+
+    def fail_ci_patch(path, payload, *, method="POST", **kwargs):
+        if method == "PATCH" and payload.get("output", {}).get("title") == "Waiting for required checks":
+            failed_ci_patches.append(path)
+            raise GitHubError("HTTP 502")
+        return original_api(path, payload, method=method, **kwargs)
+
+    gh.api = fail_ci_patch
+    assert case.poll(600)
+    assert len(failed_ci_patches) == 1
+    assert _saved_review(case)["check"]["progress_stage"] == "ci_waiting_failed"
+    for now in (640, 710, 840):
+        assert case.poll(now)
+    assert len(failed_ci_patches) == 1
+
+
+def test_pr_reaction_cleanup_retries_http_403_within_bounded_limit(checked_case):
+    case = checked_case
+    case.config["reviews"]["delay_seconds"] = 0
+    gh = case.github
+    attempts = []
+    gh.react_to_issue = lambda repo, number, content: {"id": 44, "created": True}
+
+    def transient_403(repo, number, rid):
+        attempts.append(rid)
+        if len(attempts) == 1:
+            raise GitHubError("HTTP 403")
+
+    gh.delete_issue_reaction = transient_403
+    assert case.poll(0)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 1
+    assert case.poll(1)
+    assert attempts == [44, 44]
+    assert "pr_reaction" not in _saved_review(case)
+
+    # Persistent HTTP 403 stops after 3 attempts; HTTP 404 drops immediately.
+    gh.data["head"]["sha"] = "c" * 40
+    attempts.clear()
+    gh.delete_issue_reaction = lambda repo, number, rid: (attempts.append(rid), (_ for _ in ()).throw(GitHubError("HTTP 403")))[1]
+    assert case.poll(100)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 1
+    assert case.poll(101)
+    assert _saved_review(case)["pr_reaction"]["attempts"] == 2
+    assert case.poll(102)
+    assert "pr_reaction" not in _saved_review(case)
+    assert attempts == [44, 44, 44]
+
+    gh.data["head"]["sha"] = "d" * 40
+    attempts.clear()
+    gh.delete_issue_reaction = lambda repo, number, rid: (attempts.append(rid), (_ for _ in ()).throw(GitHubError("HTTP 404")))[1]
+    assert case.poll(200)
+    assert attempts == [44]
+    assert "pr_reaction" not in _saved_review(case)
