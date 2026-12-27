@@ -497,7 +497,7 @@ def test_mcp_private_review_returns_findings_without_posting_to_github(tmp_path:
     assert job.meta["implementation_status"] == "reviewed"
     review_result = job.local["review_result"]
     assert review_result["verdict"] == "REQUEST_CHANGES"
-    assert review_result["body"] == "Greeting needs punctuation."
+    assert review_result["body"].startswith("## 🔴 Changes requested") and review_result["body"].endswith("Greeting needs punctuation.")
     assert review_result["head_sha"] == github.sha
     assert isinstance(review_result["reviewed_at"], str) and review_result["reviewed_at"]
     assert review_result["findings"] == [

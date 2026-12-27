@@ -357,7 +357,7 @@ class BenchmarkWorkflow(Workflow):
         prose, sections = _split_review_body_sections(summary)
         cleaned_pr_findings = []
         for heading, lines in sections:
-            severity = "blocking" if heading == "### Blocking issues" else "advisory"
+            severity = "blocking" if "Blocking issues" in heading else "advisory"
             current = None
             for line in lines:
                 match = re.match(r"^- \*\*\[([^\]]+)\] (.*?)\*\*: (.*)$", line)
