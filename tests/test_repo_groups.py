@@ -133,6 +133,7 @@ def test_owner_repos_lists_org_repos_and_filters(monkeypatch):
     monkeypatch.setattr(subprocess, "run", run)
     assert GitHub().owner_repos("Acme") == ["acme/lib"]
     assert run.call_args.args[0][4].startswith("orgs/Acme/repos?")
+    assert "sort=full_name&direction=asc" in run.call_args.args[0][4]
 
 
 def test_owner_repos_falls_back_to_users(monkeypatch):

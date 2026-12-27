@@ -105,6 +105,32 @@ def test_overlapping_exact_and_wildcard_scopes_yield_each_pr_once(tmp_path):
     assert [job.url for job in assigned_jobs(worker, set())] == [URL]
 
 
+def test_wildcard_discovery_normalizes_repo_case(tmp_path):
+    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config.update(data_dir=str(tmp_path))
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "worker"
+    gh.assigned_issue_urls.return_value = ["https://github.com/Example/Project/pull/12"]
+    worker = Workflow(config, None, Mock(), github=gh)
+    jobs = list(assigned_jobs(worker, set()))
+    assert [job.url for job in jobs] == [URL]
+    assert jobs[0].repo == REPO
+
+
+def test_wildcard_discovery_reconciles_tracked_repos_with_no_search_hits(tmp_path):
+    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config.update(data_dir=str(tmp_path))
+    (tmp_path / "assigned-prs.json").write_text(json.dumps({
+        "owner": "worker", "pulls": {URL: {"meta": {"status": "ignored_fork"}, "local": {}}},
+    }))
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "worker"
+    gh.assigned_issue_urls.return_value = []
+    worker = Workflow(config, None, Mock(), github=gh)
+    assert list(assigned_jobs(worker, set())) == []
+    assert json.loads((tmp_path / "assigned-prs.json").read_text())["pulls"] == {}
+
+
 @pytest.fixture
 def monitor(tmp_path, monkeypatch):
     cfg = tmp_path / "worker.toml"

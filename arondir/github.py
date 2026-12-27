@@ -399,7 +399,7 @@ class GitHub:
         items = None
         for endpoint, path in (("owner_repos", f"orgs/{owner}/repos"), ("owner_repos", f"users/{owner}/repos")):
             try:
-                items = self._items(path, endpoint=endpoint)
+                items = self._items(path, endpoint=endpoint, sort="full_name", direction="asc")
                 break
             except GitHubError:
                 continue

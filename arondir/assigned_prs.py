@@ -174,11 +174,21 @@ def assigned_jobs(worker, managed_prs):
                     worker.emit("assignment_deferred", assignment=entry, reason=str(error))
                     continue
                 by_repo = {}
+                # Seed tracked repos so discover_repo reconciles (expiry and
+                # accepted-merge reporting) even when the search has no hits.
+                for url in state["pulls"]:
+                    match = SOURCE.fullmatch(url)
+                    if match and match["kind"] == "pull" and _repo_allowed(match["repo"], [entry]) \
+                            and _repo_allowed(match["repo"], config["allowed_repos"]):
+                        by_repo.setdefault(match["repo"].lower(), set())
                 for url in urls:
                     match = SOURCE.fullmatch(url)
-                    if not match or match["kind"] != "pull" or not _repo_allowed(match["repo"], config["allowed_repos"]):
+                    if not match or match["kind"] != "pull":
                         continue
-                    by_repo.setdefault(match["repo"], set()).add(int(match["number"]))
+                    repo = match["repo"].lower()
+                    if not _repo_allowed(repo, config["allowed_repos"]):
+                        continue
+                    by_repo.setdefault(repo, set()).add(int(match["number"]))
                 for repo, numbers in by_repo.items():
                     yield from discover_repo(repo, numbers)
                 continue

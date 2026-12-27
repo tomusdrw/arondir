@@ -89,12 +89,12 @@ warning, computed on the expanded lists.
 ### 4.1 Syntax and validation
 
 ```toml
+allowed_repos = ["group:core", "acme/*"]
+auto_merge_assigned_prs = ["group:core"]
+
 [repo_groups]
 core = ["acme/app", "acme/api"]
 all_acme = ["acme/*"]
-
-allowed_repos = ["group:core", "acme/*"]
-auto_merge_assigned_prs = ["group:core"]
 
 [reviews]
 trusted_repos = ["group:all_acme"]
