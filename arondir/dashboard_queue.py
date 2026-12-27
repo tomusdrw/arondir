@@ -294,6 +294,10 @@ def _row(queue, item, token, index, action_url):
         labels += status_pill("Waiting for dependencies", "muted")
     if item.ref.startswith("research:"):
         labels += f'<a href="/autoresearch/{escape(item.ref[9:])}">Experiment {icon("arrow")}</a>'
+    if item.ref.startswith("mcp:"):
+        # Identify the queued job itself, not just its PR: a live automatic
+        # review of the same PR shows its run ID instead.
+        labels += f'<span class="mono" title="{escape(item.ref)}">{escape(item.ref[4:][:8])}</span>'
     return (
         f'<div class="ui-row ui-list-row queue-row" data-key="{escape(item.ref)}">'
         f'<span class="ui-mark ui-mark-{tone}">{mark}</span>'
