@@ -151,10 +151,14 @@ def sandbox():
 
 def test_measurement_is_isolated_and_frozen(tmp_path, sandbox):
     from arondir.harness import Harness
-    from model_fixtures import model_config
 
-    harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=5,
-                                   data_dir=str(tmp_path)), lambda *a, **k: None)
+    harness = Harness({
+        "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "test"}},
+        "routing": {"default": "default"},
+        "timeout": 5,
+        "data_dir": str(tmp_path),
+    }, lambda *a, **k: None)
     root = tmp_path / "source"
     (root / ".git").mkdir(parents=True)
     (root / "app").write_text("baseline")
@@ -216,10 +220,14 @@ HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
     npm = tools / "npm"
     npm.write_text('#!/bin/bash\nif [[ "$*" == "run build" ]]; then touch built; else exec python3 server.py; fi\n')
     npm.chmod(0o755)
-    from model_fixtures import model_config
-
-    harness = Harness(model_config("http://127.0.0.1/v1", "test", timeout=10,
-                                   data_dir=str(tmp_path), toolchains=["fixture"]), lambda *a, **k: None)
+    harness = Harness({
+        "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "test"}},
+        "routing": {"default": "default"},
+        "timeout": 10,
+        "data_dir": str(tmp_path),
+        "toolchains": ["fixture"],
+    }, lambda *a, **k: None)
     commands = required_checks(root, [], [], None, [])
     assert commands == ["npm run build"]
     assert candidate_checks(root, root, ["public/start up.png"], commands, {"inputs": [], "targets": ["public"]}) == 1

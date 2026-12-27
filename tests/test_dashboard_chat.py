@@ -13,7 +13,6 @@ from arondir import cli, dashboard_chat, draft_agent
 from arondir.coordination import Store, WORK_TYPES
 from arondir.inbox import InboxWorker
 from arondir.web import FORM_CSP_HEADER, create_app
-from model_fixtures import model_config
 
 ORIGIN = {"Origin": "https://testserver"}
 
@@ -22,10 +21,17 @@ ORIGIN = {"Origin": "https://testserver"}
 def env(tmp_path):
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()
-    config = model_config(
-        owner="worker", data_dir=str(tmp_path), allowed_repos=["acme/*"],
-        mcp={"enabled": True}, autoresearch={"max_iterations_limit": 50},
-    )
+    config = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": 900,
+        "owner": "worker",
+        "data_dir": str(tmp_path),
+        "allowed_repos": ["acme/*"],
+        "mcp": {"enabled": True},
+        "autoresearch": {"max_iterations_limit": 50},
+    }
     worker.write_capabilities(config, sorted(WORK_TYPES))
     app = create_app(
         logs_dir=worker.logs_dir, public_state_dir=worker.public_state_dir, inbox_dir=worker.inbox_dir,

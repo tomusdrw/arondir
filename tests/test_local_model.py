@@ -12,7 +12,24 @@ from arondir.autoresearch_validation import interpret_goal
 from arondir.harness import Harness, HarnessError
 from arondir.local_model import ModelHTTPError, request_json
 from arondir.models import resolve_model
-from model_fixtures import model_config, model_toml
+
+
+def model_config(endpoint: str, model: str, *, timeout: int = 3) -> dict:
+    return {
+        "endpoints": {"default": {"url": endpoint}},
+        "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": timeout,
+    }
+
+
+def model_toml(endpoint: str, model: str, *, reasoning_effort: str | None = None) -> str:
+    effort = f'reasoning_effort = {json.dumps(reasoning_effort)}\n' if reasoning_effort is not None else ""
+    return (
+        f'[endpoints.default]\nurl = {json.dumps(endpoint)}\n\n'
+        f'[models.default]\nendpoint = "default"\nmodel = {json.dumps(model)}\n{effort}\n'
+        '[routing]\ndefault = "default"\n'
+    )
 
 
 @pytest.fixture

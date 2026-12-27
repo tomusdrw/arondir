@@ -15,7 +15,16 @@ from arondir.discovery import PreparationBlocked, ProjectMetadataError
 from arondir.harness import Harness, HarnessError, _OpenCodeAnswer, _answer, _model_socket, ask_structured
 from arondir.session_log import read_session
 from arondir.telemetry import Trace
-from model_fixtures import model_config
+
+
+def model_config(endpoint: str, model: str, *, timeout: int = 5, **extra) -> dict:
+    return {
+        "endpoints": {"default": {"url": endpoint}},
+        "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": timeout,
+        **extra,
+    }
 
 
 class SyntheticModel(BaseHTTPRequestHandler):

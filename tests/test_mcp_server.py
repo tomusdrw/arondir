@@ -13,7 +13,6 @@ from arondir.coordination import Store
 from arondir.inbox import InboxClient, InboxWorker
 from arondir.mcp_auth import ArondirOAuthProvider
 from arondir.mcp_server import create_mcp_server, run_stdio
-from model_fixtures import model_config
 
 
 EXPECTED_TOOLS = {
@@ -51,13 +50,17 @@ def _make_env(
     data_dir = tmp_path / "state"
     worker = InboxWorker(data_dir)
     worker.ensure_dirs()
-    config = model_config(
-        data_dir=str(data_dir),
-        owner="controller",
-        specs_url="",
-        specs_branch="main",
-        allowed_repos=allowed_repos if allowed_repos is not None else ["example/*"],
-        mcp={
+    config = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": 900,
+        "data_dir": str(data_dir),
+        "owner": "controller",
+        "specs_url": "",
+        "specs_branch": "main",
+        "allowed_repos": allowed_repos if allowed_repos is not None else ["example/*"],
+        "mcp": {
             "enabled": True,
             "allow_auto_merge": allow_auto_merge,
             "auto_merge_require_checks": True,
@@ -68,7 +71,7 @@ def _make_env(
             "default_merge_method": "squash",
             "max_scopes": max_scopes if max_scopes is not None else list(MCP_SCOPES),
         },
-    )
+    }
     job_types = (
         supported_job_types
         if supported_job_types is not None

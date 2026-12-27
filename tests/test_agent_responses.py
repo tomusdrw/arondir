@@ -8,7 +8,6 @@ import pytest
 
 from arondir.harness import Harness, HarnessError
 from arondir.workflow import Workflow, WorkflowError, structured
-from model_fixtures import model_config
 
 
 @pytest.mark.parametrize("wrapper", [
@@ -31,8 +30,15 @@ def test_never_extract_a_decision_from_ambiguous_or_malformed_output(answer):
 
 
 def test_correction_sandbox_is_read_only_without_tools(tmp_path, monkeypatch):
-    harness = Harness(model_config("http://127.0.0.1/v1", "fixture", timeout=5,
-                                   data_dir=str(tmp_path), rules_file=""), Mock())
+    cfg = {
+        "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "fixture"}},
+        "routing": {"default": "default"},
+        "timeout": 5,
+        "data_dir": str(tmp_path),
+        "rules_file": "",
+    }
+    harness = Harness(cfg, Mock())
     monkeypatch.setattr("arondir.harness.shutil.which", lambda name: f"/usr/bin/{name}")
 
     def capture(stage, checkout, mounts, command, *, limit, readonly, on_line, **kwargs):

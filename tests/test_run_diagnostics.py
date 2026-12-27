@@ -17,7 +17,19 @@ from arondir.inbox import InboxWorker
 from arondir.telemetry import Trace
 from arondir.web import create_app
 from arondir.workflow import VerificationFailure, Workflow
-from model_fixtures import model_config
+
+
+def _diag_config(tmp_path, **extra):
+    return {
+        "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": 900,
+        "data_dir": str(tmp_path),
+        "allowed_repos": [REPO],
+        "mcp": {"enabled": True},
+        **extra,
+    }
 
 REPO = "example/app"
 CHECK = "Verification check 1 failed with status 1"
@@ -105,7 +117,7 @@ def test_workflow_records_private_redacted_output_and_matches_only_that_attempt(
 def env(tmp_path):
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()
-    config = model_config(data_dir=str(tmp_path), allowed_repos=[REPO], mcp={"enabled": True})
+    config = _diag_config(tmp_path)
     worker.write_capabilities(config, ["implementation"])
     trace = _failed_run(tmp_path)
     _snapshot(tmp_path, trace)
@@ -273,7 +285,7 @@ def test_automatic_assessment_keeps_the_final_check_when_repair_is_unavailable(t
                    check_number=1, exit_status=1, verification_entry=entry)
         trace.emit("job.failed", error_type="VerificationFailure")
     trace.emit("run.finished", success=False)
-    config = model_config(data_dir=str(tmp_path), allowed_repos=[REPO], mcp={"enabled": True})
+    config = _diag_config(tmp_path)
     model = create_autospec(
         run_diagnostics.request_json,
         return_value={"assessment": "Check the output.", "prompt": "Run the checks."},

@@ -9,7 +9,6 @@ from arondir import conversations, draft_agent, inbox
 from arondir.conversations import Conflict, Conversations
 from arondir.coordination import Store, WORK_TYPES
 from arondir.inbox import InboxClient, InboxWorker
-from model_fixtures import model_config
 
 IMPLEMENT = dict(job_type="implementation", title="Add CSV", target_repo="example/app", draft="Export orders.")
 REVIEW = dict(job_type="pr_review", title="Check CSV", pr_from=1, draft="Check escaping.")
@@ -21,7 +20,16 @@ HANDOFF = dict(job_type="pr_maintenance", title="Follow CI", draft="Monitor CI."
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    cfg = model_config(data_dir=str(tmp_path), owner="worker", allowed_repos=["example/*"], mcp={"enabled": True})
+    cfg = {
+        "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": 900,
+        "data_dir": str(tmp_path),
+        "owner": "worker",
+        "allowed_repos": ["example/*"],
+        "mcp": {"enabled": True},
+    }
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()
     worker.write_capabilities(cfg, sorted(WORK_TYPES))

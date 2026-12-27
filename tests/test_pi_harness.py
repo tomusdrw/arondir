@@ -19,7 +19,16 @@ from arondir.pi_harness import PiHarness, PiRunResult
 from arondir.session_log import read_session
 from arondir.targetgit import TargetGit, TargetGitError
 from arondir.telemetry import Trace
-from model_fixtures import model_config
+
+
+def model_config(endpoint: str, model: str, *, reasoning_effort: str = "high", timeout: int = 10, **extra) -> dict:
+    return {
+        "endpoints": {"default": {"url": endpoint}},
+        "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": reasoning_effort}},
+        "routing": {"default": "default"},
+        "timeout": timeout,
+        **extra,
+    }
 
 
 def _git(directory: Path, *args: str) -> str:

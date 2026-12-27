@@ -17,7 +17,16 @@ from arondir.harness import Harness, HarnessError, _OpenCodeAnswer
 from arondir.pi_harness import PiHarness, _PiActivity
 from arondir.session_log import read_session
 from arondir.telemetry import Trace
-from model_fixtures import model_config
+
+
+def model_config(endpoint: str, model: str, *, timeout: int = 10, **extra) -> dict:
+    return {
+        "endpoints": {"default": {"url": endpoint}},
+        "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": "high"}},
+        "routing": {"default": "default"},
+        "timeout": timeout,
+        **extra,
+    }
 from arondir.web import create_app
 
 
