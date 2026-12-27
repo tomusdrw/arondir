@@ -986,7 +986,27 @@ def test_run_case_supports_named_model_profiles_and_typeberry_v2_dry_run(tmp_pat
     assert dry["rule_warnings"] == []
     by_pass = {p["pass_name"]: p for p in dry["passes"]}
     assert set(by_pass) == {"default", "conventions", "design"}
-    assert by_pass["conventions"]["model_label"] == "fast"
+    assert by_pass["conventions"]["model_label"] == "default"
     assert by_pass["default"]["model_label"] == "default"
     assert by_pass["design"]["model_label"] == "default"
     assert "consistency" not in by_pass["conventions"]["rule_ids"]
+
+    # Custom rule explicitly pinned to a named model profile routes to that profile.
+    custom_dir = tmp_path / "routed_rules"
+    custom_dir.mkdir()
+    (custom_dir / "review.toml").write_text('[rules.duplication]\npass = "fast_check"\nmodel = "fast"\n')
+    routed_dry = run_case(
+        case,
+        mirror=mirror,
+        model="remote",
+        reasoning_effort="high",
+        rules_dir=str(custom_dir),
+        max_passes=3,
+        model_profiles=profiles,
+        routes=routes,
+        dry_run=True,
+    )
+    assert routed_dry["status"] == "dry_run_ok"
+    assert routed_dry["rule_warnings"] == []
+    routed_by_pass = {p["pass_name"]: p for p in routed_dry["passes"]}
+    assert routed_by_pass["fast_check"]["model_label"] == "fast"

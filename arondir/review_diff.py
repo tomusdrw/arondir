@@ -395,13 +395,10 @@ def prepare_pass_diff_chunks(
     else:
         pass_files = list(filtered_files)
 
-    is_pr_wide_advisory = (
-        bool(pass_rules)
-        and all(rule.severity == "advisory" for rule in pass_rules)
-        and any(rule.scope == "pr" for rule in pass_rules)
-    )
-    has_diff_rule = any(rule.scope == "diff" for rule in pass_rules)
-    chunkable = has_diff_rule and not is_pr_wide_advisory
+    # Chunk only passes containing blocking diff-scoped rules (e.g. defects).
+    # Advisory-only passes stay single-pass (still benefiting from oversized-file
+    # and excluded-path filtering) so chunking never multiplies advisory nitpicks.
+    chunkable = any(rule.scope == "diff" and rule.severity == "blocking" for rule in pass_rules)
     chunks = chunk_diff_files(pass_files, max_chunks=max_diff_chunks if chunkable else 1)
     if not chunks:
         return [(

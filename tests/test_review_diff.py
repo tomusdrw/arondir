@@ -127,13 +127,14 @@ def test_prepare_pass_diff_chunks_filters_excluded_tests_and_keeps_pr_scope_unch
     files = split_unified_diff(patch)
     filtered, omitted = filter_prompt_diff(files)
 
-    # Conventions pass excludes *.test.ts -> test file omitted from chunk diff, manifest included.
+    # Conventions pass (advisory-only) excludes *.test.ts from the inline diff, includes the
+    # PR manifest, and stays single-pass so chunking does not multiply advisory nitpicks.
     conv_rule = _rule("typeberry-idioms", scope="diff", paths=["**/*.ts"], exclude=["**/*.test.ts"])
     conv_chunks = prepare_pass_diff_chunks(
         patch, files, filtered, omitted, [conv_rule], rule_matches_path_fn=rule_matches_path, max_diff_chunks=3,
     )
-    assert len(conv_chunks) == 2
-    assert all("mod.test.ts" not in paths for _, paths in conv_chunks)
+    assert len(conv_chunks) == 1
+    assert "packages/jam/a/mod.test.ts" not in conv_chunks[0][1]
     assert "Pull request changed files manifest" in conv_chunks[0][0]
 
     # Design pass with PR-wide rule stays unchunked (1 chunk containing all 3 files).

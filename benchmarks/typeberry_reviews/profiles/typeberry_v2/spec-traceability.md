@@ -5,7 +5,6 @@ enabled: true
 severity: advisory
 scope: diff
 pass: conventions
-model: fast
 paths:
   - "packages/jam/**/*.ts"
   - "packages/core/**/*.ts"
