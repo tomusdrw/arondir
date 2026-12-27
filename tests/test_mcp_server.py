@@ -863,3 +863,45 @@ def test_file_and_target_without_type_ask_agent_for_the_work(tmp_path, monkeypat
     result = _call_tool(writer, "get_conversation", {"conversation_id": chat["conversation_id"]})
     assert result["tasks"][0]["job_type"] == "pr_maintenance"
     assert not worker.pending_files()
+
+
+def test_steer_job_accepts_passive_context_and_documents_contract(tmp_path: Path):
+    _, _, _, inbox, store = _make_env(tmp_path)
+    mcp = create_mcp_server(
+        inbox=inbox,
+        fixed_session={"session_id": "sess-steer-ctx", "scopes": ["jobs:read", "jobs:submit", "jobs:steer"]},
+    )
+    tools = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
+    assert "passive" in tools["handoff_pr"].description.lower()
+    assert "initial_instruction" in tools["handoff_pr"].description
+    assert "passive" in tools["steer_job"].description.lower()
+    assert "instruction" in tools["steer_job"].description
+
+    handoff = _call_tool(
+        mcp,
+        "handoff_pr",
+        {
+            "pr_url": "https://github.com/example/app/pull/88",
+            "context": "Keep grid SSR-safe.",
+        },
+    )
+    assert store.ingest_inbox() == 1
+
+    with pytest.raises(ToolError, match="instruction, context, auto_merge, or merge_method"):
+        _call_tool(mcp, "steer_job", {"job_id": handoff["job_id"]})
+    with pytest.raises(ToolError, match="context must be a non-empty string"):
+        _call_tool(mcp, "steer_job", {"job_id": handoff["job_id"], "context": "   "})
+
+    res = _call_tool(
+        mcp,
+        "steer_job",
+        {"job_id": handoff["job_id"], "context": "Demo video is waived for this PR."},
+    )
+    assert res["status"] == "queued"
+    assert store.ingest_inbox() == 1
+    job = store._find_mcp_job(handoff["job_id"])
+    assert job is not None
+    assert "Keep grid SSR-safe." in job.record["body"]
+    assert "Demo video is waived for this PR." in job.record["body"]
+    proj = _call_tool(mcp, "get_job", {"job_id": handoff["job_id"]})
+    assert proj["pending_steering_count"] == 0

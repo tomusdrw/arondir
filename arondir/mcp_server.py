@@ -473,7 +473,14 @@ def create_mcp_server(
         merge_method: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Hand off an existing open GitHub pull request for Arondir maintenance."""
+        """Hand off an existing open GitHub pull request for Arondir maintenance.
+
+        Use `context` for passive background, invariants, waivers (e.g. skipping demo
+        videos), and monitoring guidance; it does not force an immediate edit or sandbox
+        run on a clean PR. Use `initial_instruction` only for an imperative code-change
+        task to execute immediately on the branch; omit it for routine CI and review
+        monitoring.
+        """
         session, caps, effective_scopes = _load_context("jobs:submit", mutating=True)
         _check_job_type_supported("pr_maintenance", caps)
         clean_auto_merge, clean_merge_method = _validate_merge_options(
@@ -764,20 +771,31 @@ def create_mcp_server(
     def steer_job(
         job_id: str,
         instruction: str | None = None,
+        context: str | None = None,
         auto_merge: bool | None = None,
         merge_method: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Send a follow-up instruction and/or update auto_merge settings for an active MCP job."""
+        """Steer an active MCP job or update auto_merge settings.
+
+        Use `instruction` for an imperative follow-up code change or action that triggers
+        an immediate maintenance run (and blocks auto-merge until handled). Use `context`
+        for passive background notes, invariants, or waivers appended to private context
+        without forcing a sandbox run or blocking auto-merge.
+        """
         session, caps, effective_scopes = _load_context("jobs:steer", mutating=True)
-        if instruction is None and auto_merge is None and merge_method is None:
-            raise ToolError("steer_job requires instruction, auto_merge, or merge_method")
+        if instruction is None and context is None and auto_merge is None and merge_method is None:
+            raise ToolError("steer_job requires instruction, context, auto_merge, or merge_method")
 
         payload: dict[str, Any] = {}
         if instruction is not None:
             if not isinstance(instruction, str) or not instruction.strip():
                 raise ToolError("instruction must be a non-empty string")
             payload["instruction"] = instruction.strip()
+        if context is not None:
+            if not isinstance(context, str) or not context.strip():
+                raise ToolError("context must be a non-empty string")
+            payload["context"] = context.strip()
         if auto_merge is not None:
             if type(auto_merge) is not bool:
                 raise ToolError("auto_merge must be a boolean")

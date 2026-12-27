@@ -268,7 +268,7 @@ A [queued review](examples/queued-review.md) identifies a PR, the intended head 
 
 The next full `arondir monitor` pass picks it up (`arondir serve` runs one every 10 minutes by default). PRs share the rotating `monitor_limit` batch. An active explicit maintenance or implementation job keeps its existing permissions and takes precedence. Drafts wait and forks are skipped. Remove the assignee to stop further writes. The worker checks the assignment again before each write. If you retarget a PR, remove the assignment for one scan before assigning it again.
 
-Arondir retries transient CI failures, repairs failing checks, updates branches that must catch up with their base, resolves conflicts and addresses review feedback. Only feedback from repository owners, members and collaborators can trigger edits. This applies to bots too. Arondir verifies fixes before pushing and waits for checks on the new commit.
+Arondir retries transient CI failures, repairs failing checks, updates branches that must catch up with their base, resolves conflicts and addresses review feedback. Only feedback from repository owners, members and collaborators can trigger edits. This applies to bots too, except GitHub App review bots listed in `trusted_review_bots` (e.g. `["wp-kodus[bot]"]`), whose unresolved inline review threads and change requests are trusted despite `author_association = NONE`. Arondir verifies fixes before pushing and waits for checks on the new commit.
 
 Open review threads, outstanding change requests, required reviews, failing or pending checks, and unanswered questions prevent merging. The worker merges the checked SHA directly through the GitHub API. It leaves no queued merge behind when unassigned.
 
@@ -593,7 +593,7 @@ A file or message can include an optional `target` hint. For a fixed single-task
 ### Tools
 
 - **Delegate work:** `submit_implementation` (Markdown spec + optional inline reference/prototype `attachments` mounted read-only at `/attachments`, optional `base_branch`, `source_issue_url`, `auto_merge`), `submit_autoresearch` (`pi-autoresearch` optimization loop with goal, benchmark/check commands, iteration/minute budgets, metric direction, `open_pr`, and optional `auto_merge`), `handoff_pr` (babysit an already-open same-repo PR including user-authored PRs with passive `context`, optional active `initial_instruction`, and optional `auto_merge`), `submit_review` (private MCP findings by default when `publish_review=false`, or published GitHub review when `true`), and `submit_job` (extensible `job_type` + `payload` envelope).
-- **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job` (including live autoresearch experiment metrics and sanitized diagnostics), `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR instructions and `auto_merge` toggles), and `cancel_job` (also aborts active `pi-autoresearch` loops cleanly).
+- **Inspect & steer:** `arondir_capabilities`, `list_jobs`, `get_job` (including live autoresearch experiment metrics and sanitized diagnostics), `get_job_logs`, `answer_clarification`, `steer_job` (pre- or post-PR imperative `instruction`, passive `context`, and `auto_merge` toggles), and `cancel_job` (also aborts active `pi-autoresearch` loops cleanly).
 
 If an implementation hits a technical failure during planning, `get_job` shows `status=in_progress` and `stage=blocked`. The worker retains the assignment and can retry it after 15 minutes. A question for the requester uses `status=needs_clarification`.
 

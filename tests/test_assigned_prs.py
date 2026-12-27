@@ -38,6 +38,16 @@ def test_opt_in_is_pattern_and_scoped(tmp_path):
     assert parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', path)["auto_merge_assigned_prs"] == ["example/*"]
 
 
+def test_trusted_review_bots_validation(tmp_path):
+    path = tmp_path / "worker.toml"
+    assert parse(BASE, path)["trusted_review_bots"] == []
+    for value in ('true', '"wp-kodus[bot]"', '[""]', '["wp-kodus"]', '["bad login[bot]"]', '[42]', '["wp-kodus[BOT]"]'):
+        with pytest.raises(ValueError, match="trusted_review_bots"):
+            parse(BASE + f"trusted_review_bots = {value}", path)
+    config = parse(BASE + 'trusted_review_bots = ["WP-Kodus[bot]", "wp-kodus[bot]"]', path, strict=True)
+    assert config["trusted_review_bots"] == ["wp-kodus[bot]"]
+
+
 def test_assignment_discovery_is_paginated_and_excludes_issues(monkeypatch):
     results = [{"number": 11}, {"number": 12, "pull_request": {"url": URL}}]
     run = Mock(return_value=subprocess.CompletedProcess([], 0, "HTTP/2.0 200 OK\n\n" + json.dumps(results), ""))
@@ -531,3 +541,82 @@ def test_verify_and_push_before_merging_new_head(monitor, monkeypatch, case):
     gh.checks.return_value = [{"name": "CI", "status": "completed", "conclusion": "success"}]
     assert run() == 0
     gh.merge_pull.assert_called_once_with(REPO, 12, sha=updated, method="squash")
+
+
+@pytest.mark.parametrize("kind", ["inline", "review", "discussion", "user_type"])
+def test_trusted_review_bot_trust_rules(monitor, monkeypatch, kind):
+    cfg, gh, run = monitor
+    cfg.write_text(cfg.read_text() + 'trusted_review_bots = ["wp-kodus[bot]"]\n[checks]\n"*" = ["check fixture"]\n')
+    repo = cfg.parent / "project"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Alice", "-c", "user.email=alice@example.invalid", *args],
+            cwd=repo, text=True,
+        ).strip()
+
+    git("init", "-b", "main")
+    git("commit", "--allow-empty", "-m", "initial")
+    git("checkout", "-b", "feature")
+    (repo / "file").write_text("feature")
+    git("add", "file")
+    git("commit", "-m", "feature")
+    git("checkout", "main")
+
+    class LocalTarget(TargetGit):
+        def git(self, *args, **kwargs):
+            local = [str(repo) if arg == self.remote else arg for arg in args]
+            return super().git("-c", "protocol.file.allow=always", *local, **kwargs)
+
+    def pull(*args):
+        result = gh.pull.return_value
+        result["head"]["sha"] = git("rev-parse", "feature")
+        result["base"]["sha"] = git("rev-parse", "main")
+        return result
+
+    gh.pull.side_effect = pull
+    user_type = "User" if kind == "user_type" else "Bot"
+    feedback = {
+        "id": 77,
+        "user": {"login": "wp-kodus[bot]", "type": user_type},
+        "author_association": "NONE",
+        "body": "Fix the label",
+    }
+    if kind in {"inline", "user_type"}:
+        gh.review_comments.return_value = [feedback]
+        gh.review_threads.return_value = [
+            {"id": "T_77", "isResolved": False, "comments": {"nodes": [{"databaseId": 77}]}},
+        ]
+    elif kind == "review":
+        gh.reviews.return_value = [dict(feedback, state="CHANGES_REQUESTED")]
+    else:
+        gh.comments.return_value = [feedback]
+
+    harness = Mock()
+
+    def ask(stage, checkout, prompt, **kwargs):
+        assert stage == "maintaining" and "Fix the label" in prompt
+        (checkout / "file").write_text("fixed")
+        replies = [{"id": 77, "body": "Fixed the label."}] if kind == "inline" else []
+        return json.dumps({"changed": True, "addressed": [77], "replies": replies})
+
+    harness.ask.side_effect = ask
+    harness.check.return_value = ""
+
+    def components(config, emit):
+        return Store(config, emit), Workflow(config, harness, emit, github=gh, git_factory=LocalTarget)
+
+    monkeypatch.setattr(cli, "components", components)
+    assert run() == 0
+    if kind in {"inline", "review"}:
+        harness.ask.assert_called_once()
+        harness.check.assert_called_once()
+        assert git("show", "feature:file") == "fixed"
+        if kind == "inline":
+            gh.reply.assert_called_once()
+            gh.resolve_thread.assert_called_once_with("T_77")
+    else:
+        harness.ask.assert_not_called()
+        gh.reply.assert_not_called()
+        gh.resolve_thread.assert_not_called()
