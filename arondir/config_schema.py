@@ -42,6 +42,12 @@ SCHEMA = _table(
         "array", "Allowed repositories (or group: references) where assigning a PR to owner authorizes fixes and "
                  "automatic merge. owner/* entries discover assigned PRs across the owner.", [],
     ),
+    trusted_review_bots=_field(
+        "array",
+        'GitHub App bot logins (e.g. ["wp-kodus[bot]"]) whose inline PR review comments and '
+        "change requests are trusted during PR maintenance despite author_association NONE.",
+        [],
+    ),
     legacy_owner=_field("string", "Previous owner ID for resuming existing claims."),
     specs_url=_field("string", "Private specifications repository for assignments and this file. Set in the deployment.", ""),
     specs_branch=_field("string", "Shared branch for assignments and this file. Set in the deployment.", "main"),

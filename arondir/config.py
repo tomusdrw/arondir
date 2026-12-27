@@ -16,6 +16,7 @@ REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*/(?:[A-Za-z0-9_.-]+|\*)\Z")
 GROUP_PREFIX = "group:"
 _GROUP_NAME = re.compile(r"[a-z][a-z0-9_-]*\Z")
 LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
+BOT_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\[bot\]\Z")
 MCP_SCOPES: tuple[str, ...] = ("jobs:read", "jobs:submit", "jobs:steer", "jobs:merge")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 DEFAULT_RULES_FILE = "~/.config/agents/AGENTS.md"
@@ -49,6 +50,14 @@ def _repo_pattern(value, field):
     if not isinstance(value, str) or not REPO_NAME.fullmatch(value) or value.split("/")[1] in {".", ".."}:
         raise ValueError(f"{field} must list owner/repository or owner/* entries")
     return value.lower()
+
+
+def _bot_login_list(value: object, field: str) -> list[str]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and BOT_LOGIN.fullmatch(item) for item in value
+    ):
+        raise ValueError(f"{field} must list GitHub App bot logins ending in [bot]")
+    return list(dict.fromkeys(item.lower() for item in value))
 
 
 def parse_repo_groups(raw):
@@ -220,6 +229,9 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     config["auto_merge_assigned_prs"] = expand_groups(
         config.get("auto_merge_assigned_prs", []), config["repo_groups"],
         "auto_merge_assigned_prs", ceiling=allowed,
+    )
+    config["trusted_review_bots"] = _bot_login_list(
+        config.get("trusted_review_bots", []), "trusted_review_bots",
     )
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())

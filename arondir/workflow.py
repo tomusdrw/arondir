@@ -152,6 +152,8 @@ def _validate_response(stage, data, *, comment_only=False, allow_question=True, 
     elif stage == "maintaining":
         if type(data.get("changed")) is not bool:
             raise ResponseError("changed must be a JSON boolean")
+        if "blocked" in data and type(data["blocked"]) is not bool:
+            raise ResponseError("blocked must be a JSON boolean")
         if "reason" in data or not data["changed"]:
             _require_text(data, "reason")
         addressed = data.get("addressed", [])

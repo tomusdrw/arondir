@@ -174,7 +174,14 @@ class McpStoreMixin:
         if not job.is_mcp:
             return False
         mcp = job.record.get("mcp") if isinstance(job.record.get("mcp"), dict) else {}
-        if any(isinstance(item, dict) and not item.get("applied") for item in (mcp.get("steering") or [])):
+        pending_steering = [
+            [item.get("command_id"), item.get("instruction")]
+            for item in (mcp.get("steering") or [])
+            if isinstance(item, dict)
+            and item.get("applied") is not True
+            and (item.get("status") is None or item.get("status") == "pending")
+        ]
+        if pending_steering and job.local.get("steering_evaluated") != pending_steering:
             return True
         return bool(job.local.get("auto_merge_newly_enabled"))
 
@@ -671,6 +678,7 @@ class McpStoreMixin:
             del events[:-50]
         mcp["updated_at"] = now
         job.local.pop("waiting", None)
+        job.local.pop("steering_evaluated", None)
         job.local.pop("technical_failure", None)
 
         updates: dict = {}
@@ -704,17 +712,22 @@ class McpStoreMixin:
 
         payload = cmd["payload"]
         instruction = payload.get("instruction")
+        context = payload.get("context")
         has_auto_merge = "auto_merge" in payload and payload["auto_merge"] is not None
         auto_merge = payload.get("auto_merge") if has_auto_merge else None
         has_merge_method = "merge_method" in payload and payload["merge_method"] is not None
         merge_method = payload.get("merge_method") if has_merge_method else None
 
-        if instruction is None and not has_auto_merge and not has_merge_method:
-            return False, "steer requires instruction, auto_merge, or merge_method"
+        if instruction is None and context is None and not has_auto_merge and not has_merge_method:
+            return False, "steer requires instruction, context, auto_merge, or merge_method"
         if instruction is not None and (not isinstance(instruction, str) or not instruction.strip()):
             return False, "instruction must be a non-empty string"
+        if context is not None and (not isinstance(context, str) or not context.strip()):
+            return False, "context must be a non-empty string"
         if instruction is not None and job.meta.get("work_type") == _coord().AUTORESEARCH:
             return False, "steer_job instruction is not supported for autoresearch jobs"
+        if context is not None and job.meta.get("work_type") == _coord().AUTORESEARCH:
+            return False, "steer_job context is not supported for autoresearch jobs"
 
         mcp_cfg = self._mcp_config()
         if has_auto_merge:
@@ -733,7 +746,13 @@ class McpStoreMixin:
 
         now = _coord()._now()
         mcp = job.record["mcp"]
+        if context is not None:
+            clean_context = context.strip()
+            updated_body = f"{job.body}\n\n{clean_context}" if job.body else clean_context
+            job.body = updated_body
+            job.record["body"] = updated_body
         if instruction is not None:
+            job.local.pop("steering_evaluated", None)
             mcp.setdefault("steering", []).append({
                 "command_id": cmd.get("command_id"),
                 "instruction": instruction.strip(),

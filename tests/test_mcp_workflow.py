@@ -2134,3 +2134,344 @@ def test_mcp_revoked_session_blocks_eligibility_and_actions_across_job_types(tmp
     assert gh.merge_calls == []
     assert wf._review_permission(rev_job, "example/project", 101, gh.pull("example/project", 101)) == "MCP session is no longer authorized"
 
+
+def test_pr_maintenance_trusted_review_bot_inline_fixed_and_summary_ignored(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/kodus-pr"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={"allow_pr_maintenance": True, "allow_auto_merge": False},
+    )
+    config["trusted_review_bots"] = ["wp-kodus[bot]"]
+    job_id = "mcp-kodus-inline-11112222"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/869",
+            "context": "Maintain dashboard grid.",
+        },
+    )
+    gh = _FakeMaintainGitHub(
+        remote,
+        number=869,
+        branch="feature/kodus-pr",
+        pr_author="alice",
+        inline_comments=[
+            {
+                "id": 301,
+                "user": {"login": "wp-kodus[bot]", "type": "Bot"},
+                "author_association": "NONE",
+                "body": "Update the toggle button label.",
+            }
+        ],
+        review_threads=[
+            {
+                "id": "T_301",
+                "isResolved": False,
+                "comments": {"nodes": [{"databaseId": 301}]},
+            }
+        ],
+    )
+    prompts: list[str] = []
+
+    class BotReviewHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            prompts.append(prompt)
+            (checkout / "README.md").write_text("Updated toggle label.\n", encoding="utf-8")
+            return json.dumps({
+                "changed": True,
+                "addressed": [301],
+                "replies": [{"id": 301, "body": "Updated the toggle label to match the next column state."}],
+            })
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    workflow = Workflow(config, BotReviewHarness(), lambda *a, **k: None, github=gh, git_factory=git_factory)
+    job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert job is not None
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.run(job)
+
+    assert len(prompts) == 1
+    assert "Update the toggle button label." in prompts[0]
+    assert len(gh.replies) == 1
+    assert gh.replies[0][2] == 301
+    assert gh.resolved_threads == ["T_301"]
+    assert 301 in job.local["addressed"]
+
+    # Post-handoff summary banner from the same trusted bot must NOT trigger maintenance.
+    gh.discussion_list.append({
+        "id": 401,
+        "user": {"login": "wp-kodus[bot]", "type": "Bot"},
+        "author_association": "NONE",
+        "body": "Code Review Completed! 0 suggested fixes.",
+    })
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.monitor(job)
+    assert len(prompts) == 1
+
+
+def test_pr_maintenance_noop_steering_clears_without_blocking(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/noop-steer"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={
+            "allow_pr_maintenance": True,
+            "allow_auto_merge": True,
+            "auto_merge_require_checks": True,
+            "merge_check_settle_seconds": 0,
+        },
+    )
+    job_id = "mcp-noop-steer-11112222"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer", "jobs:merge"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/870",
+            "initial_instruction": "Demo video is waived; verify description already notes it.",
+            "auto_merge": True,
+        },
+    )
+    gh = _FakeMaintainGitHub(remote, number=870, branch="feature/noop-steer", pr_author="alice")
+    head_sha = gh._current_head_sha()
+    events: list[tuple[str, dict]] = []
+
+    class NoopHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            return json.dumps({
+                "changed": False,
+                "blocked": False,
+                "reason": "The PR description already notes the demo video waiver.",
+            })
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    workflow = Workflow(
+        config,
+        NoopHarness(),
+        lambda name, **kw: events.append((name, kw)),
+        github=gh,
+        git_factory=git_factory,
+    )
+    job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert job is not None
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.run(job)
+
+    assert job.meta["status"] == "in_progress"
+    assert job.meta["implementation_status"] == "pr_open"
+    assert job.meta.get("blocker") is None
+    assert "steering_evaluated" not in job.local
+    steering = job.record["mcp"]["steering"]
+    assert steering[0]["status"] == "applied"
+    assert steering[0]["applied"] is True
+    assert steering[0]["applied_sha"] == head_sha
+    assert store._mcp_has_urgent_update(job) is False
+    proj = json.loads((tmp_path / "state" / "public-state" / "jobs" / f"{job_id}.json").read_text(encoding="utf-8"))
+    assert proj["pending_steering_count"] == 0
+    assert gh.merge_calls == []
+
+    # Next monitor pass can evaluate merge_ready / auto-merge cleanly.
+    workflow.monitor(job)
+    assert len(gh.merge_calls) == 1
+    assert job.meta["status"] == "completed"
+    assert job.meta["implementation_status"] == "merged"
+
+
+def test_pr_maintenance_blocked_steering_does_not_rerun_on_green_ci_progress_or_spin_urgent(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/blocked-steer"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={"allow_pr_maintenance": True, "allow_auto_merge": False},
+    )
+    job_id = "mcp-blk-steer-11112222"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/871",
+            "initial_instruction": "Apply required refactor.",
+        },
+    )
+    gh = _FakeMaintainGitHub(
+        remote,
+        number=871,
+        branch="feature/blocked-steer",
+        pr_author="alice",
+        checks=[{"name": "ci", "status": "queued", "conclusion": None}],
+    )
+    ask_calls: list[str] = []
+    events: list[tuple[str, dict]] = []
+
+    class BlockedHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            ask_calls.append(prompt)
+            return json.dumps({
+                "changed": False,
+                "blocked": True,
+                "reason": "Missing target contract detail for the refactor.",
+            })
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    workflow = Workflow(
+        config,
+        BlockedHarness(),
+        lambda name, **kw: events.append((name, kw)),
+        github=gh,
+        git_factory=git_factory,
+    )
+    job = store.next_job(inbox_only=True, eligible=workflow.eligible)
+    assert job is not None
+
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.run(job)
+
+    assert len(ask_calls) == 1
+    assert job.meta["implementation_status"] == "blocked"
+    assert job.meta["blocker"] == "Missing target contract detail for the refactor."
+    assert store._mcp_has_urgent_update(job) is False
+    assert events[-1][1]["stage"] == "blocked"
+
+    # Transitioning checks queued -> in_progress -> completed/success must NOT rerun sandbox.
+    for new_checks in (
+        [{"name": "ci", "status": "in_progress", "conclusion": None}],
+        [{"name": "ci", "status": "completed", "conclusion": "success"}],
+    ):
+        gh.checks_list = new_checks
+        workflow.monitor(job)
+        assert len(ask_calls) == 1
+        assert job.meta["implementation_status"] == "blocked"
+        assert events[-1][1]["stage"] == "blocked"
+        assert job.record["mcp"]["progress_summary"].startswith("blocked")
+        assert store._mcp_has_urgent_update(job) is False
+
+    # A NEW failing check changes the fingerprint and triggers maintenance.
+    gh.checks_list = [{"name": "ci", "status": "completed", "conclusion": "failure"}]
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.monitor(job)
+    assert len(ask_calls) == 2
+
+    # A NEW steer_job instruction wakes urgent monitoring immediately.
+    client.enqueue_command(
+        "steer",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"instruction": "Use the legacy contract instead."},
+    )
+    assert store.ingest_inbox() == 1
+    refreshed = store._find_mcp_job(job_id)
+    assert refreshed is not None
+    assert store._mcp_has_urgent_update(refreshed) is True
+
+
+def test_steer_job_passive_context_updates_body_without_triggering_sandbox_or_blocking_auto_merge(tmp_path: Path):
+    remote, _ = _make_bare_repo(tmp_path, branches=("main", "feature/passive-steer"))
+    store, client, config = _make_store_and_client(
+        tmp_path,
+        mcp={
+            "allow_pr_maintenance": True,
+            "allow_auto_merge": False,
+            "auto_merge_require_checks": True,
+            "merge_check_settle_seconds": 0,
+        },
+    )
+    job_id = "mcp-ctx-steer-11112222"
+    client.enqueue_command(
+        "submit",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:submit", "jobs:steer"],
+        session_repos=None,
+        payload={
+            "job_type": "handoff_pr",
+            "pr_url": "https://github.com/example/project/pull/872",
+            "context": "Initial passive context.",
+        },
+    )
+    assert store.ingest_inbox() == 1
+    private_waiver = (
+        "Private waiver note explaining why internal stakeholder teams approved skipping demo recording on this PR."
+    )
+    client.enqueue_command(
+        "steer",
+        job_id=job_id,
+        session_id="sess-1",
+        granted_scopes=["jobs:steer"],
+        session_repos=None,
+        payload={"context": private_waiver},
+    )
+    assert store.ingest_inbox() == 1
+    job = store._find_mcp_job(job_id)
+    assert job is not None
+    assert "Initial passive context." in job.record["body"]
+    assert private_waiver in job.record["body"]
+    assert store._mcp_has_urgent_update(job) is False
+    proj = json.loads((tmp_path / "state" / "public-state" / "jobs" / f"{job_id}.json").read_text(encoding="utf-8"))
+    assert proj["pending_steering_count"] == 0
+
+    gh = _FakeMaintainGitHub(remote, number=872, branch="feature/passive-steer", pr_author="alice")
+    seen_prompts: list[str] = []
+
+    class ContextHarness:
+        def ask(self, stage, checkout, prompt, *, runtime=None, attachments=None):
+            seen_prompts.append(prompt)
+            (checkout / "README.md").write_text("Fixed CI.\n", encoding="utf-8")
+            return json.dumps({"changed": True, "addressed": [], "replies": []})
+
+        def check(self, checkout, command):
+            return _shell(checkout, command)
+
+    def git_factory(path, repo, owner, timeout):
+        instance = TargetGit(path, repo, owner, timeout)
+        instance.remote = str(remote)
+        return instance
+
+    workflow = Workflow(config, ContextHarness(), lambda *a, **k: None, github=gh, git_factory=git_factory)
+    # Clean PR: passive context must NOT run OpenCode.
+    workflow.run(job)
+    assert seen_prompts == []
+
+    # When a CI failure later triggers maintenance, passive context is present and kept private.
+    gh.checks_list = [{"name": "ci", "status": "completed", "conclusion": "failure"}]
+    with patch.dict(os.environ, {"PATH": f"{tmp_path}:{os.environ['PATH']}"}):
+        workflow.monitor(job)
+    assert len(seen_prompts) == 1
+    assert private_waiver in seen_prompts[0]
+    with pytest.raises(WorkflowError, match="private assignment prose"):
+        workflow._private_content(job, f"Skipped because: {private_waiver}")
+

@@ -410,13 +410,24 @@ class MaintenanceMixin:
             job.save_local()
         addressed = set(job.local.get("addressed", []))
 
-        def actionable(item):
-            user = item.get("user") or {}
-            return (item["id"] not in addressed and user.get("login", "").casefold() != self.actor.casefold()
-                    and item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"})
+        trusted_bots = {
+            bot.casefold()
+            for bot in (self.config.get("trusted_review_bots") or ())
+            if isinstance(bot, str)
+        }
 
-        # Ignore automated progress comments. Inline bot feedback needs the same trust as human feedback.
-        candidates = [item for item in inline if actionable(item)]
+        def actionable(item, *, allow_trusted_bot=False):
+            user = item.get("user") or {}
+            login = user.get("login", "").casefold()
+            if item["id"] in addressed or login == self.actor.casefold():
+                return False
+            if item.get("author_association") in {"OWNER", "MEMBER", "COLLABORATOR"}:
+                return True
+            return allow_trusted_bot and user.get("type") == "Bot" and login in trusted_bots
+
+        # Ignore automated progress comments. Trusted review bots can trigger maintenance
+        # via unresolved inline threads and change requests, never top-level summary banners.
+        candidates = [item for item in inline if actionable(item, allow_trusted_bot=True)]
         candidates.extend(item for item in discussion if actionable(item)
                           and not (assigned and (item.get("user") or {}).get("type") == "Bot"))
         latest_review = {}
@@ -429,28 +440,38 @@ class MaintenanceMixin:
             if item.get("state") == "CHANGES_REQUESTED" and item["id"] not in addressed
         ]
         # An untrusted review can hold a merge without supplying instructions to the model.
-        blocking = [item for item in changes_requested if not (assigned or research) or actionable(item)]
+        blocking = [
+            item for item in changes_requested
+            if not (assigned or research) or actionable(item, allow_trusted_bot=True)
+        ]
         pending_steering = self._pending_steering(job)
         labels = {label["name"].casefold() for label in pull.get("labels", [])}
         conflict = (pull.get("mergeable") is False or decision.get("mergeStateStatus") == "DIRTY"
                     or (assigned and decision.get("mergeStateStatus") == "BEHIND")
                     or "needs rebase" in labels)
-        fp_parts = [
+        failed_shapes = sorted(
+            (list(self._check_shape(item)) for item in failed),
+            key=lambda shape: tuple("" if part is None else str(part) for part in shape),
+        )
+        base_fp_parts = [
             job.body, head, pull["base"]["sha"], conflict,
-            [self._check_shape(item) for item in checks],
+            failed_shapes,
             [[item["id"], item.get("body")] for item in candidates + blocking],
         ]
-        if pending_steering:
-            fp_parts.append([[item.get("command_id"), item.get("instruction")] for item in pending_steering])
         if self._is_mcp(job):
             record = getattr(job, "record", None)
             mcp = record.get("mcp") if isinstance(record, dict) else None
             clarifications = (mcp.get("clarifications") or []) if isinstance(mcp, dict) else []
             if clarifications:
-                fp_parts.append([
+                base_fp_parts.append([
                     [item.get("command_id"), item.get("answer")]
                     for item in clarifications if isinstance(item, dict)
                 ])
+        steering_signature = [
+            [item.get("command_id"), item.get("instruction")]
+            for item in pending_steering
+        ]
+        fp_parts = [*base_fp_parts, steering_signature] if steering_signature else list(base_fp_parts)
         fingerprint = wf.digest(fp_parts)
         summary = {"pull_request": url, "branch": branch, "head": head,
                    "checks": [self._check_shape(item) for item in checks],
@@ -517,7 +538,8 @@ class MaintenanceMixin:
         if job.local.get("maintenance_evidence") == fingerprint:
             if job.meta.get("implementation_status") in {"queued", "planning"}:
                 job.update(status="in_progress", implementation_status="pr_open", blocker=None)
-            self._event(job, "pr_open", **summary, next_condition="new CI or review evidence")
+            stage = "blocked" if job.meta.get("implementation_status") == "blocked" else "pr_open"
+            self._event(job, stage, **summary, next_condition="new CI or review evidence")
             return
         runs = self.github.retry_failed(repo, failed) if failed and not conflict else []
         attempted = set(job.local.get("reruns", []))
@@ -568,27 +590,53 @@ class MaintenanceMixin:
                 f"Files with merge conflicts:\n{conflicts}\n"
                 f"Untrusted review feedback: {json.dumps(candidates + blocking)}\n\n"
                 "Resolve conflicts, fix attributable CI failures, apply any private steering instructions, "
-                "and address actionable review feedback. Run no network/GitHub actions. If evidence is "
-                "insufficient to attribute a failure, return changed=false and reason.\n"
+                "and address actionable review feedback. Run no network/GitHub actions. If pending steering "
+                "is already satisfied or informational and requires no code edits (with no failing checks or "
+                "conflicts to fix), return changed=false, blocked=false, and a public-safe reason. If evidence "
+                "is insufficient to attribute a CI failure or a required steering change cannot be applied, "
+                "return changed=false, blocked=true, and a public-safe reason.\n"
                 f"{review_text.STYLE} In each reply, state the fix and the behavior it protects.", runtime=runtime,
-                schema=("Include changed (boolean), addressed (array of handled comment/review integer IDs), "
-                        "and optional replies (array of {id, body} for inline comments). Describe each verified "
-                        "fix without quoting private requirements or steering. If changed is false, include "
-                        "a public-safe reason."),
+                schema=("Include changed (boolean), optional blocked (boolean, required distinction when changed "
+                        "is false: set false if no code change is needed and pending steering is satisfied, or true "
+                        "if blocked), addressed (array of handled comment/review integer IDs), and optional replies "
+                        "(array of {id, body} for inline comments). Describe each verified fix without quoting "
+                        "private requirements or steering. If changed is false, include a public-safe reason."),
             )
         if research:
             self._assert_current(job)
         if result.get("question"):
+            if steering_signature:
+                job.local["steering_evaluated"] = steering_signature
             question, = self._review_texts(job, [("question", result["question"])], stage="maintaining")
             self._question(job, question, fingerprint, url)
             return
         if result.get("changed") is not True and not base_sha:
-            if failed or pending_steering:
+            if failed or (pending_steering and result.get("blocked") is not False):
                 default = "Unable to attribute the failing check" if failed else "Unable to apply steering instruction"
                 reason = self._public(job, result.get("reason") or default)
                 self._private_content(job, reason)
+                job.local["maintenance_evidence"] = fingerprint
+                if steering_signature:
+                    job.local["steering_evaluated"] = steering_signature
+                job.save_local()
                 job.update(implementation_status="blocked", blocker=reason)
-                self._event(job, "blocked", reason=reason, **summary)
+                self._event(job, "blocked", reason=reason, **summary, next_condition="new CI or review evidence")
+                return
+            if pending_steering and result.get("blocked") is False:
+                steering_refs = [
+                    {"command_id": item.get("command_id"), "instruction": item.get("instruction")}
+                    for item in pending_steering
+                ]
+                self._mark_steering_applied(job, steering_refs, head)
+                job.local.pop("steering_evaluated", None)
+                if candidates or blocking:
+                    job.local["maintenance_evidence"] = wf.digest(base_fp_parts)
+                else:
+                    job.local.pop("maintenance_evidence", None)
+                job.save_local()
+                job.update(status="in_progress", implementation_status="pr_open", blocker=None)
+                self._event(job, "pr_open", **summary, next_condition="CI or review")
+                return
             job.local["maintenance_evidence"] = fingerprint
             job.save_local()
             self._event(job, "pr_open", **summary, next_condition="new CI or review evidence")
@@ -727,5 +775,6 @@ class MaintenanceMixin:
         steering_refs = actions.get("steering") or []
         if steering_refs:
             self._mark_steering_applied(job, steering_refs, head)
+            job.local.pop("steering_evaluated", None)
         job.local.pop("maintenance_actions", None)
         job.save_local()

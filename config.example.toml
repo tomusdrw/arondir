@@ -5,6 +5,9 @@ allowed_repos = ["example-org/widget"]
 # Optional. In these exact repositories, assigning a PR to owner authorizes
 # verified fixes and automatic merging. Includes PRs already assigned.
 auto_merge_assigned_prs = []  # Example: ["example-org/widget", "group:core"]
+# Optional. GitHub App bot logins (ending in [bot]) whose inline PR review comments
+# and change requests are trusted during PR maintenance despite author_association NONE.
+trusted_review_bots = []  # Example: ["wp-kodus[bot]"]
 specs_url = "https://github.com/example-org/private-assignments.git"
 specs_branch = "main"
 # Set ARONDIR_CONFIG_SYNC=1 on the worker to edit arondir/config.toml

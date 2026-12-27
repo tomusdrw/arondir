@@ -282,3 +282,19 @@ def test_reformatted_summary_still_obeys_privacy_rules(implementation):
         worker.run(job)
     worker._push.assert_not_called()
     assert worker.harness.ask.call_count == 3
+
+
+@pytest.mark.parametrize("payload,expected_valid", [
+    ({"changed": False, "reason": "Already satisfied"}, True),
+    ({"changed": False, "blocked": False, "reason": "Already satisfied"}, True),
+    ({"changed": False, "blocked": True, "reason": "Cannot apply"}, True),
+    ({"changed": False, "blocked": "false", "reason": "Already satisfied"}, False),
+])
+def test_maintaining_response_validates_optional_blocked_flag(payload, expected_valid):
+    from arondir.workflow import ResponseError, _validate_response
+
+    if expected_valid:
+        assert _validate_response("maintaining", payload) == payload
+    else:
+        with pytest.raises(ResponseError, match="blocked must be a JSON boolean"):
+            _validate_response("maintaining", payload)
