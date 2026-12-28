@@ -371,10 +371,11 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
     tag_has_findings = set()
     for entry in pass_outputs:
         pass_tag = entry.get("pass_tag") or entry.get("pass_name")
-        tag_counts[pass_tag] = tag_counts.get(pass_tag, 0) + 1
+        pass_key = (entry.get("pass_index"), pass_tag)
+        tag_counts[pass_key] = tag_counts.get(pass_key, 0) + 1
         res = entry["result"]
         if res.get("findings") or res.get("pr_findings"):
-            tag_has_findings.add(pass_tag)
+            tag_has_findings.add(pass_key)
 
     kept_empty_chunk_summary = set()
     for entry in pass_outputs:
@@ -383,20 +384,21 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
         is_blocking_pass = any(rule.severity == "blocking" for rule in pass_rules)
         is_fallback = len(pass_outputs) == 1 and not pass_rules
         pass_tag = entry.get("pass_tag") or entry.get("pass_name")
+        pass_key = (entry.get("pass_index"), pass_tag)
         for item in res.get("findings") or []:
             all_findings.append({**item, "_pass": pass_tag})
         all_pr_findings.extend(res.get("pr_findings") or [])
 
         body = (res.get("body") or "").strip()
         include_body = True
-        if tag_counts.get(pass_tag, 0) > 1:
+        if tag_counts.get(pass_key, 0) > 1:
             entry_has_findings = bool(res.get("findings") or res.get("pr_findings"))
-            if pass_tag in tag_has_findings:
+            if pass_key in tag_has_findings:
                 include_body = entry_has_findings
-            elif pass_tag in kept_empty_chunk_summary:
+            elif pass_key in kept_empty_chunk_summary:
                 include_body = False
             elif body:
-                kept_empty_chunk_summary.add(pass_tag)
+                kept_empty_chunk_summary.add(pass_key)
 
         if include_body:
             if is_blocking_pass or is_fallback:
@@ -1463,6 +1465,7 @@ class ReviewMixin:
                             to_verdict=normalized["verdict"],
                         )
                     pass_outputs.append({
+                        "pass_index": pass_index,
                         "pass_name": pass_name,
                         "pass_tag": pass_tag,
                         "pass_rules": pass_rules,

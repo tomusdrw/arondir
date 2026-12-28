@@ -1593,6 +1593,11 @@ def test_review_text_allows_html_comment_markers_only_inside_closed_code_and_nev
     assert review_text._edit_reasons("finding", "```ts\n// <!-- unclosed fence -->") == [
         "raw_html_comment_outside_code"
     ]
+    # Pathological many-unclosed-fences input stays O(N) and still fails closed.
+    many_fences = "```x\n" * 1500 + "<!-- hidden -->"
+    assert review_text._edit_reasons("finding", many_fences, include_length=False) == [
+        "raw_html_comment_outside_code"
+    ]
     assert review_text._edit_reasons("finding", "`unclosed\n\n<!-- next paragraph -->`") == [
         "raw_html_comment_outside_code"
     ]
@@ -1714,3 +1719,41 @@ def test_large_pr_diff_is_filtered_and_chunked_cleanly_end_to_end(tmp_path):
     payload = github.review.call_args.args[2]
     assert payload["event"] == "REQUEST_CHANGES"
     assert len(payload["comments"]) == 1 and payload["comments"][0]["path"] == "packages/jam/beta/b.ts"
+
+
+def test_merge_pass_results_scopes_chunk_summary_dedup_by_pass_index():
+    from arondir.review import _merge_pass_results
+    from arondir.review_rules import ReviewRule
+
+    rule_a = ReviewRule(
+        id="defects", title="defects", enabled=True, severity="blocking", scope="diff",
+        pass_name="default", paths=["**"], exclude=[], locked=False, requires_issues=False,
+        body="check", trusted=True, source="builtin",
+    )
+    merged = _merge_pass_results(
+        [
+            {
+                "pass_index": 0,
+                "pass_name": "default",
+                "pass_tag": "default",
+                "pass_rules": [rule_a],
+                "result": {"verdict": "APPROVE", "body": "Pass 0 clean summary.", "terminal": True, "findings": [], "pr_findings": []},
+            },
+            {
+                "pass_index": 1,
+                "pass_name": "default",
+                "pass_tag": "default",
+                "pass_rules": [rule_a],
+                "result": {
+                    "verdict": "REQUEST_CHANGES",
+                    "body": "Pass 1 blocker summary.",
+                    "terminal": False,
+                    "findings": [{"rule_id": "defects", "severity": "blocking", "path": "a.ts", "line": 1, "body": "Bug."}],
+                    "pr_findings": [],
+                },
+            },
+        ],
+        comment_only=False,
+    )
+    assert "Pass 0 clean summary." in merged["body"]
+    assert "Pass 1 blocker summary." in merged["body"]

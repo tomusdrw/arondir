@@ -607,3 +607,30 @@ Re-running all **40** held-out PRs (`benchmarks/typeberry_reviews/heldout_40pr.j
   - `design` (`high`, unchunked): **`118` findings**, `19` GT matches, `76` valid extras, **`23` nitpicks (-30% vs v1)**, **`80.5%` precision**, `0` FP (`repo-fit` `90.0%`, `test-quality` `88.2%`, `alternatives` `75.0%`, `duplication` `75.0%` with only `3` nitpicks vs `17` in v1).
   - `conventions` (`high`, unchunked, no `consistency`, tests excluded): **`99` findings** (down from `132` in v1 and `123` in v2), `50` nitpicks (down from `71` on `low` and `54` in v1), `0` FP.
 - **Conclusion:** `v2b` (`9e86822`) strictly dominates `v1` on overall recall (`34.6%` vs `33.0%`), strict recall (`29.5%` vs `26.9%`), CodeRabbit bug recall (`54.1%` vs `43.9%`), large-PR recall (`28.6%` vs `24.8%`), precision (`76.6%` vs `75.9%`), nitpick count (`73` vs `87`), clean-control noise (`2.2` vs `3.0` avg findings), and defect catching (`99.0%` precision with `+37.5%` more GT hits), at the same `0.3%` false-positive floor. Ready to open the `arondir` PR and sync `benchmarks/typeberry_reviews/profiles/typeberry_v2/` into `FluffyLabs/typeberry#1038`.
+
+### 12.4 OpenRouter Cloud Comparison: `deepseek/deepseek-v4.1-flash-1214` (`v2b` Rules)
+
+To measure how a high-intelligence, low-cost cloud model performs on the exact same `v2b` setup (`benchmarks/typeberry_reviews/heldout_40pr.json`, `benchmarks/typeberry_reviews/profiles/typeberry_v2`, `max_passes=3`, `max_diff_chunks=3`, `reasoning_effort=high`), we ran all 40 held-out PRs via OpenRouter (`https://openrouter.ai/api/v1`, `deepseek/deepseek-v4.1-flash-1214`, `$0.02/1M` input, `$0.10/1M` output) in 4 parallel shards (`1h57m` wall-clock including unified `local/high` `v2j` judging; `39/40 ok`, `1` transient error on PR `#827`: `HarnessError: OpenCode did not return a complete answer`, `0` judge errors).
+
+- **API cost (all 40 PRs, upper bound without prompt-cache discount):** `14.38M` input + `0.57M` output + `3.04M` reasoning tokens = **`$0.65` total (`~$0.016/PR`)**.
+- **Head-to-head on the 39 common OK PRs (`154` filtered items, excluding `#827`):**
+
+| Metric (39 common OK PRs) | Baseline (`remote/high`) | v1 (`remote/high`) | **v2b (`remote/high` local)** | **v2b (`deepseek-v4.1-flash-1214`)** |
+| --- | --- | --- | --- | --- |
+| Overall weighted recall (`154` items) | 17.9% (19M/17P) | 33.4% (42M/19P) | **35.1%** (**46M/16P**, strict `29.9%`) | 33.1% (45M/12P, strict `29.2%`) |
+| Recall: Human (`100` items) | 14.5% | **27.0%** (20M/14P) | 25.5% (19M/13P) | 26.0% (**21M**/10P) |
+| Recall: CodeRabbit (`54` / `49` issues) | 24.1% / 22.4% | 45.4% / 43.9% | **52.8% / 54.1%** | 46.3% / 46.9% |
+| Group 1 head-to-head (16 PRs): Human vs CR | 23.2% vs 41.7% | 35.7% vs **52.8%** | 33.9% vs 50.0% | **37.5%** vs 50.0% |
+| Diff-size recall (`<= 40 KB` vs `> 40 KB`) | — | 57.7% vs 24.8% | 52.6% vs **28.6%** | **60.3%** vs 23.9% |
+| **Judge precision (match + valid extra)** | **92.8%** (128/138) | 75.6% (264/349) | 77.0% (231/300) | **83.7%** (**262/313**, **+6.7 pp** vs local `v2b`) |
+| Total nitpicks | **10** | 84 | 68 | **50** (**-26%** vs local `v2b`) |
+| **Judge false-positive rate** | **0.0%** (0/138) | **0.3%** (1/349) | **0.3%** (1/300, `#863`) | **0.3%** (1/313, `#1024`) |
+| Inline `suggestion` blocks | 21.1% | **41.8%** | 36.1% (92/255) | 21.8% (65/298) |
+| Clean controls (5 PRs) | **5/5 APPROVE** | 4 APPROVE + 1 COMMENT | **4 APPROVE** + 1 RC (`#1024`, valid) | 2 APPROVE + 3 RC (`#1024`/`#1023`/`#1022`), 1 FP (`#1024`) |
+| Mean latency / Wall clock (40 PRs) | 3.78 min/PR | 7.17 min/PR | 8.25 min/PR (~6h seq) | 8.01 min/PR (**1h57m** 4× parallel) |
+
+- **Pass-group breakdown (`deepseek-v4.1-flash-1214`, `313` findings):**
+  - `default` (`defects` + `closing-issues`): **`125` findings**, **`24` GT matches**, **`99` valid extras**, `1` nitpick, `1` FP, **`98.4%` precision** (catches even more real defects than local `remote/high` `98`, including `pr912-h1` which all 4 local runs missed, and avoids the `#863` FP).
+  - `design`: `98` findings, `18` GT matches, `68` valid extras, **`12` nitpicks**, `0` FP, **`87.8%` precision** (`test-quality` `96.6%`, `alternatives` `95.7%`).
+  - `conventions`: `90` findings, `12` GT matches, `41` valid extras, **`37` nitpicks**, `0` FP, **`58.9%` precision**.
+- **Takeaway:** `deepseek/deepseek-v4.1-flash-1214` delivers **higher overall precision (`83.7%` vs `77.0%`)**, **`26%` fewer nitpicks (`50` vs `68`)**, **`60.3%` recall on `<= 40 KB` PRs**, and **more verified real defects (`123` vs `98`)** for **`~$0.016/PR` (`$0.65` for 40 PRs)** with 4× parallel cloud throughput. Its trade-offs vs local `remote/high` (`v2b`) are stricter `REQUEST_CHANGES` verdicts on clean controls (`3/5` vs `1/5`), fewer inline ```` ```suggestion ```` blocks (`21.8%` vs `36.1%`), and lower recall on `> 40 KB` PRs (`23.9%` vs `28.6%`).

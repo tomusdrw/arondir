@@ -105,6 +105,7 @@ def _unquote_git_path(raw: str) -> str:
 def _extract_path_from_section(lines: list[str]) -> str:
     plus_path = None
     minus_path = None
+    rename_to = None
     for line in lines[1:12]:
         if line.startswith("+++ "):
             raw = line[4:].split("\t", 1)[0].strip()
@@ -114,13 +115,21 @@ def _extract_path_from_section(lines: list[str]) -> str:
             raw = line[4:].split("\t", 1)[0].strip()
             if raw != "/dev/null":
                 minus_path = _unquote_git_path(raw)
+        elif line.startswith("rename to "):
+            rename_to = _unquote_git_path(line[len("rename to "):].strip())
         elif line.startswith("@@ "):
             break
     if plus_path:
         return plus_path
+    if rename_to:
+        return rename_to
     if minus_path:
         return minus_path
     header = lines[0][len("diff --git "):].strip()
+    if header.endswith('"'):
+        quoted = re.findall(r'"(?:\\.|[^"\\])*"', header)
+        if quoted:
+            return _unquote_git_path(quoted[-1])
     if header.startswith('"'):
         parts = re.findall(r'"(?:\\.|[^"\\])*"|\S+', header)
         if len(parts) >= 2:

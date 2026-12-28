@@ -72,6 +72,17 @@ def test_split_unified_diff_handles_normal_deleted_binary_quoted_and_synthetic()
     assert files[1].removed_lines == 1
     assert files[2].is_binary is True
 
+    pure_rename = (
+        'diff --git a/old.name "b/new name.txt"\n'
+        "similarity index 100%\n"
+        "rename from old.name\n"
+        'rename to "new name.txt"\n'
+        'diff --git a/src.bin "b/dir/quoted bin.dat"\n'
+        'Binary files a/src.bin and "b/dir/quoted bin.dat" differ\n'
+    )
+    renamed_files = split_unified_diff(pure_rename)
+    assert [f.path for f in renamed_files] == ["new name.txt", "dir/quoted bin.dat"]
+
 
 def test_filter_prompt_diff_omits_lockfiles_and_oversized_json_but_keeps_small_configs():
     patch = (

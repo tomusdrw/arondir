@@ -49,10 +49,13 @@ def _strip_markdown_code(text: str) -> str:
                     if close_re.match(lines[j].rstrip("\r\n")):
                         end = j
                         break
-                if end is not None:
-                    kept_lines.append("\n")
-                    i = end + 1
-                    continue
+                if end is None:
+                    # Per CommonMark an unclosed fence runs to EOF; keep verbatim (fail closed) in O(N).
+                    kept_lines.extend(lines[i:])
+                    break
+                kept_lines.append("\n")
+                i = end + 1
+                continue
         kept_lines.append(lines[i])
         i += 1
 
