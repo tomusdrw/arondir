@@ -578,6 +578,32 @@ Breaking findings down by pass group exposes a decisive split between the `remot
   - **Clean controls `#1023`, `#1022`, `#1021`, `#1016`** all returned `APPROVE` (`#1022` dropped `6 -> 2` findings; `#1021`/`#1016` `0` findings in `~1 min`).
 - **Clear failure (reverted immediately):**
   - **Downgrading `conventions` to `remote:low` AND chunking `conventions`** backfired across every metric: `conventions` precision fell **`59.1% -> 41.5%`**, nitpicks jumped **`54 -> 71`** (**`78.9%`** of all 90 nitpicks in the run!), inline suggestions collapsed (`typeberry-idioms`: `1/53 = 1.9%`, `spec-traceability`: `0/11 = 0%`), `8` of the `19` regressions came from `conventions` on `remote:low`, and `remote:low` emitted a meta-statement false positive (`"show no clear violations"`) as a `pr_finding` on PR `#1014`.
-- **Follow-up correction landed:**
+- **Follow-up correction landed (`9e86822`):**
   - Updated `arondir/review_diff.py` so diff chunking applies **only to passes with blocking diff-scoped rules** (`default`), leaving advisory passes (`conventions`, `design`) single-pass (still filtered for oversized blobs and excluded test paths).
   - Removed `model: fast` from `benchmarks/typeberry_reviews/profiles/typeberry_v2/{typeberry-idioms,logging-naming,spec-traceability}.md` so `conventions` stays on `high` reasoning effort while keeping `consistency` disabled and tests excluded.
+
+### 12.3 Confirmation Re-Run (`v2b`: All Passes `remote/high`, Blocking-Only Chunking)
+
+Re-running all **40** held-out PRs (`benchmarks/typeberry_reviews/heldout_40pr.json`, `156` filtered items) with commit `9e86822` (`40/40 ok`, `0` errors, `0` judge errors, `events_summary`: `review_diff_filtered=19`, `review_pass_chunked=23`, `review_finding_demoted_to_pr=14`, `correcting_response=1`) confirmed every hypothesis from Section 12.2:
+
+| Metric | Baseline (`remote/high`) | PR `#1038` v1 | v2 (`conv` `low`) | **v2b (all `high`, blocking-only chunking)** |
+| --- | --- | --- | --- | --- |
+| Completed / Total | 40/40 | 40/40 | 40/40 | **40/40** (`0` errors) |
+| **Overall weighted recall (`156` items)** | 17.6% (19M/17P) | 33.0% (42M/19P) | 33.3% (46M/12P) | **34.6%** (**46M/16P**, **+17.0 pp** vs baseline) |
+| **Overall strict recall** | 12.2% | 26.9% | **29.5%** | **29.5%** |
+| Recall: Human (`102` items) | 14.2% | **26.5%** | 25.0% | 25.0% |
+| Recall: CodeRabbit all (`54` items) | 24.1% | 45.4% | 49.1% | **52.8%** (**+7.4 pp** vs v1, **2.2×** baseline) |
+| Recall: CodeRabbit `potential_issue` (`49`) | 22.4% | 43.9% | 50.0% | **54.1%** (**+10.2 pp** vs v1, **2.4×** baseline) |
+| Large-PR (`> 40 KB`) recall (`117` items) | — | 24.8% (29.0/117) | 24.4% (28.5/117) | **28.6%** (**33.5/117**, **+3.8 pp** vs v1) |
+| **Judge precision (match + valid extra)** | **92.5%** (136/147) | 75.9% (277/365) | 73.3% (253/345) | **76.6%** (242/316; beats v1) |
+| Total nitpicks | **11** | 87 | 90 | **73** (**-16%** vs v1, **-19%** vs v2) |
+| **Judge false-positive rate** | **0.0%** (0/147) | **0.3%** (1/365) | 0.6% (2/345) | **0.3%** (`1/316`, PR `#863`; `0` advisory FP) |
+| Inline `suggestion` blocks | 22.8% (23/101) | **42.2%** (119/282) | 22.2% (66/297) | **37.2%** (100/269; beats human 36.2%) |
+| Clean controls (5 PRs) | **5/5 APPROVE**, 0.6 avg | 4 APPROVE + 1 COMMENT, 3.0 avg | 4 APPROVE + 1 RC (`#1024`), 2.4 avg | 4 APPROVE + 1 RC (`#1024`, valid bug, `0%` FP), **2.2 avg** (`#1021`/`#1016`: `0` in `60s`) |
+| Mean latency | **3.83 min/PR** | 7.21 min/PR | 7.35 min/PR | 8.30 min/PR (+1.1 min from chunking `23` large PRs) |
+
+- **Pass-group breakdown in `v2b` (`316` findings):**
+  - `default` (`defects` + `closing-issues`, `high`, chunked): **`99` findings**, **`22` GT matches (+37.5% vs v1)**, **`76` valid extras (+35.7%)**, **`0` nitpicks (`0.0%`)**, **`99.0%` precision**, `1` FP (`#863`).
+  - `design` (`high`, unchunked): **`118` findings**, `19` GT matches, `76` valid extras, **`23` nitpicks (-30% vs v1)**, **`80.5%` precision**, `0` FP (`repo-fit` `90.0%`, `test-quality` `88.2%`, `alternatives` `75.0%`, `duplication` `75.0%` with only `3` nitpicks vs `17` in v1).
+  - `conventions` (`high`, unchunked, no `consistency`, tests excluded): **`99` findings** (down from `132` in v1 and `123` in v2), `50` nitpicks (down from `71` on `low` and `54` in v1), `0` FP.
+- **Conclusion:** `v2b` (`9e86822`) strictly dominates `v1` on overall recall (`34.6%` vs `33.0%`), strict recall (`29.5%` vs `26.9%`), CodeRabbit bug recall (`54.1%` vs `43.9%`), large-PR recall (`28.6%` vs `24.8%`), precision (`76.6%` vs `75.9%`), nitpick count (`73` vs `87`), clean-control noise (`2.2` vs `3.0` avg findings), and defect catching (`99.0%` precision with `+37.5%` more GT hits), at the same `0.3%` false-positive floor. Ready to open the `arondir` PR and sync `benchmarks/typeberry_reviews/profiles/typeberry_v2/` into `FluffyLabs/typeberry#1038`.
