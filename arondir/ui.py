@@ -287,7 +287,8 @@ def render_markdown(text: str) -> str:
                 body.append(lines[i])
                 i += 1
             i += 1  # Closing fence (or EOF for an unclosed block).
-            blocks.append(f'<pre class="markdown-code"><code>{escape("\n".join(body))}</code></pre>')
+            code = escape("\n".join(body))
+            blocks.append(f'<pre class="markdown-code"><code>{code}</code></pre>')
             continue
         heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
         if heading:
