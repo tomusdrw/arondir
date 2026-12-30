@@ -66,10 +66,10 @@ def _rename_review_key(line, old, new):
         return line[:dotted.end(1)] + new + line[dotted.start(2):]
     start = line.find("{")
     if start >= 0 and re.match(r'^\s*["\']?reviews["\']?\s*=\s*\{', line.rstrip("\r\n")):
-        head, tail = line[:start + 1], line[start + 1:]
+        head, body = line[:start], line[start:]
         pattern = re.compile(r"([{,]\s*[\"']?)" + re.escape(old) + r"([\"']?\s*=)")
-        if pattern.search(tail):
-            return head + pattern.sub(lambda m: m.group(1) + new + m.group(2), tail, count=1)
+        if pattern.search(body):
+            return head + pattern.sub(lambda m: m.group(1) + new + m.group(2), body, count=1)
     return None
 
 

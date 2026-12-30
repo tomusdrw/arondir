@@ -117,6 +117,13 @@ def test_migrate_inline_and_dotted_reviews():
     assert tomllib.loads(migrated)["reviews"] == {
         "enabled": True, "owner": False, "policy_repo": "org/policy",
     }
+    # A renamed key in first position must migrate too.
+    migrated, changed = migrate_config_text(
+        'owner = "bot"\nallowed_repos = ["org/*"]\n'
+        'reviews = { auto_review_owner = false, enabled = true }\n'
+    )
+    assert changed is True
+    assert tomllib.loads(migrated)["reviews"] == {"owner": False, "enabled": True}
     migrated, changed = migrate_config_text(
         'owner = "bot"\nallowed_repos = ["org/*"]\n'
         'reviews.auto_review_bots = true\nreviews.config_branch = "main"\n'

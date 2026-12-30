@@ -537,7 +537,7 @@ def _build_bench_config(
         "endpoints": {"default": ep_spec},
         "models": models,
         "routing": routing,
-        "timeout": timeout,
+        "task_timeout": timeout,
         "rules_file": rules_file,
         "auto_prepare": False,
         "reviews": {
@@ -1159,7 +1159,7 @@ def score_run_with_judge(
                     }
                 },
                 "routing": {"default": "default"},
-                "timeout": timeout,
+                "task_timeout": timeout,
                 "data_dir": td,
                 "rules_file": "",
             }
