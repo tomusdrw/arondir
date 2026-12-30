@@ -19,7 +19,8 @@ from .inbox import InboxClient, _repo_from_pr_url
 from .task_plans import PlanError
 from .task_specs import MAX_SPEC_BYTES, OPTIONS, PR_TYPES, TaskPolicyError, checked_job_type
 from .ui import (
-    TaskChoice, escape, format_time, humanize_label, icon, page_heading, refresh_link, section_heading, status_pill,
+    TaskChoice, escape, format_time, humanize_label, icon, page_heading, refresh_link, render_markdown,
+    section_heading, status_pill,
 )
 
 
@@ -396,7 +397,9 @@ def _transcript(chat):
         rows.append(
             f'<article class="chat-turn{" chat-agent" if agent else ""}">'
             f'<strong>{"Arondir" if agent else "You"}</strong>'
-            f'<div class="chat-text"{alert}>{escape(msg["content"])}</div>{button}</article>'
+            + (f'<div class="chat-text markdown"{alert}>{render_markdown(msg["content"])}</div>'
+               if agent else f'<div class="chat-text"{alert}>{escape(msg["content"])}</div>')
+            + f'{button}</article>'
         )
     if "tasks" in chat and chat["draft"]:
         rows[0] = rows[0].removesuffix("</article>") + (

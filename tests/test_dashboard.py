@@ -272,7 +272,7 @@ def test_browser_checking_config_reply_keeps_validation_and_reloading_only_reset
         await click('#config-messages button[value="latest"]');
         const validated = !!find(".config-validation details[open]");
         const cursor = find('[name="after"]').value;
-        const answer = find("#config-messages article p:last-child").textContent;
+        const answer = find("#config-messages > article:last-of-type .markdown p:last-child").textContent;
         await click("#config-editor a[data-refresh]");
         return [answer, cursor, validated, !!find(".config-validation"), find("#config-message").value,
                 find("#config-text").value, find('[name="revision"]').value];
@@ -2152,7 +2152,7 @@ def test_browser_config_poll_preserves_edits_updates_status_and_respects_folded_
         }
         const afterPoll = [
           find(".banner.token").textContent,
-          find("#config-messages article p:last-child").textContent,
+          find("#config-messages > article:last-of-type .markdown p:last-child").textContent,
           find("#config-save").disabled,
           find("#config-send").disabled,
           editor.value,
@@ -2241,7 +2241,7 @@ def test_browser_scoped_check_keeps_url_and_non_reload_check_preserves_draft(tmp
         editor.value = "version = 42";
         await click('#config-messages button[value="latest"]');
         const afterScopedSearch = location.search;
-        const scopedAnswer = find("#config-messages article p:last-child").textContent;
+        const scopedAnswer = find("#config-messages > article:last-of-type .markdown p:last-child").textContent;
         await click('.config-banner a[data-refresh]');
         const warningBanner = document.querySelector(".banner.notice");
         return [

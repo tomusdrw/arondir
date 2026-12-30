@@ -10,7 +10,7 @@ from starlette.responses import RedirectResponse
 from .config_editor import EditorError
 from .config_schema import SCHEMA
 from .config_socket import request_editor
-from .ui import count_badge, escape, icon, refresh_link, settings_heading, status_pill
+from .ui import count_badge, escape, icon, refresh_link, render_markdown, settings_heading, status_pill
 
 
 def _reference():
@@ -138,7 +138,7 @@ def _turn_article(turn, draft, merge):
     if turn["error"]:
         reply = f'<p class="banner error" role="alert">{escape(turn["error"])}</p>'
     elif turn["result"]:
-        reply = f'<p>{escape(turn["result"]["reply"])}</p>'
+        reply = f'<div class="markdown">{render_markdown(turn["result"]["reply"])}</div>' if turn["result"]["reply"] else ""
         if turn is not merge:
             reply += _proposal(turn, draft)
     else:
@@ -166,28 +166,29 @@ def _conversation(history, draft, merge):
     has_earlier = history.get("has_earlier", False)
     folded_through = history.get("folded_through", 0)
     parts = []
-    if latest > turns[-1]["id"]:
-        parts.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
     active = []
     folded = []
-    for turn in reversed(turns):
+    for turn in turns:
         finished = bool(turn["result"] or turn["error"])
         if turn["id"] <= folded_through and turn is not merge and finished:
             folded.append(turn)
         else:
             active.append(turn)
-    parts.extend(_turn_article(turn, draft, merge) for turn in active)
+    # Chronological order: oldest first, newest last (just above the composer).
     earlier = (f'<button data-refresh name="action" value="before-{turns[0]["id"]}" class="ui-btn-text">'
                'Earlier messages</button>') if has_earlier else ""
+    if earlier:
+        parts.append(earlier)
     if folded:
         folded_html = "".join(_turn_article(turn, draft, merge) for turn in folded)
         parts.append(
             f'<details class="config-folded" id="config-folded-{int(folded_through)}">'
             f'<summary>Previous conversation {count_badge(len(folded))}{_CHEVRON}</summary>'
-            f'<div class="config-folded-body">{folded_html}{earlier}</div></details>'
+            f'<div class="config-folded-body">{folded_html}</div></details>'
         )
-    elif earlier:
-        parts.append(earlier)
+    parts.extend(_turn_article(turn, draft, merge) for turn in active)
+    if latest > turns[-1]["id"]:
+        parts.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
     return "".join(parts)
 
 
@@ -295,19 +296,34 @@ def _render(
   {banner}
   <div class="config-layout">
     <div class="ui-card config-panel">
-      <div class="config-toolbar">
-        <h2>{icon("file")}<label for="config-text">{escape(info["config_path"])}</label></h2>
-        {refresh_link("/config", "Reload file", title="Discard edits and reload from Git", reload_draft=True)}
+      <div class="config-view-tabs" role="tablist" aria-label="Editor view">
+        <input type="radio" name="config-view" id="config-view-file" value="file" checked form="">
+        <input type="radio" name="config-view" id="config-view-reference" value="reference" form="">
+        <label for="config-view-file" role="tab" aria-controls="config-file-pane">Config file</label>
+        <label for="config-view-reference" role="tab" aria-controls="config-reference">Reference</label>
       </div>
-      <textarea id="config-text" name="text" aria-label="Configuration TOML" wrap="off" spellcheck="false"
-        autocapitalize="off" aria-describedby="config-help" data-preserve-poll>
-{escape(text)}</textarea>
-      <div class="config-footer">
-        <p class="help" id="config-help">{escape(help_text)}</p>
-        <div class="section-actions">
-          <button name="action" value="check" class="ui-btn-secondary btn-sm">Validate</button>
-          <button name="action" value="save_apply" id="config-save" class="btn-sm"{disabled}>Save &amp; apply</button>
+      <div class="config-pane" id="config-file-pane" role="tabpanel">
+        <div class="config-toolbar">
+          <h2>{icon("file")}<label for="config-text">{escape(info["config_path"])}</label></h2>
+          {refresh_link("/config", "Reload file", title="Discard edits and reload from Git", reload_draft=True)}
         </div>
+        <textarea id="config-text" name="text" aria-label="Configuration TOML" wrap="off" spellcheck="false"
+          autocapitalize="off" aria-describedby="config-help" data-preserve-poll>
+{escape(text)}</textarea>
+        <div class="config-footer">
+          <p class="help" id="config-help">{escape(help_text)}</p>
+          <div class="section-actions">
+            <button name="action" value="check" class="ui-btn-secondary btn-sm">Validate</button>
+            <button name="action" value="save_apply" id="config-save" class="btn-sm"{disabled}>Save &amp; apply</button>
+          </div>
+        </div>
+      </div>
+      <div class="config-pane config-reference-pane" id="config-reference" role="tabpanel">
+        <div class="config-guide">
+          <span>Put top-level settings before the first table. Keep credentials in the service environment.</span>
+          <a href="/api/config/schema" download="arondir.schema.json">JSON Schema</a>
+        </div>
+        <div id="config-reference-sections">{_reference()}</div>
       </div>
     </div>
     <div class="ui-card config-panel" id="config-agent" data-refresh-scope>
@@ -327,16 +343,7 @@ def _render(
     </div>
   </div>
 </form>
-<div class="ui-card ui-settings">
-  <details id="config-reference">
-    <summary>{icon("book")}Configuration reference{_CHEVRON}</summary>
-    <div class="config-guide">
-      <span>Put top-level settings before the first table. Keep credentials in the service environment.</span>
-      <a href="/api/config/schema" download="arondir.schema.json">JSON Schema</a>
-    </div>
-    <div id="config-reference-sections">{_reference()}</div>
-  </details>
-</div>"""
+"""
 
 
 def _wait_for(query):
