@@ -29,23 +29,23 @@ HEAD = "a" * 40
 
 def test_opt_in_is_pattern_and_scoped(tmp_path):
     path = tmp_path / "worker.toml"
-    assert parse(BASE, path)["auto_merge_assigned_prs"] == []
+    assert parse(BASE, path)["pr_maintenance"]["auto_merge_assigned_prs"] == []
     for value in ('true', '"example/project"', '["other/project"]', '["other/*"]', '["example/.."]', '[42]'):
         with pytest.raises(ValueError, match="auto_merge_assigned_prs"):
-            parse(BASE + f'auto_merge_assigned_prs = {value}', path)
-    config = parse(BASE + 'auto_merge_assigned_prs = ["Example/Project", "example/project"]', path, strict=True)
-    assert config["auto_merge_assigned_prs"] == [REPO]
-    assert parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', path)["auto_merge_assigned_prs"] == ["example/*"]
+            parse(BASE + f'[pr_maintenance]\nauto_merge_assigned_prs = {value}', path)
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["Example/Project", "example/project"]', path, strict=True)
+    assert config["pr_maintenance"]["auto_merge_assigned_prs"] == [REPO]
+    assert parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/*"]', path)["pr_maintenance"]["auto_merge_assigned_prs"] == ["example/*"]
 
 
 def test_trusted_review_bots_validation(tmp_path):
     path = tmp_path / "worker.toml"
-    assert parse(BASE, path)["trusted_review_bots"] == []
+    assert parse(BASE, path)["pr_maintenance"]["trusted_review_bots"] == []
     for value in ('true', '"wp-kodus[bot]"', '[""]', '["wp-kodus"]', '["bad login[bot]"]', '[42]', '["wp-kodus[BOT]"]'):
         with pytest.raises(ValueError, match="trusted_review_bots"):
-            parse(BASE + f"trusted_review_bots = {value}", path)
-    config = parse(BASE + 'trusted_review_bots = ["WP-Kodus[bot]", "wp-kodus[bot]"]', path, strict=True)
-    assert config["trusted_review_bots"] == ["wp-kodus[bot]"]
+            parse(BASE + f'[pr_maintenance]\ntrusted_review_bots = {value}', path)
+    config = parse(BASE + '[pr_maintenance]\ntrusted_review_bots = ["WP-Kodus[bot]", "wp-kodus[bot]"]', path, strict=True)
+    assert config["pr_maintenance"]["trusted_review_bots"] == ["wp-kodus[bot]"]
 
 
 def test_assignment_discovery_is_paginated_and_excludes_issues(monkeypatch):
@@ -59,7 +59,7 @@ def test_assignment_discovery_is_paginated_and_excludes_issues(monkeypatch):
 
 
 def test_discovery_checks_runtime_scope_before_reading_assignments(tmp_path):
-    config = parse(BASE + 'auto_merge_assigned_prs = ["example/other", "example/project"]', tmp_path / "cfg")
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/other", "example/project"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path), allowed_repos=[REPO])
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
@@ -70,7 +70,7 @@ def test_discovery_checks_runtime_scope_before_reading_assignments(tmp_path):
 
 
 def test_wildcard_discovery_uses_search_urls(tmp_path):
-    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
@@ -82,7 +82,7 @@ def test_wildcard_discovery_uses_search_urls(tmp_path):
 
 
 def test_wildcard_search_failure_still_discovers_exact_entries(tmp_path):
-    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*", "example/project"]', tmp_path / "cfg")
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/*", "example/project"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
@@ -93,7 +93,7 @@ def test_wildcard_search_failure_still_discovers_exact_entries(tmp_path):
 
 
 def test_wildcard_expansion_runs_under_maintenance_identity(tmp_path):
-    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     gh = Mock(spec=GitHub)
     order = []
@@ -105,7 +105,7 @@ def test_wildcard_expansion_runs_under_maintenance_identity(tmp_path):
 
 
 def test_overlapping_exact_and_wildcard_scopes_yield_each_pr_once(tmp_path):
-    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*", "example/project"]', tmp_path / "cfg")
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/*", "example/project"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
@@ -116,7 +116,7 @@ def test_overlapping_exact_and_wildcard_scopes_yield_each_pr_once(tmp_path):
 
 
 def test_wildcard_discovery_normalizes_repo_case(tmp_path):
-    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
@@ -128,7 +128,7 @@ def test_wildcard_discovery_normalizes_repo_case(tmp_path):
 
 
 def test_wildcard_discovery_reconciles_tracked_repos_with_no_search_hits(tmp_path):
-    config = parse(BASE + 'auto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
+    config = parse(BASE + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/*"]', tmp_path / "cfg")
     config.update(data_dir=str(tmp_path))
     (tmp_path / "assigned-prs.json").write_text(json.dumps({
         "owner": "worker", "pulls": {URL: {"meta": {"status": "ignored_fork"}, "local": {}}},
@@ -144,7 +144,7 @@ def test_wildcard_discovery_reconciles_tracked_repos_with_no_search_hits(tmp_pat
 @pytest.fixture
 def monitor(tmp_path, monkeypatch):
     cfg = tmp_path / "worker.toml"
-    cfg.write_text(BASE + f'data_dir = "{tmp_path / "state"}"\nauto_merge_assigned_prs = ["{REPO}"]\n')
+    cfg.write_text(BASE + f'data_dir = "{tmp_path / "state"}"\n[pr_maintenance]\nauto_merge_assigned_prs = ["{REPO}"]\n')
     gh = Mock(spec=GitHub)
     gh.login.return_value = "worker"
     gh.assigned_pull_numbers.return_value = [12, 12]
@@ -242,7 +242,7 @@ def test_discovery_alone_never_authorizes_maintenance(monitor, change):
 
 def test_known_forks_leave_the_monitor_rotation_until_the_assignment_ends(monitor):
     cfg, gh, run = monitor
-    cfg.write_text(cfg.read_text() + "monitor_limit = 1\n")
+    cfg.write_text(cfg.read_text().replace("[pr_maintenance]", "scan_limit = 1\n[pr_maintenance]"))
     gh.pull.return_value["head"]["repo"]["full_name"] = "alice/project"
     assert run() == 0
     gh.pull.assert_called_once_with(REPO, 12)
@@ -325,11 +325,11 @@ def test_unconfirmed_merge_is_reconciled_before_reporting_success(monitor, capsy
     assert gh.merge_pull.call_count == 1
 
 
-@pytest.mark.parametrize("setting", ["auto_merge_assigned_prs = []", "[mcp]\nallow_pr_maintenance = false"])
+@pytest.mark.parametrize("setting", ["[pr_maintenance]\nauto_merge_assigned_prs = []", "[mcp]\nallow_pr_maintenance = false"])
 def test_opt_out_disables_discovery(monitor, setting):
     cfg, gh, run = monitor
-    if setting.startswith("auto"):
-        cfg.write_text(cfg.read_text().split("auto_merge_assigned_prs")[0] + setting)
+    if setting.startswith("[pr_maintenance]"):
+        cfg.write_text(cfg.read_text().split("[pr_maintenance]")[0] + setting)
     else:
         cfg.write_text(cfg.read_text() + setting)
     assert run() == 0
@@ -401,9 +401,9 @@ def test_merge_waits_for_checks_and_review_across_restarts(monitor, gate):
     gh.merge_pull.assert_called_once_with(REPO, 12, sha=HEAD, method="rebase")
 
 
-def test_monitor_limit_rotates_after_errors_and_skips_a_removed_assignment(monitor):
+def test_scan_limit_rotates_after_errors_and_skips_a_removed_assignment(monitor):
     cfg, gh, run = monitor
-    cfg.write_text(cfg.read_text() + "monitor_limit = 1\n")
+    cfg.write_text(cfg.read_text().replace("[pr_maintenance]", "scan_limit = 1\n[pr_maintenance]"))
     gh.assigned_pull_numbers.return_value = [12, 13]
     gh.pull.side_effect = GitHubError("temporary error")
     assert run() == 1
@@ -546,7 +546,7 @@ def test_verify_and_push_before_merging_new_head(monitor, monkeypatch, case):
 @pytest.mark.parametrize("kind", ["inline", "review", "discussion", "user_type"])
 def test_trusted_review_bot_trust_rules(monitor, monkeypatch, kind):
     cfg, gh, run = monitor
-    cfg.write_text(cfg.read_text() + 'trusted_review_bots = ["wp-kodus[bot]"]\n[checks]\n"*" = ["check fixture"]\n')
+    cfg.write_text(cfg.read_text().replace("[pr_maintenance]", '[pr_maintenance]\ntrusted_review_bots = ["wp-kodus[bot]"]') + '\n[checks]\n"*" = ["check fixture"]\n')
     repo = cfg.parent / "project"
     repo.mkdir()
 

@@ -90,6 +90,7 @@ _GENERIC_ADVISORY_RULES = {"consistency", "review"}
 _CONFIDENCE_RANK = {level: idx for idx, level in enumerate(CONFIDENCE_LEVELS)}
 _CONFIDENCE_MAX_DIFF_BYTES = 24_576
 _CONFIDENCE_MAX_SNIPPET_BYTES = 16_384
+_CONFIDENCE_MAX_SNIPPET_FILES = 32
 _TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
 _PR_FILE_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9_-]{1,12})(?::(\d{1,6}))?(?![A-Za-z0-9_./-])"
@@ -207,11 +208,22 @@ def _load_checkout_snippets(
     file_cache: dict[str, list[str] | None] = {}
     used_bytes = 0
 
+    def _read_cached(rel_path: str) -> list[str] | None:
+        if used_bytes >= max_bytes:
+            return None
+        if rel_path in file_cache:
+            return file_cache[rel_path]
+        if len(file_cache) >= _CONFIDENCE_MAX_SNIPPET_FILES:
+            return None
+        lines = _read_safe_checkout_file(root, rel_path)
+        file_cache[rel_path] = lines
+        return lines
+
     def _add_snippet(rel_path: str, line: int) -> None:
         nonlocal used_bytes
-        if rel_path not in file_cache:
-            file_cache[rel_path] = _read_safe_checkout_file(root, rel_path)
-        lines = file_cache[rel_path]
+        if used_bytes >= max_bytes:
+            return
+        lines = _read_cached(rel_path)
         if not lines:
             return
         start = max(1, line - radius)
@@ -238,6 +250,8 @@ def _load_checkout_snippets(
         })
 
     for item in findings:
+        if used_bytes >= max_bytes:
+            break
         rel_path = item.get("path")
         line = item.get("line")
         if not isinstance(rel_path, str) or type(line) is not int or line < 1:
@@ -245,11 +259,13 @@ def _load_checkout_snippets(
         _add_snippet(rel_path, line)
 
     for item in pr_findings:
+        if used_bytes >= max_bytes:
+            break
         refs, tokens = _extract_pr_finding_refs(item)
         for rel_path, explicit_line in refs:
-            if rel_path not in file_cache:
-                file_cache[rel_path] = _read_safe_checkout_file(root, rel_path)
-            lines = file_cache[rel_path]
+            if used_bytes >= max_bytes:
+                break
+            lines = _read_cached(rel_path)
             if not lines:
                 continue
             anchor = explicit_line if explicit_line is not None else _locate_anchor_line(lines, tokens)
@@ -470,26 +486,34 @@ def _merge_findings(items):
     return result
 
 
-def _pr_finding_locations(item: dict) -> set[tuple[str, int]]:
+def _pr_finding_refs_summary(item: dict) -> tuple[set[str], set[tuple[str, int]]]:
     refs, _ = _extract_pr_finding_refs(item)
-    return {(path.casefold(), line) for path, line in refs if line is not None}
+    paths = {path.casefold() for path, _ in refs}
+    locs = {(path.casefold(), line) for path, line in refs if line is not None}
+    return paths, locs
 
 
 def _pr_findings_overlap(a: dict, b: dict) -> bool:
+    paths_a, locs_a = _pr_finding_refs_summary(a)
+    paths_b, locs_b = _pr_finding_refs_summary(b)
     text_a = f"{a.get('title') or ''} {a.get('body') or ''}"
     text_b = f"{b.get('title') or ''} {b.get('body') or ''}"
-    if _advisory_overlaps(text_a, text_b):
-        return True
-    shared_locs = _pr_finding_locations(a) & _pr_finding_locations(b)
-    if not shared_locs:
+    if locs_a & locs_b:
+        ta = _finding_tokens(text_a)
+        tb = _finding_tokens(text_b)
+        if ta and tb and len(ta & tb) / min(len(ta), len(tb)) >= 0.25:
+            return True
+        return (a.get("rule_id") in _GENERIC_ADVISORY_RULES) != (b.get("rule_id") in _GENERIC_ADVISORY_RULES)
+    if paths_a & paths_b:
+        return _advisory_overlaps(text_a, text_b)
+    if paths_a or paths_b:
+        # Findings citing different files (or only one file-anchored) represent distinct issues.
         return False
     ta = _finding_tokens(text_a)
     tb = _finding_tokens(text_b)
     if not ta or not tb:
         return False
-    if len(ta & tb) / min(len(ta), len(tb)) >= 0.25:
-        return True
-    return (a.get("rule_id") in _GENERIC_ADVISORY_RULES) != (b.get("rule_id") in _GENERIC_ADVISORY_RULES)
+    return len(ta & tb) / min(len(ta), len(tb)) >= 0.75
 
 
 def _merge_pr_findings(items):

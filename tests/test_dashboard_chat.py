@@ -25,7 +25,7 @@ def env(tmp_path):
         "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
         "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
         "routing": {"default": "default"},
-        "timeout": 900,
+        "task_timeout": 900,
         "owner": "worker",
         "data_dir": str(tmp_path),
         "allowed_repos": ["acme/*"],
@@ -194,7 +194,7 @@ def test_model_http_failure_is_actionable_without_recording_the_body(env, capsys
     with ThreadingHTTPServer(("127.0.0.1", 0), BusyModel) as model:
         config["endpoints"]["default"]["url"] = f"http://127.0.0.1:{model.server_port}/v1"
         config["models"]["default"]["model"] = "test"
-        config["timeout"] = 5
+        config["task_timeout"] = 5
         server = threading.Thread(target=model.handle_request, daemon=True)
         server.start()
         response = client.post("/chat", headers=ORIGIN, data={
@@ -341,7 +341,7 @@ def test_serve_answers_while_worker_busy_and_never_queues_on_model_request(env, 
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
         config["endpoints"]["default"]["url"] = f"http://127.0.0.1:{model.server_port}/v1"
         config["models"]["default"]["model"] = "test"
-        config["timeout"] = 5
+        config["task_timeout"] = 5
         server = threading.Thread(target=model.serve_forever, args=(0.05,), daemon=True)
         supervisor = threading.Thread(target=cli.serve, args=(config, worker.data_dir), kwargs={"stop_event": stop})
         server.start()

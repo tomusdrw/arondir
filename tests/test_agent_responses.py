@@ -34,7 +34,7 @@ def test_correction_sandbox_is_read_only_without_tools(tmp_path, monkeypatch):
         "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
         "models": {"default": {"endpoint": "default", "model": "fixture"}},
         "routing": {"default": "default"},
-        "timeout": 5,
+        "task_timeout": 5,
         "data_dir": str(tmp_path),
         "rules_file": "",
     }

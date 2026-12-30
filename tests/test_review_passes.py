@@ -1567,7 +1567,7 @@ def test_review_routes_passes_and_pass2_to_configured_models(tmp_path):
         "data_dir": str(tmp_path),
         "owner": "worker",
         "allowed_repos": [repo],
-        "timeout": 900,
+        "task_timeout": 900,
         "endpoints": {
             "local": {"url": "http://127.0.0.1:8080/v1"},
             "openrouter": {"url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
@@ -2427,3 +2427,52 @@ def test_merge_pr_findings_deduplicates_cross_pass_and_demoted_advisories(tmp_pa
     assert "### 💡 Suggestions & review notes (1)" in payload["body"]
     assert "[docs-sync] Stale OTEL_ENABLED default in README.md" in payload["body"]
     assert "[consistency]" not in payload["body"]
+
+    # Distinct files with high textual overlap across passes must NOT collapse.
+    distinct_files = _merge_pr_findings([
+        {
+            "rule_id": "docs-sync",
+            "severity": "advisory",
+            "title": "Update README.md default option",
+            "body": "`README.md:10` still documents the old default option value.",
+            "_pass": "completeness",
+        },
+        {
+            "rule_id": "alternatives",
+            "severity": "advisory",
+            "title": "Update docs/guide.md default option",
+            "body": "`docs/guide.md:20` still documents the old default option value.",
+            "_pass": "design",
+        },
+    ])
+    assert len(distinct_files) == 2
+
+
+def test_load_checkout_snippets_stops_reading_after_budget_exhausted(tmp_path, monkeypatch):
+    from arondir import review
+
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    (checkout / "a.md").write_text("x" * 200 + "\n", encoding="utf-8")
+    (checkout / "b.md").write_text("y" * 200 + "\n", encoding="utf-8")
+
+    reads = []
+    orig = review._read_safe_checkout_file
+
+    def tracked_read(root, rel_path, **kwargs):
+        reads.append(rel_path)
+        return orig(root, rel_path, **kwargs)
+
+    monkeypatch.setattr(review, "_read_safe_checkout_file", tracked_read)
+    # Exact budget matches a.md's formatted line ("   1: " + 200 bytes = 206 bytes).
+    snippets = review._load_checkout_snippets(
+        checkout,
+        [],
+        [
+            {"title": "Check a.md:1", "body": "See a.md:1"},
+            {"title": "Check b.md:1", "body": "See b.md:1"},
+        ],
+        max_bytes=206,
+    )
+    assert [s["path"] for s in snippets] == ["a.md"]
+    assert reads == ["a.md"]

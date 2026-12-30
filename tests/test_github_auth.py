@@ -133,7 +133,7 @@ def test_installation_token_reuse_refresh_and_separate_subprocess_env(app_config
 def test_assigned_pull_uses_maintenance_app_but_searches_for_owner(app_config, monkeypatch):
     config, _ = app_config
     config["github"].update(pr_maintenance="app", pr_review="user")
-    config["auto_merge_assigned_prs"] = ["acme/lib"]
+    config["pr_maintenance"] = {"auto_merge_assigned_prs": ["acme/lib"], "trusted_review_bots": []}
     run = Mock(side_effect=[
         subprocess.CompletedProcess([], 0, 'HTTP/2.0 200 OK\n\n[{"number":7,"pull_request":{}}]', ""),
         subprocess.CompletedProcess([], 0, json.dumps({

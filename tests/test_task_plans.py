@@ -24,7 +24,7 @@ def env(tmp_path, monkeypatch):
         "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
         "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
         "routing": {"default": "default"},
-        "timeout": 900,
+        "task_timeout": 900,
         "data_dir": str(tmp_path),
         "owner": "worker",
         "allowed_repos": ["example/*"],
@@ -275,7 +275,7 @@ def test_repairs_use_all_validation_feedback_and_publish_only_the_final_reply(en
 
 def test_repairs_share_the_original_turn_deadline(env, monkeypatch):
     cfg, worker, chats, _, _ = env
-    cfg["timeout"] = 20
+    cfg["task_timeout"] = 20
     chat = chats.start(message="Plan the CSV export")
     clock = SimpleNamespace(now=500)
     monkeypatch.setattr(draft_agent, "time", SimpleNamespace(monotonic=lambda: clock.now))
@@ -289,14 +289,14 @@ def test_repairs_share_the_original_turn_deadline(env, monkeypatch):
     monkeypatch.setattr(draft_agent, "request_json", malformed)
     assert draft_agent.process_turn(cfg)
     result = chats.get(chat["conversation_id"])
-    assert budgets == [20, 10] and cfg["timeout"] == 20
+    assert budgets == [20, 10] and cfg["task_timeout"] == 20
     assert result["status"] == "failed" and "brief" in result["messages"][-1]["content"]
     assert not worker.pending_files()
 
 
 def test_busy_model_can_recover_after_a_timeout_and_a_plan_error(env, monkeypatch, capsys):
     cfg, worker, chats, _, _ = env
-    cfg["timeout"] = 300
+    cfg["task_timeout"] = 300
     chat = chats.start(message="Plan the CSV export")
     clock = SimpleNamespace(now=500)
     monkeypatch.setattr(draft_agent, "time", SimpleNamespace(monotonic=lambda: clock.now))

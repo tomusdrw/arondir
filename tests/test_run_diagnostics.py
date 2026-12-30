@@ -24,7 +24,7 @@ def _diag_config(tmp_path, **extra):
         "endpoints": {"default": {"url": "http://127.0.0.1:8080/v1"}},
         "models": {"default": {"endpoint": "default", "model": "local", "reasoning_effort": "high"}},
         "routing": {"default": "default"},
-        "timeout": 900,
+        "task_timeout": 900,
         "data_dir": str(tmp_path),
         "allowed_repos": [REPO],
         "mcp": {"enabled": True},
@@ -339,7 +339,7 @@ def test_process_diagnosis_calls_real_request_json_with_low_reasoning_and_retrie
                     "diag-med": {"endpoint": "default", "model": "diag-model", "reasoning_effort": "medium"},
                 },
                 "routing": {"default": "default"},
-                "timeout": 10,
+                "task_timeout": 10,
             }
             assert client.post(route, data=data, headers=ORIGIN).status_code == 303
             assert run_diagnostics.process_diagnosis(active_config)

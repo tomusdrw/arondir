@@ -2144,7 +2144,7 @@ def test_pr_maintenance_trusted_review_bot_inline_fixed_and_summary_ignored(tmp_
         tmp_path,
         mcp={"allow_pr_maintenance": True, "allow_auto_merge": False},
     )
-    config["trusted_review_bots"] = ["wp-kodus[bot]"]
+    config["pr_maintenance"] = {"auto_merge_assigned_prs": [], "trusted_review_bots": ["wp-kodus[bot]"]}
     job_id = "mcp-kodus-inline-11112222"
     client.enqueue_command(
         "submit",

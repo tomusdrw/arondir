@@ -412,7 +412,7 @@ class MaintenanceMixin:
 
         trusted_bots = {
             bot.casefold()
-            for bot in (self.config.get("trusted_review_bots") or ())
+            for bot in (self.config.get("pr_maintenance", {}).get("trusted_review_bots") or ())
             if isinstance(bot, str)
         }
 

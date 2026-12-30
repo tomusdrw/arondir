@@ -24,7 +24,7 @@ def model_config(endpoint: str, model: str, *, timeout: int = 10, **extra) -> di
         "endpoints": {"default": {"url": endpoint}},
         "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": "high"}},
         "routing": {"default": "default"},
-        "timeout": timeout,
+        "task_timeout": timeout,
         **extra,
     }
 from arondir.web import create_app

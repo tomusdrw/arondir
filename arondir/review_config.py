@@ -33,8 +33,8 @@ def validate_reviews(config: dict, *, config_dir: Path | None = None) -> dict:
         "rules_dir": DEFAULT_REVIEW_RULES_DIR, "max_passes": DEFAULT_MAX_PASSES,
         "max_diff_chunks": DEFAULT_MAX_DIFF_CHUNKS, "min_confidence": DEFAULT_MIN_CONFIDENCE,
         "trusted_repos": [], "auto_review_repos": [], "publish_checks": False,
-        "auto_review_owner": True, "auto_review_self": True, "auto_review_bots": False, "auto_review_drafts": False,
-        "config_repo": "", "config_branch": "main", "config_path": "arondir.toml",
+        "owner": True, "self": True, "bots": False, "drafts": False,
+        "policy_repo": "", "policy_branch": "main", "policy_path": "arondir.toml",
     }
     if not isinstance(settings, dict) or settings.keys() - defaults.keys():
         raise ValueError("reviews must be a table of recognized settings")
@@ -71,14 +71,14 @@ def validate_reviews(config: dict, *, config_dir: Path | None = None) -> dict:
     if settings["auto_review_repos"] and github.get("pr_review", github.get("default")) != "app":
         raise ValueError('reviews.auto_review_repos requires github.pr_review = "app"')
 
-    if settings["config_repo"] != "" and not _exact_repo(settings["config_repo"]):
-        raise ValueError("reviews.config_repo must be an exact owner/repository")
-    if not _valid_branch(settings["config_branch"]):
-        raise ValueError("invalid reviews.config_branch")
-    path = settings["config_path"]
+    if settings["policy_repo"] != "" and not _exact_repo(settings["policy_repo"]):
+        raise ValueError("reviews.policy_repo must be an exact owner/repository")
+    if not _valid_branch(settings["policy_branch"]):
+        raise ValueError("invalid reviews.policy_branch")
+    path = settings["policy_path"]
     if (not isinstance(path, str) or not re.fullmatch(r"[a-zA-Z0-9_./-]+\.toml", path)
             or any(part.lower() in {"", ".", "..", ".git"} for part in path.split("/"))):
-        raise ValueError("reviews.config_path must be a relative TOML file path")
+        raise ValueError("reviews.policy_path must be a relative TOML file path")
     return settings
 
 
@@ -97,7 +97,7 @@ def _apply_shared(config, settings, text):
 
 def _read_branch(github, settings, branch):
     """Resolve the branch and its file together. A tag with the same name is not authoritative."""
-    repo = settings["config_repo"]
+    repo = settings["policy_repo"]
     owner, name = repo.split("/")
     query = """query($owner:String!, $name:String!, $ref:String!, $path:String!, $proposal:Boolean!) {
       repository(owner:$owner, name:$name) {
@@ -112,8 +112,8 @@ def _read_branch(github, settings, branch):
       }
     }"""
     response = github.api("graphql", {"query": query, "variables": {
-        "owner": owner, "name": name, "ref": f"refs/heads/{branch}", "path": settings["config_path"],
-        "proposal": branch != settings["config_branch"],
+        "owner": owner, "name": name, "ref": f"refs/heads/{branch}", "path": settings["policy_path"],
+        "proposal": branch != settings["policy_branch"],
     }})
     repository = (response.get("data") or {}).get("repository")
     if response.get("errors") or not repository or repository.get("nameWithOwner", "").lower() != repo.lower():
@@ -137,9 +137,9 @@ def _read_branch(github, settings, branch):
 def effective_reviews(config: dict, github) -> dict:
     """Read fresh policy on each poll. Never retain old permissions after a read failure."""
     settings = validate_reviews(config)
-    if not settings["enabled"] or not settings["config_repo"]:
+    if not settings["enabled"] or not settings["policy_repo"]:
         return settings
-    _, text = _read_branch(github, settings, settings["config_branch"])
+    _, text = _read_branch(github, settings, settings["policy_branch"])
     if text is None:
         raise GitHubError("Configured review policy branch or file is missing")
     return _apply_shared(config, settings, text)
@@ -150,11 +150,11 @@ def _commit_policy(github, settings, branch, expected, raw):
       createCommitOnBranch(input:$input) { commit { oid } }
     }"""
     response = github.api("graphql", {"query": query, "variables": {"input": {
-        "branch": {"repositoryNameWithOwner": settings["config_repo"], "branchName": branch},
+        "branch": {"repositoryNameWithOwner": settings["policy_repo"], "branchName": branch},
         "message": {"headline": "Update Arondir review policy"},
         "expectedHeadOid": expected,
         "fileChanges": {"additions": [{
-            "path": settings["config_path"], "contents": base64.b64encode(raw).decode("ascii"),
+            "path": settings["policy_path"], "contents": base64.b64encode(raw).decode("ascii"),
         }]},
     }}})
     change = (response.get("data") or {}).get("createCommitOnBranch") or {}
@@ -177,9 +177,9 @@ def _proposal_url(pull, repo, actor, base, branch):
 def propose_reviews(config: dict, github, path: Path) -> str:
     """Resume pending writes or an open proposal. A closed PR ends that proposal's lifetime."""
     settings = validate_reviews(config)
-    repo, base = settings["config_repo"], settings["config_branch"]
+    repo, base = settings["policy_repo"], settings["policy_branch"]
     if not repo:
-        raise ValueError("Set reviews.config_repo to propose a policy")
+        raise ValueError("Set reviews.policy_repo to propose a policy")
     with path.open("rb") as stream:
         raw = stream.read(_MAX_CONFIG_BYTES + 1)
     text = raw.decode("utf-8")
@@ -197,7 +197,7 @@ def propose_reviews(config: dict, github, path: Path) -> str:
 
     # Keep the lookup stable across account switches. The saved actor owns this
     # operation until the PR closes. Records predating app support belong to owner.
-    scope = "\0".join([owner, repo.lower(), base, settings["config_path"], ""])
+    scope = "\0".join([owner, repo.lower(), base, settings["policy_path"], ""])
     key = hashlib.sha256(scope.encode() + raw).hexdigest()
     ledger = Path(config["data_dir"]) / "config-proposals" / f"{key}.json"
     intent = _read_json_file(ledger, missing_ok=True)

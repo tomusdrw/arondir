@@ -81,7 +81,7 @@ def _trace(root, command, config):
 
 
 def missing_intake(config, store, trace):
-    client = GitHub(config.get("git_timeout", 60), emit=trace.emit, app=app_for(config, "implementation"))
+    client = GitHub(config.get("github_timeout", 90), emit=trace.emit, app=app_for(config, "implementation"))
     known = {url.lower().rstrip("/") for url in store.known_issue_urls}
     seen = set()
     for scope in config["allowed_repos"]:
@@ -563,7 +563,7 @@ def supervise(args, config, trace, alerts, events):
     if args.command == "propose-config":
         from .review_config import propose_reviews
 
-        client = GitHub(config.get("git_timeout", 90), emit=events, app=app_for(config, "propose_config"))
+        client = GitHub(config.get("github_timeout", 90), emit=events, app=app_for(config, "propose_config"))
         print(propose_reviews(config, client, args.file))
         return True
     store, worker = components(config, events)
@@ -613,7 +613,7 @@ def supervise(args, config, trace, alerts, events):
         ordered = urgent + [j for j in regular if j.key > last] + [j for j in regular if j.key <= last]
     else:
         jobs = list(store.monitor_jobs())
-        if config.get("auto_merge_assigned_prs") and not events.unavailable:
+        if config.get("pr_maintenance", {}).get("auto_merge_assigned_prs") and not events.unavailable:
             from .assigned_prs import assigned_jobs
 
             jobs.extend(assigned_jobs(worker, store.managed_prs))
@@ -621,7 +621,7 @@ def supervise(args, config, trace, alerts, events):
         cursor = Path(config["data_dir"]) / "monitor-cursor"
         last = cursor.read_text() if cursor.exists() else ""
         ordered = [j for j in jobs if j.key > last] + [j for j in jobs if j.key <= last]
-    selected = ordered[:config["monitor_limit"]]
+    selected = ordered[:config["scan_limit"]]
     trace.emit("monitor.selected", eligible=len(jobs), selected=len(selected))
     if parallel and selected:
         return _parallel_jobs(args, config, trace, store, worker, monitoring=selected, cursor=cursor) is not False
