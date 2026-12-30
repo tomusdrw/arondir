@@ -237,6 +237,21 @@ def test_github_task_modes_are_editable_but_app_credentials_are_host_settings(ed
         with pytest.raises(EditorError, match="github.app"):
             instance.validate(changed)
 
+    multi_text = editor.active_text + (
+        '[github]\npr_review = "app"\n[github.app]\nid = 42\n'
+        '[github.app.installations]\ntomusdrw = 111\nFluffyLabs = 222\n'
+    )
+    multi_instance = ConfigEditor(editor.path, parse(multi_text, editor.path))
+    assert multi_instance.validate(multi_text.replace("FluffyLabs", "fluffylabs"))["github"]["app"]["installations"] == {
+        "tomusdrw": 111, "fluffylabs": 222,
+    }
+    for changed in (
+        multi_text.replace("FluffyLabs = 222", "FluffyLabs = 333"),
+        multi_text + "other = 444\n",
+    ):
+        with pytest.raises(EditorError, match="github.app"):
+            multi_instance.validate(changed)
+
 
 def test_config_editor_checks_privacy_as_the_specs_identity(editor, monkeypatch):
     cfg = editor.bootstrap | {"specs_url": "https://github.com/ops/private.git",

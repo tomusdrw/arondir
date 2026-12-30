@@ -46,7 +46,7 @@ class TargetGit:
 
     def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None, index_file=None):
         remote = not local_only and args[0] in {"ls-remote", "fetch", "push"}
-        env = {k: v for k, v in github_env(self.app, remote=remote).items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in github_env(self.app, remote=remote, repo=self.repo).items() if not k.startswith("GIT_")}
         env.update(
             GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
             GIT_TERMINAL_PROMPT="0",

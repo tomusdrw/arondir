@@ -108,9 +108,15 @@ default = "local-coder"
 #
 # [github.app]
 # id = 123456
-# installation_id = 789012
+# installation_id = 789012  # Default installation (optional when [github.app.installations] is set)
 # Supply the PEM via ARONDIR_GITHUB_APP_PRIVATE_KEY or set a worker-only file.
 # private_key_file = "github-app.pem"  # Relative to this TOML file
+#
+# Optional per-owner installation IDs when the same GitHub App is installed on
+# multiple users or organizations (keys are case-insensitive GitHub logins):
+# [github.app.installations]
+# example-org = 789012
+# partner-org = 998877
 
 # Implementations and PR reviews use these commands in place of discovered checks.
 # Repository names are case-insensitive. A named entry takes precedence over "*".

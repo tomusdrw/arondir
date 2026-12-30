@@ -2,6 +2,7 @@
 from uuid import uuid4
 
 from .github import GitHubError
+from .github_auth import app_installation_id
 
 
 NAME = "Arondir Review"
@@ -60,15 +61,21 @@ def is_running_check(job, run):
             and _matches(check, run))
 
 
-def _owned(watch, check):
+def _owned(watch, check, repo):
     app = watch.worker.github_app
-    return app and (app.app_id, app.installation_id) == (check["app_id"], check["installation"])
+    if not app:
+        return False
+    try:
+        inst_id = app_installation_id(app, repo)
+    except GitHubError:
+        return False
+    return (app.app_id, inst_id) == (check["app_id"], check["installation"])
 
 
 def bind_trigger(job, check, *, requested):
     """Bind a matching CI wait before reconciliation can cancel or retry it."""
     event = job.local["review_event"]
-    if (job.watch.publish_checks and _owned(job.watch, check)
+    if (job.watch.publish_checks and _owned(job.watch, check, job.row["repo"])
             and (requested or event.get("auto_review"))):
         check["auto_review"] = bool(event.get("auto_review"))
 
@@ -79,15 +86,21 @@ def start(job, head):
     if not watch.checks_enabled(row, check):
         return
     first = check is None
-    if check and (check.get("id") or not _owned(watch, check) or check["head"] != head
+    if check and (check.get("id") or not _owned(watch, check, row["repo"]) or check["head"] != head
                   or watch.now < check.get("retry_at", 0)):
         return
     job.assert_current()
     if first:
         app = watch.worker.github_app
+        try:
+            inst_id = app_installation_id(app, row["repo"])
+        except GitHubError:
+            row["check_warning"] = "Could not publish the review check. Verify GitHub App installation for this repository."
+            watch.save()
+            return
         event = job.local["review_event"]
         check = row["check"] = {
-            "head": head, "app_id": app.app_id, "installation": app.installation_id,
+            "head": head, "app_id": app.app_id, "installation": inst_id,
             "draft": bool(event.get("draft")),
             "own_pr": job.own_pr,
             "auto_review": bool(event.get("auto_review")), "command": event.get("command"),
@@ -108,7 +121,7 @@ def progress(job, stage, *, index=None, total=None):
     watch, row = job.watch, job.row
     check = row.get("check")
     if (not check or not check.get("id") or not watch.checks_enabled(row, check)
-            or not _owned(watch, check) or not watch.authorized(row)):
+            or not _owned(watch, check, row["repo"]) or not watch.authorized(row)):
         return
     if stage == "ci_waiting":
         if check.get("progress_stage") in ("ci_waiting", "ci_waiting_failed"):
@@ -160,7 +173,7 @@ def bound_updates(row):
 def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
     """Settle existing runs even after opt-out. Only a live grant permits a new run."""
     enabled = watch.checks_enabled(row, row.get("check"))
-    if cancel or not enabled or (row.get("check") and not _owned(watch, row["check"])):
+    if cancel or not enabled or (row.get("check") and not _owned(watch, row["check"], row["repo"])):
         finish(row, "stopped")
     elif (not fresh_only and (check := row.get("check")) and check["head"] == head
           and "retry_at" in check and watch.now >= check["retry_at"] and watch.authorized(row)):
@@ -183,7 +196,7 @@ def reconcile(watch, row, *, head=None, cancel=False, fresh_only=False):
         return
     watch.save()
     for update in due:
-        if not _owned(watch, update):
+        if not _owned(watch, update, row["repo"]):
             row["check_warning"] = "Restore the original GitHub App to finish the review check."
             update["retry_at"] = watch.clock() + _RETRY_SECONDS
             continue

@@ -5,7 +5,7 @@ import subprocess
 import time
 from urllib.parse import parse_qs, quote, urlencode
 
-from .github_auth import GitHubError, github_env
+from .github_auth import GitHubError, MissingInstallationError, github_env
 
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+", re.ASCII)
 SOURCE = re.compile(
@@ -319,17 +319,40 @@ def _infer_endpoint(path: str) -> str | None:
     return None
 
 
+def _infer_owner(path: str, payload=None) -> str | None:
+    base = path.split("?", 1)[0].strip("/")
+    parts = base.split("/")
+    if len(parts) >= 2 and parts[0] in {"repos", "orgs", "users"} and parts[1]:
+        return parts[1].lower()
+    if base == "graphql" and isinstance(payload, dict):
+        variables = payload.get("variables")
+        if isinstance(variables, dict):
+            for key in ("owner", "owner0"):
+                owner = variables.get(key)
+                if isinstance(owner, str) and owner:
+                    return owner.lower()
+            inp = variables.get("input")
+            if isinstance(inp, dict):
+                branch = inp.get("branch")
+                if isinstance(branch, dict):
+                    rwo = branch.get("repositoryNameWithOwner")
+                    if isinstance(rwo, str) and "/" in rwo:
+                        return rwo.split("/", 1)[0].lower()
+    return None
+
+
 class GitHub:
     def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.timeout = timeout
         self.emit = emit
         self.app = app
+        self._thread_owners = {}
 
-    def _run(self, argv, operation, *, endpoint=None, timeout=None, **kwargs):
+    def _run(self, argv, operation, *, endpoint=None, timeout=None, owner=None, installation_id=None, **kwargs):
         started = time.monotonic()
         fields = {"endpoint": endpoint} if endpoint else {}
         try:
-            env = github_env(self.app)
+            env = github_env(self.app, owner=owner, installation_id=installation_id)
         except GitHubError as exc:
             self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
                       reason=str(exc), **fields)
@@ -354,7 +377,7 @@ class GitHub:
         return result
 
     def api(self, path, payload=None, *, method=None, accept=None, endpoint=None, include=False, timeout=None,
-            partial_graphql=False):
+            partial_graphql=False, owner=None, installation_id=None):
         argv = ["gh", "api", "--hostname", "github.com", path]
         if accept:
             argv += ["-H", f"Accept: {accept}"]
@@ -365,8 +388,12 @@ class GitHub:
         if include:
             argv.append("--include")
         operation = method or ("POST" if payload is not None else "GET")
-        result = self._run(argv, operation, endpoint=endpoint or _infer_endpoint(path), timeout=timeout,
-                           input=json.dumps(payload) if payload is not None else "")
+        resolved_owner = owner if owner is not None else _infer_owner(path, payload)
+        result = self._run(
+            argv, operation, endpoint=endpoint or _infer_endpoint(path), timeout=timeout,
+            owner=resolved_owner, installation_id=installation_id,
+            input=json.dumps(payload) if payload is not None else "",
+        )
         if result.returncode:
             if partial_graphql and path == "graphql":
                 # gh reports a nonzero exit even for per-field errors. Only
@@ -452,13 +479,16 @@ class GitHub:
 
     def assigned_issue_urls(self, scope, login):
         flag, value = ("--owner", scope[:-2]) if scope.endswith("/*") else ("--repo", scope)
+        owner = scope.split("/", 1)[0]
         limit = 1000
         command = ["gh", "search", "issues", flag, value, "--assignee", login, "--state", "open",
                    "--sort", "created", "--order", "asc", "--limit", str(limit), "--json", "url,createdAt"]
         urls = []
         since = None
         while True:
-            result = self._run(command + (["--created", ">=" + since] if since else []), "assigned issues")
+            result = self._run(
+                command + (["--created", ">=" + since] if since else []), "assigned issues", owner=owner,
+            )
             if result.returncode:
                 _, detail = _failure(result)
                 raise GitHubError(f"GitHub assignment reconciliation failed for {scope} ({detail})")
@@ -489,8 +519,24 @@ class GitHub:
         if progress is not None and (resume := progress.pop("next_repo", None)) in repos:
             index = repos.index(resume)
             repos = repos[index:] + repos[:index]
-        for offset in range(0, len(repos), _REVIEW_REPO_BATCH):
-            batch = repos[offset:offset + _REVIEW_REPO_BATCH]
+        batches = []
+        if self.app is not None:
+            grouped = {}
+            for repo in repos:
+                try:
+                    inst_id = self.app.installation_id_for(repo)
+                except MissingInstallationError:
+                    cursors.pop(repo, None)
+                    failed.add(repo)
+                    continue
+                grouped.setdefault(inst_id, []).append(repo)
+            for inst_id, group_repos in grouped.items():
+                for offset in range(0, len(group_repos), _REVIEW_REPO_BATCH):
+                    batches.append((inst_id, group_repos[offset:offset + _REVIEW_REPO_BATCH]))
+        else:
+            for offset in range(0, len(repos), _REVIEW_REPO_BATCH):
+                batches.append((None, repos[offset:offset + _REVIEW_REPO_BATCH]))
+        for batch_index, (inst_id, batch) in enumerate(batches):
             pending = {repo: cursors.get(repo) for repo in batch}
             seen = {repo: {cursor} for repo, cursor in pending.items()}
             for page_index in range(_REVIEW_PAGE_LIMIT):
@@ -499,14 +545,15 @@ class GitHub:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     failed.update(pending)
-                    failed.update(repos[offset + len(batch):])
+                    for _, rest_batch in batches[batch_index + 1:]:
+                        failed.update(rest_batch)
                     # Give untouched batches first use of the next scan's budget.
                     if progress is not None:
-                        index = offset + len(batch) if page_index else offset
-                        progress["next_repo"] = repos[index % len(repos)]
+                        next_batch = (batch_index + 1) % len(batches) if page_index else batch_index
+                        progress["next_repo"] = batches[next_batch][1][0]
                     return list(urls), failed
                 try:
-                    data, rejected = self._review_pull_page(pending, timeout=remaining)
+                    data, rejected = self._review_pull_page(pending, timeout=remaining, installation_id=inst_id)
                 except (GitHubError, ValueError):
                     failed.update(pending)
                     break
@@ -547,7 +594,7 @@ class GitHub:
                 pending = following
         return list(urls), failed
 
-    def _review_pull_page(self, pending, *, timeout):
+    def _review_pull_page(self, pending, *, timeout, installation_id=None):
         fields, params, variables = [], [], {}
         for i, (repo, after) in enumerate(pending.items()):
             owner, name = repo.split("/")
@@ -561,7 +608,10 @@ class GitHub:
               }}
             }}""")
         query = "query(" + ",".join(params) + ") { " + " ".join(fields) + " }"
-        response = self.api("graphql", {"query": query, "variables": variables}, partial_graphql=True, timeout=timeout)
+        extra = {"installation_id": installation_id} if installation_id is not None else {}
+        response = self.api(
+            "graphql", {"query": query, "variables": variables}, partial_graphql=True, timeout=timeout, **extra,
+        )
         if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
             raise GitHubError("Invalid open PR discovery response")
         errors = response.get("errors", [])
@@ -579,10 +629,20 @@ class GitHub:
         return self._review_search("--match", "comments", f'"{slug}"')
 
     def _review_search(self, *query):
-        result = self._run([
+        argv = [
             "gh", "search", "prs", *query, "--state", "open",
             "--limit", "1000", "--sort", "updated", "--json", "url",
-        ], "review requests")
+        ]
+        inst_ids = self.app.all_installation_ids() if self.app else []
+        if len(inst_ids) > 1:
+            urls = []
+            for inst_id in inst_ids:
+                result = self._run(argv, "review requests", installation_id=inst_id)
+                if result.returncode:
+                    raise GitHubError("GitHub review request discovery failed")
+                urls.extend(item["url"] for item in json.loads(result.stdout))
+            return list(dict.fromkeys(urls))
+        result = self._run(argv, "review requests")
         if result.returncode:
             raise GitHubError("GitHub review request discovery failed")
         return [item["url"] for item in json.loads(result.stdout)]
@@ -601,7 +661,31 @@ class GitHub:
         return ((data.get("user") or {}).get("id") == user["id"]
                 and data.get("permission") in {"write", "maintain", "admin"})
 
-    def review_activity(self, ids, login):
+    @staticmethod
+    def _parse_review_activity(result, login, activity, resolved=None, *, partial=False):
+        if not result:
+            return
+        errors = result.get("errors") or []
+        if not partial and errors:
+            return
+        if partial and any(not isinstance(err, dict) or err.get("type") != "NOT_FOUND" for err in errors):
+            return
+        for node in (result.get("data") or {}).get("nodes") or []:
+            if not node or not node.get("id"):
+                continue
+            if resolved is not None:
+                resolved.add(node["id"])
+            if node.get("state") != "OPEN":
+                continue
+            requests = node.get("reviewRequests") or {}
+            if (requests.get("pageInfo") or {}).get("hasNextPage") is not False or requests.get("nodes") is None:
+                continue
+            direct = any(((entry or {}).get("requestedReviewer") or {}).get("login", "").lower() == login
+                         for entry in requests["nodes"])
+            activity[node["id"]] = [(node.get("url") or "").lower(), node.get("updatedAt"),
+                                    node.get("headRefOid"), node.get("baseRefName"), node.get("isDraft"), direct]
+
+    def review_activity(self, ids, login, *, installation_id=None):
         """Return freshness signals only. Missing or partial nodes require a regular PR read."""
         query = """query($ids: [ID!]!) {
           nodes(ids: $ids) { ... on PullRequest {
@@ -613,20 +697,32 @@ class GitHub:
           } }
         }"""
         activity = {}
+        if installation_id is not None:
+            for start in range(0, len(ids), 50):
+                result = self.api(
+                    "graphql", {"query": query, "variables": {"ids": ids[start:start + 50]}},
+                    installation_id=installation_id,
+                )
+                self._parse_review_activity(result, login, activity)
+            return activity
+        inst_ids = self.app.all_installation_ids() if self.app else []
+        if len(inst_ids) > 1:
+            remaining = list(dict.fromkeys(ids))
+            resolved = set()
+            for inst_id in inst_ids:
+                if not remaining:
+                    break
+                for start in range(0, len(remaining), 50):
+                    result = self.api(
+                        "graphql", {"query": query, "variables": {"ids": remaining[start:start + 50]}},
+                        partial_graphql=True, installation_id=inst_id,
+                    )
+                    self._parse_review_activity(result, login, activity, resolved, partial=True)
+                remaining = [node_id for node_id in remaining if node_id not in resolved]
+            return activity
         for start in range(0, len(ids), 50):
             result = self.api("graphql", {"query": query, "variables": {"ids": ids[start:start + 50]}})
-            if not result or result.get("errors"):
-                continue
-            for node in (result.get("data") or {}).get("nodes") or []:
-                if not node or node.get("state") != "OPEN" or not node.get("id"):
-                    continue
-                requests = node.get("reviewRequests") or {}
-                if (requests.get("pageInfo") or {}).get("hasNextPage") is not False or requests.get("nodes") is None:
-                    continue
-                direct = any(((entry or {}).get("requestedReviewer") or {}).get("login", "").lower() == login
-                             for entry in requests["nodes"])
-                activity[node["id"]] = [(node.get("url") or "").lower(), node.get("updatedAt"),
-                                        node.get("headRefOid"), node.get("baseRefName"), node.get("isDraft"), direct]
+            self._parse_review_activity(result, login, activity)
         return activity
 
     def issue(self, repo, number):
@@ -772,7 +868,8 @@ class GitHub:
                 continue
             seen.add(match[1])
             result = self._run(
-                ["gh", "run", "view", match[1], "--repo", f"github.com/{repo}", "--log-failed"], "logs",
+                ["gh", "run", "view", match[1], "--repo", f"github.com/{repo}", "--log-failed"],
+                "logs", owner=repo.split("/", 1)[0],
             )
             if result.returncode == 0:
                 output.append(result.stdout[-8000:])
@@ -818,16 +915,23 @@ class GitHub:
         while True:
             response = self.api("graphql", {"query": query, "variables": variables})
             page = response["data"]["repository"]["pullRequest"]["reviewThreads"]
+            for node in page["nodes"]:
+                if isinstance(node, dict) and isinstance(node.get("id"), str):
+                    if len(self._thread_owners) >= 1024:
+                        self._thread_owners.pop(next(iter(self._thread_owners)))
+                    self._thread_owners[node["id"]] = owner
             threads.extend(page["nodes"])
             if not page["pageInfo"]["hasNextPage"]:
                 return threads
             variables["cursor"] = page["pageInfo"]["endCursor"]
 
-    def resolve_thread(self, thread_id):
+    def resolve_thread(self, thread_id, *, repo=None):
         query = """mutation($id:ID!) {
           resolveReviewThread(input:{threadId:$id}) { thread { isResolved } }
         }"""
-        response = self.api("graphql", {"query": query, "variables": {"id": thread_id}})
+        owner = repo.split("/", 1)[0] if isinstance(repo, str) and "/" in repo else self._thread_owners.get(thread_id)
+        extra = {"owner": owner} if owner else {}
+        response = self.api("graphql", {"query": query, "variables": {"id": thread_id}}, **extra)
         if not response["data"]["resolveReviewThread"]["thread"]["isResolved"]:
             raise GitHubError("Thread resolution was not confirmed")
 

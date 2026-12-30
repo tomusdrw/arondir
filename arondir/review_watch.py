@@ -9,6 +9,7 @@ from uuid import uuid4
 from . import review_checks
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .github import GitHubError, REPO, SOURCE
+from .github_auth import MissingInstallationError, app_scope_key
 from .inbox import _read_json, _repo_allowed
 from .review_commands import acknowledge, clear_pr_reaction, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
@@ -265,7 +266,7 @@ class ReviewWatch:
         self.auto_bots = local.get("bots") is True
         self.auto_drafts = local.get("drafts") is True
         self.publish_checks = bool(app) and local.get("publish_checks") is True
-        scope = digest([config["allowed_repos"], [app.app_id, app.installation_id] if app else None])
+        scope = digest([config["allowed_repos"], app_scope_key(app)])
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
             self.state.pop("discovery", None)
@@ -452,8 +453,7 @@ class ReviewWatch:
             pattern.lower() for pattern in self.policy["trusted_repos"] + self.auto_patterns
             if not pattern.endswith("/*")) if self.allowed(repo)]
         app = getattr(self.worker, "github_app", None)
-        key = digest([exact, self.config.get("allowed_repos"),
-                      [app.app_id, app.installation_id] if app else None])
+        key = digest([exact, self.config.get("allowed_repos"), app_scope_key(app)])
         if (isinstance(cache, dict) and cache.get("key") == key
                 and isinstance(cache.get("missing"), list)
                 and 0 <= self.now - cache.get("at", -1) < _DISCOVERY_SECONDS):
@@ -461,7 +461,11 @@ class ReviewWatch:
         try:
             visible = set()
             for owner in dict.fromkeys(repo.split("/")[0] for repo in exact):
-                visible.update(repo.lower() for repo in self.github.owner_repos(owner))
+                try:
+                    visible.update(repo.lower() for repo in self.github.owner_repos(owner))
+                except MissingInstallationError:
+                    # Unconfigured owner: leave its exact repos out of visible so they show up as missing.
+                    continue
         except GitHubError:
             if isinstance(cache, dict) and cache.get("key") == key and isinstance(cache.get("missing"), list):
                 return [repo for repo in cache["missing"] if self._valid_repo(repo)]
@@ -690,10 +694,30 @@ class ReviewWatch:
                 probes[key] = idle
         if not probes:
             return set()
-        try:
-            activity = self.github.review_activity([entry["id"] for entry in probes.values()], self.owner)
-        except GitHubError:
-            return set()
+        app = getattr(self.worker, "github_app", None)
+        multi = bool(app and hasattr(app, "all_installation_ids") and len(app.all_installation_ids()) > 1)
+        if not multi:
+            try:
+                activity = self.github.review_activity([entry["id"] for entry in probes.values()], self.owner)
+            except GitHubError:
+                return set()
+        else:
+            groups = {}
+            for key, entry in probes.items():
+                row = self.rows.get(key)
+                if not row:
+                    continue
+                try:
+                    inst_id = app.installation_id_for(row["repo"])
+                except MissingInstallationError:
+                    continue
+                groups.setdefault(inst_id, []).append(entry["id"])
+            activity = {}
+            for inst_id, group_ids in groups.items():
+                try:
+                    activity.update(self.github.review_activity(group_ids, self.owner, installation_id=inst_id))
+                except GitHubError:
+                    continue
         return {key for key, entry in probes.items() if activity.get(entry["id"]) == entry["signal"]}
 
     def _recover_before_cleanup(self, row, pull, *, command=None):

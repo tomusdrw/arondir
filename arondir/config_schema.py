@@ -127,11 +127,27 @@ SCHEMA = _table(
         app={
             **_table(
                 id=_field("integer", "Numeric GitHub App ID."),
-                installation_id=_field("integer", "Numeric GitHub App installation ID."),
+                installation_id=_field(
+                    "integer",
+                    "Default numeric GitHub App installation ID (optional when installations is set).",
+                ),
+                installations={
+                    "type": "object",
+                    "description": (
+                        "Optional per-owner GitHub App installation IDs (case-insensitive GitHub user "
+                        "or organization login to numeric installation ID)."
+                    ),
+                    "additionalProperties": _field(
+                        "integer", "Numeric GitHub App installation ID for this owner.",
+                    ),
+                },
                 private_key_file=_field("string", "Worker-only PEM path relative to the host configuration."),
             ),
-            "required": ["id", "installation_id"],
-            "description": "Use [github.app] with id, installation_id and optional private_key_file from the host.",
+            "required": ["id"],
+            "description": (
+                "Use [github.app] with id, installation_id and/or [github.app.installations], "
+                "and optional private_key_file from the host."
+            ),
         },
     ),
     reviews=_table(
