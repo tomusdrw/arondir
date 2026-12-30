@@ -157,6 +157,10 @@ SCHEMA = _table(
             "boolean", "Show Arondir Review progress for approved GitHub requests, commands and auto-reviews. "
             "Requires a GitHub App with Checks write access.", False,
         ),
+        pending_notice=_field(
+            "boolean", "Post a pending re-review notice during the push delay, with reaction acceleration. "
+            "Requires Issues write access.", True,
+        ),
         instructions=_field("string", "Additional review instructions, up to 16 KiB.", ""),
         rules_dir=_field("string", "Host directory for modular review rules. Empty disables it.", DEFAULT_REVIEW_RULES_DIR),
         max_passes=_field(

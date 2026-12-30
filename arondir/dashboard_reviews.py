@@ -130,7 +130,7 @@ def _heading(delay, navigation):
     meta_html = ""
     if type(delay) is int and 0 <= delay <= 86400:
         wait = f"{_duration(delay)} after a push" if delay else "Immediate after a push"
-        meta_html = f'{icon("delayed")}<span>{wait}</span><span>Comments and re‑requests skip the delay</span>'
+        meta_html = f'{icon("delayed")}<span>{wait}</span><span>Comments, re‑requests or a reaction on the pending notice skip the delay</span>'
     return navigation.heading("/reviews", meta_html=meta_html)
 
 
