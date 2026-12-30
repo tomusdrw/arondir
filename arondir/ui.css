@@ -1614,8 +1614,10 @@ main .chat-job code { font-size: 12px; }
 /* Configuration */
 .config-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
   gap: 18px;
+  align-items: stretch;
+  min-height: 560px;
 }
 .config-layout .config-panel {
   display: flex;
@@ -1623,6 +1625,45 @@ main .chat-job code { font-size: 12px; }
   min-width: 0;
   margin: 0;
 }
+.config-view-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--surface-subtle);
+}
+.config-view-tabs input[type="radio"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.config-view-tabs input[type="radio"]:focus-visible + label,
+.config-view-tabs input[type="radio"]:focus-visible ~ label {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+.config-view-tabs label {
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--quiet);
+  cursor: pointer;
+}
+.config-view-tabs:has(#config-view-file:checked) label[for="config-view-file"],
+.config-view-tabs:has(#config-view-reference:checked) label[for="config-view-reference"] {
+  background: var(--paper);
+  color: var(--pine);
+  box-shadow: 0 1px 2px #16392f14;
+}
+.config-pane { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.config-panel:has(#config-view-reference:checked) #config-file-pane { display: none; }
+.config-panel:has(#config-view-file:checked) #config-reference { display: none; }
+.config-reference-pane { overflow: auto; }
+.config-reference-pane .config-guide { padding: 14px 20px; border-bottom: 1px solid var(--rule); }
+.config-reference-pane #config-reference-sections { padding-bottom: 8px; }
 .config-toolbar, .config-send, .config-guide, .config-footer {
   display: flex;
   align-items: center;
@@ -1668,12 +1709,12 @@ main .chat-job code { font-size: 12px; }
 }
 #config-messages {
   flex: 1 1 0;
-  min-height: 258px;
+  min-height: 320px;
   padding: 18px;
   overflow: auto;
   overflow-wrap: anywhere;
 }
-#config-messages p { margin: 0 0 12px; white-space: pre-wrap; }
+#config-messages > article > .markdown p:last-child { margin-bottom: 0; }
 #config-messages article + article {
   border-top: 1px solid var(--rule);
   padding-top: 16px;
@@ -1685,6 +1726,34 @@ main .chat-job code { font-size: 12px; }
   padding: 10px 12px;
   border-radius: 10px;
 }
+/* Agent replies (Markdown subset rendered by ui.render_markdown) */
+.markdown { overflow-wrap: anywhere; }
+.markdown p { margin: 0 0 10px; }
+.markdown p:last-child { margin-bottom: 0; }
+.markdown h1 { font-size: 18px; margin: 14px 0 6px; color: var(--pine); }
+.markdown h2 { font-size: 16px; margin: 14px 0 6px; color: var(--pine); }
+.markdown h3, .markdown h4, .markdown h5, .markdown h6 { font-size: 15px; margin: 14px 0 6px; color: var(--pine); }
+.markdown ul, .markdown ol { margin: 0 0 10px; padding-left: 22px; }
+.markdown li { margin: 2px 0; }
+.markdown li > ul, .markdown li > ol { margin: 2px 0; }
+.markdown blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--rule-strong); color: var(--quiet); }
+.markdown code {
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--mint-soft);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.markdown .markdown-code {
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  overflow: auto;
+  background: var(--surface-subtle);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+.markdown .markdown-code code { background: none; padding: 0; font-size: 12.5px; }
+.markdown a { color: var(--pine); }
+.chat-text.markdown { white-space: normal; }
 .config-pending {
   display: flex;
   align-items: center;
@@ -1802,9 +1871,10 @@ main:has(.config-layout) .ui-meta-strip { max-width: 60%; overflow-wrap: anywher
 main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
 #config-messages:has(> article .config-proposal, .config-folded[open] .config-proposal) { min-height: 368px; }
 @media (max-width: 820px) {
-  .config-layout { grid-template-columns: minmax(0, 1fr); }
+  .config-layout { grid-template-columns: minmax(0, 1fr); min-height: 0; }
   #config-messages { flex: auto; min-height: 0; max-height: 420px; }
   #config-text { min-height: 310px; }
+  .config-reference-pane { max-height: 420px; }
   #config-reference dl div { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 480px) {

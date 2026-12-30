@@ -1114,15 +1114,15 @@ def test_config_save_folds_completed_chat_turns_keeps_new_and_inflight_and_reset
         assert 'data-refresh-seconds=' not in saved_page.text
         assert "Configuration saved and active." in saved_page.text
         assert f'<details class="config-folded" id="config-folded-{first["id"]}">' in saved_page.text
-        # Second turn after save stays unfolded above Previous conversation
+        # Second turn after save stays unfolded below Previous conversation (chronological)
         after_first = _fields(saved_page)
         sent2 = client.post("/config", data=after_first | {"text": editor.active_text, "message": "Second question", "action": "ask"},
-                            headers=headers)
+                           headers=headers)
         assert sent2.status_code == 303
         second = _finished_turn(client)
         mixed = client.get("/config")
-        assert mixed.text.index("Second question") < mixed.text.index(f'id="config-folded-{first["id"]}"')
         assert mixed.text.index(f'id="config-folded-{first["id"]}"') < mixed.text.index("First question")
+        assert mixed.text.index("First question") < mixed.text.index("Second question")
         # Third turn stays in-flight while saving; save folds only finished turns (through second)
         after_second = _fields(mixed)
         sent3 = client.post("/config", data=after_second | {"text": editor.active_text, "message": "Third inflight", "action": "ask"},
@@ -1137,12 +1137,12 @@ def test_config_save_folds_completed_chat_turns_keeps_new_and_inflight_and_reset
             during_page = client.get(saved_during.headers["location"])
             assert 'data-refresh-seconds="3"' in during_page.text
             assert f'<details class="config-folded" id="config-folded-{second["id"]}">' in during_page.text
-            assert during_page.text.index("Third inflight") < during_page.text.index(f'id="config-folded-{second["id"]}"')
+            assert during_page.text.index(f'id="config-folded-{second["id"]}"') < during_page.text.index("Third inflight")
             assert "Waiting for the agent" in during_page.text
             # Also check /config?turn=3&until=... shows both inline waiting and folded prior turns
             turn_page = client.get(sent3.headers["location"])
             assert 'id="config-text"' in turn_page.text and 'data-refresh-seconds="3"' in turn_page.text
-            assert turn_page.text.index("Third inflight") < turn_page.text.index(f'id="config-folded-{second["id"]}"')
+            assert turn_page.text.index(f'id="config-folded-{second["id"]}"') < turn_page.text.index("Third inflight")
         finally:
             release.set()
         _finished_turn(client)
