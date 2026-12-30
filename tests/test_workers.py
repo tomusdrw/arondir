@@ -353,7 +353,7 @@ def test_only_final_failures_queue_a_diagnosis_without_opening_the_dashboard(que
     def run(self, job):
         self._event(job, "verification", check_number=1, exit_status=1)
         if outcome == "exception":
-            raise RuntimeError("private full exception")
+            raise RuntimeError("Unexpected failure with token ghp_secret1234567890")
         if outcome == "failed":
             job.update(status="failed", implementation_status="failed",
                        blocker="Verification check 1 failed with status 1")
@@ -377,7 +377,10 @@ def test_only_final_failures_queue_a_diagnosis_without_opening_the_dashboard(que
     marker, = (inbox.inbox_dir / "diagnoses").glob("*.json")
     assert len(json.loads(marker.read_text())) == 64
     assert run_diagnostics.process_diagnosis(config)
-    assert model_calls[0]["repo"] == "example/app" and "private full exception" not in str(model_calls)
+    assert model_calls[0]["repo"] == "example/app"
+    if outcome == "exception":
+        assert "Unexpected failure" in model_calls[0]["error"]
+        assert "ghp_secret1234567890" not in str(model_calls)
     assert len(model_calls) == 1 and len(alerts) == 1
     assert (inbox.logs_dir / f"diagnosis-{marker.stem}.json").is_file()
     run_diagnostics.schedule_failure(config, marker.stem)

@@ -262,7 +262,7 @@ def _job_source_url(repo, meta) -> str:
     return ""
 
 
-def process_job(job, action, trace, alerts, config=None, *, notify=True):
+def _job_scope(job) -> dict:
     repo = job.meta.get("target_repo", "")
     # Keep the task type and source link available in the bounded log tail for long assignments.
     scope_fields = {"job": job.key, "repo": repo, "work_type": job.meta.get("work_type", "implementation")}
@@ -272,6 +272,14 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
         scope_fields["pr"] = pr_url
     if issue_url := job.meta.get("source_issue_url"):
         scope_fields["issue"] = issue_url
+    if mcp_id := getattr(job, "mcp_id", None):
+        scope_fields["job_id"] = mcp_id
+    return scope_fields
+
+
+def process_job(job, action, trace, alerts, config=None, *, notify=True):
+    repo = job.meta.get("target_repo", "")
+    scope_fields = _job_scope(job)
 
     def report_fault(kind, detail, *, cause=None):
         url = _job_source_url(repo, job.meta)
@@ -280,7 +288,6 @@ def process_job(job, action, trace, alerts, config=None, *, notify=True):
 
     mcp_id = getattr(job, "mcp_id", None)
     if mcp_id:
-        scope_fields["job_id"] = mcp_id
         record = getattr(job, "record", None)
         mcp = record.get("mcp") if isinstance(record, dict) else None
         if isinstance(mcp, dict) and getattr(trace, "run_id", None):
@@ -407,20 +414,21 @@ def _finish_run(trace, config, success):
 def _execute_job(job, config, trace):
     """Keep the workflow, session log and alert context private to one assignment."""
     alerts = Alerts(Path(config["data_dir"]), config["email"], trace)
-    trace.emit("run.started")
     success = False
-    try:
-        worker = _workflow(config, QueueEvents(trace, alerts))
-        action = worker.run if trace.command == "run" else worker.monitor
-        success = process_job(job, action, trace, alerts, config, notify=trace.command == "run")
-    except Exception as exc:
-        trace.emit("run.failed", **error_fields(exc))
-        repo = job.meta.get("target_repo", "")
-        url = _job_source_url(repo, job.meta)
-        alerts.issue(job.key, "failed", f"{type(exc).__name__}. See the private run log for details.",
-                     repo=repo, url=url)
-    finally:
-        _finish_run(trace, config, success)
+    with trace.scope(**_job_scope(job)):
+        trace.emit("run.started")
+        try:
+            worker = _workflow(config, QueueEvents(trace, alerts))
+            action = worker.run if trace.command == "run" else worker.monitor
+            success = process_job(job, action, trace, alerts, config, notify=trace.command == "run")
+        except Exception as exc:
+            trace.emit("run.failed", **error_fields(exc))
+            repo = job.meta.get("target_repo", "")
+            url = _job_source_url(repo, job.meta)
+            alerts.issue(job.key, "failed", f"{type(exc).__name__}. See the private run log for details.",
+                         repo=repo, url=url)
+        finally:
+            _finish_run(trace, config, success)
     return success
 
 

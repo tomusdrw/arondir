@@ -20,9 +20,18 @@
 - After `run.finished`, queue a fingerprint in `inbox/diagnoses` for eligible
   failures. Use the same queue for manual requests after a same-origin CSRF
   check. Successful repairs and questions awaiting input skip automatic review.
-  The draft worker checks the active policy and reconstructs the evidence
-  from its own files. The model has no tools. The private answer
-  expires with the trace. Keep the web container's logs mount read-only.
+  `run_diagnostics` covers both repository check failures and non-repo
+  operational/scan failures (when `[mcp]` enables `jobs:read` and `jobs:submit`).
+  `dashboard_runs.safe_event_fields` is the single per-event allowlist shared by
+  `dashboard.py` and `run_diagnostics.py`. `_diagnostic_events` omits volatile
+  fields and `alert.*` events so identical repeated failures reuse
+  `_cached_ready` via `logs/diagnosis_index.json` (an O(1) `{fingerprint: run_id}`
+  index with no private text, pruned and validated against live `run-*.jsonl` /
+  `diagnosis-*.json` files on reuse and write) without calling the model again.
+  The draft worker checks the
+  active policy and reconstructs the evidence from its own files. The model has
+  no tools. The private answer expires with the trace. Keep the web container's
+  logs mount read-only.
 - Exercise the form, worker, redaction, retries and retention with
   `uv run pytest -q tests/test_run_diagnostics.py tests/test_dashboard_run.py`.
   Run `uv run pytest -q tests/test_dashboard.py -k browser` to check the
