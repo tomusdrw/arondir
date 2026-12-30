@@ -11,6 +11,7 @@ from . import review_checks, review_text
 from .github import SHA, GitHubError
 from .models import resolve_model
 from .review_commands import acknowledge, clear_manual_pr_reaction, start_manual_pr_reaction, start_pr_reaction
+from .review_config import CONFIDENCE_LEVELS, DEFAULT_MIN_CONFIDENCE
 from .review_diff import (
     DEFAULT_MAX_DIFF_CHUNKS,
     DEFAULT_PASS2_MAX_DIFF_BYTES,
@@ -86,7 +87,7 @@ def _truncate_bounded(text: str, limit: int) -> str:
 
 
 _GENERIC_ADVISORY_RULES = {"consistency", "review"}
-_CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
+_CONFIDENCE_RANK = {level: idx for idx, level in enumerate(CONFIDENCE_LEVELS)}
 _CONFIDENCE_MAX_DIFF_BYTES = 24_576
 _CONFIDENCE_MAX_SNIPPET_BYTES = 16_384
 _TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
@@ -184,11 +185,9 @@ def _load_checkout_snippets(
         snippet_text = "\n".join(f"{idx:4d}: {lines[idx - 1]}" for idx in range(start, end + 1))
         encoded = snippet_text.encode("utf-8")
         if used_bytes + len(encoded) > max_bytes:
-            remaining = max_bytes - used_bytes
-            if remaining < 200:
-                break
-            snippet_text = encoded[:remaining].decode("utf-8", errors="ignore").rstrip()
-            encoded = snippet_text.encode("utf-8")
+            # Skip snippets that would exceed the budget rather than truncating their tail
+            # and dropping the cited line while reporting a full start_line..end_line range.
+            continue
         used_bytes += len(encoded)
         snippets.append({
             "path": rel_path,
@@ -1860,7 +1859,7 @@ class ReviewMixin:
                     )
                     if merged is None:
                         return
-                min_confidence = reviews_cfg.get("min_confidence", "low")
+                min_confidence = reviews_cfg.get("min_confidence", DEFAULT_MIN_CONFIDENCE)
                 if (
                     min_confidence in _CONFIDENCE_RANK
                     and _CONFIDENCE_RANK[min_confidence] > 0

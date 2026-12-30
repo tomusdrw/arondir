@@ -17,6 +17,7 @@ from typing import Any, Iterable
 
 from .github import SHA
 from .harness import Harness
+from .review_config import CONFIDENCE_LEVELS, DEFAULT_MIN_CONFIDENCE
 from .review_diff import (
     DEFAULT_MAX_DIFF_CHUNKS,
     filter_prompt_diff,
@@ -514,7 +515,7 @@ def _build_bench_config(
     model_profiles: dict[str, dict[str, str]] | None = None,
     routes: dict[str, str] | None = None,
     max_diff_chunks: int = DEFAULT_MAX_DIFF_CHUNKS,
-    min_confidence: str = "low",
+    min_confidence: str = DEFAULT_MIN_CONFIDENCE,
 ) -> dict:
     resolved_rules_dir = str(Path(rules_dir).resolve()) if rules_dir else ""
     ep_spec: dict[str, str] = {"url": endpoint}
@@ -579,7 +580,7 @@ def run_case(
     model_profiles: dict[str, dict[str, str]] | None = None,
     routes: dict[str, str] | None = None,
     max_diff_chunks: int = DEFAULT_MAX_DIFF_CHUNKS,
-    min_confidence: str = "low",
+    min_confidence: str = DEFAULT_MIN_CONFIDENCE,
     skip_checks: bool = True,
     disable_pass2: bool = False,
     dry_run: bool = False,
@@ -1424,7 +1425,7 @@ def main(argv=None) -> int:
     run_p.add_argument("--rules-dir", default="")
     run_p.add_argument("--max-passes", type=int, default=4)
     run_p.add_argument("--max-diff-chunks", type=int, default=DEFAULT_MAX_DIFF_CHUNKS)
-    run_p.add_argument("--min-confidence", choices=("low", "medium", "high"), default="low")
+    run_p.add_argument("--min-confidence", choices=CONFIDENCE_LEVELS, default=DEFAULT_MIN_CONFIDENCE)
     run_p.add_argument("--model-profile", action="append", default=[], help="Extra named model profile LABEL=MODEL[:EFFORT]")
     run_p.add_argument("--route", action="append", default=[], help="Task routing override TASK=LABEL")
     run_p.add_argument("--instructions", default="")
@@ -1493,7 +1494,7 @@ def main(argv=None) -> int:
         }
         comparable_defaults = {
             "max_diff_chunks": DEFAULT_MAX_DIFF_CHUNKS,
-            "min_confidence": "low",
+            "min_confidence": DEFAULT_MIN_CONFIDENCE,
             "model_profiles": {},
             "routes": {},
         }

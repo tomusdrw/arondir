@@ -2111,6 +2111,31 @@ def test_load_checkout_snippets_blocks_symlinks_and_traversal(tmp_path):
     assert all("TOP_SECRET" not in s["snippet"] for s in snippets)
 
 
+def test_load_checkout_snippets_skips_over_budget_instead_of_tail_truncating(tmp_path):
+    from arondir.review import _load_checkout_snippets
+
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    (checkout / "a.ts").write_text("\n".join(f"const a{i} = '{'x' * 40}';" for i in range(1, 21)) + "\n", encoding="utf-8")
+    (checkout / "b.ts").write_text("\n".join(f"const b{i} = '{'y' * 40}';" for i in range(1, 21)) + "\n", encoding="utf-8")
+    (checkout / "c.ts").write_text("const c1 = 1;\nconst c2 = 2;\n", encoding="utf-8")
+
+    # Budget fits a.ts (~1080 bytes) + c.ts (~40 bytes), but cannot fit full b.ts (~1080 bytes).
+    snippets = _load_checkout_snippets(
+        checkout,
+        [
+            {"path": "a.ts", "line": 10},
+            {"path": "b.ts", "line": 18},
+            {"path": "c.ts", "line": 2},
+        ],
+        radius=25,
+        max_bytes=1300,
+    )
+    assert [s["path"] for s in snippets] == ["a.ts", "c.ts"]
+    assert "  10: const a10" in snippets[0]["snippet"]
+    assert "   2: const c2" in snippets[1]["snippet"]
+
+
 def test_confidence_filter_uses_pr_review_verify_routing_profile(tmp_path):
     from contextlib import contextmanager
 
