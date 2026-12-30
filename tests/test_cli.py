@@ -115,7 +115,7 @@ def test_monitor_advances_cursor_past_failing_assignment(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "components", lambda config, emit: (store, Worker()))
     p = configuration(tmp_path)
     with p.open("a") as f:
-        f.write("monitor_limit = 1\n")
+        f.write("scan_limit = 1\n")
     args = ["--config", str(p), "monitor"]
     assert cli.main(args) == 1
     assert cli.main(args) == 0

@@ -156,7 +156,7 @@ def test_measurement_is_isolated_and_frozen(tmp_path, sandbox):
         "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
         "models": {"default": {"endpoint": "default", "model": "test"}},
         "routing": {"default": "default"},
-        "timeout": 5,
+        "task_timeout": 5,
         "data_dir": str(tmp_path),
     }, lambda *a, **k: None)
     root = tmp_path / "source"
@@ -224,7 +224,7 @@ HTTPServer(("127.0.0.1", int(os.environ["PORT"])), App).serve_forever()
         "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
         "models": {"default": {"endpoint": "default", "model": "test"}},
         "routing": {"default": "default"},
-        "timeout": 10,
+        "task_timeout": 10,
         "data_dir": str(tmp_path),
         "toolchains": ["fixture"],
     }, lambda *a, **k: None)

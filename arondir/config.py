@@ -183,11 +183,11 @@ def _write_migrated_config(path: Path, text: str) -> None:
 
 
 def load(path: Path) -> dict:
-    from .models import migrate_legacy_config_text
+    from .config_migrate import migrate_config_text
 
     path = path.expanduser().absolute()
     raw_text = path.read_bytes().decode("utf-8")
-    text, changed = migrate_legacy_config_text(raw_text)
+    text, changed = migrate_config_text(raw_text)
     parsed = parse(text, path)
     if changed:
         try:
@@ -195,13 +195,28 @@ def load(path: Path) -> dict:
         except OSError as exc:
             if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM, errno.EBUSY):
                 print(
-                    f"Arondir: migrated legacy configuration in memory ({path} is read-only; "
-                    "update the host file to persist [endpoints], [models], and [routing]).",
+                    f"Arondir: migrated configuration in memory ({path} is read-only; "
+                    "update the host file to persist the migrated configuration).",
                     file=sys.stderr,
                 )
             else:
                 raise
     return parsed
+
+
+def _validate_pr_maintenance(settings, repo_groups, allowed):
+    defaults = {"auto_merge_assigned_prs": [], "trusted_review_bots": []}
+    if not isinstance(settings, dict) or settings.keys() - defaults.keys():
+        raise ValueError("pr_maintenance must be a table of recognized settings")
+    settings = defaults | settings
+    settings["auto_merge_assigned_prs"] = expand_groups(
+        settings["auto_merge_assigned_prs"], repo_groups, "pr_maintenance.auto_merge_assigned_prs",
+        ceiling=allowed,
+    )
+    settings["trusted_review_bots"] = _bot_login_list(
+        settings["trusted_review_bots"], "pr_maintenance.trusted_review_bots",
+    )
+    return settings
 
 
 def parse(text: str, path: Path, *, strict: bool = False) -> dict:
@@ -211,6 +226,21 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
 
     path = path.expanduser().absolute()
     config = tomllib.loads(text)
+    # Retired keys are defined once, in the migration that replaces them.
+    from .config_migrate import _OLD_MODEL_KEYS, _PR_MAINTENANCE_KEYS, _REVIEW_RENAMES, _TOP_RENAMES
+
+    retired = sorted(
+        (_OLD_MODEL_KEYS | set(_PR_MAINTENANCE_KEYS) | {"legacy_owner"}
+         | {old for old, _ in _TOP_RENAMES}) & config.keys()
+    )
+    if retired:
+        raise ValueError(f"retired top-level setting(s): {', '.join(retired)}; run the configuration migration")
+    if isinstance(config.get("reviews"), dict):
+        retired_reviews = sorted({old for old, _ in _REVIEW_RENAMES} & config["reviews"].keys())
+        if retired_reviews:
+            raise ValueError(
+                f"retired reviews setting(s): {', '.join(retired_reviews)}; run the configuration migration"
+            )
     if strict:
         from .config_schema import validate_fields
 
@@ -226,12 +256,8 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     if not allowed:
         raise ValueError("allowed_repos must list owner/repository or owner/* entries")
     config["allowed_repos"] = allowed
-    config["auto_merge_assigned_prs"] = expand_groups(
-        config.get("auto_merge_assigned_prs", []), config["repo_groups"],
-        "auto_merge_assigned_prs", ceiling=allowed,
-    )
-    config["trusted_review_bots"] = _bot_login_list(
-        config.get("trusted_review_bots", []), "trusted_review_bots",
+    config["pr_maintenance"] = _validate_pr_maintenance(
+        config.get("pr_maintenance", {}), config["repo_groups"], allowed,
     )
     data = config.get("data_dir", "~/.local/state/arondir")
     config["data_dir"] = str(Path(data).expanduser().resolve())
@@ -252,8 +278,8 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
             raise ValueError("github.specs in app mode requires a github.com remote or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
-    for key, default in (("timeout", 900), ("retention_days", 30), ("monitor_limit", 20), ("workers", 1),
-                         ("project_cache_limit_mib", 10240)):
+    for key, default in (("task_timeout", 900), ("github_timeout", 90), ("retention_days", 30), ("scan_limit", 20),
+                         ("workers", 1), ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
     if config["workers"] > MAX_WORKERS:

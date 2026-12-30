@@ -38,21 +38,23 @@ SCHEMA = _table(
     repo_groups={
         "type": "object",
         "description": "Named sets of exact repositories or owner/* patterns, referenced as group:<name> from "
-                       "allowed_repos, auto_merge_assigned_prs, reviews.trusted_repos and reviews.auto_review_repos.",
+                       "allowed_repos, pr_maintenance.auto_merge_assigned_prs, reviews.trusted_repos "
+                       "and reviews.auto_review_repos.",
         "additionalProperties": _field("array", 'Exact repositories or owner/* patterns, e.g. ["org/app", "team/*"].', minItems=1),
     },
     allowed_repos=_field("array", 'Allowed targets, e.g. ["org/app", "team/*", "group:core"].', minItems=1),
-    auto_merge_assigned_prs=_field(
-        "array", "Allowed repositories (or group: references) where assigning a PR to owner authorizes fixes and "
-                 "automatic merge. owner/* entries discover assigned PRs across the owner.", [],
+    pr_maintenance=_table(
+        auto_merge_assigned_prs=_field(
+            "array", "Allowed repositories (or group: references) where assigning a PR to owner authorizes fixes "
+                     "and automatic merge. owner/* entries discover assigned PRs across the owner.", [],
+        ),
+        trusted_review_bots=_field(
+            "array",
+            'GitHub App bot logins (e.g. ["wp-kodus[bot]"]) whose inline PR review comments and '
+            "change requests are trusted during PR maintenance despite author_association NONE.",
+            [],
+        ),
     ),
-    trusted_review_bots=_field(
-        "array",
-        'GitHub App bot logins (e.g. ["wp-kodus[bot]"]) whose inline PR review comments and '
-        "change requests are trusted during PR maintenance despite author_association NONE.",
-        [],
-    ),
-    legacy_owner=_field("string", "Previous owner ID for resuming existing claims."),
     specs_url=_field("string", "Private specifications repository for assignments and this file. Set in the deployment.", ""),
     specs_branch=_field("string", "Shared branch for assignments and this file. Set in the deployment.", "main"),
     data_dir=_field("string", "Private worker state. Must match the deployment.", "~/.local/state/arondir"),
@@ -101,10 +103,10 @@ SCHEMA = _table(
         "required": ["default"],
     },
     rules_file=_field("string", "Host path for OpenCode instructions. Empty disables them. Limit 16 KiB.", DEFAULT_RULES_FILE),
-    timeout=_field("integer", "Time limit for a model task, in seconds.", 900),
-    git_timeout=_field("integer", "Git and GitHub timeout in seconds. Defaults to 60 for the queue and 90 for targets."),
+    task_timeout=_field("integer", "Time limit for a model task or sandbox stage, in seconds.", 900),
+    github_timeout=_field("integer", "Timeout for Git and GitHub operations, in seconds.", 90),
     workers=_field("integer", "Maximum independent jobs that arondir serve can run at once.", 1, maximum=MAX_WORKERS),
-    monitor_limit=_field("integer", "Maximum assignments checked per monitoring pass.", 20),
+    scan_limit=_field("integer", "Maximum assignments and PRs checked per monitoring or review scan.", 20),
     max_repair_rounds=_field("integer", "Agent repair rounds after failed verification. Zero disables repairs.",
                              DEFAULT_REPAIR_ROUNDS, minimum=0),
     retention_days=_field("integer", "How long to keep logs and completed experiments, in days.", 30),
@@ -143,12 +145,12 @@ SCHEMA = _table(
                      "owner/* entries publish unsolicited reviews across the owner. "
                      "Requires github.pr_review set to app.", [],
         ),
-        auto_review_owner=_field("boolean", "Include PRs by the configured owner in auto_review_repos.", True),
-        auto_review_self=_field(
+        owner=_field("boolean", "Include PRs by the configured owner in auto_review_repos.", True),
+        self=_field(
             "boolean", "Give comment-only feedback on the reviewing app's own PRs in auto_review_repos.", True,
         ),
-        auto_review_bots=_field("boolean", "Include PRs by other bots in auto_review_repos.", False),
-        auto_review_drafts=_field(
+        bots=_field("boolean", "Include PRs by other bots in auto_review_repos.", False),
+        drafts=_field(
             "boolean", "Comment on drafts in auto_review_repos and review again when ready.", False,
         ),
         publish_checks=_field(
@@ -171,9 +173,9 @@ SCHEMA = _table(
             DEFAULT_MIN_CONFIDENCE,
             enum=list(CONFIDENCE_LEVELS),
         ),
-        config_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
-        config_branch=_field("string", "Trusted branch for the review policy.", "main"),
-        config_path=_field("string", "Relative TOML path for the review policy.", "arondir.toml"),
+        policy_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
+        policy_branch=_field("string", "Trusted branch for the review policy.", "main"),
+        policy_path=_field("string", "Relative TOML path for the review policy.", "arondir.toml"),
     ),
     email=_table(
         enabled=_field("boolean", "Send worker notifications.", False),

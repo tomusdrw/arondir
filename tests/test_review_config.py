@@ -28,12 +28,12 @@ def test_reviews_disabled_without_configuration(tmp_path):
     assert cfg["reviews"]["enabled"] is False
     assert cfg["reviews"]["trusted_repos"] == []
     assert cfg["reviews"]["auto_review_repos"] == []
-    assert cfg["reviews"]["auto_review_owner"] is True
-    assert cfg["reviews"]["auto_review_self"] is True
-    assert cfg["reviews"]["auto_review_bots"] is False
-    assert cfg["reviews"]["auto_review_drafts"] is False
+    assert cfg["reviews"]["owner"] is True
+    assert cfg["reviews"]["self"] is True
+    assert cfg["reviews"]["bots"] is False
+    assert cfg["reviews"]["drafts"] is False
     assert cfg["reviews"]["publish_checks"] is False
-    assert cfg["reviews"]["config_repo"] == ""
+    assert cfg["reviews"]["policy_repo"] == ""
 
 
 def test_specific_trust_within_an_allowed_organization(tmp_path):
@@ -56,7 +56,7 @@ def test_auto_review_is_an_explicit_app_only_repository_grant(tmp_path):
     assert cfg["reviews"]["trusted_repos"] == []
 
 
-@pytest.mark.parametrize("key", ["auto_review_owner", "auto_review_self", "auto_review_bots", "auto_review_drafts"])
+@pytest.mark.parametrize("key", ["owner", "self", "bots", "drafts"])
 def test_auto_review_filters_are_local_booleans(tmp_path, key):
     settings = APP + '[reviews]\nauto_review_repos = ["Org/App"]\n'
     config = config_for(tmp_path, settings + f"{key} = true")
@@ -104,10 +104,10 @@ def test_auto_review_requires_allowed_targets(tmp_path, target):
     "[reviews]\npoll_seconds = false", "[reviews]\npoll_seconds = 0",
     "[reviews]\ndelay_seconds = -1", "[reviews]\ninstructions = []",
     '[reviews]\ntrusted_repos = ["team/other"]',
-    '[reviews]\ntrusted_repos = ["org/.."]', '[reviews]\nconfig_repo = "org/*"',
-    '[reviews]\nconfig_repo = "org/.."', '[reviews]\nconfig_repo = "x@y.test/r"',
-    '[reviews]\nconfig_branch = "../other"', '[reviews]\nconfig_path = "/config.toml"',
-    '[reviews]\nconfig_path = "config/../worker.toml"', '[reviews]\nconfig_path = "README.md"',
+    '[reviews]\ntrusted_repos = ["org/.."]', '[reviews]\npolicy_repo = "org/*"',
+    '[reviews]\npolicy_repo = "org/.."', '[reviews]\npolicy_repo = "x@y.test/r"',
+    '[reviews]\npolicy_branch = "../other"', '[reviews]\npolicy_path = "/config.toml"',
+    '[reviews]\npolicy_path = "config/../worker.toml"', '[reviews]\npolicy_path = "README.md"',
 ])
 def test_local_policy_rejects_unsafe_targets_and_mistakes(tmp_path, snippet):
     with pytest.raises(ValueError, match="reviews"):
@@ -116,8 +116,8 @@ def test_local_policy_rejects_unsafe_targets_and_mistakes(tmp_path, snippet):
 
 def shared_config(tmp_path):
     return config_for(
-        tmp_path, '[reviews]\nenabled = true\nconfig_repo = "admin/policies"\n'
-        'config_branch = "production/eu"\nconfig_path = "worker/policy.toml"\n'
+        tmp_path, '[reviews]\nenabled = true\npolicy_repo = "admin/policies"\n'
+        'policy_branch = "production/eu"\npolicy_path = "worker/policy.toml"\n'
         'trusted_repos = ["Org/current"]\ninstructions = "test boundaries"\n',
     )
 
@@ -159,7 +159,7 @@ def test_load_live_policy_each_poll_without_mutating_local_policy(tmp_path):
     '[reviews]\npublish_checks = true',
     '[reviews]\nauto_review_repos = ["org/new"]',
     "allowed_repos = ['extra/*']\n[reviews]", "[other]", "",
-    '[reviews]\nconfig_repo = "other/elevated"', "[reviews]\nconfig_path = 'new.toml'",
+    '[reviews]\npolicy_repo = "other/elevated"', "[reviews]\npolicy_path = 'new.toml'",
     '[reviews]\ntrusted_repos = ["another/project"]', "[reviews]\npoll_seconds = 1",
     '[reviews]\nchecks = ["make check"]', '[reviews]\ndelay_seconds = -10',
     "[reviews]\ninstructions = 'private", pytest.param("[reviews]\n#" + ("x" * 65536), id="oversize"),
@@ -380,7 +380,7 @@ def test_generated_branch_must_never_target_the_policy_base(tmp_path, monkeypatc
     monkeypatch.setattr(review_config.uuid, "uuid4", lambda: fixed)
     branch = f"arondir/config-{fixed.hex}"
     source.branches[branch] = source.branches.pop(source.base)
-    source.base = config["reviews"]["config_branch"] = branch
+    source.base = config["reviews"]["policy_branch"] = branch
     file = tmp_path / "proposed.toml"
     file.write_text("[reviews]\nenabled = false\n")
     with pytest.raises(ValueError, match="branch"):

@@ -227,7 +227,7 @@ def _answer(config: dict, chat: dict, root: Path) -> None:
 
     max_wait = _MAX_ATTEMPTS * _ATTEMPT_TIMEOUT
     has_models = all(key in config for key in ("endpoints", "models", "routing"))
-    configured_timeout = resolve_model(config, "chat").timeout if has_models else config.get("timeout", max_wait)
+    configured_timeout = resolve_model(config, "chat").timeout if has_models else config.get("task_timeout", max_wait)
     remaining = min(configured_timeout, max_wait)
     deadline = time.monotonic() + remaining
     instructions = messages[0]["content"]

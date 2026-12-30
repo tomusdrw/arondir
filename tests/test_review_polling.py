@@ -15,7 +15,7 @@ class Polls:
     def __init__(self, path, count=20):
         self.root = path
         self.config = {"owner": "worker", "data_dir": str(path), "allowed_repos": ["acme/*"],
-                       "monitor_limit": 20, "reviews": {"enabled": True}}
+                       "scan_limit": 20, "reviews": {"enabled": True}}
         self.prs = {i: {
             "id": 100+i, "node_id": f"PR_{i}", "number": i, "state": "open", "user": {"login": "dev"},
             "title": f"PR {i}", "head": {"sha": "a" * 40}, "draft": False, "updated_at": "t0",
@@ -125,7 +125,7 @@ def test_failed_freshness_probe_falls_back_to_live_inspection(tmp_path, failure)
 
 def test_search_candidates_survive_batch_limit_and_recheck_scope(tmp_path):
     scans = Polls(tmp_path, 4)
-    scans.config["monitor_limit"] = 2
+    scans.config["scan_limit"] = 2
     scans.poll(0)
     scans.poll(30)
     assert scans.searches == [0]
@@ -200,7 +200,7 @@ def test_scheduled_reviews_still_run_on_time_and_new_evidence_wakes_early(tmp_pa
 
 def test_ledger_counts_candidates_beyond_batch_limit_without_logging_excluded_names(tmp_path):
     scans = Polls(tmp_path, 105)
-    scans.config["monitor_limit"] = 60
+    scans.config["scan_limit"] = 60
     scans.poll(100)
     ledger = json.loads((tmp_path / "public-state/reviews.json").read_text())["ledger"]
     first = ledger["scans"][0]
@@ -214,7 +214,7 @@ def test_ledger_counts_candidates_beyond_batch_limit_without_logging_excluded_na
 
 def test_full_refresh_does_not_repeat_pending_events_evicted_from_history(tmp_path):
     scans = Polls(tmp_path, 105)
-    scans.config["monitor_limit"] = 60
+    scans.config["scan_limit"] = 60
     path = tmp_path / "public-state/reviews.json"
     scans.poll(100)
     scans.poll(130)

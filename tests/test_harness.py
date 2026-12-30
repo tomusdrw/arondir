@@ -22,7 +22,7 @@ def model_config(endpoint: str, model: str, *, timeout: int = 5, **extra) -> dic
         "endpoints": {"default": {"url": endpoint}},
         "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": "high"}},
         "routing": {"default": "default"},
-        "timeout": timeout,
+        "task_timeout": timeout,
         **extra,
     }
 
@@ -389,7 +389,7 @@ class HarnessTests(unittest.TestCase):
                     },
                 },
                 "routing": {"default": "local-coder", "pr_review": "or-fast"},
-                "timeout": 900,
+                "task_timeout": 900,
                 "data_dir": directory,
                 "rules_file": "",
             }

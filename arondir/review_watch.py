@@ -85,7 +85,7 @@ class ReviewJob:
         if row.get("command", {}).get("action") == "review security":
             self.body += "\nPrioritize security issues, including authorization, data exposure and unsafe input handling."
         self.local = row.setdefault("local", {})
-        self.local["private_sources"] = [watch.policy["config_repo"]]
+        self.local["private_sources"] = [watch.policy["policy_repo"]]
         self.meta = row.setdefault("meta", {
             "work_type": "pr_review", "target_repo": row["repo"], "status": "in_progress",
             "source_pr_url": f'https://github.com/{row["repo"]}/pull/{row["number"]}',
@@ -240,10 +240,10 @@ class ReviewWatch:
         )) if app else []
         # Exact entries only until discover() expands owner/* patterns.
         self.auto_repos = [pattern for pattern in self.auto_patterns if not pattern.endswith("/*")]
-        self.auto_owner = local.get("auto_review_owner", True) is True
-        self.auto_self = local.get("auto_review_self", True) is True
-        self.auto_bots = local.get("auto_review_bots") is True
-        self.auto_drafts = local.get("auto_review_drafts") is True
+        self.auto_owner = local.get("owner", True) is True
+        self.auto_self = local.get("self", True) is True
+        self.auto_bots = local.get("bots") is True
+        self.auto_drafts = local.get("drafts") is True
         self.publish_checks = bool(app) and local.get("publish_checks") is True
         scope = digest([config["allowed_repos"], [app.app_id, app.installation_id] if app else None])
         if self.state.get("scope") != scope:
@@ -1018,7 +1018,7 @@ def _scan_reviews(watch, process, wake_only, force_scan):
     # Frequent deliveries for one PR must not displace quiet PRs from the regular rotation.
     cursor_key = "wake_cursor" if wake_only else "cursor"
     cursor = watch.state.get(cursor_key, "")
-    keys = sorted(candidates, key=lambda key: (key <= cursor, key))[:watch.config["monitor_limit"]]
+    keys = sorted(candidates, key=lambda key: (key <= cursor, key))[:watch.config["scan_limit"]]
     watch.scan.update(total=len(candidates), selected=len(keys))
     unchanged = set() if force_scan else watch.unchanged(keys, hints)
     for key in keys:

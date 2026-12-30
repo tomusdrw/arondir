@@ -25,7 +25,7 @@ def app_for(config, task):
         return None
     app = settings["app"]
     return _installation(app["id"], app["installation_id"], app.get("private_key_file"),
-                         config.get("git_timeout", 90))
+                         config.get("github_timeout", 90))
 
 
 @lru_cache(maxsize=4)

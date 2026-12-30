@@ -19,7 +19,8 @@ from .coordination import specs_git
 from .github import REPO, GitHub
 from .github_auth import APP_KEY_ENV, app_for
 from .local_model import ModelHTTPError, request_json
-from .models import endpoint_secret_envs, migrate_legacy_config_text, resolve_model
+from .config_migrate import migrate_config_text
+from .models import endpoint_secret_envs, resolve_model
 from .sandbox import HarnessError
 
 CONFIG_PATH = "arondir/config.toml"
@@ -252,7 +253,7 @@ class ConfigEditor:
                 raise EditorError(409, "The configuration was removed. Restore it in the specifications repository.")
             text = self.path.read_bytes().decode()
             try:
-                text, _ = migrate_legacy_config_text(text)
+                text, _ = migrate_config_text(text)
             except (ValueError, tomllib.TOMLDecodeError):
                 pass
         self._check_text(text)
@@ -277,7 +278,7 @@ class ConfigEditor:
     @staticmethod
     def _migrate_text(text):
         try:
-            return migrate_legacy_config_text(text)
+            return migrate_config_text(text)
         except (ValueError, tomllib.TOMLDecodeError) as exc:
             raise EditorError(422, str(exc), _error_line(text, str(exc))) from None
 
@@ -294,7 +295,7 @@ class ConfigEditor:
                     if git.write(
                         CONFIG_PATH,
                         text,
-                        message="Migrate Arondir configuration to multi-model format",
+                        message="Migrate Arondir configuration",
                         create=False,
                     ):
                         break

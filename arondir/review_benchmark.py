@@ -208,7 +208,7 @@ class ReplayWatch:
         self.policy = {
             "publish_checks": False,
             "instructions": instructions,
-            "config_repo": "",
+            "policy_repo": "",
         }
         self.events: list[tuple[str, str, int]] = []
 
@@ -537,7 +537,7 @@ def _build_bench_config(
         "endpoints": {"default": ep_spec},
         "models": models,
         "routing": routing,
-        "timeout": timeout,
+        "task_timeout": timeout,
         "rules_file": rules_file,
         "auto_prepare": False,
         "reviews": {
@@ -623,12 +623,12 @@ def run_case(
         replay_gh = ReplayGitHub(case, actor=_BENCH_ACTOR)
         job = ReplayJob(case, owner=_BENCH_ACTOR, instructions=instructions)
 
-        def git_factory(root, repo, owner, git_timeout):
+        def git_factory(root, repo, owner, github_timeout):
             return OfflineTargetGit(
                 root,
                 repo,
                 owner,
-                git_timeout,
+                github_timeout,
                 mirror=mirror,
                 base_sha=case["base_sha"],
                 head_sha=case["review_head_sha"],
@@ -1159,7 +1159,7 @@ def score_run_with_judge(
                     }
                 },
                 "routing": {"default": "default"},
-                "timeout": timeout,
+                "task_timeout": timeout,
                 "data_dir": td,
                 "rules_file": "",
             }

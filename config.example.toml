@@ -2,31 +2,27 @@
 # In user mode, the authenticated gh account must match this login.
 owner = "example-worker"
 allowed_repos = ["example-org/widget"]
-# Optional. In these exact repositories, assigning a PR to owner authorizes
-# verified fixes and automatic merging. Includes PRs already assigned.
-auto_merge_assigned_prs = []  # Example: ["example-org/widget", "group:core"]
-# Optional. GitHub App bot logins (ending in [bot]) whose inline PR review comments
-# and change requests are trusted during PR maintenance despite author_association NONE.
-trusted_review_bots = []  # Example: ["wp-kodus[bot]"]
 specs_url = "https://github.com/example-org/private-assignments.git"
 specs_branch = "main"
 # Set ARONDIR_CONFIG_SYNC=1 on the worker to edit arondir/config.toml
 # in the same private repository and branch as assignments.
 # An empty specs_url enables standalone manual assignments.
-# legacy_owner = "<stable-owner-id>"
 data_dir = "~/.local/state/arondir"
 
-# Arondir czyta plik UTF-8 na hoście przed każdym zadaniem OpenCode, także recenzją.
-# Ścieżki względne liczy od katalogu tego pliku TOML.
-# Pusty ciąg "" lub same białe znaki wyłączają reguły.
-# Jeśli pliku brakuje lub przekracza 16 KiB,
-# Arondir zapisze ostrzeżenie i przekaże zadanie bez reguł.
+# Host UTF-8 instructions file read before every OpenCode task, including reviews.
+# Relative paths resolve from this TOML file's directory. An empty string or
+# whitespace only disables the rules. If the file is missing or over 16 KiB,
+# Arondir logs a warning and runs the task without rules.
 rules_file = "~/.config/agents/AGENTS.md"
-# Default timeout in seconds for sandbox checks and model profiles without their own timeout.
-timeout = 900
+# Default timeout in seconds for model tasks and sandbox stages.
+# A model profile with its own timeout overrides this for model calls.
+task_timeout = 900
+# Timeout in seconds for Git and GitHub operations.
+github_timeout = 90
 # Accepts 1–64. Set to 2 to run two independent jobs in one arondir serve process.
 workers = 1
-monitor_limit = 20
+# Maximum assignments and PRs checked per monitoring or review scan.
+scan_limit = 20
 # Agent edits and full rechecks after failed verification. Set to 0 to disable.
 max_repair_rounds = 4
 retention_days = 30
@@ -42,12 +38,21 @@ toolchains = []
 # Loopback endpoints allow http or https; remote endpoints require https.
 # Supply API keys via host environment variables referenced by api_key_env, never in TOML.
 # Named repo groups, referenced as group:<name> in allowed_repos,
-# auto_merge_assigned_prs, reviews.trusted_repos and reviews.auto_review_repos.
+# pr_maintenance.auto_merge_assigned_prs, reviews.trusted_repos and reviews.auto_review_repos.
 # Entries are exact repos or owner/* patterns; a wildcard opt-in is only
 # accepted when allowed_repos contains the same owner/* pattern.
 [repo_groups]
 # core = ["example-org/widget", "example-org/api"]
 # all_example = ["example-org/*"]
+
+# PR maintenance: fixing and merging PRs assigned to owner.
+[pr_maintenance]
+# Optional. In these exact repositories, assigning a PR to owner authorizes
+# verified fixes and automatic merging. Includes PRs already assigned.
+auto_merge_assigned_prs = []  # Example: ["example-org/widget", "group:core"]
+# Optional. GitHub App bot logins (ending in [bot]) whose inline PR review comments
+# and change requests are trusted during PR maintenance despite author_association NONE.
+trusted_review_bots = []  # Example: ["wp-kodus[bot]"]
 
 [endpoints.local]
 url = "http://127.0.0.1:8080/v1"
@@ -123,10 +128,10 @@ trusted_repos = []  # Approve requests and commands, e.g. ["example-org/widget"]
 # Each entry authorizes public reviews without a request. Use exact names
 # covered by allowed_repos and set github.pr_review = "app".
 auto_review_repos = []  # E.g. ["example-org/widget"]
-auto_review_owner = true  # Include PRs opened by the configured owner.
-auto_review_self = true  # Comment on the app's own PRs without approving or requesting changes.
-auto_review_bots = false  # Include PRs from other bots if enabled.
-auto_review_drafts = false  # Enable feedback on drafts and review again when ready.
+owner = true  # Include PRs opened by the configured owner.
+self = true  # Comment on the app's own PRs without approving or requesting changes.
+bots = false  # Include PRs from other bots if enabled.
+drafts = false  # Enable feedback on drafts and review again when ready.
 # The app acknowledges accepted commands with reactions (Issues write access).
 publish_checks = false  # Show checks for requested and automatic app reviews (Checks write access).
 # instructions = "Pay particular attention to migrations and backward compatibility."
@@ -135,9 +140,9 @@ publish_checks = false  # Show checks for requested and automatic app reviews (C
 # max_diff_chunks = 3  # Maximum package/directory diff chunks (1..6) for large PR blocking passes.
 # min_confidence = "low"  # Minimum finding confidence ("low", "medium", "high"); "medium" enables a local self-calibration filter.
 # Optional shared policy, read from a trusted GitHub branch on each poll.
-# config_repo = "example-org/arondir-policy"
-# config_branch = "main"
-# config_path = "arondir.toml"
+# policy_repo = "example-org/arondir-policy"
+# policy_branch = "main"
+# policy_path = "arondir.toml"
 
 [email]
 enabled = false

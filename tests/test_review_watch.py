@@ -103,10 +103,10 @@ class Scenario:
     def __init__(self, path):
         self.github = GitHub()
         self.root = path
-        self.config = {"owner": "worker", "data_dir": str(path), "allowed_repos": ["acme/*"], "monitor_limit": 20,
+        self.config = {"owner": "worker", "data_dir": str(path), "allowed_repos": ["acme/*"], "scan_limit": 20,
                        "auto_prepare": False,
                        "reviews": {"enabled": True, "delay_seconds": 90, "trusted_repos": ["Acme/Lib"],
-                                   "instructions": "Examine overflow", "config_repo": "", "poll_seconds": 30}}
+                                   "instructions": "Examine overflow", "policy_repo": "", "poll_seconds": 30}}
         self.prompts = []
         self.during_review = lambda: None
 
@@ -391,7 +391,7 @@ def test_review_runs_configured_checks_without_discovery_and_isolates_writes(cas
         "endpoints": {"default": {"url": "http://127.0.0.1/v1"}},
         "models": {"default": {"endpoint": "default", "model": "test"}},
         "routing": {"default": "default"},
-        "timeout": 5,
+        "task_timeout": 5,
         "data_dir": str(case.root),
         "toolchains": ["test"],
     }, lambda *a, **k: None)
@@ -778,7 +778,7 @@ def test_comment_added_before_model_runs_is_only_considered_once(case):
 
 
 def test_unsubmitted_verdict_is_not_replayed_under_changed_remote_rules(case):
-    case.config["reviews"]["config_repo"] = "acme/policy"
+    case.config["reviews"]["policy_repo"] = "acme/policy"
     contents = "[reviews]\ninstructions='Check queues'"
     def api(path, payload):
         return {"data": {"repository": {"nameWithOwner": "acme/policy", "ref": {"target": {
@@ -816,7 +816,7 @@ def test_fast_wake_respects_limit_and_preserves_unconsumed_hints(case):
     folder.mkdir(parents=True)
     for n in (6, 7):
         (folder / f"{n:032x}.json").write_text(json.dumps({"repo": "Acme/Lib", "number": n}))
-    case.config["monitor_limit"] = 1
+    case.config["scan_limit"] = 1
     case.github.review_requests = lambda login: []
     live = case.github.pull
     case.github.pull = lambda repo, number: live(repo, number) if number == 7 else {"state": "closed"}
@@ -829,7 +829,7 @@ def test_fast_wake_respects_limit_and_preserves_unconsumed_hints(case):
 
 def test_approval_beyond_scan_limit_still_wakes_worker(case):
     case.config["reviews"]["trusted_repos"] = []
-    case.config["monitor_limit"] = 1
+    case.config["scan_limit"] = 1
     case.poll()
     case.command("approve")
     live = case.github.pull
@@ -874,7 +874,7 @@ def test_webhook_replaced_during_scan_is_not_lost(case):
 
 
 def test_shared_rules_are_not_a_source_of_authority_to_expand_the_allowlist(case):
-    case.config["reviews"]["config_repo"] = "acme/policy"
+    case.config["reviews"]["policy_repo"] = "acme/policy"
     contents = "[reviews]\ntrusted_repos=['random/lib']"
     case.github.api = lambda *a: {"data": {"repository": {"nameWithOwner": "acme/policy", "ref": {"target": {
         "oid": "a" * 40, "file": {"mode": 0o100644, "object": {
@@ -891,7 +891,7 @@ def test_dashboard_distinguishes_shared_pause_from_local_disable(case, monkeypat
     from arondir.dashboard_reviews import render
     from arondir.review_config import validate_reviews
 
-    case.config["reviews"]["config_repo"] = "acme/policy"
+    case.config["reviews"]["policy_repo"] = "acme/policy"
     monkeypatch.setattr("arondir.review_watch.effective_reviews",
                         lambda cfg, github: validate_reviews(cfg) | {"enabled": False})
     for local_enabled in (True, False):
@@ -1137,7 +1137,7 @@ def test_transient_post_failure_retries_same_intent_only_after_backoff(case):
 
 
 def test_frequent_webhooks_cannot_starve_other_prs_in_periodic_scans(case):
-    case.config["monitor_limit"] = 1
+    case.config["scan_limit"] = 1
     case.config["reviews"]["delay_seconds"] = 0
     case.poll()
     live = case.github.pull
@@ -1152,7 +1152,7 @@ def test_frequent_webhooks_cannot_starve_other_prs_in_periodic_scans(case):
 
 
 def test_wakeups_do_not_reset_the_periodic_cursor(case):
-    case.config["monitor_limit"] = 1
+    case.config["scan_limit"] = 1
     case.config["reviews"]["delay_seconds"] = 0
     case.poll()
     live = case.github.pull
@@ -1595,13 +1595,13 @@ def test_auto_review_skips_bots_until_opted_in_and_preserves_ignore(checked_case
     gh.data["user"] = user
     case.poll()
     assert not case.prompts and not gh.runs and not case.state()["requests"]
-    case.config["reviews"]["auto_review_bots"] = True
+    case.config["reviews"]["bots"] = True
     case.poll(1)
     assert len(gh.submissions) == len(gh.runs) == 1
     case.command("ignore")
-    case.config["reviews"]["auto_review_bots"] = False
+    case.config["reviews"]["bots"] = False
     case.poll(2)
-    case.config["reviews"]["auto_review_bots"] = True
+    case.config["reviews"]["bots"] = True
     _comment(case, "@green-elf rereview")
     case.poll(3)
     assert len(gh.submissions) == 1 and case.state()["requests"][0]["status"] == "ignored"
@@ -1629,12 +1629,12 @@ def test_toggling_bot_feedback_preserves_the_last_unsolicited_review(checked_cas
     case = checked_case
     gh = case.github
     gh.data["user"] = {"login": "automation", "type": "Bot"}
-    case.config["reviews"]["auto_review_bots"] = True
+    case.config["reviews"]["bots"] = True
     case.poll()
-    case.config["reviews"]["auto_review_bots"] = False
+    case.config["reviews"]["bots"] = False
     case.poll(1)
     assert case.state()["requests"][0]["detail"].startswith("Automatic reviews paused")
-    case.config["reviews"]["auto_review_bots"] = True
+    case.config["reviews"]["bots"] = True
     case.poll(2)
     assert len(gh.submissions) == len(gh.runs) == 1
 
@@ -1642,7 +1642,7 @@ def test_toggling_bot_feedback_preserves_the_last_unsolicited_review(checked_cas
 def test_excluded_bot_request_never_inherits_draft_access_or_automatic_consent(checked_case):
     case = checked_case
     gh = case.github
-    case.config["reviews"].update(auto_review_drafts=True, trusted_repos=["acme/lib"])
+    case.config["reviews"].update(drafts=True, trusted_repos=["acme/lib"])
     gh.data.update(user={"login": "deps[bot]"}, draft=True)
     gh.request()
     case.poll()
@@ -1656,7 +1656,7 @@ def test_excluded_bot_request_never_inherits_draft_access_or_automatic_consent(c
 
 def test_owner_opt_out_keeps_existing_owner_consent_boundary(checked_case):
     case = checked_case
-    case.config["reviews"].update(auto_review_owner=False, trusted_repos=["acme/lib"])
+    case.config["reviews"].update(owner=False, trusted_repos=["acme/lib"])
     case.github.data["user"]["login"] = "Worker"
     _comment(case, "@green-elf review")
     case.poll()
@@ -1666,7 +1666,7 @@ def test_owner_opt_out_keeps_existing_owner_consent_boundary(checked_case):
 @pytest.mark.parametrize("change", [{"state": "closed"}, {"merged": True}])
 def test_auto_review_filters_cannot_enable_closed_reviews(checked_case, change):
     case = checked_case
-    case.config["reviews"].update(auto_review_owner=True, auto_review_bots=True, auto_review_drafts=True)
+    case.config["reviews"].update(owner=True, bots=True, drafts=True)
     case.github.data.update(change)
     case.poll()
     assert not case.prompts and not case.github.runs
@@ -1708,15 +1708,15 @@ def test_self_feedback_filter_is_independent_of_bot_owner_and_draft_settings(che
     case = checked_case
     gh = case.github
     gh.data["user"]["login"] = gh.login()
-    case.config["reviews"].update(auto_review_owner=False, auto_review_bots=True, auto_review_self=False)
+    case.config["reviews"].update(owner=False, bots=True, self=False)
     _comment(case, "@green-elf review")
     case.poll()
     assert not case.prompts and not gh.runs and not case.state()["requests"]
-    case.config["reviews"]["auto_review_self"] = True
+    case.config["reviews"]["self"] = True
     gh.data["draft"] = True
     case.poll(1)
     assert not gh.submissions
-    case.config["reviews"]["auto_review_drafts"] = True
+    case.config["reviews"]["drafts"] = True
     case.poll(2)
     gh.data["draft"] = False
     case.poll(3)
@@ -1832,7 +1832,7 @@ def test_paused_receipt_lookup_has_a_persistent_deadline(checked_case, pause, no
     if pause == "ignore":
         case.command("ignore")
     else:
-        case.config["reviews"]["auto_review_self"] = False
+        case.config["reviews"]["self"] = False
     reads = []
     gh.reviews = lambda *a: reads.append(True) or gh.submissions
     gh.review = lambda *a: pytest.fail("A paused review must never be resubmitted")
@@ -1856,7 +1856,7 @@ def test_opt_out_rechecks_a_paused_intent_before_retiring_it(checked_case):
     gh.lose_response = True
     assert not case.poll(supervised=True)
     receipt = gh.submissions.pop()
-    case.config["reviews"]["auto_review_self"] = False
+    case.config["reviews"]["self"] = False
     assert case.poll(1)
     gh.submissions.append(receipt)
     case.config["reviews"]["auto_review_repos"] = []
@@ -1876,7 +1876,7 @@ def test_failed_paused_lookup_backs_off_without_cancelling_the_check(checked_cas
     if pause == "ignore":
         case.command("ignore")
     else:
-        case.config["reviews"]["auto_review_self"] = False
+        case.config["reviews"]["self"] = False
     reads = []
 
     def reviews(repo, number):
@@ -1981,7 +1981,7 @@ def test_app_pr_recovers_only_a_matching_receipt_after_opt_out(checked_case, wit
     if withdrawal == "repo":
         case.config["reviews"].update(auto_review_repos=[], trusted_repos=["acme/lib"])
     else:
-        case.config["reviews"]["auto_review_self"] = False
+        case.config["reviews"]["self"] = False
     gh.review = lambda *a: pytest.fail("No new submission after withdrawal")
     assert case.poll(301) and case.poll(302)
     assert len(case.prompts) == len(gh.runs) == 1
@@ -2067,7 +2067,7 @@ def test_app_pr_recovery_only_allows_authorized_comments(checked_case, change):
     pending = state["requests"]["acme/lib#7"]["local"]["pending"]
     assert pending["payload"]["event"] == "COMMENT"
     if change == "disable":
-        case.config["reviews"]["auto_review_self"] = False
+        case.config["reviews"]["self"] = False
     elif change == "invalid_outcome":
         pending["outcome"] = "approved"
         path.write_text(json.dumps(state))
@@ -2100,7 +2100,7 @@ def test_app_pr_does_not_inherit_a_successful_check_from_an_earlier_author(check
     assert gh.runs[0]["details_url"] == gh.submissions[1]["html_url"]
 
 
-def test_auto_review_owner_filter_is_independent_and_rechecked_during_ci(checked_case):
+def test_owner_filter_is_independent_and_rechecked_during_ci(checked_case):
     case = checked_case
     gh = case.github
     gh.data.update(user={"login": "WoRkEr", "type": "User"}, node_id="PR1")
@@ -2109,13 +2109,13 @@ def test_auto_review_owner_filter_is_independent_and_rechecked_during_ci(checked
     case.poll()
     case.poll(1)
     assert gh.runs[0]["status"] == "in_progress"
-    case.config["reviews"].update(auto_review_owner=False, auto_review_bots=True)
+    case.config["reviews"].update(owner=False, bots=True)
     case.poll(2)
     assert gh.runs[0]["conclusion"] == "cancelled"
     gh.fail_ci = False
     case.poll(31)
     assert not gh.submissions
-    case.config["reviews"]["auto_review_owner"] = True
+    case.config["reviews"]["owner"] = True
     case.poll(32)
     assert len(gh.submissions) == 1 and gh.runs[-1]["conclusion"] == "success"
 
@@ -2129,7 +2129,7 @@ def test_auto_review_draft_feedback_is_neutral_until_ready_on_same_commit(checke
     gh.fail_ci = True
     case.poll(0)
     assert not gh.runs and not gh.submissions
-    case.config["reviews"]["auto_review_drafts"] = True
+    case.config["reviews"]["drafts"] = True
     finding = {"path": "lib.py", "line": 1, "body": "Check the boundary."}
     case.ask = lambda *args: json.dumps({"verdict": verdict, "body": "Feedback", "findings": [finding]})
     case.poll(1)
@@ -2154,7 +2154,7 @@ def test_comment_only_reviews_validate_the_normalized_verdict(checked_case, reas
     gh = case.github
     if reason == "draft":
         gh.data["draft"] = True
-        case.config["reviews"]["auto_review_drafts"] = True
+        case.config["reviews"]["drafts"] = True
     else:
         gh.data["user"]["login"] = gh.login()
     case.ask = lambda *args: json.dumps({"verdict": "REQUEST_CHANGES", "body": "Summary only."})
@@ -2167,7 +2167,7 @@ def test_comment_only_reviews_validate_the_normalized_verdict(checked_case, reas
 def test_auto_review_rechecks_draft_state_before_posting(checked_case, draft):
     case = checked_case
     gh = case.github
-    case.config["reviews"]["auto_review_drafts"] = True
+    case.config["reviews"]["drafts"] = True
     gh.data["draft"] = draft
     # Each live GitHub read returns its own snapshot.
     gh.pull = lambda repo, number: gh.data.copy()
@@ -2190,7 +2190,7 @@ def test_auto_review_rechecks_author_before_posting(checked_case):
 def test_auto_review_does_not_recreate_a_draft_check_after_ready(checked_case):
     case = checked_case
     gh = case.github
-    case.config["reviews"]["auto_review_drafts"] = True
+    case.config["reviews"]["drafts"] = True
     gh.data["draft"] = True
     original = gh.api
 
@@ -2209,7 +2209,7 @@ def test_auto_review_does_not_recreate_a_draft_check_after_ready(checked_case):
 
 def test_auto_review_draft_flag_does_not_change_requested_reviews(app_case):
     case = app_case
-    case.config["reviews"].update(auto_review_drafts=True, auto_review_owner=True)
+    case.config["reviews"].update(drafts=True, owner=True)
     case.github.data["draft"] = True
     _comment(case, "@green-elf review")
     case.poll()
@@ -2287,7 +2287,7 @@ def test_auto_review_never_uses_effective_policy_to_expand_local_authority(app_c
 
 def test_auto_review_keeps_uninspected_prs_across_discovery_windows_and_restarts(auto_case):
     case = auto_case
-    case.config["monitor_limit"] = 1
+    case.config["scan_limit"] = 1
     gh = case.github
     pages = []
     inspected = []
@@ -2352,7 +2352,7 @@ def test_auto_review_pauses_full_backlog_and_resumes_without_losing_a_page(auto_
     case = auto_case
     gh = case.github
     client = Client()
-    case.config["monitor_limit"] = 1
+    case.config["scan_limit"] = 1
     monkeypatch.setattr("arondir.review_watch._AUTO_BACKLOG_LIMIT", 100)
     pages, inspected = [], []
 
@@ -2375,7 +2375,7 @@ def test_auto_review_pauses_full_backlog_and_resumes_without_losing_a_page(auto_
     path = case.root / "review-watch.json"
     assert case.poll()
     assert pages == [None] and len(json.loads(path.read_text())["auto_scan"]["backlog"]) == 99
-    case.config["monitor_limit"] = 100
+    case.config["scan_limit"] = 100
     assert case.poll(121)
     assert pages == [None] and not json.loads(path.read_text())["auto_scan"]["backlog"]
     assert case.poll(242)
@@ -2392,7 +2392,7 @@ def test_auto_review_bounds_legacy_backlogs_and_restarts_the_affected_cursor(aut
     }}
     path.write_text(json.dumps(state))
     monkeypatch.setattr("arondir.review_watch._AUTO_BACKLOG_LIMIT", 2)
-    case.config["monitor_limit"] = 1
+    case.config["scan_limit"] = 1
     case.github.open_review_pulls = lambda *a, **kw: ([], set())
     case.github.pull = lambda repo, n: dict(case.github.data, number=n, state="closed")
     assert not case.poll(121)
@@ -2734,7 +2734,7 @@ def test_auto_review_check_tracks_the_published_review_and_inline_findings(check
 def test_accepted_review_finishes_its_check_before_a_later_change(checked_case, change):
     case = checked_case
     gh = case.github
-    case.config["reviews"].update(auto_review_drafts=True, delay_seconds=0)
+    case.config["reviews"].update(drafts=True, delay_seconds=0)
     gh.data["node_id"] = "PR1"
     gh.review_activity = lambda ids, owner: {"PR1": _saved_review(case)["idle"]["signal"]}
     _comment(case, "@green-elf review")
