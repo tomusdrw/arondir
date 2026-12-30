@@ -17,12 +17,19 @@ from typing import Any, Iterable
 
 from .github import SHA
 from .harness import Harness
+from .review_diff import (
+    DEFAULT_MAX_DIFF_CHUNKS,
+    filter_prompt_diff,
+    prepare_pass_diff_chunks,
+    split_unified_diff,
+)
 from .review_rules import (
     global_rules_digest,
     hide_head_instructions,
     plan_review_passes,
     render_pass_rules,
     resolve_review_rules,
+    rule_matches_path,
 )
 from .targetgit import TargetGit, TargetGitError
 from .workflow import Workflow
@@ -449,6 +456,44 @@ def _select_cases(dataset: dict, cases_arg: str | None) -> list[dict]:
     return selected
 
 
+def _parse_model_profiles(specs: Iterable[str] | None) -> dict[str, dict[str, str]]:
+    """Parse repeatable LABEL=MODEL[:EFFORT] specs into named model profile configs."""
+    profiles: dict[str, dict[str, str]] = {}
+    for raw in specs or ():
+        if "=" not in raw:
+            raise ValueError(f"Invalid --model-profile {raw!r}; expected LABEL=MODEL[:EFFORT]")
+        label, target = raw.split("=", 1)
+        label = label.strip()
+        target = target.strip()
+        if not label or not target:
+            raise ValueError(f"Invalid --model-profile {raw!r}; expected LABEL=MODEL[:EFFORT]")
+        if ":" in target:
+            model_name, effort = target.rsplit(":", 1)
+            effort = effort.strip() or "default"
+        else:
+            model_name, effort = target, "default"
+        profiles[label] = {
+            "endpoint": "default",
+            "model": model_name.strip(),
+            "reasoning_effort": effort,
+        }
+    return profiles
+
+
+def _parse_routes(specs: Iterable[str] | None) -> dict[str, str]:
+    """Parse repeatable TASK=LABEL specs into routing overrides."""
+    routes: dict[str, str] = {}
+    for raw in specs or ():
+        if "=" not in raw:
+            raise ValueError(f"Invalid --route {raw!r}; expected TASK=LABEL")
+        task, label = raw.split("=", 1)
+        task, label = task.strip(), label.strip()
+        if not task or not label:
+            raise ValueError(f"Invalid --route {raw!r}; expected TASK=LABEL")
+        routes[task] = label
+    return routes
+
+
 def _build_bench_config(
     data_dir: Path,
     *,
@@ -463,24 +508,30 @@ def _build_bench_config(
     instructions: str,
     rules_file: str,
     api_key_env: str | None = None,
+    model_profiles: dict[str, dict[str, str]] | None = None,
+    routes: dict[str, str] | None = None,
+    max_diff_chunks: int = DEFAULT_MAX_DIFF_CHUNKS,
 ) -> dict:
     resolved_rules_dir = str(Path(rules_dir).resolve()) if rules_dir else ""
     ep_spec: dict[str, str] = {"url": endpoint}
     if api_key_env:
         ep_spec["api_key_env"] = api_key_env
+    models = {
+        "default": {
+            "endpoint": "default",
+            "model": model,
+            "reasoning_effort": reasoning_effort,
+        },
+        **(model_profiles or {}),
+    }
+    routing = {"default": "default", **(routes or {})}
     return {
         "owner": owner,
         "allowed_repos": [repo],
         "data_dir": str(data_dir),
         "endpoints": {"default": ep_spec},
-        "models": {
-            "default": {
-                "endpoint": "default",
-                "model": model,
-                "reasoning_effort": reasoning_effort,
-            }
-        },
-        "routing": {"default": "default"},
+        "models": models,
+        "routing": routing,
         "timeout": timeout,
         "rules_file": rules_file,
         "auto_prepare": False,
@@ -488,6 +539,7 @@ def _build_bench_config(
             "enabled": True,
             "rules_dir": resolved_rules_dir,
             "max_passes": max_passes,
+            "max_diff_chunks": max_diff_chunks,
             "instructions": instructions,
         },
         "_review_rules_dir_explicit": bool(resolved_rules_dir),
@@ -519,6 +571,9 @@ def run_case(
     instructions: str = "",
     rules_file: str = "",
     api_key_env: str | None = None,
+    model_profiles: dict[str, dict[str, str]] | None = None,
+    routes: dict[str, str] | None = None,
+    max_diff_chunks: int = DEFAULT_MAX_DIFF_CHUNKS,
     skip_checks: bool = True,
     disable_pass2: bool = False,
     dry_run: bool = False,
@@ -553,6 +608,9 @@ def run_case(
             instructions=instructions,
             rules_file=rules_file,
             api_key_env=api_key_env,
+            model_profiles=model_profiles,
+            routes=routes,
+            max_diff_chunks=max_diff_chunks,
         )
         replay_gh = ReplayGitHub(case, actor=_BENCH_ACTOR)
         job = ReplayJob(case, owner=_BENCH_ACTOR, instructions=instructions)
@@ -576,6 +634,8 @@ def run_case(
             checkout = target.prepare(case["review_head_sha"], fresh=True)
             hide_head_instructions(target, checkout)
             patch = target.text("diff", "--no-ext-diff", f"{case['base_sha']}...{case['review_head_sha']}", "--")
+            diff_files = split_unified_diff(patch)
+            filtered_files, omitted_summaries = filter_prompt_diff(diff_files) if diff_files else ([], [])
             closing_issues = replay_gh.closing_issues(case["repo"], pr_num)
             resolved = resolve_review_rules(
                 target,
@@ -589,7 +649,7 @@ def run_case(
             passes, capped = plan_review_passes(
                 resolved.rules,
                 max_passes=max_passes,
-                default_model=config["routing"]["default"],
+                default_model=config["routing"].get("pr_review") or config["routing"]["default"],
             )
             wf = BenchmarkWorkflow(config, None, emit, github=replay_gh, git_factory=git_factory, skip_checks=True)
             pass_plans = []
@@ -608,30 +668,52 @@ def run_case(
                     r.requires_issues or r.id == "closing-issues" for r in pass_rules
                 )
                 advisory_only = bool(pass_rules) and all(rule.severity == "advisory" for rule in pass_rules)
-                prompt = wf._build_pass_prompt(
-                    job,
-                    case["review_head_sha"],
-                    None,
-                    case["base_sha"],
-                    replay_gh.pull(case["repo"], pr_num),
-                    {"checks": [], "thread": [], "inline": [], "prior_reviews": [], "required_checks": [], "thread_state": []},
-                    patch,
-                    "No local checks selected.",
-                    pass_name,
-                    t_json,
-                    u_json,
-                    closing_issues,
-                    include_closing_issues=include_issues,
-                    allow_question=allow_question,
-                    advisory_only=advisory_only,
+                pass_model_label = (
+                    next((r.model for r in pass_rules if r.model), None)
+                    or config["routing"].get("pr_review")
+                    or config["routing"]["default"]
                 )
-                leaks.extend(_check_prompt_leakage(case, prompt))
+                pass_chunks = prepare_pass_diff_chunks(
+                    patch,
+                    diff_files,
+                    filtered_files,
+                    omitted_summaries,
+                    pass_rules,
+                    rule_matches_path_fn=rule_matches_path,
+                    max_diff_chunks=max_diff_chunks,
+                )
+                chunk_prompt_bytes = []
+                for chunk_idx, (chunk_patch, chunk_paths) in enumerate(pass_chunks):
+                    chunk_info = (chunk_idx + 1, len(pass_chunks), chunk_paths) if len(pass_chunks) > 1 else None
+                    prompt = wf._build_pass_prompt(
+                        job,
+                        case["review_head_sha"],
+                        None,
+                        case["base_sha"],
+                        replay_gh.pull(case["repo"], pr_num),
+                        {"checks": [], "thread": [], "inline": [], "prior_reviews": [], "required_checks": [], "thread_state": []},
+                        chunk_patch,
+                        "No local checks selected.",
+                        pass_name,
+                        t_json,
+                        u_json,
+                        closing_issues,
+                        include_closing_issues=include_issues and chunk_idx == 0,
+                        allow_question=allow_question and chunk_idx == 0,
+                        advisory_only=advisory_only,
+                        chunk_info=chunk_info,
+                    )
+                    leaks.extend(_check_prompt_leakage(case, prompt))
+                    chunk_prompt_bytes.append(len(prompt.encode("utf-8")))
                 pass_plans.append({
                     "pass_name": pass_name,
+                    "model_label": pass_model_label,
                     "rule_ids": [r.id for r in pass_rules],
+                    "chunks": len(pass_chunks),
                     "trusted_bytes": len(t_json.encode("utf-8")),
                     "untrusted_bytes": len(u_json.encode("utf-8")),
-                    "prompt_bytes": len(prompt.encode("utf-8")),
+                    "prompt_bytes": sum(chunk_prompt_bytes),
+                    "max_chunk_prompt_bytes": max(chunk_prompt_bytes, default=0),
                     "truncated": truncated,
                     "includes_closing_issues": include_issues,
                 })
@@ -643,6 +725,8 @@ def run_case(
                 "error": None if not leaks else f"Prompt leaks: {leaks}",
                 "duration_seconds": round(time.monotonic() - start, 3),
                 "diff_bytes": len(patch.encode("utf-8")),
+                "filtered_diff_bytes": sum(f.byte_len for f in filtered_files) if diff_files else len(patch.encode("utf-8")),
+                "omitted_files": len(omitted_summaries),
                 "rule_warnings": [{"event": e, **p} for e, p in resolved.warnings],
                 "passes_capped": capped,
                 "passes": pass_plans,
@@ -689,7 +773,10 @@ def run_case(
         elif final:
             verdict = final.get("verdict")
 
-        event_counts = Counter(item["event"] for item in events)
+        def _event_key(item: dict) -> str:
+            return str(item.get("stage") or item.get("event") or "") if item.get("event") == "workflow" else str(item.get("event") or "")
+
+        event_counts = Counter(_event_key(item) for item in events)
         return {
             "pr_number": pr_num,
             "is_clean_control": bool(case.get("is_clean_control")),
@@ -717,11 +804,13 @@ def run_case(
                     "review_rule_locked_override_ignored",
                     "review_wording_fallback",
                     "review_finding_demoted_to_pr",
+                    "review_diff_filtered",
+                    "review_pass_chunked",
                     "correcting_response",
                 }
             },
             "rule_warnings": [
-                item for item in events if item["event"] in {"review_rules_warning", "review_rule_locked_override_ignored"}
+                item for item in events if _event_key(item) in {"review_rules_warning", "review_rule_locked_override_ignored"}
             ],
             "judge": None,
         }
@@ -1311,6 +1400,9 @@ def main(argv=None) -> int:
     run_p.add_argument("--timeout", type=int, default=600)
     run_p.add_argument("--rules-dir", default="")
     run_p.add_argument("--max-passes", type=int, default=4)
+    run_p.add_argument("--max-diff-chunks", type=int, default=DEFAULT_MAX_DIFF_CHUNKS)
+    run_p.add_argument("--model-profile", action="append", default=[], help="Extra named model profile LABEL=MODEL[:EFFORT]")
+    run_p.add_argument("--route", action="append", default=[], help="Task routing override TASK=LABEL")
     run_p.add_argument("--instructions", default="")
     run_p.add_argument("--rules-file", default="")
     run_p.add_argument("--cases", default=None, help="Comma-separated PR numbers to run")
@@ -1348,6 +1440,12 @@ def main(argv=None) -> int:
         return 0
 
     if args.command == "run":
+        try:
+            model_profiles = _parse_model_profiles(args.model_profile)
+            routes = _parse_routes(args.route)
+        except ValueError as exc:
+            print(f"[bench] {exc}", file=sys.stderr)
+            return 2
         dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
         selected = _select_cases(dataset, args.cases)
         ok_status = "dry_run_ok" if args.dry_run else "ok"
@@ -1359,18 +1457,29 @@ def main(argv=None) -> int:
             "timeout": args.timeout,
             "rules_dir": args.rules_dir,
             "max_passes": args.max_passes,
+            "max_diff_chunks": args.max_diff_chunks,
+            "model_profiles": model_profiles,
+            "routes": routes,
             "instructions": args.instructions,
             "rules_file": args.rules_file,
             "skip_checks": args.skip_checks,
             "no_pass2": args.no_pass2,
             "dry_run": args.dry_run,
         }
+        comparable_defaults = {
+            "max_diff_chunks": DEFAULT_MAX_DIFF_CHUNKS,
+            "model_profiles": {},
+            "routes": {},
+        }
         comparable_config = {k: v for k, v in run_config.items() if k != "timeout"}
         cached: dict[int, dict] = {}
         if args.resume and args.out.exists():
             prior = json.loads(args.out.read_text(encoding="utf-8"))
             prior_cfg = prior.get("config") or {}
-            prior_comparable = {k: prior_cfg.get(k) for k in comparable_config}
+            prior_comparable = {
+                k: prior_cfg.get(k, comparable_defaults[k]) if k in comparable_defaults else prior_cfg.get(k)
+                for k in comparable_config
+            }
             if prior_comparable != comparable_config:
                 print(
                     f"[bench] Cannot resume {args.out}: saved config differs from current flags "
@@ -1416,6 +1525,9 @@ def main(argv=None) -> int:
                 instructions=args.instructions,
                 rules_file=args.rules_file,
                 api_key_env=args.api_key_env,
+                model_profiles=model_profiles,
+                routes=routes,
+                max_diff_chunks=args.max_diff_chunks,
                 skip_checks=args.skip_checks,
                 disable_pass2=args.no_pass2,
                 dry_run=args.dry_run,

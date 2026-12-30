@@ -420,11 +420,13 @@ def test_review_rules_dir_and_max_passes_defaults_and_resolution(tmp_path):
     cfg = config_for(tmp_path)
     assert cfg["reviews"]["rules_dir"] == str(tmp_path / "reviews")
     assert cfg["reviews"]["max_passes"] == 4
+    assert cfg["reviews"]["max_diff_chunks"] == 3
     assert cfg["_review_rules_dir_explicit"] is False
 
-    custom = config_for(tmp_path, '[reviews]\nrules_dir = "custom-rules"\nmax_passes = 6\n')
+    custom = config_for(tmp_path, '[reviews]\nrules_dir = "custom-rules"\nmax_passes = 6\nmax_diff_chunks = 5\n')
     assert custom["reviews"]["rules_dir"] == str(tmp_path / "custom-rules")
     assert custom["reviews"]["max_passes"] == 6
+    assert custom["reviews"]["max_diff_chunks"] == 5
     assert custom["_review_rules_dir_explicit"] is True
 
     disabled = config_for(tmp_path, '[reviews]\nrules_dir = "  "\n')
@@ -438,6 +440,9 @@ def test_review_rules_dir_and_max_passes_defaults_and_resolution(tmp_path):
     '[reviews]\nmax_passes = 0\n',
     '[reviews]\nmax_passes = 7\n',
     '[reviews]\nmax_passes = true\n',
+    '[reviews]\nmax_diff_chunks = 0\n',
+    '[reviews]\nmax_diff_chunks = 7\n',
+    '[reviews]\nmax_diff_chunks = true\n',
 ])
 def test_review_rules_dir_and_max_passes_validation(tmp_path, snippet):
     with pytest.raises(ValueError, match="reviews"):

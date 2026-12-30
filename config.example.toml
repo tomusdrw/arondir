@@ -132,6 +132,7 @@ publish_checks = false  # Show checks for requested and automatic app reviews (C
 # instructions = "Pay particular attention to migrations and backward compatibility."
 # rules_dir = "reviews"  # Host directory for modular review rules; relative to this file. Empty disables it.
 # max_passes = 4  # Maximum review passes (1..6) before overflow passes merge into default.
+# max_diff_chunks = 3  # Maximum package/directory diff chunks (1..6) for large PR blocking passes.
 # Optional shared policy, read from a trusted GitHub branch on each poll.
 # config_repo = "example-org/arondir-policy"
 # config_branch = "main"

@@ -1560,6 +1560,200 @@ def test_review_routes_passes_and_pass2_to_configured_models(tmp_path):
     assert any(ev == "workflow" and fields.get("model_label") == "or-verify" for ev, fields in events)
 
 
+def test_review_text_allows_html_comment_markers_only_inside_closed_code_and_never_arondir_markers():
+    from arondir import review_text
+
+    # Quoted inline code and fenced suggestion blocks containing non-arondir HTML comment markers pass.
+    inline_ok = "Update `<!-- example:basic-import -->` matching in `extract-examples.mjs`."
+    assert review_text._edit_reasons("finding", inline_ok) == []
+    assert review_text.has_unsuitable_content("finding", inline_ok) is False
+
+    fenced_ok = (
+        "Add the missing import inside the example block:\n"
+        "```suggestion\n"
+        "// <!-- example:codec-basic -->\n"
+        "import assert from 'node:assert';\n"
+        "// <!-- /example:codec-basic -->\n"
+        "```"
+    )
+    assert review_text._edit_reasons("finding", fenced_ok) == []
+    assert review_text.has_unsuitable_content("finding", fenced_ok) is False
+
+    double_tick_ok = "Regex `` /<!-- example:(\\w+) -->/ `` misses nested markers."
+    assert review_text._edit_reasons("finding", double_tick_ok) == []
+
+    # Raw HTML comments outside code remain rejected with a clear reason.
+    assert review_text._edit_reasons("finding", "Marker <!-- example:basic --> is broken.") == [
+        "raw_html_comment_outside_code"
+    ]
+    assert review_text.has_unsuitable_content("finding", "<!-- hidden -->") is True
+
+    # Backslash-escaped backticks and unclosed fences fail closed.
+    assert review_text._edit_reasons("finding", r"\`<!-- hidden -->\`") == ["raw_html_comment_outside_code"]
+    assert review_text._edit_reasons("finding", "```ts\n// <!-- unclosed fence -->") == [
+        "raw_html_comment_outside_code"
+    ]
+    # Pathological many-unclosed-fences input stays O(N) and still fails closed.
+    many_fences = "```x\n" * 1500 + "<!-- hidden -->"
+    assert review_text._edit_reasons("finding", many_fences, include_length=False) == [
+        "raw_html_comment_outside_code"
+    ]
+    assert review_text._edit_reasons("finding", "`unclosed\n\n<!-- next paragraph -->`") == [
+        "raw_html_comment_outside_code"
+    ]
+    assert review_text._edit_reasons("finding", "`line1\n# heading\n<!-- hidden -->`") == [
+        "raw_html_comment_outside_code"
+    ]
+
+    # Forged Arondir markers are rejected everywhere, including inside code spans and fenced blocks.
+    assert review_text._edit_reasons("finding", "Do not emit `<!-- arondir-review:abc -->`.") == [
+        "reserved_internal_marker"
+    ]
+    assert review_text._edit_reasons("finding", "```\n<!-- ARONDIR-QUESTION:xyz -->\n```") == [
+        "reserved_internal_marker"
+    ]
+    assert review_text.has_unsuitable_content("summary", "<!-- arondir-review:bogus -->") is True
 
 
+def test_review_pass_prompt_excludes_automated_tooling_checks(tmp_path):
+    repo = "o/r"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {"app.py": "a = 1\n"},
+        {"app.py": "a = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    harness, prompts = _make_review_harness(
+        lambda stage, checkout, prompt, idx: json.dumps({
+            "verdict": "APPROVE",
+            "body": "The constant update is clean.",
+            "findings": [],
+        })
+    )
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_auto_job(repo))
+    assert prompts
+    assert "caught by automated tooling" in prompts[0]
+    assert "spelling typos" in prompts[0]
 
+
+def test_large_pr_diff_is_filtered_and_chunked_cleanly_end_to_end(tmp_path):
+    repo = "o/r"
+    big_a = "\n".join(f"export const a{i} = '{'x' * 350}';" for i in range(75)) + "\n"
+    big_b = "\n".join(f"export const b{i} = '{'y' * 350}';" for i in range(75)) + "\n"
+    huge_json = '{"genesis": "' + ("f" * 5000) + '"}\n'
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            "packages/core/alpha/a.ts": "export const a0 = '';\n",
+            "packages/jam/beta/b.ts": "export const b0 = '';\n",
+            "packages/configs/dev-full.json": "{}\n",
+        },
+        {
+            "packages/core/alpha/a.ts": big_a,
+            "packages/jam/beta/b.ts": big_b,
+            "packages/configs/dev-full.json": huge_json,
+        },
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    events = []
+
+    def ask(stage, checkout, prompt, idx):
+        if "Pull request diff chunk 1/2" in prompt:
+            return json.dumps({
+                "verdict": "APPROVE",
+                "body": "Alpha chunk looks clean.",
+                "findings": [],
+            })
+        if "Pull request diff chunk 2/2" in prompt:
+            return json.dumps({
+                "verdict": "REQUEST_CHANGES",
+                "body": "Beta chunk leaks handle on error.",
+                "findings": [{
+                    "rule_id": "defects",
+                    "severity": "blocking",
+                    "path": "packages/jam/beta/b.ts",
+                    "line": 1,
+                    "body": "Beta leaks handle when initialization fails.",
+                }],
+            })
+        # Pass 2 verification
+        return json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "body": "Beta leaks handle when initialization fails.",
+            "findings": [{
+                "rule_id": "defects",
+                "severity": "blocking",
+                "path": "packages/jam/beta/b.ts",
+                "line": 1,
+                "body": "Beta leaks handle when initialization fails.",
+            }],
+        })
+
+    harness, prompts = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda event, **fields: events.append((event, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_auto_job(repo))
+
+    assert len(prompts) == 3
+    assert "Pull request diff chunk 1/2" in prompts[0]
+    assert "Pull request diff chunk 2/2" in prompts[1]
+    assert "dev-full.json" in prompts[0] and ("f" * 5000) not in prompts[0]
+    assert "dev-full.json" in prompts[2] and ("f" * 5000) not in prompts[2]
+    assert "Alpha chunk looks clean." not in prompts[2]
+    assert any(ev == "workflow" and f.get("stage") == "review_diff_filtered" for ev, f in events)
+    assert any(ev == "workflow" and f.get("stage") == "review_pass_chunked" and f.get("chunks") == 2 for ev, f in events)
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert len(payload["comments"]) == 1 and payload["comments"][0]["path"] == "packages/jam/beta/b.ts"
+
+
+def test_merge_pass_results_scopes_chunk_summary_dedup_by_pass_index():
+    from arondir.review import _merge_pass_results
+    from arondir.review_rules import ReviewRule
+
+    rule_a = ReviewRule(
+        id="defects", title="defects", enabled=True, severity="blocking", scope="diff",
+        pass_name="default", paths=["**"], exclude=[], locked=False, requires_issues=False,
+        body="check", trusted=True, source="builtin",
+    )
+    merged = _merge_pass_results(
+        [
+            {
+                "pass_index": 0,
+                "pass_name": "default",
+                "pass_tag": "default",
+                "pass_rules": [rule_a],
+                "result": {"verdict": "APPROVE", "body": "Pass 0 clean summary.", "terminal": True, "findings": [], "pr_findings": []},
+            },
+            {
+                "pass_index": 1,
+                "pass_name": "default",
+                "pass_tag": "default",
+                "pass_rules": [rule_a],
+                "result": {
+                    "verdict": "REQUEST_CHANGES",
+                    "body": "Pass 1 blocker summary.",
+                    "terminal": False,
+                    "findings": [{"rule_id": "defects", "severity": "blocking", "path": "a.ts", "line": 1, "body": "Bug."}],
+                    "pr_findings": [],
+                },
+            },
+        ],
+        comment_only=False,
+    )
+    assert "Pass 0 clean summary." in merged["body"]
+    assert "Pass 1 blocker summary." in merged["body"]
