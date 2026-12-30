@@ -106,7 +106,8 @@ class Scenario:
         self.config = {"owner": "worker", "data_dir": str(path), "allowed_repos": ["acme/*"], "scan_limit": 20,
                        "auto_prepare": False,
                        "reviews": {"enabled": True, "delay_seconds": 90, "trusted_repos": ["Acme/Lib"],
-                                   "instructions": "Examine overflow", "policy_repo": "", "poll_seconds": 30}}
+                                   "instructions": "Examine overflow", "policy_repo": "", "poll_seconds": 30,
+                                   "max_passes": 1}}
         self.prompts = []
         self.during_review = lambda: None
 
@@ -3666,6 +3667,17 @@ def test_live_check_run_progress_and_private_pass_name_stay_safe(checked_case, t
     gh = case.github
     rules_dir = tmp_path / "global-rules"
     rules_dir.mkdir()
+    (rules_dir / "review.toml").write_text(
+        "[rules.docs-sync]\nenabled = false\n"
+        "[rules.consistency]\nenabled = false\n"
+        "[rules.logging-naming]\nenabled = false\n"
+        "[rules.api-encapsulation]\nenabled = false\n"
+        "[rules.duplication]\nenabled = false\n"
+        "[rules.repo-fit]\nenabled = false\n"
+        "[rules.alternatives]\nenabled = false\n"
+        "[rules.test-quality]\nenabled = false\n",
+        encoding="utf-8",
+    )
     (rules_dir / "secret-audit.md").write_text(
         "---\n"
         "id: secret-audit\n"
@@ -3677,6 +3689,7 @@ def test_live_check_run_progress_and_private_pass_name_stay_safe(checked_case, t
         encoding="utf-8",
     )
     case.config["reviews"]["rules_dir"] = str(rules_dir)
+    case.config["reviews"]["max_passes"] = 2
     case.config["checks"] = {"acme/lib": ["pytest -q"]}
 
     def ask(stage, checkout, prompt):

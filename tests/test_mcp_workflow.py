@@ -451,6 +451,7 @@ class _FakeReviewGit:
 
 def test_mcp_private_review_returns_findings_without_posting_to_github(tmp_path: Path):
     store, client, config = _make_store_and_client(tmp_path)
+    config.setdefault("reviews", {})["max_passes"] = 1
     job_id = "mcp-priv-review-111122223333"
     client.enqueue_command(
         "submit",
@@ -512,6 +513,7 @@ def test_mcp_private_review_returns_findings_without_posting_to_github(tmp_path:
 
 def test_mcp_published_review_bypasses_requested_reviewers_and_posts(tmp_path: Path):
     store, client, config = _make_store_and_client(tmp_path)
+    config.setdefault("reviews", {})["max_passes"] = 1
     job_id = "mcp-pub-review-111122223333"
     client.enqueue_command(
         "submit",
@@ -630,6 +632,7 @@ def test_mcp_private_content_blocks_clarification_and_steering_prose(tmp_path: P
 
 def test_mcp_review_fingerprint_changes_after_clarification_answer(tmp_path: Path):
     store, client, config = _make_store_and_client(tmp_path)
+    config.setdefault("reviews", {})["max_passes"] = 1
     job_id = "mcp-rev-clarify-111122223333"
     client.enqueue_command(
         "submit",

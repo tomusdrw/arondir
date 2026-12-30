@@ -38,7 +38,7 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             github = GitHub()
             workflow = Workflow(
-                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"]},
+                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"], "reviews": {"max_passes": 1}},
                 None, lambda *args, **kwargs: None, github=github,
             )
             job = Job()
@@ -55,7 +55,7 @@ class WorkflowTests(unittest.TestCase):
     def test_validation_rejects_private_public_text(self):
         with tempfile.TemporaryDirectory() as root:
             workflow = Workflow(
-                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"]},
+                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"], "reviews": {"max_passes": 1}},
                 None, lambda *args, **kwargs: None, github=GitHub(),
             )
             job = Job()
@@ -254,7 +254,7 @@ class ReviewRecoveryTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root:
             workflow = Workflow(
-                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"]},
+                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"], "reviews": {"max_passes": 1}},
                 None, lambda *args, **kwargs: None, github=HeadChanged(),
             )
             job = Job()
@@ -342,7 +342,7 @@ class ReviewLifecycleTests(unittest.TestCase):
             github = ReviewGitHub()
             harness = ReviewHarness()
             workflow = Workflow(
-                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"]},
+                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"], "reviews": {"max_passes": 1}},
                 harness, lambda *args, **kwargs: None, github=github, git_factory=lambda *args: ReviewGit(),
             )
             job = Job()
@@ -403,7 +403,7 @@ class MigrationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root:
             workflow = Workflow(
-                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"]},
+                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"], "reviews": {"max_passes": 1}},
                 None, lambda *args, **kwargs: None, github=LegacyForge(), git_factory=lambda *args: LegacyGit(),
             )
             job = Job()
@@ -435,7 +435,7 @@ class PublicationPrivacyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             github = Forge()
             workflow = Workflow(
-                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"]},
+                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"], "reviews": {"max_passes": 1}},
                 None, lambda *args, **kwargs: None, github=github,
             )
             job = Job()
@@ -467,7 +467,7 @@ class ClarificationRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             github = Forge()
             workflow = Workflow(
-                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"]},
+                {"data_dir": root, "owner": "worker", "allowed_repos": ["example/project"], "reviews": {"max_passes": 1}},
                 None, lambda *args, **kwargs: None, github=github,
             )
             url = "https://github.com/example/project/issues/42"

@@ -20,3 +20,6 @@ severity = "advisory"
 [rules.duplication]
 pass = "design"
 severity = "advisory"
+
+[rules.docs-sync]
+enabled = false

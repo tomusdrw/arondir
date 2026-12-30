@@ -4,7 +4,7 @@ title: Repository fit and necessity
 enabled: true
 severity: advisory
 scope: pr
-pass: default
+pass: design
 paths:
   - "**"
 exclude: []

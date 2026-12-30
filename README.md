@@ -422,14 +422,20 @@ Arondir combines built-in review rules, optional global operator rules on the wo
 - `max_diff_chunks` (integer `1`–`6`, default `3`): maximum package/directory diff chunks for large PR blocking passes.
 - `min_confidence` (`"low"`, `"medium"`, or `"high"`, default `"low"`): minimum finding confidence before publication. Setting `"medium"` (recommended) or `"high"` enables a single-shot self-calibration filter after Pass 2 (routed via `[routing].pr_review_verify`, falling back to `pr_review` / `default` so it runs locally at zero extra API cost) that drops weak/speculative nitpicks while preserving active repository rule findings and never escalating `REQUEST_CHANGES` to `APPROVE`.
 
-| Built-in rule ID | Default severity | Scope / trigger |
-| --- | --- | --- |
-| `defects` | `blocking` | Correctness, regressions, and security defects in the diff |
-| `closing-issues` | `blocking` | Linked same-repository closing issues (`requires_issues: true`) |
-| `consistency` | `advisory` | Adherence to existing codebase conventions and patterns |
-| `duplication` | `advisory` | Duplicated logic or reimplemented existing helpers |
-| `repo-fit` | `advisory` | Scope necessity and architectural fit (`pr` scope) |
-| `alternatives` | `advisory` | Simpler or safer alternative approaches (`pr` scope) |
+| Built-in rule ID | Default severity | Default pass | Scope / trigger |
+| --- | --- | --- | --- |
+| `defects` | `blocking` | `default` | Correctness, regressions, resource cleanup, and security defects in the diff |
+| `closing-issues` | `blocking` | `default` | Linked same-repository closing issues (`requires_issues: true`) |
+| `docs-sync` | `advisory` | `completeness` | Missing or stale live documentation, READMEs, and example configs across the repo (`pr` scope, excludes historical plans/specs) |
+| `consistency` | `advisory` | `conventions` | Adherence to existing codebase conventions, types, and patterns |
+| `logging-naming` | `advisory` | `conventions` | Operational log levels, safe error logging, diagnostic values, and domain naming (non-test files) |
+| `api-encapsulation` | `advisory` | `design` | Public API surface and cross-module/package boundaries (non-test files) |
+| `duplication` | `advisory` | `design` | Duplicated logic or reimplemented existing helpers |
+| `repo-fit` | `advisory` | `design` | Scope necessity and architectural fit (`pr` scope) |
+| `alternatives` | `advisory` | `design` | Simpler or safer alternative approaches (`pr` scope) |
+| `test-quality` | `advisory` | `design` | Test reliability, realism, assertions, and resource cleanup (test files only) |
+
+All built-in rules are enabled by default and organized into four focused passes (`default`, `completeness`, `conventions`, `design`). Any repository can opt out of individual built-in rules via `[rules.<id>] enabled = false` in `.arondir/review.toml` (unless locked by the host), or collapse passes with `reviews.max_passes = 1`.
 
 To customize rules globally across repositories, place Markdown files with YAML frontmatter (and optional `review.toml`) in `<rules_dir>/`. Setting `locked = true` prevents repositories from disabling, weakening, or overriding that rule (for example, `reviews/auth-guards.md`):
 

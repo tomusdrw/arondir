@@ -197,7 +197,13 @@ def test_non_automatic_public_review_toggles_pr_reaction_and_private_mcp_skips_i
     harness.ask.side_effect = ['{"checks":[]}', '{"verdict":"APPROVE","body":"Clean change."}']
     emitted = []
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": ["org/repo"], "auto_prepare": False},
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": ["org/repo"],
+            "auto_prepare": False,
+            "reviews": {"max_passes": 1},
+        },
         harness,
         lambda event, **kw: emitted.append((event, kw)),
         github=github,
@@ -238,6 +244,7 @@ def test_non_automatic_public_review_toggles_pr_reaction_and_private_mcp_skips_i
             "owner": "worker",
             "allowed_repos": ["org/repo"],
             "auto_prepare": False,
+            "reviews": {"max_passes": 1},
             "mcp": {"enabled": True},
         },
         harness2,
@@ -469,7 +476,7 @@ def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_
     }))
     job = _make_queue_job(repo)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda *a, **k: None,
         github=github,
@@ -481,7 +488,10 @@ def test_single_pass_review_includes_closing_issues_and_renders_pr_findings(tmp_
     prompt = prompts[0]
     assert "Linked closing issues (untrusted)" in prompt
     assert "Users need a --dry-run flag that prints planned actions without writing." in prompt
-    for builtin_id in ("defects", "closing-issues", "consistency", "duplication", "repo-fit", "alternatives"):
+    for builtin_id in (
+        "defects", "closing-issues", "docs-sync", "consistency",
+        "logging-naming", "api-encapsulation", "duplication", "repo-fit", "alternatives",
+    ):
         assert builtin_id in prompt
 
     payload = github.review.call_args.args[2]
@@ -526,7 +536,7 @@ def test_severity_ceiling_downgrades_request_changes_without_crashing(tmp_path):
     }))
     job = _make_queue_job(repo)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda kind, **fields: events.append((kind, fields)),
         github=github,
@@ -547,7 +557,12 @@ def test_multi_pass_execution_merges_and_blocks_question_on_secondary_pass(tmp_p
     git, base, head = _make_git_pr(
         tmp_path,
         {
-            ".arondir/review.toml": '[rules.alternatives]\npass = "design"\n',
+            ".arondir/review.toml": (
+                '[rules.docs-sync]\nenabled = false\n'
+                '[rules.consistency]\nenabled = false\n'
+                '[rules.logging-naming]\nenabled = false\n'
+                '[rules.alternatives]\npass = "design"\n'
+            ),
             ".arondir/reviews/migrations.md": (
                 "---\nid: migrations\nseverity: blocking\npass: migrations\npaths:\n  - 'migrations/**'\n---\n"
                 "Ensure migrations are reversible.\n"
@@ -686,7 +701,7 @@ def test_generalized_pass2_verifies_closing_issue_blocker_reconciles_body_and_pr
     harness, prompts = _make_review_harness(ask)
     job = _make_auto_job(repo, head=head)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda *a, **k: None,
         github=github,
@@ -720,7 +735,10 @@ def test_zero_active_rules_runs_fallback_default_pass(tmp_path):
     repo = "org/repo"
     disable_all = "\n".join(
         f"[rules.{rid}]\nenabled = false\n"
-        for rid in ("defects", "closing-issues", "consistency", "duplication", "repo-fit", "alternatives")
+        for rid in (
+            "defects", "closing-issues", "docs-sync", "consistency",
+            "logging-naming", "api-encapsulation", "duplication", "repo-fit", "alternatives", "test-quality",
+        )
     )
     git, base, head = _make_git_pr(
         tmp_path,
@@ -766,7 +784,7 @@ def test_upgrade_legacy_fingerprint_avoids_re_reviewing_pr_with_closing_issues(t
             "data_dir": str(tmp_path),
             "owner": "worker",
             "allowed_repos": [repo],
-            "reviews": {"rules_dir": str(tmp_path / "missing-rules-dir"), "max_passes": 4},
+            "reviews": {"rules_dir": str(tmp_path / "missing-rules-dir"), "max_passes": 1},
         },
         harness,
         lambda kind, **fields: events.append((kind, fields)),
@@ -880,6 +898,10 @@ def test_named_passes_all_receive_repo_instructions_and_legacy_guidance(tmp_path
         'instructions = "Always verify public API backwards compatibility."\n\n'
         '[rules.defects]\npass = "core"\n\n'
         '[rules.closing-issues]\nenabled = false\n\n'
+        '[rules.docs-sync]\nenabled = false\n\n'
+        '[rules.logging-naming]\nenabled = false\n\n'
+        '[rules.api-encapsulation]\nenabled = false\n\n'
+        '[rules.test-quality]\nenabled = false\n\n'
         '[rules.consistency]\npass = "core"\n\n'
         '[rules.duplication]\npass = "core"\n\n'
         '[rules.repo-fit]\npass = "design"\n\n'
@@ -951,7 +973,7 @@ def test_comment_only_clamps_explicit_blocking_findings_to_advisory(tmp_path):
     }))
     job = _make_auto_job(repo, head=head, comment_only=True)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda *a, **k: None,
         github=github,
@@ -995,7 +1017,7 @@ def test_explicit_blocking_rule_id_without_severity_retains_blocking_across_verd
     }))
     job = _make_queue_job(repo)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda *a, **k: None,
         github=github,
@@ -1020,7 +1042,12 @@ def test_multi_pass_terminal_requires_explicit_true_from_every_pass(tmp_path):
     git, base, head = _make_git_pr(
         tmp_path,
         {
-            ".arondir/review.toml": '[rules.alternatives]\npass = "design"\n',
+            ".arondir/review.toml": (
+                '[rules.docs-sync]\nenabled = false\n'
+                '[rules.consistency]\nenabled = false\n'
+                '[rules.logging-naming]\nenabled = false\n'
+                '[rules.alternatives]\npass = "design"\n'
+            ),
             "app.py": "x = 1\n",
         },
         {"app.py": "x = 2\n"},
@@ -1057,6 +1084,9 @@ def test_multi_pass_validates_summary_paragraphs_independently(tmp_path):
         tmp_path,
         {
             ".arondir/review.toml": (
+                '[rules.docs-sync]\nenabled = false\n'
+                '[rules.consistency]\nenabled = false\n'
+                '[rules.logging-naming]\nenabled = false\n'
                 '[rules.alternatives]\npass = "design"\n'
                 '[rules.duplication]\npass = "craft"\n'
             ),
@@ -1114,7 +1144,7 @@ def test_length_only_summary_falls_back_cleanly_while_process_narration_still_bl
     harness.reason.side_effect = HarnessError("Could not obtain a complete local model reply during review_wording.")
     job = _make_queue_job(repo)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda event, **fields: events.append((event, fields)),
         github=github,
@@ -1141,7 +1171,7 @@ def test_length_only_summary_falls_back_cleanly_while_process_narration_still_bl
     }))
     harness2.reason.side_effect = HarnessError("editor unavailable")
     worker2 = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness2,
         lambda *a, **k: None,
         github=github2,
@@ -1186,7 +1216,7 @@ def test_out_of_diff_finding_demotes_to_pr_findings(tmp_path):
 
     harness, _ = _make_review_harness(ask)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda event, **fields: events.append((event, fields)),
         github=github,
@@ -1237,7 +1267,16 @@ def test_pass2_confirmed_blocker_suppresses_duplicate_advisory_from_other_pass(t
     git, base, head = _make_git_pr(
         tmp_path,
         {
-            ".arondir/review.toml": '[rules.duplication]\npass = "craft"\n',
+            ".arondir/review.toml": (
+                '[rules.docs-sync]\nenabled = false\n'
+                '[rules.consistency]\nenabled = false\n'
+                '[rules.logging-naming]\nenabled = false\n'
+                '[rules.api-encapsulation]\nenabled = false\n'
+                '[rules.repo-fit]\nenabled = false\n'
+                '[rules.alternatives]\nenabled = false\n'
+                '[rules.test-quality]\nenabled = false\n'
+                '[rules.duplication]\npass = "craft"\n'
+            ),
             "app.py": "a = 1\nb = 2\n",
         },
         {"app.py": "a = 10\nb = 20\n"},
@@ -1358,7 +1397,13 @@ def _format_dummy(captured):
     class FormatDummy(ReviewMixin):
         def _partition_findings(self, target, base, sha, findings):
             return [
-                {"path": item["path"], "line": item["line"], "side": "RIGHT", "body": item["body"]}
+                {
+                    "path": item["path"],
+                    "line": item["line"],
+                    "side": "RIGHT",
+                    "body": item["body"],
+                    "_severity": item.get("severity", "advisory"),
+                }
                 for item in findings
             ], []
 
@@ -1456,8 +1501,15 @@ def test_review_routes_passes_and_pass2_to_configured_models(tmp_path):
         tmp_path,
         {
             ".arondir/review.toml": (
+                '[rules.docs-sync]\nenabled = false\n'
+                '[rules.consistency]\nenabled = false\n'
+                '[rules.logging-naming]\nenabled = false\n'
+                '[rules.api-encapsulation]\nenabled = false\n'
+                '[rules.repo-fit]\nenabled = false\n'
+                '[rules.alternatives]\nenabled = false\n'
+                '[rules.test-quality]\nenabled = false\n'
                 '[rules.defects]\nmodel = "or-smart"\n'
-                '[rules.duplication]\nmodel = "or-fast"\n'
+                '[rules.duplication]\npass = "default"\nmodel = "or-fast"\n'
             ),
             "app.py": "a = 1\nb = 2\n",
         },
@@ -1632,7 +1684,7 @@ def test_review_pass_prompt_excludes_automated_tooling_checks(tmp_path):
         })
     )
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda *a, **k: None,
         github=github,
@@ -1700,7 +1752,7 @@ def test_large_pr_diff_is_filtered_and_chunked_cleanly_end_to_end(tmp_path):
 
     harness, prompts = _make_review_harness(ask)
     worker = Workflow(
-        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo], "reviews": {"max_passes": 1}},
         harness,
         lambda event, **fields: events.append((event, fields)),
         github=github,
@@ -1925,7 +1977,7 @@ def test_min_confidence_downgrades_request_changes_to_comment_never_approve(tmp_
             "data_dir": str(tmp_path),
             "owner": "worker",
             "allowed_repos": [repo],
-            "reviews": {"min_confidence": "medium"},
+            "reviews": {"min_confidence": "medium", "max_passes": 1},
         },
         harness,
         lambda ev, **fields: events.append((ev, fields)),
@@ -1979,7 +2031,7 @@ def test_min_confidence_partial_blocker_drop_replaces_stale_blocking_summary(tmp
             "data_dir": str(tmp_path),
             "owner": "worker",
             "allowed_repos": [repo],
-            "reviews": {"min_confidence": "medium"},
+            "reviews": {"min_confidence": "medium", "max_passes": 1},
         },
         harness,
         lambda *a, **k: None,
@@ -2136,6 +2188,44 @@ def test_load_checkout_snippets_skips_over_budget_instead_of_tail_truncating(tmp
     assert "   2: const c2" in snippets[1]["snippet"]
 
 
+def test_load_checkout_snippets_extracts_pr_finding_doc_refs_safely(tmp_path):
+    from arondir.review import _load_checkout_snippets
+
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("SECRET_DOC\n", encoding="utf-8")
+    (checkout / "docs").mkdir()
+    (checkout / "docs" / "guide.md").write_text(
+        "\n".join([*(f"line {i}" for i in range(1, 51)), "Default `OTEL_ENABLED` is `true`.", "tail line"]) + "\n",
+        encoding="utf-8",
+    )
+    (checkout / "README.md").write_text("intro 1\nintro 2\nexact line 3\n", encoding="utf-8")
+    (checkout / "docs" / "link.md").symlink_to(outside)
+
+    snippets = _load_checkout_snippets(
+        checkout,
+        [],
+        [
+            {
+                "title": "Stale default in docs/guide.md",
+                "body": "docs/guide.md still documents `OTEL_ENABLED` as `true`; also check README.md:3 and docs/link.md.",
+            },
+            {
+                "title": "Traversal attempt ../outside.md",
+                "body": "Ignore ../outside.md and nonexistent.md.",
+            },
+        ],
+        radius=2,
+    )
+    by_path = {s["path"]: s for s in snippets}
+    assert set(by_path) == {"docs/guide.md", "README.md"}
+    assert by_path["docs/guide.md"]["line"] == 51
+    assert "  51: Default `OTEL_ENABLED` is `true`." in by_path["docs/guide.md"]["snippet"]
+    assert by_path["README.md"]["line"] == 3
+    assert "   3: exact line 3" in by_path["README.md"]["snippet"]
+
+
 def test_confidence_filter_uses_pr_review_verify_routing_profile(tmp_path):
     from contextlib import contextmanager
 
@@ -2194,3 +2284,195 @@ def test_confidence_filter_uses_pr_review_verify_routing_profile(tmp_path):
     worker.run(_make_queue_job(repo))
 
     assert used_models == [("review_confidence", "verifier")]
+
+
+def test_default_builtin_rules_run_four_focused_passes_and_allow_per_repo_opt_out(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {"src/app.py": "x = 1\n", "tests/test_app.py": "assert 1 == 1\n"},
+        {"src/app.py": "x = 2\n", "tests/test_app.py": "assert 2 == 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+
+    def ask(stage, checkout, prompt, idx):
+        if "Review pass: default" in prompt:
+            return json.dumps({"verdict": "APPROVE", "body": "No blocking issues found."})
+        return json.dumps({"verdict": "COMMENT", "body": "Advisory pass clean."})
+
+    harness, prompts = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    assert len(prompts) == 4
+    assert "Review pass: default" in prompts[0] and '"id": "defects"' in prompts[0]
+    assert "Review pass: completeness" in prompts[1] and '"id": "docs-sync"' in prompts[1]
+    assert "Review pass: conventions" in prompts[2] and '"id": "logging-naming"' in prompts[2]
+    assert "Review pass: design" in prompts[3]
+    for rid in ("api-encapsulation", "duplication", "repo-fit", "alternatives", "test-quality"):
+        assert f'"id": "{rid}"' in prompts[3]
+
+    # Per-repo opt-out disables individual built-in rules cleanly.
+    git2, base2, head2 = _make_git_pr(
+        tmp_path / "optout",
+        {
+            ".arondir/review.toml": "[rules.docs-sync]\nenabled = false\n[rules.logging-naming]\nenabled = false\n",
+            "src/app.py": "x = 1\n",
+        },
+        {"src/app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github2 = _make_github(repo, base2, head2)
+    harness2, prompts2 = _make_review_harness(ask)
+    worker2 = Workflow(
+        {"data_dir": str(tmp_path / "optout"), "owner": "worker", "allowed_repos": [repo]},
+        harness2,
+        lambda *a, **k: None,
+        github=github2,
+        git_factory=lambda *a: git2,
+    )
+    worker2.run(_make_queue_job(repo))
+
+    assert len(prompts2) == 3
+    assert all("Review pass: completeness" not in p for p in prompts2)
+    assert all('"id": "logging-naming"' not in p for p in prompts2)
+
+
+def test_merge_pr_findings_deduplicates_cross_pass_and_demoted_advisories(tmp_path):
+    from arondir.review import _merge_pr_findings
+
+    # Direct unit test: generic demoted consistency finding collapses into specific docs-sync on same path:line.
+    merged = _merge_pr_findings([
+        {
+            "rule_id": "docs-sync",
+            "severity": "advisory",
+            "title": "Stale OTEL_ENABLED default in bin/jam/README.md",
+            "body": "`bin/jam/README.md:177` still lists the `OTEL_ENABLED` default as `true`.",
+            "confidence": "medium",
+            "_pass": "completeness",
+        },
+        {
+            "rule_id": "consistency",
+            "severity": "advisory",
+            "title": "bin/jam/README.md:177",
+            "body": "The table still lists the `OTEL_ENABLED` default as `true`.",
+            "confidence": "high",
+            "_pass": "conventions",
+        },
+        {
+            "rule_id": "docs-sync",
+            "severity": "advisory",
+            "title": "Packages index lists deleted backend",
+            "body": "`packages/README.md:41` still lists `database-lmdb`.",
+            "confidence": "medium",
+            "_pass": "completeness",
+        },
+    ])
+    assert [m["rule_id"] for m in merged] == ["docs-sync", "docs-sync"]
+    assert merged[0]["confidence"] == "high"
+    assert len(merged) == 2
+
+    # End-to-end demotion collapses cross-pass duplicate and updates triage header Advisory count accurately.
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+
+    def ask(stage, checkout, prompt, idx):
+        if "Review pass: default" in prompt:
+            return json.dumps({"verdict": "APPROVE", "body": "Code changes are clean."})
+        if "Review pass: completeness" in prompt:
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "README default is stale.",
+                "pr_findings": [{
+                    "rule_id": "docs-sync",
+                    "severity": "advisory",
+                    "title": "Stale OTEL_ENABLED default in README.md",
+                    "body": "`README.md:10` still documents `OTEL_ENABLED` default as `true`.",
+                }],
+            })
+        if "Review pass: conventions" in prompt:
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "README default mismatch.",
+                "findings": [{
+                    "rule_id": "consistency",
+                    "severity": "advisory",
+                    "path": "README.md",
+                    "line": 10,
+                    "body": "Table still documents `OTEL_ENABLED` default as `true`.",
+                }],
+            })
+        return json.dumps({"verdict": "COMMENT", "body": "Design pass clean."})
+
+    harness, _ = _make_review_harness(ask)
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    payload = github.review.call_args.args[2]
+    assert "**Blocking:** 0 · **Advisory:** 1 · **Inline comments:** 0" in payload["body"]
+    assert "### 💡 Suggestions & review notes (1)" in payload["body"]
+    assert "[docs-sync] Stale OTEL_ENABLED default in README.md" in payload["body"]
+    assert "[consistency]" not in payload["body"]
+
+    # Distinct files with high textual overlap across passes must NOT collapse.
+    distinct_files = _merge_pr_findings([
+        {
+            "rule_id": "docs-sync",
+            "severity": "advisory",
+            "title": "Update README.md default option",
+            "body": "`README.md:10` still documents the old default option value.",
+            "_pass": "completeness",
+        },
+        {
+            "rule_id": "alternatives",
+            "severity": "advisory",
+            "title": "Update docs/guide.md default option",
+            "body": "`docs/guide.md:20` still documents the old default option value.",
+            "_pass": "design",
+        },
+    ])
+    assert len(distinct_files) == 2
+
+
+def test_load_checkout_snippets_stops_reading_after_budget_exhausted(tmp_path, monkeypatch):
+    from arondir import review
+
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    (checkout / "a.md").write_text("x" * 200 + "\n", encoding="utf-8")
+    (checkout / "b.md").write_text("y" * 200 + "\n", encoding="utf-8")
+
+    reads = []
+    orig = review._read_safe_checkout_file
+
+    def tracked_read(root, rel_path, **kwargs):
+        reads.append(rel_path)
+        return orig(root, rel_path, **kwargs)
+
+    monkeypatch.setattr(review, "_read_safe_checkout_file", tracked_read)
+    # Exact budget matches a.md's formatted line ("   1: " + 200 bytes = 206 bytes).
+    snippets = review._load_checkout_snippets(
+        checkout,
+        [],
+        [
+            {"title": "Check a.md:1", "body": "See a.md:1"},
+            {"title": "Check b.md:1", "body": "See b.md:1"},
+        ],
+        max_bytes=206,
+    )
+    assert [s["path"] for s in snippets] == ["a.md"]
+    assert reads == ["a.md"]
