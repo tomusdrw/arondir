@@ -26,6 +26,7 @@ from .maintenance import MaintenanceMixin
 from .models import resolve_model
 from .prepare_worker import prepare_runtime
 from .review import ReviewMixin
+from .review_config import CONFIDENCE_LEVELS
 from .targetgit import TargetGit
 
 
@@ -127,6 +128,8 @@ def _validate_finding_metadata(item):
         _require_text(item, "rule_id")
     if "severity" in item and item["severity"] not in ("blocking", "advisory"):
         raise ResponseError("severity must be blocking or advisory")
+    if "confidence" in item and item["confidence"] not in CONFIDENCE_LEVELS:
+        raise ResponseError(f"confidence must be one of {', '.join(CONFIDENCE_LEVELS)}")
 
 
 def _validate_response(stage, data, *, comment_only=False, allow_question=True, allowed_verdicts=None):

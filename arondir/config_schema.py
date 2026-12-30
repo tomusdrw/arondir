@@ -8,7 +8,11 @@ from .config import (
     MAX_WORKERS, MCP_SCOPES, MERGE_METHODS, REASONING_EFFORTS,
 )
 from .models import validate_models
-from .review_config import DEFAULT_MAX_PASSES, DEFAULT_REVIEW_RULES_DIR, MAX_REVIEW_PASSES
+from .review_config import (
+    CONFIDENCE_LEVELS, DEFAULT_MAX_PASSES, DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_REVIEW_RULES_DIR, MAX_REVIEW_PASSES,
+)
+from .review_diff import DEFAULT_MAX_DIFF_CHUNKS, MAX_DIFF_CHUNKS
 
 
 def _field(kind, description, default=None, **options):
@@ -86,7 +90,10 @@ SCHEMA = _table(
             default=_field("string", "Default model label for tasks without an explicit override."),
             implementation=_field("string", "Model label for implementation jobs."),
             pr_review=_field("string", "Default model label for pull request review passes and wording."),
-            pr_review_verify=_field("string", "Model label for Pass 2 blocker verification (falls back to pr_review)."),
+            pr_review_verify=_field(
+                "string",
+                "Model label for Pass 2 blocker verification and confidence filtering (falls back to pr_review).",
+            ),
             pr_maintenance=_field("string", "Model label for standalone pull request maintenance jobs."),
             autoresearch=_field("string", "Model label for autoresearch experiments and validation."),
             chat=_field("string", "Model label for task drafting and conversation planning."),
@@ -155,6 +162,16 @@ SCHEMA = _table(
         max_passes=_field(
             "integer", "Maximum review passes before overflow passes merge into default.", DEFAULT_MAX_PASSES,
             maximum=MAX_REVIEW_PASSES,
+        ),
+        max_diff_chunks=_field(
+            "integer", "Maximum package/directory diff chunks for large PR blocking passes.", DEFAULT_MAX_DIFF_CHUNKS,
+            maximum=MAX_DIFF_CHUNKS,
+        ),
+        min_confidence=_field(
+            "string",
+            "Minimum finding confidence before publication; medium or high runs a single-shot self-calibration filter.",
+            DEFAULT_MIN_CONFIDENCE,
+            enum=list(CONFIDENCE_LEVELS),
         ),
         policy_repo=_field("string", "Optional repository for the separate, limited review policy.", ""),
         policy_branch=_field("string", "Trusted branch for the review policy.", "main"),

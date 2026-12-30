@@ -931,3 +931,183 @@ def test_compare_runs_rejects_dry_run_and_disjoint_common_only_and_resume_reject
     ])
     assert rc == 2
 
+
+def test_run_case_records_workflow_stage_events_in_events_summary(tmp_path):
+    mirror, case = _make_temp_mirror(tmp_path)
+
+    class DemoteHarness:
+        def __init__(self, cfg, emit):
+            self.emit = emit
+
+        def ask(self, stage, checkout, prompt, **kwargs):
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Observation recorded.",
+                "terminal": False,
+                "findings": [{
+                    "rule_id": "defects",
+                    "severity": "advisory",
+                    "path": "src/unrelated.ts",
+                    "line": 1,
+                    "body": "Out-of-diff finding triggers demotion event.",
+                }],
+                "pr_findings": [],
+            })
+
+    res = run_case(
+        case,
+        mirror=mirror,
+        max_passes=1,
+        harness_factory=DemoteHarness,
+    )
+    assert res["status"] == "ok"
+    assert res["events_summary"].get("review_finding_demoted_to_pr") == 1
+
+
+def test_run_case_supports_named_model_profiles_and_typeberry_v2_dry_run(tmp_path):
+    from arondir.review_benchmark import _parse_model_profiles, _parse_routes
+
+    mirror, case = _make_temp_mirror(tmp_path)
+    profiles = _parse_model_profiles(["fast=remote:low"])
+    routes = _parse_routes(["pr_review_verify=default"])
+    v2_dir = Path(__file__).resolve().parent.parent / "benchmarks" / "typeberry_reviews" / "profiles" / "typeberry_v2"
+    dry = run_case(
+        case,
+        mirror=mirror,
+        model="remote",
+        reasoning_effort="high",
+        rules_dir=str(v2_dir),
+        max_passes=3,
+        model_profiles=profiles,
+        routes=routes,
+        dry_run=True,
+    )
+    assert dry["status"] == "dry_run_ok"
+    assert dry["rule_warnings"] == []
+    by_pass = {p["pass_name"]: p for p in dry["passes"]}
+    assert set(by_pass) == {"default", "conventions", "design"}
+    assert by_pass["conventions"]["model_label"] == "default"
+    assert by_pass["default"]["model_label"] == "default"
+    assert by_pass["design"]["model_label"] == "default"
+    assert "consistency" not in by_pass["conventions"]["rule_ids"]
+
+    # Custom rule explicitly pinned to a named model profile routes to that profile.
+    custom_dir = tmp_path / "routed_rules"
+    custom_dir.mkdir()
+    (custom_dir / "review.toml").write_text('[rules.duplication]\npass = "fast_check"\nmodel = "fast"\n')
+    routed_dry = run_case(
+        case,
+        mirror=mirror,
+        model="remote",
+        reasoning_effort="high",
+        rules_dir=str(custom_dir),
+        max_passes=3,
+        model_profiles=profiles,
+        routes=routes,
+        dry_run=True,
+    )
+    assert routed_dry["status"] == "dry_run_ok"
+    assert routed_dry["rule_warnings"] == []
+    routed_by_pass = {p["pass_name"]: p for p in routed_dry["passes"]}
+    assert routed_by_pass["fast_check"]["model_label"] == "fast"
+
+
+def test_run_case_min_confidence_wires_config_and_records_event(tmp_path):
+    from arondir import review_benchmark
+
+    mirror, case = _make_temp_mirror(tmp_path)
+    seen_cfg = {}
+
+    class ConfidenceHarness:
+        def __init__(self, cfg, emit):
+            seen_cfg["min_confidence"] = cfg["reviews"]["min_confidence"]
+            self.emit = emit
+
+        def model_context(self, profile):
+            from contextlib import nullcontext
+            return nullcontext()
+
+        def ask(self, stage, checkout, prompt, **kwargs):
+            return json.dumps({
+                "verdict": "COMMENT",
+                "body": "Two observations.",
+                "terminal": False,
+                "findings": [
+                    {
+                        "rule_id": "defects",
+                        "severity": "advisory",
+                        "path": "src/calc.ts",
+                        "line": 2,
+                        "body": "Keep real advisory.",
+                    },
+                    {
+                        "rule_id": "consistency",
+                        "severity": "advisory",
+                        "path": "src/calc.ts",
+                        "line": 3,
+                        "body": "Drop noisy nitpick.",
+                    },
+                ],
+                "pr_findings": [],
+            })
+
+        def reason(self, stage, instructions, data):
+            assert stage == "review_confidence"
+            return {
+                "ratings": [
+                    {"index": 0, "confidence": "high", "reason": "Verified."},
+                    {"index": 1, "confidence": "low", "reason": "Nitpick."},
+                ]
+            }
+
+    res = run_case(
+        case,
+        mirror=mirror,
+        max_passes=1,
+        min_confidence="medium",
+        harness_factory=ConfidenceHarness,
+    )
+    assert seen_cfg["min_confidence"] == "medium"
+    assert res["status"] == "ok"
+    assert res["events_summary"].get("review_confidence_filtered") == 1
+    assert res["confidence_filter"] == {
+        "min_confidence": "medium",
+        "kept": 1,
+        "dropped": 1,
+        "dropped_blocking": 0,
+        "dropped_advisory": 1,
+        "fallback": False,
+    }
+    assert len(res["findings"]) == 1
+    assert res["findings"][0]["line"] == 2
+    assert res["findings"][0]["confidence"] == "high"
+
+    # CLI --min-confidence mismatch on --resume exits with code 2.
+    dataset_path = tmp_path / "ds_conf.json"
+    dataset_path.write_text(json.dumps({"schema_version": 1, "repo": "FluffyLabs/typeberry", "cases": [case]}))
+    out_path = tmp_path / "res_conf.json"
+    out_path.write_text(json.dumps({
+        "config": {
+            "model": "remote",
+            "endpoint": "http://127.0.0.1:8080/v1",
+            "reasoning_effort": "high",
+            "timeout": 600,
+            "rules_dir": "",
+            "max_passes": 4,
+            "max_diff_chunks": 3,
+            "min_confidence": "low",
+            "model_profiles": {},
+            "routes": {},
+            "instructions": "",
+            "rules_file": "",
+            "skip_checks": True,
+            "no_pass2": False,
+            "dry_run": False,
+        },
+        "results": [],
+    }))
+    rc = review_benchmark.main([
+        "run", "--dataset", str(dataset_path), "--mirror", str(mirror),
+        "--out", str(out_path), "--min-confidence", "medium", "--resume",
+    ])
+    assert rc == 2

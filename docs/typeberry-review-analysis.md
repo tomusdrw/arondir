@@ -448,5 +448,189 @@ Exact output from `arondir.review_benchmark compare` (`baseline` ran `17/18` due
 - **Remaining minor gaps:** near-line cross-pass deduplication (e.g., `#682` `fetch-externalities.ts` lines `345`/`348`/`366` describing the same FETCH 14/15 order bug from 3 passes), architectural/product-scope choices (`#836` `pr836-1`/`pr836-2`, `#923` protocol inversion), and `alternatives` dropping `pr935-1` (`partial -> missed` under `v2j`).
 - **Next step:** ready to open PRs — both the core Arondir improvements (`t3/typeberry-review-benchmark`) and a `.arondir/` config PR in `FluffyLabs/typeberry` adapted from `benchmarks/typeberry_reviews/profiles/human_like/`.
 
+---
 
+## 11. 40-PR Held-Out Validation (Human + CodeRabbit), Tooling-Exclusion Filter & PR `#852` Fix
 
+To test generalization beyond the 18 development PRs and measure whether Arondir also catches issues surfaced by CodeRabbit, we built a strictly disjoint **40-PR held-out benchmark** (`PR >= #600`, zero overlap with the 18 dev PRs) and evaluated Arondir `remote/high` (`default` baseline vs. the exact 3-pass rules from `FluffyLabs/typeberry#1038` at `7a29883d`), scored uniformly by the `local/high` `v2j` judge (`judge_errors=0`, `bad_gt=0`, `bad_fl=0`).
+
+### 11.1 Held-Out Dataset Construction & Tooling-Exclusion Filter
+
+- **Cohorts (40 unseen PRs, 8 with linked `closing_issues`):**
+  - `both_human_cr` (16 PRs): same `originalCommit` reviewed by both humans and acted-on CodeRabbit threads.
+  - `human_only` (10 PRs): `>= 3` human review threads.
+  - `cr_only` (9 PRs): `>= 2` acted-on CodeRabbit threads.
+  - `clean_control` (5 PRs: `#1024`, `#1023`, `#1022`, `#1021`, `#1016`): 0 human and 0 CodeRabbit comments.
+- **Raw vs. tooling-excluded ground truth:**
+  - **Raw dataset:** `172` items (`105` human, `61` `cr_potential_issue`, `6` `cr_refactor_or_other`).
+  - **Filtered dataset (`benchmarks/typeberry_reviews/heldout_40pr.json`):** `156` items (`102` human, `49` `cr_potential_issue`, `5` `cr_refactor_or_other`), excluding `16` pre-specified, outcome-blind items that belong to automated tooling or issue-tracker bot commands rather than LLM code review:
+    - **Compiler / bundler / build / cycle checker (6):** `pr814-cr1` (`tsc` TS2448 forward ref in `satisfies`), `pr1014-cr6` (`tsc` TS2420 missing `commitFinalized`), `pr647-cr3` & `pr647-cr4` (`rollup-plugin-dts` build blockers), `pr744-h2` (`npm run build -w @typeberry/lib` missing export), `pr946-cr4` (`npm run check:cycles` circular import).
+    - **Linter / mechanical style (1):** `pr608-cr1` (redundant template literal `` `${typeof val}` ``).
+    - **Spellcheck / comment & string typos (8):** `pr854-cr1`, `pr678-cr1` (note: scored `partial` in PR `#1038`, still excluded objectively), `pr608-cr3`, `pr859-cr1`, `pr886-cr2`, `pr886-cr3`, `pr716-h4`, `pr656-cr5`.
+    - **Non-review bot command (1):** `pr827-h2` (`@coderabbitai please create an issue...`).
+  - *Dev dataset audit:* all `61` curated items in `benchmarks/typeberry_reviews/dataset.json` were checked — `0` are compiler, build, cycle-checker, or spelling-typo items.
+
+### 11.2 PR `#852` Crash Root Cause, Fix & Anti-Tooling Review Scope
+
+- **Failure observed:** During the initial 40-PR run, `PR #1038` rules completed `39/40` and failed on **PR `#852`** (`Fine-grained exports from @typeberry/lib`) with `WorkflowError: Review text still contains internal or unsuitable wording`.
+- **Root cause (`arondir/review_text.py`):** `_edit_reasons()` unconditionally rejected `"<!--" in text` even inside inline backtick spans or fenced code/suggestion blocks. PR `#852` introduces `<!-- example:name -->` and `<!-- example-code:name -->` doc-extraction markers, so quoting them in a finding or suggestion tripped the wording gate and could not be rewritten without dropping the technical identifier.
+- **Fix (`arondir/review_text.py`):**
+  - Keep unconditional hard rejection of `<!--\s*arondir-` receipt markers everywhere (`reserved_internal_marker`), including inside code blocks.
+  - Allow literal `<!--` only inside closed Markdown fenced code blocks (```` ``` ```` / `~~~`) or single-line closed inline backtick spans (failing closed on unclosed fences, escaped backticks, and cross-line spans).
+  - Emit an explicit `raw_html_comment_outside_code` reason and instruct `review_text.edit` to wrap literal HTML comment markers in code or remove raw comments.
+- **Live verification on PR `#852`:** Re-running PR `#852` on `remote/high` with the exact `PR #1038` rules completed cleanly (`status=ok`, `verdict=REQUEST_CHANGES`, `438.2s`, `0` wording errors, `13/14 = 92.9%` precision, `0` FP). Finding #6 explicitly quoted `` `<!-- example -->` `` in inline backticks, passed validation without a wording fallback, and **matched `pr852-cr1`** (missing `assert` import in extracted README examples) while partially matching `pr852-h1`.
+- **Anti-tooling scope (`arondir/review.py`, `arondir/default_rules/defects.md`, `arondir/default_rules/consistency.md`):** Instructed passes and default rules not to spend effort or report mechanical errors already caught by compilers, typecheckers, bundlers, linters, formatters, circular-dependency checks, failing test runs, or spelling typos unless they mask a silent runtime/semantic defect; added resource cleanup on error paths to `defects.md`; fixed `events_summary` and `rule_warnings` in `arondir/review_benchmark.py` to read `stage` on `"workflow"` events.
+
+### 11.3 Complete 40/40 Held-Out A/B Comparison (`remote/high`, Unified `local/high` `v2j` Judge)
+
+| Metric | Baseline (Raw 172) | PR `#1038` (Raw 172) | Baseline (Filtered 156) | PR `#1038` (Filtered 156) |
+| --- | --- | --- | --- | --- |
+| Completed / Total | 40/40 | **40/40** (post-`#852` fix) | 40/40 | **40/40** |
+| **Overall weighted recall** | 16.0% (19M/17P/136m) | **30.2%** (42M/20P/110m, **+14.2 pp**) | 17.6% (19M/17P/120m) | **33.0%** (42M/19P/95m, **+15.4 pp**) |
+| **Overall strict recall** | 11.0% | **24.4%** | 12.2% | **26.9%** |
+| Recall: Human comments | 13.8% (n=105) | **25.7%** (n=105, **+11.9 pp**) | 14.2% (n=102) | **26.5%** (n=102, **+12.3 pp**) |
+| Recall: CodeRabbit (all) | 19.4% (n=67) | **37.3%** (n=67, **+17.9 pp**) | 24.1% (n=54) | **45.4%** (n=54, **+21.3 pp**) |
+| Recall: CodeRabbit `potential_issue` | 18.0% (n=61) | **36.1%** (n=61, **2.0×**) | 22.4% (n=49) | **43.9%** (n=49, **+21.5 pp**) |
+| Recall: CodeRabbit `refactor_or_other` | 33.3% (n=6) | **50.0%** (n=6) | 40.0% (n=5) | **60.0%** (n=5) |
+| Group 1 head-to-head (16 PRs): Human vs CR | 22.4% vs 32.6% | **34.5% vs 43.5%** | 23.2% vs 41.7% | **35.7% vs 52.8%** |
+| File alignment | 33.1% | **57.0%** | 34.0% | **58.3%** |
+| Line proximity alignment (±15) | 16.9% | **39.0%** | 17.9% | **39.7%** |
+| Findings (inline / PR-level) | 101 / 46 (147 total) | 282 / 83 (365 total) | 101 / 46 (147 total) | 282 / 83 (365 total) |
+| Inline `suggestion` blocks | 22.8% (23/101) | **42.2%** (119/282; beats human 36.2%) | 22.8% (23/101) | **42.2%** (119/282) |
+| **Judge precision (match + valid extra)** | **92.5%** (136/147) | 75.9% (277/365; 87 nitpicks) | **92.5%** (136/147) | 75.9% (277/365; 87 nitpicks) |
+| **Judge false-positive rate** | **0.0%** (0/147) | **0.3%** (1/365, PR `#863`) | **0.0%** (0/147) | **0.3%** (1/365) |
+| Clean controls (5 PRs) | **5/5 APPROVE**, 0.6 avg, 0% FP | 4 APPROVE + 1 COMMENT (`#1023`), 0 blocking, 3.0 avg, 0% FP | **5/5 APPROVE**, 0.6 avg, 0% FP | 4 APPROVE + 1 COMMENT (`#1023`), 0 blocking, 3.0 avg, 0% FP |
+| Mean / Total latency | **3.83 min/PR** (153.2 min) | 7.21 min/PR (288.2 min) | **3.83 min/PR** (153.2 min) | 7.21 min/PR (288.2 min) |
+
+### 11.4 Failure-Mode Diagnostics (40/40 Held-Out)
+
+1. **Large-PR attention cliff (`<= 40 KB` vs `> 40 KB` diff, filtered 156 items):**
+   - **PRs `<= 40 KB` (13 PRs, 39 items):** **`57.7%`** weighted recall (`22.5/39`) — matching our 18-PR dev benchmark (`58.2%`)!
+   - **PRs `> 40 KB` (22 PRs, 117 items — 75% of held-out ground truth):** drops to **`24.8%`** weighted recall (`29.0/117`). Three large PRs alone (`#716` 129 files / 169 KB, `#697` 27 files / 81 KB, `#1014` 36 files / 84 KB) account for `43` of the `95` real misses (`45.3%`).
+   - **Unfiltered data-blob diffs:** On PR `#1007`, `packages/configs/typeberry-dev-full.json` (`4,538.3 KB`) and `typeberry-dev-tiny.json` (`300.5 KB`) were embedded verbatim into every pass prompt (`270k` input tokens), drowning out the `25.7 KB` diff in `main.ts`.
+2. **Per-rule precision & nitpick concentration (`365` findings across 40/40 PRs):**
+
+| Rule | Total | Matched | Valid Extra | Nitpick | Nitpick % | FP | Precision |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `closing-issues` | 4 | 2 | 2 | 0 | 0.0% | 0 | **100.0%** |
+| `defects` | 69 | 14 | 54 | 0 | 0.0% | 1 | **98.6%** |
+| `test-quality` | 36 | 6 | 29 | 1 | 2.8% | 0 | **97.2%** |
+| `repo-fit` | 26 | 4 | 19 | 3 | 11.5% | 0 | **88.5%** |
+| `alternatives` | 25 | 7 | 14 | 4 | 16.0% | 0 | **84.0%** |
+| `spec-traceability` | 11 | 3 | 5 | 3 | 27.3% | 0 | 72.7% |
+| `api-encapsulation` | 27 | 1 | 18 | 8 | 29.6% | 0 | 70.4% |
+| `duplication` | 46 | 3 | 26 | 17 | 37.0% | 0 | 63.0% |
+| `consistency` | 45 | 3 | 24 | 18 | 40.0% | 0 | 60.0% |
+| `typeberry-idioms` | 40 | 5 | 18 | 17 | 42.5% | 0 | 57.5% |
+| `logging-naming` | 36 | 7 | 13 | 16 | 44.4% | 0 | 55.6% |
+
+   Four advisory rules (`consistency`, `duplication`, `typeberry-idioms`, `logging-naming`) generate **`68/87` (`78.2%`) of all nitpicks** — largely because built-in `consistency` overlaps Typeberry's custom rules and `typeberry-idioms`/`logging-naming` fire on `*.test.ts` helper code and spelling typos.
+3. **Recurring real-defect blind spots in missed items:**
+   - **Resource cleanup on partial-init / error paths** (`6` real misses on PR `#1014` alone: leaking `FjallRoot`, DB handles, and `MessagePort`s when a later `open()` rejects, plus `close` vs `exit` on child processes).
+   - **Unsafe error logging in `catch` blocks** (`3` real misses on PR `#656`: `JSON.stringify(err)` yielding `{}` or throwing on circular objects).
+   - **Lower-bound / negative-index & invalid-input guards** (`2` misses on PR `#647` `BitVec`, plus `#799` `sdk.start()`, `#765` invalid `base64`).
+   - **Browser compatibility in `packages/core` and `packages/jam`** (`2` misses on PR `#699`, `#797`: Node-only APIs in files without `.node.ts`).
+
+### 11.5 Ranked Next-Wave Improvements
+
+1. **Large-PR diff hygiene & package-level chunking (highest recall lever):** exclude or `--stat`-summarize oversized generated/JSON/lockfile blobs (`> 64 KB` per file) from inline pass prompts, and shard `default`/`conventions` passes into `<= 30 KB` package/directory chunks on PRs exceeding `~40 KB` (directly targeting the `57.7% -> 24.8%` cliff across 75% of held-out ground truth).
+2. **De-overlap advisory rules & scope tests to `test-quality` (highest precision lever):** disable built-in `consistency` in `.arondir/review.toml` where specialized conventions rules replace it, exclude `*.test.ts` from `typeberry-idioms` and `logging-naming`, and cap advisory noise on clean PRs (targeting `78%` of all nitpicks and restoring `5/5` clean-control approvals).
+3. **Encode the 4 recurring defect clusters in `.arondir/reviews/`:** resource cleanup on partial-init/error paths (already added to built-in `defects.md`), safe `catch`-block error serialization, lower-bound/negative-index guards, and browser-compatibility checks on non-`.node.ts` files in `packages/core`/`packages/jam`.
+4. **Per-pass model routing via `arondir#55` (latency lever):** keep `defects` + Pass 2 verification on the strongest `high` model while routing `conventions` and `review_wording` to a faster/lighter profile (`low` effort), reducing `7.21 min/PR` wall-clock latency without losing blocking recall.
+5. **Keep automated checks out of LLM reasoning:** pair the new anti-tooling prompt/rule guardrails with real CI / worker checks (`tsc`, `biome`, `check:cycles`, tests) so 100% of LLM review budget goes to semantic defects, architecture, idioms, and test quality.
+
+---
+
+## 12. 40-PR Held-Out v2 Re-Run (All 5 Improvements & `remote/low` Routing Ablation)
+
+We implemented all 5 levers from Section 11.5 (`9427f4a`: `arondir/review_diff.py` oversized data/lockfile filtering + package-aware chunking up to `3` chunks, `benchmarks/typeberry_reviews/profiles/typeberry_v2/` disabling `consistency`, excluding tests from `conventions` rules, adding the 4 missing defect checklists, and routing `conventions` to `fast = remote:low`) and re-ran all **40** held-out PRs against `benchmarks/typeberry_reviews/heldout_40pr.json` (`156` tooling-excluded items), scored uniformly by the `local/high` `v2j` judge (`40/40 ok`, `0` errors, `0` judge errors).
+
+### 12.1 3-Way Held-Out Comparison (`156` Filtered Items, `40/40` PRs)
+
+| Metric | Baseline (`remote/high`) | PR `#1038` v1 (`remote/high`) | v2 (`def`+`design` `high`, `conv` `low`) |
+| --- | --- | --- | --- |
+| Completed / Total | 40/40 | 40/40 | **40/40** (`0` errors) |
+| **Overall weighted recall** | 17.6% (19M/17P/120m) | 33.0% (42M/19P/95m) | **33.3%** (**46M**/12P/98m) |
+| **Overall strict recall** | 12.2% | 26.9% | **29.5%** (**+2.6 pp**) |
+| Recall: Human (`102` items) | 14.2% | **26.5%** | 25.0% |
+| Recall: CodeRabbit all (`54` items) | 24.1% | 45.4% | **49.1%** (**+3.7 pp**) |
+| Recall: CodeRabbit `potential_issue` (`49`) | 22.4% | 43.9% | **50.0%** (**+6.1 pp**) |
+| File / Line ±15 alignment | 34.0% / 17.9% | 58.3% / 39.7% | **59.6% / 43.6%** (**+3.9 pp** line) |
+| Judge precision (match + valid extra) | **92.5%** (136/147) | 75.9% (277/365) | 73.3% (253/345; `90` nitpicks) |
+| Judge false-positive rate | **0.0%** (0/147) | **0.3%** (1/365) | 0.6% (2/345) |
+| Inline `suggestion` blocks | 22.8% (23/101) | **42.2%** (119/282) | 22.2% (66/297) |
+| Clean controls (5 PRs) | **5/5 APPROVE**, 0.6 avg | 4 APPROVE + 1 COMMENT (`#1023`), 3.0 avg | 4 APPROVE + 1 REQUEST_CHANGES (`#1024`, valid bug, 0% FP), 2.4 avg |
+| Mean latency | **3.83 min/PR** | 7.21 min/PR | 7.35 min/PR |
+
+### 12.2 Pass-Group Ablation: What Worked vs. What Backfired
+
+Breaking findings down by pass group exposes a decisive split between the `remote/high` passes and the `remote/low` experiment:
+
+| Pass group | v1 Total | v1 Matched | v1 Nitpicks | v1 Precision | v2 Total | v2 Matched | v2 Nitpicks | v2 Precision |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `default` (`defects` + `closing-issues`, `high`) | 73 | 16 | 0 (0.0%) | 98.6% | 87 | **22 (+37.5%)** | **0 (0.0%)** | **98.9%** (1 FP) |
+| `design` (`alternatives`, `duplication`, `test-quality`, `repo-fit`, `api-encap`, `high`) | 160 | 21 | 33 (20.6%) | 79.4% | 135 | 17 | **19 (-42.4%)** | **85.9%** (**+6.5 pp**, 0 FP) |
+| `conventions` (v1: `high` unchunked; v2: **`low` + chunked**) | 132 | **18** | **54 (40.9%)** | **59.1%** | 123 | 15 | 71 (**57.7%**) | 41.5% (**-17.6 pp**, 1 FP) |
+
+- **Clear wins (keep):**
+  - **Oversized diff filtering (`19` PRs filtered, e.g. `#1007` `4,645 KB -> 106 KB`) + chunking `default` (`defects`) + the 4 new defect checklists** boosted `default` exact ground-truth matches **`16 -> 22` (+37.5%)** at **`98.9%` precision (`0` nitpicks)** and directly caught the previously missed clusters: `PR #1014` resource leaks (`pr1014-cr11`, `cr12`, `cr13` all `missed -> matched`), `PR #656` unsafe `JSON.stringify` in `catch` (`pr656-cr2`, `cr3`, `cr4` 3/3 `missed -> matched`), `PR #799` `sdk.start()` (`pr799-cr1`), `PR #946` split source of truth (`pr946-cr1`), plus a real bug on clean control `PR #1024` (swallowed `close()`/`wipeFuzzDb()` error on 50th reset).
+  - **Tightened `design` rules** cut `design` nitpicks by **42.4%** (`33 -> 19`; `duplication` `17 -> 5`, `alternatives` `4 -> 1`) and raised precision **`79.4% -> 85.9%`** with **`0` FP**.
+  - **Clean controls `#1023`, `#1022`, `#1021`, `#1016`** all returned `APPROVE` (`#1022` dropped `6 -> 2` findings; `#1021`/`#1016` `0` findings in `~1 min`).
+- **Clear failure (reverted immediately):**
+  - **Downgrading `conventions` to `remote:low` AND chunking `conventions`** backfired across every metric: `conventions` precision fell **`59.1% -> 41.5%`**, nitpicks jumped **`54 -> 71`** (**`78.9%`** of all 90 nitpicks in the run!), inline suggestions collapsed (`typeberry-idioms`: `1/53 = 1.9%`, `spec-traceability`: `0/11 = 0%`), `8` of the `19` regressions came from `conventions` on `remote:low`, and `remote:low` emitted a meta-statement false positive (`"show no clear violations"`) as a `pr_finding` on PR `#1014`.
+- **Follow-up correction landed (`9e86822`):**
+  - Updated `arondir/review_diff.py` so diff chunking applies **only to passes with blocking diff-scoped rules** (`default`), leaving advisory passes (`conventions`, `design`) single-pass (still filtered for oversized blobs and excluded test paths).
+  - Removed `model: fast` from `benchmarks/typeberry_reviews/profiles/typeberry_v2/{typeberry-idioms,logging-naming,spec-traceability}.md` so `conventions` stays on `high` reasoning effort while keeping `consistency` disabled and tests excluded.
+
+### 12.3 Confirmation Re-Run (`v2b`: All Passes `remote/high`, Blocking-Only Chunking)
+
+Re-running all **40** held-out PRs (`benchmarks/typeberry_reviews/heldout_40pr.json`, `156` filtered items) with commit `9e86822` (`40/40 ok`, `0` errors, `0` judge errors, `events_summary`: `review_diff_filtered=19`, `review_pass_chunked=23`, `review_finding_demoted_to_pr=14`, `correcting_response=1`) confirmed every hypothesis from Section 12.2:
+
+| Metric | Baseline (`remote/high`) | PR `#1038` v1 | v2 (`conv` `low`) | **v2b (all `high`, blocking-only chunking)** |
+| --- | --- | --- | --- | --- |
+| Completed / Total | 40/40 | 40/40 | 40/40 | **40/40** (`0` errors) |
+| **Overall weighted recall (`156` items)** | 17.6% (19M/17P) | 33.0% (42M/19P) | 33.3% (46M/12P) | **34.6%** (**46M/16P**, **+17.0 pp** vs baseline) |
+| **Overall strict recall** | 12.2% | 26.9% | **29.5%** | **29.5%** |
+| Recall: Human (`102` items) | 14.2% | **26.5%** | 25.0% | 25.0% |
+| Recall: CodeRabbit all (`54` items) | 24.1% | 45.4% | 49.1% | **52.8%** (**+7.4 pp** vs v1, **2.2×** baseline) |
+| Recall: CodeRabbit `potential_issue` (`49`) | 22.4% | 43.9% | 50.0% | **54.1%** (**+10.2 pp** vs v1, **2.4×** baseline) |
+| Large-PR (`> 40 KB`) recall (`117` items) | — | 24.8% (29.0/117) | 24.4% (28.5/117) | **28.6%** (**33.5/117**, **+3.8 pp** vs v1) |
+| **Judge precision (match + valid extra)** | **92.5%** (136/147) | 75.9% (277/365) | 73.3% (253/345) | **76.6%** (242/316; beats v1) |
+| Total nitpicks | **11** | 87 | 90 | **73** (**-16%** vs v1, **-19%** vs v2) |
+| **Judge false-positive rate** | **0.0%** (0/147) | **0.3%** (1/365) | 0.6% (2/345) | **0.3%** (`1/316`, PR `#863`; `0` advisory FP) |
+| Inline `suggestion` blocks | 22.8% (23/101) | **42.2%** (119/282) | 22.2% (66/297) | **37.2%** (100/269; beats human 36.2%) |
+| Clean controls (5 PRs) | **5/5 APPROVE**, 0.6 avg | 4 APPROVE + 1 COMMENT, 3.0 avg | 4 APPROVE + 1 RC (`#1024`), 2.4 avg | 4 APPROVE + 1 RC (`#1024`, valid bug, `0%` FP), **2.2 avg** (`#1021`/`#1016`: `0` in `60s`) |
+| Mean latency | **3.83 min/PR** | 7.21 min/PR | 7.35 min/PR | 8.30 min/PR (+1.1 min from chunking `23` large PRs) |
+
+- **Pass-group breakdown in `v2b` (`316` findings):**
+  - `default` (`defects` + `closing-issues`, `high`, chunked): **`99` findings**, **`22` GT matches (+37.5% vs v1)**, **`76` valid extras (+35.7%)**, **`0` nitpicks (`0.0%`)**, **`99.0%` precision**, `1` FP (`#863`).
+  - `design` (`high`, unchunked): **`118` findings**, `19` GT matches, `76` valid extras, **`23` nitpicks (-30% vs v1)**, **`80.5%` precision**, `0` FP (`repo-fit` `90.0%`, `test-quality` `88.2%`, `alternatives` `75.0%`, `duplication` `75.0%` with only `3` nitpicks vs `17` in v1).
+  - `conventions` (`high`, unchunked, no `consistency`, tests excluded): **`99` findings** (down from `132` in v1 and `123` in v2), `50` nitpicks (down from `71` on `low` and `54` in v1), `0` FP.
+- **Conclusion:** `v2b` (`9e86822`) strictly dominates `v1` on overall recall (`34.6%` vs `33.0%`), strict recall (`29.5%` vs `26.9%`), CodeRabbit bug recall (`54.1%` vs `43.9%`), large-PR recall (`28.6%` vs `24.8%`), precision (`76.6%` vs `75.9%`), nitpick count (`73` vs `87`), clean-control noise (`2.2` vs `3.0` avg findings), and defect catching (`99.0%` precision with `+37.5%` more GT hits), at the same `0.3%` false-positive floor. Ready to open the `arondir` PR and sync `benchmarks/typeberry_reviews/profiles/typeberry_v2/` into `FluffyLabs/typeberry#1038`.
+
+### 12.4 OpenRouter Cloud Comparison: `deepseek/deepseek-v4.1-flash-1214` (`v2b` Rules)
+
+To measure how a high-intelligence, low-cost cloud model performs on the exact same `v2b` setup (`benchmarks/typeberry_reviews/heldout_40pr.json`, `benchmarks/typeberry_reviews/profiles/typeberry_v2`, `max_passes=3`, `max_diff_chunks=3`, `reasoning_effort=high`), we ran all 40 held-out PRs via OpenRouter (`https://openrouter.ai/api/v1`, `deepseek/deepseek-v4.1-flash-1214`, `$0.02/1M` input, `$0.10/1M` output) in 4 parallel shards (`1h57m` wall-clock including unified `local/high` `v2j` judging; `39/40 ok`, `1` transient error on PR `#827`: `HarnessError: OpenCode did not return a complete answer`, `0` judge errors).
+
+- **API cost (all 40 PRs, upper bound without prompt-cache discount):** `14.38M` input + `0.57M` output + `3.04M` reasoning tokens = **`$0.65` total (`~$0.016/PR`)**.
+- **Head-to-head on the 39 common OK PRs (`154` filtered items, excluding `#827`):**
+
+| Metric (39 common OK PRs) | Baseline (`remote/high`) | v1 (`remote/high`) | **v2b (`remote/high` local)** | **v2b (`deepseek-v4.1-flash-1214`)** |
+| --- | --- | --- | --- | --- |
+| Overall weighted recall (`154` items) | 17.9% (19M/17P) | 33.4% (42M/19P) | **35.1%** (**46M/16P**, strict `29.9%`) | 33.1% (45M/12P, strict `29.2%`) |
+| Recall: Human (`100` items) | 14.5% | **27.0%** (20M/14P) | 25.5% (19M/13P) | 26.0% (**21M**/10P) |
+| Recall: CodeRabbit (`54` / `49` issues) | 24.1% / 22.4% | 45.4% / 43.9% | **52.8% / 54.1%** | 46.3% / 46.9% |
+| Group 1 head-to-head (16 PRs): Human vs CR | 23.2% vs 41.7% | 35.7% vs **52.8%** | 33.9% vs 50.0% | **37.5%** vs 50.0% |
+| Diff-size recall (`<= 40 KB` vs `> 40 KB`) | — | 57.7% vs 24.8% | 52.6% vs **28.6%** | **60.3%** vs 23.9% |
+| **Judge precision (match + valid extra)** | **92.8%** (128/138) | 75.6% (264/349) | 77.0% (231/300) | **83.7%** (**262/313**, **+6.7 pp** vs local `v2b`) |
+| Total nitpicks | **10** | 84 | 68 | **50** (**-26%** vs local `v2b`) |
+| **Judge false-positive rate** | **0.0%** (0/138) | **0.3%** (1/349) | **0.3%** (1/300, `#863`) | **0.3%** (1/313, `#1024`) |
+| Inline `suggestion` blocks | 21.1% | **41.8%** | 36.1% (92/255) | 21.8% (65/298) |
+| Clean controls (5 PRs) | **5/5 APPROVE** | 4 APPROVE + 1 COMMENT | **4 APPROVE** + 1 RC (`#1024`, valid) | 2 APPROVE + 3 RC (`#1024`/`#1023`/`#1022`), 1 FP (`#1024`) |
+| Mean latency / Wall clock (40 PRs) | 3.78 min/PR | 7.17 min/PR | 8.25 min/PR (~6h seq) | 8.01 min/PR (**1h57m** 4× parallel) |
+
+- **Pass-group breakdown (`deepseek-v4.1-flash-1214`, `313` findings):**
+  - `default` (`defects` + `closing-issues`): **`125` findings**, **`24` GT matches**, **`99` valid extras**, `1` nitpick, `1` FP, **`98.4%` precision** (catches even more real defects than local `remote/high` `98`, including `pr912-h1` which all 4 local runs missed, and avoids the `#863` FP).
+  - `design`: `98` findings, `18` GT matches, `68` valid extras, **`12` nitpicks**, `0` FP, **`87.8%` precision** (`test-quality` `96.6%`, `alternatives` `95.7%`).
+  - `conventions`: `90` findings, `12` GT matches, `41` valid extras, **`37` nitpicks**, `0` FP, **`58.9%` precision**.
+- **Takeaway:** `deepseek/deepseek-v4.1-flash-1214` delivers **higher overall precision (`83.7%` vs `77.0%`)**, **`26%` fewer nitpicks (`50` vs `68`)**, **`60.3%` recall on `<= 40 KB` PRs**, and **more verified real defects (`123` vs `98`)** for **`~$0.016/PR` (`$0.65` for 40 PRs)** with 4× parallel cloud throughput. Its trade-offs vs local `remote/high` (`v2b`) are stricter `REQUEST_CHANGES` verdicts on clean controls (`3/5` vs `1/5`), fewer inline ```` ```suggestion ```` blocks (`21.8%` vs `36.1%`), and lower recall on `> 40 KB` PRs (`23.9%` vs `28.6%`).

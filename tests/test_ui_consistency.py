@@ -426,3 +426,41 @@ def test_email_alert_uses_unified_palette_and_no_legacy_parchment():
         assert 'font:14px/1.45 -apple-system,blinkmacsystemfont,\'segoe ui\'' in lowered
         for legacy in _LEGACY_PARCHMENT_HEX:
             assert legacy not in lowered, f"Email ({kind}) still contains legacy color {legacy}"
+
+
+def test_render_markdown_formats_agent_replies_without_passing_through_html():
+    html_doc = ui.render_markdown(
+        "# Heading\n\nAdded `min_confidence = \"medium\"` and **bold** text.\n\n"
+        "- one\n- two\n\n```toml\nmin_confidence = \"medium\"\n```\n\n"
+        "See [docs](https://example.org/docs) and [bad](javascript:alert(1)).\n\n"
+        "<script>alert(1)</script>"
+    )
+    assert "<h1>Heading</h1>" in html_doc
+    assert "<code>min_confidence = &quot;medium&quot;</code>" in html_doc
+    assert "<strong>bold</strong>" in html_doc
+    assert "<ul><li>one</li><li>two</li></ul>" in html_doc
+    assert '<pre class="markdown-code"><code>min_confidence = &quot;medium&quot;' in html_doc
+    assert '<a href="https://example.org/docs" rel="noopener noreferrer">docs</a>' in html_doc
+    assert 'href="javascript:' not in html_doc
+    assert "<script>" not in html_doc and "&lt;script&gt;" in html_doc
+    # snake_case identifiers must not become italic
+    assert "<em>" not in ui.render_markdown("Use `min_confidence` or min_confidence.")
+
+
+def test_config_render_is_chronological_and_reference_is_a_tab(tmp_path):
+    from arondir.dashboard_config import _render
+
+    info = dict(config_repo="acme/conf", config_branch="main", config_path="config.toml",
+                github=True, pending=False, initial=False, saved=True, active="x", digest="x")
+    draft = {"revision": "a" * 64, "text": "version = 1"}
+    history = dict(latest=2, folded_through=1, has_earlier=False, turns=[
+        dict(id=1, message="First question", error=None, result=dict(reply="**First** reply", text="")),
+        dict(id=2, message="Second question", error=None, result=dict(reply="Second reply", text="")),
+    ])
+    page = _render("csrf", draft, info, history)
+    assert 'id="config-view-file"' in page and 'id="config-view-reference"' in page
+    assert 'id="config-reference"' in page and 'id="config-file-pane"' in page
+    assert 'name="config-view"' in page
+    assert page.index("First question") < page.index("Second question")
+    assert page.index('id="config-folded-1"') < page.index("First question")
+    assert "<strong>First</strong> reply" in page

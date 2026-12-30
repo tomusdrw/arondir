@@ -23,6 +23,11 @@ function patch(current, incoming, preservePoll = false) {
   }
   if (current.hasAttribute("data-preserve") || (preservePoll && current.hasAttribute("data-preserve-poll"))) return;
 
+  // Radio/checkbox state (e.g. the Config file / Reference tabs) is a reader
+  // choice, not server data: keep it across patches like details toggles.
+  const checked = current instanceof HTMLInputElement && ["checkbox", "radio"].includes(current.type)
+    ? current.checked : undefined;
+
   // Follow the server's default (e.g. failure diagnostics) until the reader
   // changes it. Native disclosure state can also change without a click.
   if (current instanceof HTMLDetailsElement) {
@@ -42,6 +47,7 @@ function patch(current, incoming, preservePoll = false) {
   for (const { name, value } of incoming.attributes) {
     if (current.getAttribute(name) !== value) current.setAttribute(name, value);
   }
+  if (checked !== undefined) current.checked = checked;
 
   // Match repeated rows by stable server IDs, other siblings in display order.
   const available = new Map();

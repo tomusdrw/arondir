@@ -6,6 +6,7 @@ import base64
 import hashlib
 import html
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -201,6 +202,131 @@ def format_time(
 
 def count_badge(number: int) -> str:
     return f'<span class="ui-count">{int(number)}</span>'
+
+
+def _inline_markdown(text: str) -> str:
+    """Render a small, safe inline Markdown subset; everything else is escaped."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "`":
+            run = 1
+            while i + run < len(text) and text[i + run] == "`":
+                run += 1
+            close = text.find("`" * run, i + run)
+            if close != -1:
+                out.append(f"<code>{escape(text[i + run:close])}</code>")
+                i = close + run
+                continue
+            out.append("`" * run)
+            i += run
+            continue
+        if char == "[":
+            close = text.find("](", i + 1)
+            if close != -1:
+                end = text.find(")", close + 2)
+                url = text[close + 2:end].strip() if end != -1 else ""
+                if end != -1 and (url.startswith(("https://", "http://", "mailto:")) and " " not in url):
+                    label = _inline_markdown(text[i + 1:close])
+                    out.append(f'<a href="{escape(url)}" rel="noopener noreferrer">{label}</a>')
+                    i = end + 1
+                    continue
+            out.append("[")
+            i += 1
+            continue
+        marker = None
+        if text.startswith("**", i) or text.startswith("__", i):
+            marker = ("<strong>", "</strong>", 2)
+        elif text.startswith("~~", i):
+            marker = ("<del>", "</del>", 2)
+        elif char in "*_":
+            # Avoid italicising snake_case names such as `min_confidence`.
+            if char == "_" and i and (text[i - 1].isalnum() or text[i - 1] == "_"):
+                marker = None
+            else:
+                marker = ("<em>", "</em>", 1)
+        if marker:
+            open_tag, close_tag, width = marker
+            end = text.find(text[i:i + width], i + width)
+            if end != -1 and end > i + width:
+                if width == 1 and char == "_" and end + 1 < len(text) and text[end + 1].isalnum():
+                    end = -1
+                else:
+                    out.append(open_tag + _inline_markdown(text[i + width:end]) + close_tag)
+                    i = end + width
+                    continue
+            out.append(text[i:i + width])
+            i += width
+            continue
+        out.append(escape(char))
+        i += 1
+    return "".join(out)
+
+
+def render_markdown(text: str) -> str:
+    """Render headings, lists, quotes, fenced code and paragraphs from agent replies.
+
+    Raw HTML is never passed through: all text goes through ``escape`` except for
+    the block and inline tags generated here. Nested lists are flattened.
+    """
+    lines = str(text or "").replace("\r\n", "\n").split("\n")
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+            body: list[str] = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith(fence):
+                body.append(lines[i])
+                i += 1
+            i += 1  # Closing fence (or EOF for an unclosed block).
+            code = escape("\n".join(body))
+            blocks.append(f'<pre class="markdown-code"><code>{code}</code></pre>')
+            continue
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            level = len(heading.group(1))
+            blocks.append(f"<h{level}>{_inline_markdown(heading.group(2))}</h{level}>")
+            i += 1
+            continue
+        if stripped.startswith(">"):
+            quoted: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                quoted.append(lines[i].strip().lstrip(">").strip())
+                i += 1
+            blocks.append("<blockquote>" + "<br>".join(_inline_markdown(line) for line in quoted) + "</blockquote>")
+            continue
+        if re.match(r"^[-*+]\s+", stripped) or re.match(r"^\d+[.)]\s+", stripped):
+            ordered = bool(re.match(r"^\d+[.)]\s+", stripped))
+            tag = "ol" if ordered else "ul"
+            items: list[str] = []
+            while i < len(lines):
+                item = re.match(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$", lines[i])
+                if not item:
+                    break
+                items.append(f"<li>{_inline_markdown(item.group(1))}</li>")
+                i += 1
+            blocks.append(f"<{tag}>{''.join(items)}</{tag}>")
+            continue
+        paragraph: list[str] = []
+        while i < len(lines) and lines[i].strip():
+            if paragraph and (
+                lines[i].strip().startswith(("```", "~~~", ">"))
+                or re.match(r"^(#{1,6})\s+", lines[i].strip())
+                or re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", lines[i])
+            ):
+                break
+            paragraph.append(lines[i].strip())
+            i += 1
+        blocks.append("<p>" + "<br>".join(_inline_markdown(line) for line in paragraph) + "</p>")
+    return "".join(blocks)
 
 
 def status_pill(label: str, variant: str = "", *, icon_name: str | None = None) -> str:

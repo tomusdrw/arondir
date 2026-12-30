@@ -419,6 +419,8 @@ Arondir combines built-in review rules, optional global operator rules on the wo
 
 - `rules_dir` (default `"reviews"`, resolved relative to `config.toml`'s directory; set `""` to disable): host directory for global `review.toml` and `*.md` rules. Stays local to the host, is excluded from `reviews.policy_repo`, and cannot be pointed to a different path in the dashboard editor.
 - `max_passes` (integer `1`–`6`, default `4`): maximum rule-evaluation passes per review. `default` runs first, followed by named passes in alphabetical order; overflow passes fold into `default`.
+- `max_diff_chunks` (integer `1`–`6`, default `3`): maximum package/directory diff chunks for large PR blocking passes.
+- `min_confidence` (`"low"`, `"medium"`, or `"high"`, default `"low"`): minimum finding confidence before publication. Setting `"medium"` (recommended) or `"high"` enables a single-shot self-calibration filter after Pass 2 (routed via `[routing].pr_review_verify`, falling back to `pr_review` / `default` so it runs locally at zero extra API cost) that drops weak/speculative nitpicks while preserving active repository rule findings and never escalating `REQUEST_CHANGES` to `APPROVE`.
 
 | Built-in rule ID | Default severity | Scope / trigger |
 | --- | --- | --- |
