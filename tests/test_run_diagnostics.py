@@ -472,6 +472,19 @@ def test_diagnostic_events_enforce_event_allowlist(tmp_path):
         assert forbidden not in rendered
 
 
+def test_failure_for_requires_concrete_evidence_not_generic_headline(tmp_path):
+    # run.finished success=False alone has no blocker, detail or error_type:
+    # the generic "Run failed" headline must not enqueue a diagnosis.
+    trace = Trace(tmp_path, "run")
+    trace.emit("run.started")
+    trace.emit("run.finished", success=False)
+    logs = tmp_path / "logs"
+    run = Run(logs, trace.run_id, read_run(logs, trace.run_id))
+    assert run.status == "Attention"
+    assert run_diagnostics.failure_for(logs, None, run) is None
+    assert run_diagnostics.failure_for(logs, None, run, automatic=True) is None
+
+
 def test_diagnosis_index_hits_in_o1_beyond_50_files_and_respects_retention(tmp_path, monkeypatch):
     worker = InboxWorker(tmp_path)
     worker.ensure_dirs()

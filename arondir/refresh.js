@@ -3,6 +3,7 @@ const main = document.querySelector("main");
 const readerToggles = new WeakSet();
 const serverOpen = new WeakSet(main.querySelectorAll("details[open]"));
 const copyLabels = new WeakMap();
+const copyTimers = new WeakMap();
 let timer;
 let request;
 let failures = 0;
@@ -224,13 +225,15 @@ main.addEventListener("click", async event => {
       const selection = window.getSelection();
       selection.selectAllChildren(prompt);
       if (!document.execCommand?.("copy")) {
+        clearTimeout(copyTimers.get(copy));
         label.textContent = "Select and copy";
         return;
       }
       selection.removeAllRanges();
     }
     label.textContent = "Copied";
-    setTimeout(() => { label.textContent = original; }, 2500);
+    clearTimeout(copyTimers.get(copy));
+    copyTimers.set(copy, setTimeout(() => { label.textContent = original; }, 2500));
     return;
   }
   const summary = event.target.closest("details > summary");

@@ -151,7 +151,12 @@ def failure_for(logs, state_dir, run, *, automatic=False):
     if report.get("outcome") == "awaiting_input":
         return None
     info = describe_failure(events, check=run.check, stage=run.stage)
-    problem = run.blocker or info.detail or report.get("error_type") or info.headline
+    # The generic "Run failed" headline carries no evidence; without a
+    # blocker, detail or error_type there is nothing concrete to diagnose.
+    problem = (
+        run.blocker or info.detail or report.get("error_type")
+        or ("" if info.headline == "Run failed" else info.headline)
+    )
     if not isinstance(problem, str) or not problem:
         return None
     problem = sanitize_diagnostic_text(problem, max_chars=800)

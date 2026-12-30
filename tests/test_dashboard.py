@@ -2476,6 +2476,84 @@ def test_repeated_failed_queue_scans_move_to_monitoring_and_clear_on_recovery(tm
     assert "Previous attempts" not in render(tmp_path, f"/runs/{after_recovery}", run_index=index)
 
 
+def test_failure_streak_counts_beyond_the_history_window(tmp_path):
+    import os
+
+    from arondir import dashboard_runs
+
+    index = dashboard_runs.RunIndex()
+
+    def write(n, events):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        os.utime(path, (n, n))
+        return f"{n:032x}"
+
+    def fail_events(job_key):
+        return [
+            {"event": "run.started", "command": "reviews", "job": job_key, "repo": "acme/app", "work_type": "pr_review"},
+            {"event": "github", "command": "reviews", "job": job_key, "operation": "GET", "endpoint": "pull",
+             "exit_status": 1, "http_status": 502, "reason": "HTTP 502, bad gateway"},
+            {"event": "run.failed", "command": "reviews", "job": job_key, "error_type": "GitHubError"},
+            {"event": "run.finished", "command": "reviews", "job": job_key, "success": False},
+        ]
+
+    key = "c" * 64
+    write(1, fail_events(key))
+    for n in range(2, dashboard_runs.HISTORY_SIZE + 1):
+        write(n, [
+            {"event": "job.started", "command": "reviews", "job": f"{n:064x}", "repo": "acme/app", "work_type": "pr_review"},
+            {"event": "run.finished", "command": "reviews", "job": f"{n:064x}", "success": True},
+        ])
+    latest = write(dashboard_runs.HISTORY_SIZE + 1, fail_events(key))
+
+    page = render(tmp_path, "/", run_index=index)
+    assert page.count('href="/runs/') == dashboard_runs.HISTORY_SIZE
+    assert "Failed 2 times" in page
+    assert f"/runs/{latest}" in page
+
+
+def test_related_attempts_reuses_cached_attempt_metadata(tmp_path, monkeypatch):
+    import os
+
+    from arondir import dashboard_runs
+
+    index = dashboard_runs.RunIndex()
+
+    def write(n, events):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        os.utime(path, (n, n))
+        return f"{n:032x}"
+
+    key = "d" * 64
+    for n in (1, 2, 3):
+        write(n, [
+            {"event": "run.started", "command": "reviews", "job": key, "repo": "acme/app", "work_type": "pr_review"},
+            {"event": "run.failed", "command": "reviews", "job": key, "error_type": "GitHubError",
+             "error": "GitHub GET pull failed (HTTP 502, bad gateway)."},
+            {"event": "run.finished", "command": "reviews", "job": key, "success": False},
+        ])
+    latest = f"{3:032x}"
+    run = dashboard_runs.Run(tmp_path, latest, dashboard_runs.read_run(tmp_path, latest))
+
+    reads = []
+    orig_read = dashboard_runs.read_run
+
+    def track(logs, run_id):
+        reads.append(run_id)
+        return orig_read(logs, run_id)
+
+    monkeypatch.setattr(dashboard_runs, "read_run", track)
+    first, streak = index.related_attempts(tmp_path, run)
+    assert streak == 3 and len(first) == 2 and index._attempts
+    assert reads  # first render reads the matched attempts
+    reads.clear()
+    second, streak2 = index.related_attempts(tmp_path, run)
+    assert (second, streak2) == (first, streak)
+    assert reads == []
+
+
 def test_supervisor_dispatch_with_mcp_submission_stays_in_monitoring(tmp_path):
     from arondir import dashboard_runs, run_diagnostics
 
@@ -2511,15 +2589,19 @@ def test_browser_copy_steps_restores_label_and_error_trace_stays_open_across_ref
     )
     result = _exercise_refresh(tmp_path, fragment, [fragment], """
         const copied = [];
-        const resetTimers = [];
+        const resetTimers = new Map();
+        let nextTimerId = 0;
         const origTimeout = window.setTimeout;
+        const origClearTimeout = window.clearTimeout;
         window.setTimeout = (fn, ms, ...args) => {
           if (ms === 2500) {
-            resetTimers.push(fn);
-            return resetTimers.length;
+            const id = ++nextTimerId;
+            resetTimers.set(id, fn);
+            return id;
           }
           return origTimeout.call(window, fn, ms, ...args);
         };
+        window.clearTimeout = id => resetTimers.delete(id);
         Object.defineProperty(navigator, "clipboard", {configurable: true,
           value: {writeText: async text => copied.push(text)}});
         find("details#error-trace summary").click();
@@ -2528,9 +2610,11 @@ def test_browser_copy_steps_restores_label_and_error_trace_stays_open_across_ref
         await click("button[data-copy-prompt]");
         await click("button[data-copy-prompt]");
         const whileCopied = find("button[data-copy-prompt]").textContent;
-        for (const fn of resetTimers) fn();
+        const pendingTimers = resetTimers.size;
+        for (const fn of [...resetTimers.values()]) fn();
         return [
           whileCopied,
+          pendingTimers,
           find("button[data-copy-prompt]").textContent,
           find("#error-trace").open,
           find("#run-attempts").open,
@@ -2539,6 +2623,7 @@ def test_browser_copy_steps_restores_label_and_error_trace_stays_open_across_ref
     """)
     assert result == [
         "Copied",
+        1,
         "Copy steps",
         True,
         True,

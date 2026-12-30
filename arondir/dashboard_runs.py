@@ -758,6 +758,9 @@ class RunIndex:
 
     def __init__(self):
         self._classification = {}
+        # Trace identity -> (status, color, updated, summary); `newer` depends
+        # on the run being viewed, so it is applied when building entries.
+        self._attempts = {}
 
     def latest(self, logs, *, monitoring, queue=None, review_success=0):
         running, history = [], []
@@ -791,10 +794,6 @@ class RunIndex:
         outcomes = {}
         checks = 0
         for key in files:
-            # Overview needs both windows. Filling task history must never hide
-            # a failure that is still in the Monitoring tab's own history.
-            if len(history) == HISTORY_SIZE and (monitoring or checks == HISTORY_SIZE):
-                break
             run_id = key[1]
             events = None
             if key not in current:
@@ -814,8 +813,10 @@ class RunIndex:
                         recovered = info.check == "Review scan" and review_success > key[0] / 1e9
                         outcomes.setdefault(info.check, info.failed and not recovered)
                 continue
-            if bool(info.check) != monitoring or len(history) == HISTORY_SIZE:
+            if bool(info.check) != monitoring:
                 continue
+            # Streak collapse runs before the history cap: repeats of an
+            # already-visible streak still count once the window is full.
             if not monitoring and info.task_ref and info.task_ref in seen_runs:
                 if info.task_ref in streak_open:
                     if info.failed is True:
@@ -828,6 +829,12 @@ class RunIndex:
                 if prev and prev[1] == info.failure_key:
                     prev[0].failed_attempts += 1
                     continue
+            # The cap only gates new entries. Overview needs both windows, so
+            # keep scanning for check history until both windows are full.
+            if len(history) == HISTORY_SIZE:
+                if monitoring or checks == HISTORY_SIZE:
+                    break
+                continue
             if events is None:
                 events = read_run(logs, run_id)
             if events is None:
@@ -933,19 +940,31 @@ class RunIndex:
                 matched = [(rid, idx < cur_idx) for idx, rid in enumerate(streak_ids) if rid != run.id][:limit]
 
         self._classification = current
+        # Reuse cached attempt metadata for traces whose identity is unchanged
+        # instead of re-reading every matched trace on each detail refresh.
+        by_id = {key[1]: key for key in current}
+        attempts = self._attempts
         entries: list[AttemptEntry] = []
         for rid, is_newer in matched:
-            events = read_run(logs, rid)
-            if events is None:
+            key = by_id.get(rid)
+            if key is None:
                 continue
-            attempt = Run(logs, rid, events)
-            summary = attempt.blocker or attempt.failure_summary or _STAGE_TITLES.get(attempt.stage, "") or attempt.stage
+            if key not in attempts:
+                events = read_run(logs, rid)
+                if events is None:
+                    continue
+                attempt = Run(logs, rid, events)
+                attempts[key] = (
+                    attempt.status,
+                    attempt.color,
+                    attempt.updated,
+                    attempt.blocker or attempt.failure_summary
+                    or _STAGE_TITLES.get(attempt.stage, "") or attempt.stage,
+                )
+            status, color, updated, summary = attempts[key]
             entries.append(AttemptEntry(
-                id=rid,
-                status=attempt.status,
-                color=attempt.color,
-                updated=attempt.updated,
-                summary=summary,
-                newer=is_newer,
+                id=rid, status=status, color=color, updated=updated,
+                summary=summary, newer=is_newer,
             ))
+        self._attempts = {key: value for key, value in attempts.items() if key in current}
         return entries, streak
