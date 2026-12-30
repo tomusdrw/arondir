@@ -1,8 +1,7 @@
-"""Named model endpoints, model profiles, task routing, and legacy config migration."""
+"""Named model endpoints, model profiles, and task routing."""
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import tomllib
@@ -23,14 +22,10 @@ ROUTING_TASKS: tuple[str, ...] = (
     "config_editor",
     "diagnostics",
 )
-LEGACY_MODEL_KEYS = frozenset({"endpoint", "model", "reasoning_effort"})
 LABEL_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}\Z")
 MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 SANDBOX_SAFE_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ENV_VAR_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_LEGACY_ASSIGN_RE = re.compile(
-    r"""^\s*(?:"(endpoint|model|reasoning_effort)"|'(endpoint|model|reasoning_effort)'|(endpoint|model|reasoning_effort))\s*=(.*)$"""
-)
 
 
 @dataclass(frozen=True)
@@ -47,7 +42,7 @@ class ResolvedModel:
 
 def validate_models(config: dict) -> None:
     """Validate [endpoints], [models], and [routing] tables and reject legacy top-level keys."""
-    legacy = LEGACY_MODEL_KEYS & config.keys()
+    legacy = {"endpoint", "model", "reasoning_effort"} & config.keys()
     if legacy:
         raise ValueError(
             "top-level endpoint, model, and reasoning_effort are replaced by [endpoints], [models], and [routing]"
@@ -151,7 +146,7 @@ def resolve_model(config: dict, task: str | None = None, *, label: str | None = 
     spec = models[chosen]
     ep_name = spec["endpoint"]
     ep = endpoints[ep_name]
-    default_timeout = config.get("timeout", 900)
+    default_timeout = config.get("task_timeout", 900)
     return ResolvedModel(
         label=chosen,
         endpoint_name=ep_name,
@@ -186,110 +181,3 @@ def resolve_api_key(api_key_env: str | None) -> str | None:
     ):
         raise HarnessError(f"Missing or invalid environment variable {api_key_env} for model endpoint")
     return raw
-
-
-def _starts_unclosed_multiline(rhs: str) -> str | None:
-    stripped = rhs.lstrip()
-    for delim in ('"""', "'''"):
-        if stripped.startswith(delim):
-            rest = stripped[3:]
-            # Single-line triple-quoted string closes on the same line.
-            if delim not in rest:
-                return delim
-    return None
-
-
-def migrate_legacy_config_text(text: str) -> tuple[str, bool]:
-    """Migrate top-level endpoint/model/reasoning_effort TOML to [endpoints]/[models]/[routing]."""
-    raw = tomllib.loads(text)
-    legacy_present = LEGACY_MODEL_KEYS & raw.keys()
-    new_present = {"endpoints", "models", "routing"} & raw.keys()
-    if not legacy_present:
-        return text, False
-    if new_present:
-        raise ValueError(
-            "cannot mix legacy top-level endpoint/model/reasoning_effort with [endpoints]/[models]/[routing]"
-        )
-
-    endpoint_url = raw.get("endpoint")
-    model_id = raw.get("model")
-    reasoning_effort = raw.get("reasoning_effort", DEFAULT_REASONING_EFFORT)
-    if not isinstance(endpoint_url, str) or not endpoint_url.strip():
-        raise ValueError("legacy configuration requires a non-empty top-level endpoint")
-    try:
-        _endpoint(endpoint_url)
-    except HarnessError as exc:
-        raise ValueError("legacy endpoint must be a loopback HTTP(S) or remote HTTPS URL") from exc
-    if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
-        raise ValueError("legacy model must be a valid model identifier")
-    if reasoning_effort not in REASONING_EFFORTS:
-        raise ValueError(f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}")
-
-    line_ending = "\r\n" if "\r\n" in text else "\n"
-    lines = text.splitlines(keepends=True)
-    kept: list[str] = []
-    in_table = False
-    skip_multiline: str | None = None
-
-    for line in lines:
-        if skip_multiline is not None:
-            if skip_multiline in line:
-                skip_multiline = None
-            continue
-        if not in_table:
-            stripped = line.lstrip()
-            if stripped.startswith("["):
-                in_table = True
-                kept.append(line)
-                continue
-            match = _LEGACY_ASSIGN_RE.match(line.rstrip("\r\n"))
-            if match:
-                skip_multiline = _starts_unclosed_multiline(match.group(4))
-                continue
-        kept.append(line)
-
-    prefix = "".join(kept)
-    if prefix and not prefix.endswith(("\n", "\r")):
-        prefix += line_ending
-    if prefix and not prefix.endswith((line_ending * 2, "\n\n")):
-        prefix += line_ending
-
-    block_lines = [
-        "[endpoints.default]",
-        f"url = {json.dumps(endpoint_url)}",
-        "",
-        "[models.default]",
-        'endpoint = "default"',
-        f"model = {json.dumps(model_id)}",
-        f"reasoning_effort = {json.dumps(reasoning_effort)}",
-        "",
-        "[routing]",
-        'default = "default"',
-        "",
-    ]
-    migrated_text = prefix + line_ending.join(block_lines)
-
-    try:
-        migrated_raw = tomllib.loads(migrated_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise ValueError(
-            "Could not safely migrate legacy config.toml automatically; "
-            "convert endpoint/model to [endpoints], [models], and [routing] manually."
-        ) from exc
-
-    expected = {k: v for k, v in raw.items() if k not in LEGACY_MODEL_KEYS}
-    expected["endpoints"] = {"default": {"url": endpoint_url}}
-    expected["models"] = {
-        "default": {
-            "endpoint": "default",
-            "model": model_id,
-            "reasoning_effort": reasoning_effort,
-        }
-    }
-    expected["routing"] = {"default": "default"}
-    if migrated_raw != expected:
-        raise ValueError(
-            "Could not safely migrate legacy config.toml automatically; "
-            "convert endpoint/model to [endpoints], [models], and [routing] manually."
-        )
-    return migrated_text, True

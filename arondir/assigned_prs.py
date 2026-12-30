@@ -59,7 +59,7 @@ class AssignedPull:
 
     def enabled(self):
         config = self.worker.config
-        return (_repo_allowed(self.repo, config.get("auto_merge_assigned_prs", []))
+        return (_repo_allowed(self.repo, config.get("pr_maintenance", {}).get("auto_merge_assigned_prs", []))
                 and _repo_allowed(self.repo, config["allowed_repos"])
                 and config.get("mcp", {}).get("allow_pr_maintenance", True)
                 and self.state["owner"] == self.worker.owner.lower())
@@ -123,7 +123,7 @@ def assigned_jobs(worker, managed_prs):
     from .workflow import WorkflowError
 
     config = worker.config
-    scoped = [repo for repo in config.get("auto_merge_assigned_prs", [])
+    scoped = [repo for repo in config.get("pr_maintenance", {}).get("auto_merge_assigned_prs", [])
              if _repo_allowed(repo, config["allowed_repos"])]
     if not scoped or not config.get("mcp", {}).get("allow_pr_maintenance", True):
         return

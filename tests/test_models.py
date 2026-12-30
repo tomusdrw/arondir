@@ -1,4 +1,4 @@
-"""Tests for multi-model endpoints, named profiles, routing, and automatic legacy migration."""
+"""Tests for multi-model endpoints, named profiles, and routing."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from arondir import config
 from arondir.models import (
     ResolvedModel,
     endpoint_secret_envs,
-    migrate_legacy_config_text,
     resolve_api_key,
     resolve_model,
     sandbox_model_id,
@@ -72,7 +71,7 @@ def test_parse_valid_multi_model_config_strict_and_non_strict(tmp_path):
 def test_parse_rejects_legacy_top_level_keys(tmp_path):
     legacy = 'owner = "bot"\nallowed_repos = ["org/repo"]\nendpoint = "http://127.0.0.1:8080/v1"\nmodel = "local"\n'
     for strict in (False, True):
-        with pytest.raises(ValueError, match="endpoints|models|routing|not a recognized"):
+        with pytest.raises(ValueError, match="retired"):
             config.parse(legacy, tmp_path / "config.toml", strict=strict)
 
 
@@ -226,50 +225,6 @@ def test_resolve_api_key_reads_env_and_never_leaks_value(monkeypatch):
             resolve_api_key("OPENROUTER_API_KEY")
         assert "OPENROUTER_API_KEY" in str(exc.value)
         assert "secret" not in str(exc.value)
-
-
-def test_migrate_legacy_config_text_preserves_comments_and_roundtrips():
-    legacy = """\
-# Operator comment
-owner = "bot"
-allowed_repos = ["org/repo"]
-
-# Model settings
-endpoint = "http://127.0.0.1:8080/v1"
-model = "local-coder"
-reasoning_effort = "medium"
-timeout = 600
-
-[reviews]
-enabled = true
-"""
-    migrated, changed = migrate_legacy_config_text(legacy)
-    assert changed is True
-    assert "# Operator comment" in migrated
-    assert "# Model settings" in migrated
-    parsed = tomllib.loads(migrated)
-    assert "endpoint" not in parsed
-    assert "model" not in parsed
-    assert "reasoning_effort" not in parsed
-    assert parsed["owner"] == "bot"
-    assert parsed["timeout"] == 600
-    assert parsed["reviews"] == {"enabled": True}
-    assert parsed["endpoints"] == {"default": {"url": "http://127.0.0.1:8080/v1"}}
-    assert parsed["models"] == {"default": {"endpoint": "default", "model": "local-coder", "reasoning_effort": "medium"}}
-    assert parsed["routing"] == {"default": "default"}
-
-    # Idempotent on already-migrated text
-    second, changed2 = migrate_legacy_config_text(migrated)
-    assert changed2 is False
-    assert second == migrated
-
-
-def test_migrate_legacy_config_rejects_mixed_config():
-    mixed = _base_multi_toml() + '\nmodel = "old"\n'
-    # Place legacy key at top level before tables
-    mixed = 'endpoint = "http://127.0.0.1:8080/v1"\n' + _base_multi_toml()
-    with pytest.raises(ValueError, match="mix"):
-        migrate_legacy_config_text(mixed)
 
 
 def test_config_load_auto_migrates_host_file_atomically(tmp_path):

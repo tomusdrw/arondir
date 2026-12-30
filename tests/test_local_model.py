@@ -19,7 +19,7 @@ def model_config(endpoint: str, model: str, *, timeout: int = 3) -> dict:
         "endpoints": {"default": {"url": endpoint}},
         "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": "high"}},
         "routing": {"default": "default"},
-        "timeout": timeout,
+        "task_timeout": timeout,
     }
 
 

@@ -239,7 +239,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         self.owner = config["owner"]
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", self.owner):
             raise WorkflowError("Invalid GitHub owner login")
-        self._user_github = github or GitHub(config.get("git_timeout", 90), emit=emit)
+        self._user_github = github or GitHub(config.get("github_timeout", 90), emit=emit)
         self._app_github = ContextVar("app_github", default=None)
         self.git_factory = git_factory
         self.pi_harness = pi_harness
@@ -278,7 +278,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
     def github_task(self, task):
         """Bind API and Git to the same identity, including nested eligibility checks."""
         app = app_for(self.config, task)
-        client = GitHub(self.config.get("git_timeout", 90), emit=self.emit, app=app) if app else None
+        client = GitHub(self.config.get("github_timeout", 90), emit=self.emit, app=app) if app else None
         token = self._app_github.set(client)
         try:
             yield
@@ -506,7 +506,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
 
     def _target(self, job, repo):
         root = Path(self.config["data_dir"]) / "targets" / job.key
-        timeout = self.config.get("git_timeout", 90)
+        timeout = self.config.get("github_timeout", 90)
         if self.git_factory:
             return self.git_factory(root, repo, self.actor, timeout)
         return TargetGit(root, repo, self.actor, timeout, emit=self.emit, app=self.github_app)

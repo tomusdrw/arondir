@@ -1515,7 +1515,7 @@ def test_review_routes_passes_and_pass2_to_configured_models(tmp_path):
         "data_dir": str(tmp_path),
         "owner": "worker",
         "allowed_repos": [repo],
-        "timeout": 900,
+        "task_timeout": 900,
         "endpoints": {
             "local": {"url": "http://127.0.0.1:8080/v1"},
             "openrouter": {"url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},

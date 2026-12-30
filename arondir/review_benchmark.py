@@ -200,7 +200,7 @@ class ReplayWatch:
         self.policy = {
             "publish_checks": False,
             "instructions": instructions,
-            "config_repo": "",
+            "policy_repo": "",
         }
         self.events: list[tuple[str, str, int]] = []
 
@@ -557,12 +557,12 @@ def run_case(
         replay_gh = ReplayGitHub(case, actor=_BENCH_ACTOR)
         job = ReplayJob(case, owner=_BENCH_ACTOR, instructions=instructions)
 
-        def git_factory(root, repo, owner, git_timeout):
+        def git_factory(root, repo, owner, github_timeout):
             return OfflineTargetGit(
                 root,
                 repo,
                 owner,
-                git_timeout,
+                github_timeout,
                 mirror=mirror,
                 base_sha=case["base_sha"],
                 head_sha=case["review_head_sha"],

@@ -160,7 +160,7 @@ Arondir uses the selected identity for GitHub API calls, Git fetches, commits an
 
 ### Editing configuration in the dashboard
 
-The **Settings → Configuration** tab at `/config` uses the worker's existing private specs repository and branch. Arondir reads `specs_url` and `specs_branch` from the host configuration. The file `arondir/config.toml` is separate from assignments under `<project>/requirements/*.md` and the optional review policy in `reviews.config_repo`.
+The **Settings → Configuration** tab at `/config` uses the worker's existing private specs repository and branch. Arondir reads `specs_url` and `specs_branch` from the host configuration. The file `arondir/config.toml` is separate from assignments under `<project>/requirements/*.md` and the optional review policy in `reviews.policy_repo`.
 
 1. [Enable sync in Nori](deploy/README.md#configuration-editor) or set `ARONDIR_CONFIG_SYNC=1` for `arondir serve`. When running the dashboard separately, pass `--config-socket <data_dir>/config-editor/worker.sock` to `python -m arondir.web` and configure admin authentication.
 2. Open **Settings → Configuration**. If the file is absent in Git, the editor starts with the deployment's TOML. Check the draft before the first save. Nothing is published at startup.
@@ -257,18 +257,19 @@ A [queued review](examples/queued-review.md) identifies a PR, the intended head 
 
 ### Maintain and merge assigned PRs
 
-1. Add this top-level setting before the first TOML table. Use exact repositories inside `allowed_repos`. The default is an empty list.
+1. Add this setting under `[pr_maintenance]`. Use exact repositories inside `allowed_repos`. The default is an empty list.
 
    ```toml
+   [pr_maintenance]
    auto_merge_assigned_prs = ["example-org/widget"]
    ```
 
 2. Apply the configuration in **Settings → Configuration** or restart `arondir serve`. **This also covers existing assignments.** Enable it only where you trust everyone who can assign a PR to `owner` to authorize fixes and merging.
 3. Add the configured `owner` under **Assignees** on a same-repository PR. A review request alone starts no maintenance. With `github.pr_maintenance = "app"`, assign the user and grant the app access to read assignments, checks, rules and logs, rerun jobs, push fixes, reply to reviews and merge.
 
-The next full `arondir monitor` pass picks it up (`arondir serve` runs one every 10 minutes by default). PRs share the rotating `monitor_limit` batch. An active explicit maintenance or implementation job keeps its existing permissions and takes precedence. Drafts wait and forks are skipped. Remove the assignee to stop further writes. The worker checks the assignment again before each write. If you retarget a PR, remove the assignment for one scan before assigning it again.
+The next full `arondir monitor` pass picks it up (`arondir serve` runs one every 10 minutes by default). PRs share the rotating `scan_limit` batch. An active explicit maintenance or implementation job keeps its existing permissions and takes precedence. Drafts wait and forks are skipped. Remove the assignee to stop further writes. The worker checks the assignment again before each write. If you retarget a PR, remove the assignment for one scan before assigning it again.
 
-Arondir retries transient CI failures, repairs failing checks, updates branches that must catch up with their base, resolves conflicts and addresses review feedback. Only feedback from repository owners, members and collaborators can trigger edits. This applies to bots too, except GitHub App review bots listed in `trusted_review_bots` (e.g. `["wp-kodus[bot]"]`), whose unresolved inline review threads and change requests are trusted despite `author_association = NONE`. Arondir verifies fixes before pushing and waits for checks on the new commit.
+Arondir retries transient CI failures, repairs failing checks, updates branches that must catch up with their base, resolves conflicts and addresses review feedback. Only feedback from repository owners, members and collaborators can trigger edits. This applies to bots too, except GitHub App review bots listed in `pr_maintenance.trusted_review_bots` (e.g. `["wp-kodus[bot]"]`), whose unresolved inline review threads and change requests are trusted despite `author_association = NONE`. Arondir verifies fixes before pushing and waits for checks on the new commit.
 
 Open review threads, outstanding change requests, required reviews, failing or pending checks, and unanswered questions prevent merging. The worker merges the checked SHA directly through the GitHub API. It leaves no queued merge behind when unassigned.
 
@@ -278,7 +279,7 @@ This setting works without an MCP session. The shared `[mcp]` settings `allow_pr
 
 Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The following options authorize a public verdict, including approval when required checks pass.
 
-- **Repository.** [Enable auto-review](#review-every-pr-in-selected-repositories) for an exact repository and keep `auto_review_owner = true`.
+- **Repository.** [Enable auto-review](#review-every-pr-in-selected-repositories) for an exact repository and keep `owner = true`.
 - **Manual file.** Copy [manual-review.md](examples/manual-review.md) to `review.md`. Update `target_repo`, `source_pr_url` and the review instructions. Keep `publish_review: true` and run `arondir run ./review.md`.
 - **MCP.** Call `submit_review` with the PR URL, the review scope and `publish_review` set to `true`. Omit that flag for private findings.
 
@@ -295,10 +296,10 @@ pr_review = "app"
 [reviews]
 enabled = true
 auto_review_repos = ["example-org/widget"]
-auto_review_owner = true
-auto_review_self = true
-auto_review_bots = false
-auto_review_drafts = false
+owner = true
+self = true
+bots = false
+drafts = false
 publish_checks = false
 ```
 
@@ -308,12 +309,12 @@ By default the app reviews existing and new open, ready PRs by people, including
 
 | Setting | Default | Effect when changed |
 | --- | --- | --- |
-| `auto_review_owner` | `true` | Set to `false` to skip PRs by the GitHub login in `owner`. |
-| `auto_review_self` | `true` | Set to `false` to skip PRs opened by the reviewing app, even when other bots are included. |
-| `auto_review_bots` | `false` | Set to `true` to include PRs from other bots. |
-| `auto_review_drafts` | `false` | Set to `true` for comment-only draft feedback. Marking the PR ready starts a new review even on the same commit. |
+| `owner` | `true` | Set to `false` to skip PRs by the GitHub login in `owner`. |
+| `self` | `true` | Set to `false` to skip PRs opened by the reviewing app, even when other bots are included. |
+| `bots` | `false` | Set to `true` to include PRs from other bots. |
+| `drafts` | `false` | Set to `true` for comment-only draft feedback. Marking the PR ready starts a new review even on the same commit. |
 
-When `auto_review_bots = false`, a direct request or authorized command for another bot’s PR follows the [review on request](#review-on-request) rules. It needs separate consent and waits for a ready PR. Commands cannot override a disabled owner or reviewing-app setting.
+When `bots = false`, a direct request or authorized command for another bot’s PR follows the [review on request](#review-on-request) rules. It needs separate consent and waits for a ready PR. Commands cannot override a disabled owner or reviewing-app setting.
 
 Arondir posts a GitHub review with a summary and inline comments for findings on verified diff lines. New commits follow [the configured delay](#what-triggers-another-review). Use `@arondir-bot stop` or **Tasks → Reviews → Stop watching** for one PR. Removing the repository from `auto_review_repos` stops unsolicited follow-up. Direct requests and commands keep their own consent rules.
 
@@ -347,23 +348,25 @@ Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended
 
 #### Repo groups
 
-Access control is three layers, in order: **ceiling** (`allowed_repos` — the worker may never go outside it), **opt-in** (`trusted_repos`, `auto_review_repos`, `auto_merge_assigned_prs` — what extra behaviour a repo gets), and **reach** (the GitHub App installation must actually cover the repo, otherwise the Reviews panel warns).
+Access control is three layers, in order: **ceiling** (`allowed_repos` — the worker may never go outside it), **opt-in** (`trusted_repos`, `auto_review_repos`, `pr_maintenance.auto_merge_assigned_prs` — what extra behaviour a repo gets), and **reach** (the GitHub App installation must actually cover the repo, otherwise the Reviews panel warns).
 
-Define a set of repos once and reuse it in `allowed_repos`, `auto_merge_assigned_prs`, `reviews.trusted_repos` and `reviews.auto_review_repos` with a `group:` prefix — adding a repo to a group updates every list that references it:
+Define a set of repos once and reuse it in `allowed_repos`, `pr_maintenance.auto_merge_assigned_prs`, `reviews.trusted_repos` and `reviews.auto_review_repos` with a `group:` prefix — adding a repo to a group updates every list that references it:
 
 ```toml
 allowed_repos = ["group:core", "group:all_example"]
-auto_merge_assigned_prs = ["group:core"]
 
 [repo_groups]
 core = ["example-org/widget", "example-org/api"]
 all_example = ["example-org/*"]
 
+[pr_maintenance]
+auto_merge_assigned_prs = ["group:core"]
+
 [reviews]
 trusted_repos = ["group:all_example"]
 ```
 
-Groups hold exact repos or `owner/*` patterns. A wildcard in a list is a real grant for the whole owner: `trusted_repos` auto-approves requested reviews, `auto_review_repos` publishes unsolicited reviews (expanded from the owner's visible repositories once per discovery window), and `auto_merge_assigned_prs` auto-merges assigned PRs. Wildcards are only accepted when `allowed_repos` contains the same `owner/*`. The shared review policy may reference groups only for `trusted_repos`. If an exact opted-in repo is not visible to the GitHub App installation, **Tasks → Reviews** shows a warning instead of failing silently.
+Groups hold exact repos or `owner/*` patterns. A wildcard in a list is a real grant for the whole owner: `trusted_repos` auto-approves requested reviews, `auto_review_repos` publishes unsolicited reviews (expanded from the owner's visible repositories once per discovery window), and `pr_maintenance.auto_merge_assigned_prs` auto-merges assigned PRs. Wildcards are only accepted when `allowed_repos` contains the same `owner/*`. The shared review policy may reference groups only for `trusted_repos`. If an exact opted-in repo is not visible to the GitHub App installation, **Tasks → Reviews** shows a warning instead of failing silently.
 
 ### GitHub App review commands
 
@@ -380,13 +383,13 @@ With [**Issues → Read and write**](https://docs.github.com/en/rest/reactions/r
 
 The author must be a human repository owner, member or collaborator with current write access. Arondir checks GitHub permissions again before publishing. The latest eligible command wins. Deleting the active command, editing it away or losing write access suspends follow-up and preserves any single-PR grant. Post a new command to resume. After an explicit `stop`, an untrusted repository requires fresh approval. A dashboard **Ignore** or **Stop watching** remains in effect until closure.
 
-The same repository allowlist, consent, draft, author and required-check rules apply. A command on the app's own PR can only trigger comment-only feedback when `auto_review_self` is enabled in a listed repository. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
+The same repository allowlist, consent, draft, author and required-check rules apply. A command on the app's own PR can only trigger comment-only feedback when `self` is enabled in a listed repository. For a PR by the configured `owner`, use [explicit publication consent](#review-a-pr-opened-by-owner). Inline replies, quoted examples and review bodies cannot issue commands.
 
 ### What triggers another review
 
 Arondir keeps watching after approvals, comments and requests for changes. By default, it waits **30 minutes** after detecting a new head or a change of target branch. Another push resets the timer. A direct re-request, a new review command or a new or edited human message skips this delay. Messages can be PR comments, inline replies or review bodies from the PR author, repository owners, members or collaborators. Arondir answers in the next review summary. Its own messages and bot comments do not trigger another review. Closing or merging stops follow-up. Withdrawing a direct request ends that request. A repository-wide grant remains active.
 
-The worker checks up to `monitor_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first.
+The worker checks up to `scan_limit` PRs per scan. [Signed webhooks](deploy/README.md#review-approvals-and-webhooks) and operator decisions wake an idle worker within its inbox interval (2 seconds by default). Busy workers finish their current work first.
 
 Without a webhook, the worker checks known PRs every `poll_seconds` using batched GitHub queries. It caches [GitHub CLI search](https://cli.github.com/manual/gh_search_prs) results for two minutes. App mode also searches open PR comments for the app slug. Each search covers up to 1,000 recently updated open PRs. New comments can take time to appear in the GitHub search index. Enable **Issue comments** on the signed webhook for faster discovery. Running `arondir reviews` bypasses both optimizations. The worker rechecks GitHub identity, current PR and authorization before publication. It saves pending reviews privately so a restart can reconcile an accepted review.
 
@@ -414,7 +417,7 @@ Open **Tasks → Reviews → Review ledger** and compare **Last GitHub search** 
 
 Arondir combines built-in review rules, optional global operator rules on the worker host, and repository rules read strictly from the verified **base commit**. Set these optional keys under `[reviews]` in `config.toml`:
 
-- `rules_dir` (default `"reviews"`, resolved relative to `config.toml`'s directory; set `""` to disable): host directory for global `review.toml` and `*.md` rules. Stays local to the host, is excluded from `reviews.config_repo`, and cannot be pointed to a different path in the dashboard editor.
+- `rules_dir` (default `"reviews"`, resolved relative to `config.toml`'s directory; set `""` to disable): host directory for global `review.toml` and `*.md` rules. Stays local to the host, is excluded from `reviews.policy_repo`, and cannot be pointed to a different path in the dashboard editor.
 - `max_passes` (integer `1`–`6`, default `4`): maximum rule-evaluation passes per review. `default` runs first, followed by named passes in alphabetical order; overflow passes fold into `default`.
 
 | Built-in rule ID | Default severity | Scope / trigger |
@@ -469,9 +472,9 @@ The review describes the change in behavior. Inline findings identify the trigge
 Keep the worker's credentials and local access limits on the host. To share the review policy, set these additional keys inside the local `[reviews]` table and put [this example](examples/arondir.toml) in the selected repository. Choose a trusted branch and restrict who can merge into it.
 
 ```toml
-config_repo = "example-org/arondir-policy"
-config_branch = "main"
-config_path = "arondir.toml"
+policy_repo = "example-org/arondir-policy"
+policy_branch = "main"
+policy_path = "arondir.toml"
 ```
 
 The shared file accepts only `[reviews]` with optional `enabled`, `delay_seconds`, `trusted_repos` and `instructions`. Each supplied value replaces its local counterpart. Omitted values inherit local settings. Dashboard grants remain separate. The remote policy can pause locally enabled reviews. It cannot turn on a locally disabled worker, extend `allowed_repos`, set commands or change the policy source. Keep secrets out of the file and instructions. The worker reloads it each scan and checks it before publication. Invalid or unavailable policy pauses automatic reviews until it recovers.

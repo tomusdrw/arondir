@@ -66,7 +66,7 @@ def submit(client, name, **options):
 
 def test_parallel_assigned_pr_monitors_keep_private_workflows_and_durable_snapshots(queue, tmp_path, monkeypatch):
     config, inbox, _ = queue
-    config["auto_merge_assigned_prs"] = ["example/app"]
+    config["pr_maintenance"] = {"auto_merge_assigned_prs": ["example/app"], "trusted_review_bots": []}
     monkeypatch.setattr(GitHub, "assigned_pull_numbers", lambda *_: [12, 13])
     overlap = threading.Barrier(2)
     checkpoint = threading.Event()
@@ -179,7 +179,7 @@ def test_parallel_monitor_advances_cursor_in_queue_order_after_one_failure(queue
     config, inbox, client = queue
     for number in (1, 2, 3):
         submit(client, f"pr{number}", job_type="pr_maintenance", pr_url=f"https://github.com/example/app/pull/{number}")
-    config["monitor_limit"] = 2
+    config["scan_limit"] = 2
     ready = threading.Barrier(2, timeout=3)
     finished = []
 

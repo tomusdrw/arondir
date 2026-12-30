@@ -118,13 +118,11 @@ def test_workers_can_finish_more_assignments_than_the_git_retry_budget(tmp_path,
     assert len(completed.splitlines()) == 8
 
 
-def test_material_legacy_update_normalizes_owner(tmp_path):
+def test_claim_by_another_owner_is_not_resumed(tmp_path):
     queue = Queue(tmp_path)
     queue.write(REL, SPEC.replace("ready_for_implementation", "in_progress\nclaimed_by: old-controller"))
-    job = queue.store(legacy_owner="old-controller").next_job()
+    assert queue.store().next_job() is None
     assert "claimed_by: old-controller" in queue.spec()
-    job.update(implementation_status="implementing")
-    assert "claimed_by: controller" in queue.spec()
 
 
 def test_manual_resumes_private_state_and_surfaces_input_edits(tmp_path):
@@ -205,14 +203,14 @@ def test_unsupported_work_type_is_blocked(tmp_path):
     assert "blocker: unsupported work type" in queue.spec()
 
 
-def test_legacy_changes_requested_is_monitorable(tmp_path):
+def test_changes_requested_is_monitorable(tmp_path):
     queue = Queue(tmp_path)
     text = SPEC.replace("/issues/", "/pull/").replace("source_issue_url", "source_pr_url")
     queue.write(REL, text.replace("status: ready_for_implementation", """status: reviewed
 work_type: pr_review
 review_outcome: CHANGES_REQUESTED
-claimed_by: old-controller"""))
-    worker = queue.store(legacy_owner="old-controller")
+claimed_by: controller"""))
+    worker = queue.store()
     assert worker.next_job() is None
     job, = worker.monitor_jobs()
     assert job.meta["review_outcome"] == "CHANGES_REQUESTED"

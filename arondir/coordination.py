@@ -193,7 +193,7 @@ def specs_git(config, *, timeout=None):
     with tempfile.TemporaryDirectory(prefix="coordination-", dir=config["data_dir"]) as directory:
         url = config["specs_url"]
         yield _Git(directory, url, config.get("specs_branch", "main"),
-                   timeout or config.get("git_timeout", 60),
+                   timeout or config.get("github_timeout", 90),
                    app=app_for(config, "specs") if url.startswith("https://") else None)
 
 
@@ -400,8 +400,6 @@ class Store(McpStoreMixin):
         self.config = config
         self.owner = config["owner"]
         self.owners = {self.owner}
-        if config.get("legacy_owner"):
-            self.owners.add(config["legacy_owner"])
         self.url = config.get("specs_url", "")
         if self.url and not (self.url.startswith("https://") or Path(self.url).is_absolute()):
             raise ValueError("specs_url must be an HTTPS URL or an absolute Git repository path")

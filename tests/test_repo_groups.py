@@ -25,9 +25,9 @@ all_example = ["example/*"]
 
 def test_group_expansion_in_allowed_and_auto_merge(tmp_path):
     config = parse(BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["group:core", "group:all_example"]')
-                   + 'auto_merge_assigned_prs = ["group:core"]\n' + GROUPS, tmp_path / "cfg")
+                   + '[pr_maintenance]\nauto_merge_assigned_prs = ["group:core"]\n' + GROUPS, tmp_path / "cfg")
     assert config["allowed_repos"] == ["example/project", "example/api", "example/*"]
-    assert config["auto_merge_assigned_prs"] == ["example/project", "example/api"]
+    assert config["pr_maintenance"]["auto_merge_assigned_prs"] == ["example/project", "example/api"]
 
 
 def test_groups_mixed_with_direct_entries_and_case_insensitive_names(tmp_path):
@@ -71,14 +71,14 @@ def test_invalid_group_definitions_are_errors(tmp_path, bad):
 
 def test_wildcard_opt_in_requires_ceiling_wildcard(tmp_path):
     text = BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["example/project"]') \
-        + 'auto_merge_assigned_prs = ["group:all_example"]\n' + GROUPS
+        + '[pr_maintenance]\nauto_merge_assigned_prs = ["group:all_example"]\n' + GROUPS
     with pytest.raises(ValueError, match="auto_merge_assigned_prs"):
         parse(text, tmp_path / "cfg")
 
 
 def test_exact_opt_in_outside_ceiling_is_rejected(tmp_path):
     text = BASE.replace('allowed_repos = ["example/*"]', 'allowed_repos = ["example/project"]') \
-        + 'auto_merge_assigned_prs = ["example/api"]\n' + GROUPS
+        + '[pr_maintenance]\nauto_merge_assigned_prs = ["example/api"]\n' + GROUPS
     with pytest.raises(ValueError, match="auto_merge_assigned_prs"):
         parse(text, tmp_path / "cfg")
 

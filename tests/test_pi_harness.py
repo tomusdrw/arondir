@@ -26,7 +26,7 @@ def model_config(endpoint: str, model: str, *, reasoning_effort: str = "high", t
         "endpoints": {"default": {"url": endpoint}},
         "models": {"default": {"endpoint": "default", "model": model, "reasoning_effort": reasoning_effort}},
         "routing": {"default": "default"},
-        "timeout": timeout,
+        "task_timeout": timeout,
         **extra,
     }
 
@@ -1433,7 +1433,7 @@ for line in sys.stdin:
         "endpoints": {"default": {"url": "http://127.0.0.1:9/v1"}},
         "models": {"fast": {"endpoint": "default", "model": "fixture-model", "reasoning_effort": "low", "timeout": 180}},
         "routing": {"default": "fast"},
-        "timeout": 900,
+        "task_timeout": 900,
         "data_dir": str(tmp_path / "state"),
         "autoresearch": {"pi_bin": str(pi_script), "extension_path": str(ext_path)},
     }

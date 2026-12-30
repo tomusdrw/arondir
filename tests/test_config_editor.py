@@ -57,7 +57,7 @@ def initial(tmp_path):
         'models = { default = { endpoint = "default", model = "local" } }\n'
         'routing = { default = "default" }\n'
         'rules_file = "rules.md"\n'
-        '# zażółć\ntimeout = 90\n'
+        '# zażółć\ntask_timeout = 90\n'
     )
     path.chmod(0o400)
     (tmp_path / "state").mkdir(mode=0o700)
@@ -68,7 +68,7 @@ def initial(tmp_path):
 
 @pytest.fixture
 def editor(initial):
-    text = initial.path.read_text().replace("timeout = 90", "timeout = 110")
+    text = initial.path.read_text().replace("task_timeout = 90", "task_timeout = 110")
     publish(initial.path.parent / "writer", CONFIG_PATH, text)
     initial.start()
     return initial
@@ -79,25 +79,25 @@ def head(editor):
 
 
 def test_save_apply_reload_and_conflict(editor, tmp_path):
-    assert editor.active["timeout"] == 110
+    assert editor.active["task_timeout"] == 110
     assert editor.active["rules_file"] == str(editor.path.parent / "rules.md")
     snapshot = editor.read()
-    draft = snapshot["text"].replace("timeout = 110", "timeout = 120").replace("\n", "\r\n")
+    draft = snapshot["text"].replace("task_timeout = 110", "task_timeout = 120").replace("\n", "\r\n")
     result = editor.save({"text": draft, "revision": snapshot["revision"]})
     assert result["revision"] != snapshot["revision"]
     assert head(editor) == result["head"]
     assert editor.read()["text"] == draft
     assert editor.mirror.read_bytes() == draft.encode()
     assert editor.mirror.stat().st_mode & 0o777 == 0o600
-    assert load(editor.path)["timeout"] == 90
-    assert editor.active["timeout"] == 110
+    assert load(editor.path)["task_timeout"] == 90
+    assert editor.active["task_timeout"] == 110
     with pytest.raises(EditorError, match="changed"):
         editor.save(snapshot)
     with pytest.raises(EditorError, match="changed"):
         editor.apply(snapshot)
     assert editor.apply(result)["pending"]
-    assert editor.active["timeout"] == 110
-    assert editor.activate()["timeout"] == 120
+    assert editor.active["task_timeout"] == 110
+    assert editor.activate()["task_timeout"] == 120
     assert not editor.status()["pending"]
     assert editor.status()["active"] == result["digest"]
     publish(tmp_path / "writer", CONFIG_PATH, draft + "# external edit\r\n")
@@ -135,7 +135,7 @@ def test_read_overlapping_the_first_save_does_not_report_a_deletion(initial, mon
         reading = pool.submit(initial.read)
         try:
             assert entered.wait(3)
-            saved = initial.save(base | {"text": base["text"] + "monitor_limit = 7\n"})
+            saved = initial.save(base | {"text": base["text"] + "scan_limit = 7\n"})
         finally:
             release.set()
         assert reading.result(timeout=3)["revision"] in (base["revision"], saved["revision"])
@@ -256,14 +256,14 @@ def test_config_editor_checks_privacy_as_the_specs_identity(editor, monkeypatch)
 @pytest.mark.parametrize("extra", [
     "mystery = 1", "broken = [", "[reviews]\ndelay_seconds = -1", "[mcp]\nenabled = 1",
     "[email]\npassword_env = 'GH_TOKEN'", "[autoresearch]\nmax_iterations_limit = 5",
-    "[checks]\n'ops/app' = []", "monitor_limit = false", "toolchains = ['../home']",
+    "[checks]\n'ops/app' = []", "scan_limit = false", "toolchains = ['../home']",
 ])
 def test_bad_manual_drafts_have_a_location_and_never_reach_git(editor, extra):
     snapshot = editor.read()
     with pytest.raises(EditorError) as error:
         editor.save(snapshot | {"text": snapshot["text"] + extra})
     assert error.value.status == 422
-    if extra.startswith(("mystery", "broken", "monitor_limit", "[reviews]", "[mcp]")):
+    if extra.startswith(("mystery", "broken", "scan_limit", "[reviews]", "[mcp]")):
         assert error.value.line
     assert head(editor) == snapshot["head"]
 
@@ -294,7 +294,7 @@ def test_invalid_proposal_and_credentials_do_not_get_saved_or_sent(editor, monke
 def test_assistant_uses_active_endpoint_and_receives_current_draft(editor):
     received = []
     snapshot = editor.read()
-    draft = snapshot["text"] + "monitor_limit = 0\n"
+    draft = snapshot["text"] + "scan_limit = 0\n"
     proposal = draft.replace("limit = 0", "limit = 5")
 
     class Handler(BaseHTTPRequestHandler):
@@ -317,10 +317,10 @@ def test_assistant_uses_active_endpoint_and_receives_current_draft(editor):
     assert result["text"] == proposal
     assert received[0]["model"] == "local"
     assert "tools" not in received[0]
-    assert "monitor_limit" in received[0]["messages"][0]["content"]
+    assert "scan_limit" in received[0]["messages"][0]["content"]
     last = json.loads(received[0]["messages"][-1]["content"])
     assert last["draft"] == draft
-    assert "monitor_limit" in last["validation_error"]
+    assert "scan_limit" in last["validation_error"]
     assert head(editor) == snapshot["head"]
 
 
@@ -328,10 +328,10 @@ def test_active_worker_reloads_between_passes(editor, monkeypatch):
     calls = []
     stop = threading.Event()
     new = editor.read()
-    new["text"] = new["text"].replace("timeout = 110\n", "timeout = 300\n")
+    new["text"] = new["text"].replace("task_timeout = 110\n", "task_timeout = 300\n")
 
     def record(command, config, *args, **kwargs):
-        calls.append((command, config["timeout"]))
+        calls.append((command, config["task_timeout"]))
         if len(calls) == 1:
             editor.apply(editor.save(new))
         if len(calls) == 3:
@@ -401,7 +401,7 @@ def test_web_editor_channel_access_and_save(editor, tmp_path):
 
 def test_conversation_survives_reload_and_proposals_remain_drafts(editor, tmp_path, monkeypatch):
     snapshot = editor.read()
-    new = snapshot["text"] + "monitor_limit = 10\n"
+    new = snapshot["text"] + "scan_limit = 10\n"
     replies = []
 
     def respond(config, messages):
@@ -469,7 +469,7 @@ def test_serve_starts_from_the_specs_branch_only_when_enabled(editor, monkeypatc
     seen = []
 
     def spy(config, root, **kwargs):
-        seen.append((config["timeout"], (root / "config-editor/worker.sock").is_socket()))
+        seen.append((config["task_timeout"], (root / "config-editor/worker.sock").is_socket()))
         return 0
 
     monkeypatch.setattr(cli, "serve", spy)
@@ -512,9 +512,9 @@ def _finished_turn(client):
 
 def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tmp_path, monkeypatch):
     base = editor.active_text
-    first = base.replace("timeout = 110", "timeout = 150")
-    second = base + "monitor_limit = 7\n"
-    merged = first + "monitor_limit = 7\n"
+    first = base.replace("task_timeout = 110", "task_timeout = 150")
+    second = base + "scan_limit = 7\n"
+    merged = first + "scan_limit = 7\n"
     requests = []
 
     def respond(config, messages):
@@ -530,10 +530,10 @@ def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tm
         assert client.post("/config", data=one, headers=headers).status_code == 303
         winner = editor.read()
         conflict = client.post("/config", data=two, headers=headers)
-        assert conflict.status_code == 409 and "monitor_limit = 7" in conflict.text
+        assert conflict.status_code == 409 and "scan_limit = 7" in conflict.text
         assert _fields(conflict)["revision"] == two["revision"]
         assert 'value="review-1"' in conflict.text and 'data-refresh-seconds=' not in conflict.text
-        assert editor.activate()["timeout"] == 150
+        assert editor.activate()["task_timeout"] == 150
         turn = _finished_turn(client)
         assert requests[0]["base"] == base and requests[0]["draft"] == second and requests[0]["latest"] == first
         assert turn["revision"] == two["revision"] and turn["draft"] == second
@@ -545,24 +545,24 @@ def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tm
         assert fragment.text.startswith("<main>") and "Review merged changes" in fragment.text
         assert _fields(fragment)["revision"] == two["revision"]
         assert _fields(result)["revision"] == two["revision"]
-        assert "<ins>+monitor_limit = 7</ins>" in result.text and "<ins>+timeout" not in result.text
+        assert "<ins>+scan_limit = 7</ins>" in result.text and "<ins>+task_timeout" not in result.text
         accept = two | {"action": "use-1"}
         for edit in ({"text": second + "# changed"}, {"revision": winner["revision"]}):
             assert client.post("/config", data=accept | edit, headers=headers).status_code == 409
         chosen = client.post("/config", data=accept, headers=headers)
-        assert chosen.status_code == 200 and "timeout = 150" in chosen.text and "monitor_limit = 7" in chosen.text
+        assert chosen.status_code == 200 and "task_timeout = 150" in chosen.text and "scan_limit = 7" in chosen.text
         assert _fields(chosen)["revision"] == winner["revision"]
         assert head(editor) == winner["head"] and editor.mirror.read_text() == first and not editor.pending
         saving = _fields(chosen) | {"action": "save_apply", "text": merged}
         assert client.post("/config", data=saving, headers=headers).status_code == 303
         assert editor.read()["text"] == merged
-        assert editor.activate()["monitor_limit"] == 7
+        assert editor.activate()["scan_limit"] == 7
 
 
 def test_merge_uses_the_original_revision_after_restart_and_rechecks_before_save(initial, tmp_path, monkeypatch):
     original = initial.read()
-    draft = original["text"] + "monitor_limit = 7\n"
-    first = original["text"].replace("timeout = 90", "timeout = 200")
+    draft = original["text"] + "scan_limit = 7\n"
+    first = original["text"].replace("task_timeout = 90", "task_timeout = 200")
     initial.save(original | {"text": first})
     editor = ConfigEditor(initial.path, load(initial.path))
     editor.start()
@@ -571,7 +571,7 @@ def test_merge_uses_the_original_revision_after_restart_and_rechecks_before_save
     def respond(config, messages):
         data = json.loads(messages[-1]["content"])
         proposals.append(data)
-        return "Merged", data["latest"] + "monitor_limit = 7\n"
+        return "Merged", data["latest"] + "scan_limit = 7\n"
 
     monkeypatch.setattr(config_editor, "_complete", respond)
     app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
@@ -580,20 +580,20 @@ def test_merge_uses_the_original_revision_after_restart_and_rechecks_before_save
         form = _fields(client.get("/config")) | {"action": "save_apply", "text": draft, "revision": original["revision"]}
         assert client.post("/config", data=form, headers=headers).status_code == 409
         assert _finished_turn(client)["result"]
-        third = first.replace("timeout = 200", "timeout = 220")
+        third = first.replace("task_timeout = 200", "task_timeout = 220")
         publish(tmp_path / "writer", CONFIG_PATH, third)
         chosen = client.post("/config", data=form | {"action": "use-1"}, headers=headers)
         assert chosen.status_code == 200
-        saving = _fields(chosen) | {"action": "save_apply", "text": first + "monitor_limit = 7\n"}
+        saving = _fields(chosen) | {"action": "save_apply", "text": first + "scan_limit = 7\n"}
         assert client.post("/config", data=saving, headers=headers).status_code == 409
-        assert _finished_turn(client)["result"]["text"] == third + "monitor_limit = 7\n"
+        assert _finished_turn(client)["result"]["text"] == third + "scan_limit = 7\n"
         assert [p["base"] for p in proposals] == [original["text"], first]
         assert editor.read()["text"] == third and not editor.pending
 
 
 def test_merge_can_adopt_latest_when_it_already_includes_the_local_edit(editor, tmp_path, monkeypatch):
-    draft = editor.active_text.replace("timeout = 110", "timeout = 150")
-    latest = draft + "monitor_limit = 7\n"
+    draft = editor.active_text.replace("task_timeout = 110", "task_timeout = 150")
+    latest = draft + "scan_limit = 7\n"
     monkeypatch.setattr(config_editor, "_complete", lambda *_: ("Your timeout is already in Git.", latest))
     app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
     headers = {"origin": "http://testserver"}
@@ -606,20 +606,20 @@ def test_merge_can_adopt_latest_when_it_already_includes_the_local_edit(editor, 
         assert not turn["error"] and turn["result"]["text"] == latest
         review = client.get(f'/config?merge={turn["id"]}')
         assert "matches the latest file in Git" in review.text
-        assert "<ins>+monitor_limit = 7</ins>" in review.text
+        assert "<ins>+scan_limit = 7</ins>" in review.text
         assert _fields(review)["revision"] == form["revision"]
         accepted = client.post("/config", data=form | {"action": f'use-{turn["id"]}'}, headers=headers)
         assert _fields(accepted)["revision"] == winner["revision"]
-        assert "monitor_limit = 7" in accepted.text and not editor.pending
+        assert "scan_limit = 7" in accepted.text and not editor.pending
         saving = _fields(accepted) | {"text": latest, "action": "save_apply"}
         assert client.post("/config", data=saving, headers=headers).status_code == 303
         assert head(editor) == winner["head"] and editor.chat.read()["latest"] == turn["id"]
-        assert editor.activate()["monitor_limit"] == 7
+        assert editor.activate()["scan_limit"] == 7
 
 
 def test_overlapping_edit_shows_both_values_even_when_proposal_matches_draft(editor, tmp_path, monkeypatch):
-    draft = editor.active_text.replace("timeout = 110", "timeout = 125")
-    latest = editor.active_text.replace("timeout = 110", "timeout = 150")
+    draft = editor.active_text.replace("task_timeout = 110", "task_timeout = 125")
+    latest = editor.active_text.replace("task_timeout = 110", "task_timeout = 150")
     monkeypatch.setattr(config_editor, "_complete", lambda *_: ("Use your timeout.", draft))
     app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
     headers = {"origin": "http://testserver"}
@@ -629,8 +629,8 @@ def test_overlapping_edit_shows_both_values_even_when_proposal_matches_draft(edi
         assert client.post("/config", data=form | {"action": "save_apply"}, headers=headers).status_code == 409
         assert _finished_turn(client)["result"]
         response = client.get("/config?turn=1")
-        assert "Both versions changed" in response.text and "<code>timeout</code>" in response.text
-        assert "<del>-timeout = 150</del>" in response.text and "<ins>+timeout = 125</ins>" in response.text
+        assert "Both versions changed" in response.text and "<code>task_timeout</code>" in response.text
+        assert "<del>-task_timeout = 150</del>" in response.text and "<ins>+task_timeout = 125</ins>" in response.text
         assert 'value="use-1"' in response.text
         accepted = client.post("/config", data=form | {"action": "use-1"}, headers=headers)
         assert _fields(accepted)["revision"] == editor.read()["revision"] != form["revision"]
@@ -641,12 +641,12 @@ def test_overlapping_edit_shows_both_values_even_when_proposal_matches_draft(edi
 def test_unsafe_merge_keeps_recoverable_draft_and_never_queues(editor, tmp_path, monkeypatch, bad_proposal):
     base = editor.active_text
     latest = base + "\n[reviews]\ndelay_seconds = 180\n"
-    draft = base + "monitor_limit = 5\n"
+    draft = base + "scan_limit = 5\n"
     merged = draft + "\n[reviews]\ndelay_seconds = 180\n"
     proposal = {
         "revert": draft,
         "drop": latest,
-        "extra": merged.replace("timeout = 110", "timeout = 100"),
+        "extra": merged.replace("task_timeout = 110", "task_timeout = 100"),
         "credentials": merged + "# ghp_" + "X" * 30,
         "invalid": merged + "broken = [",
         "empty": None,
@@ -662,7 +662,7 @@ def test_unsafe_merge_keeps_recoverable_draft_and_never_queues(editor, tmp_path,
         review = client.post("/config", data=form | {"action": "review-1"}, headers=headers)
         response = client.get(review.headers["location"])
         assert _fields(response)["revision"] == form["revision"]
-        assert "monitor_limit = 5" in response.text and 'value="use-1"' not in response.text
+        assert "scan_limit = 5" in response.text and 'value="use-1"' not in response.text
         assert 'href="/config" target="_blank"' in response.text
         assert "ghp_" not in response.text
         assert editor.read()["text"] == latest and not editor.pending
@@ -670,7 +670,7 @@ def test_unsafe_merge_keeps_recoverable_draft_and_never_queues(editor, tmp_path,
 
 def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, monkeypatch):
     draft = editor.active_text + '# <unsafe> & "quotes"\n'
-    proposed = draft.replace("timeout = 110", "timeout = 120")
+    proposed = draft.replace("task_timeout = 110", "task_timeout = 120")
     release = threading.Event()
     ready = threading.Event()
 
@@ -722,7 +722,7 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         assert history.text.startswith("<main>") and "&lt;script&gt;reply&lt;/script&gt;" in history.text
         assert client.post("/config", data=data | {"action": "latest", "_csrf": ""}, headers=refresh_headers).status_code == 403
         assert "&lt;script&gt;reply&lt;/script&gt;" in result.text and "<unsafe>" not in result.text
-        assert '<ins>+timeout = 120</ins>' in result.text and '<del>-timeout = 110</del>' in result.text
+        assert '<ins>+task_timeout = 120</ins>' in result.text and '<del>-task_timeout = 110</del>' in result.text
         accept = _fields(result) | {"text": draft, "action": "use-1"}
         stale = client.post("/config", data=accept | {"text": draft + "# newer"}, headers=headers)
         assert stale.status_code == 409 and "# newer" in stale.text
@@ -734,7 +734,7 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         saving = _fields(chosen) | {"text": proposed, "action": "save_apply"}
         valid = client.post("/config", data=saving | {"action": "check"}, headers=headers)
         assert valid.status_code == 200 and '<pre class="config-preview"' in valid.text
-        assert "<b>timeout </b>= 120" in valid.text and "<unsafe>" not in valid.text
+        assert "<b>task_timeout </b>= 120" in valid.text and "<unsafe>" not in valid.text
         invalid = client.post("/config", data=saving | {"text": "broken = ["}, headers=headers)
         assert invalid.status_code == 422 and "Line 1" in invalid.text and "Ask agent to repair" in invalid.text
         assert "<mark><b>broken </b>= [</mark>" in invalid.text
@@ -742,7 +742,7 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         applying = client.post("/config", data=saving, headers=headers)
         assert applying.status_code == 303 and editor.pending
         assert re.fullmatch(r"/config\?saved=1&until=\d+", applying.headers["location"])
-        assert editor.read()["text"] == proposed and editor.active["timeout"] == 110
+        assert editor.read()["text"] == proposed and editor.active["task_timeout"] == 110
         progress = client.get(applying.headers["location"])
         assert "Configuration saved to Git." in progress.text and 'data-refresh-seconds="3"' in progress.text
         assert 'id="config-text"' in progress.text and re.search(r'id="config-save"[^>]*disabled', progress.text)
@@ -753,7 +753,7 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         assert 'data-refresh-seconds=' not in active.text and "Configuration saved and active." in active.text
         assert not re.search(r'id="config-save"[^>]*disabled', active.text)
         assert '<details class="config-folded" id="config-folded-1">' in active.text
-        assert editor.active["timeout"] == 120
+        assert editor.active["task_timeout"] == 120
         publish(tmp_path / "writer", CONFIG_PATH, proposed + "# external\n")
         old_draft = client.get(url)
         assert _fields(old_draft)["revision"] == data["revision"]
@@ -862,7 +862,7 @@ def test_config_pages_can_read_the_same_revision_concurrently(editor, tmp_path, 
 
 def test_simultaneous_writers_report_the_new_revision_even_before_activation(editor, tmp_path, monkeypatch):
     draft = editor.read()
-    first = draft | {"text": draft["text"] + "monitor_limit = 5\n"}
+    first = draft | {"text": draft["text"] + "scan_limit = 5\n"}
     second = draft | {"text": draft["text"] + "retention_days = 7\n"}
     entered, release = threading.Event(), threading.Event()
     commit = editor._commit
@@ -890,7 +890,7 @@ def test_simultaneous_writers_report_the_new_revision_even_before_activation(edi
             assert conflict.json()["revision"] == saved["revision"]
         assert head(editor) == saved["head"]
         assert editor.mirror.read_text() == first["text"]
-        assert editor.activate()["monitor_limit"] == 5
+        assert editor.activate()["scan_limit"] == 5
 
 
 def test_writer_burst_leaves_room_for_config_reads_status_and_chat(editor, tmp_path, monkeypatch):
@@ -989,7 +989,7 @@ def test_worker_retries_initialization_and_activation_with_backoff(editor, monke
     (root / "public-state").mkdir(exist_ok=True)
     (root / "public-state/reviews.json").write_text("{}")
     snapshot = editor.read()
-    new = snapshot | {"text": snapshot["text"].replace("timeout = 110", "timeout = 230")}
+    new = snapshot | {"text": snapshot["text"].replace("task_timeout = 110", "task_timeout = 230")}
     saved = editor.save(new)
     runs, waits, errors = [], [], []
 
@@ -1006,10 +1006,10 @@ def test_worker_retries_initialization_and_activation_with_backoff(editor, monke
             raise OSError("transient initialization error")
 
     def record(command, config, *args, **kwargs):
-        if command == "reviews" and config["timeout"] == 230:
+        if command == "reviews" and config["task_timeout"] == 230:
             maybe_fail("cleanup")
         if command == "run":
-            runs.append(config["timeout"])
+            runs.append(config["task_timeout"])
             if len(runs) == 1:
                 editor.apply(saved)
 
@@ -1018,13 +1018,13 @@ def test_worker_retries_initialization_and_activation_with_backoff(editor, monke
         return original_activate()
 
     def write_caps(self, config, *args, **kwargs):
-        if config["timeout"] == 230:
+        if config["task_timeout"] == 230:
             maybe_fail("capabilities")
 
     original_activate = editor.activate
     monkeypatch.setattr(cli, "_run_pass", record)
     monkeypatch.setattr(editor, "activate", activate)
-    monkeypatch.setattr(cli, "write_meta", lambda root, cfg: maybe_fail("initial" if cfg["timeout"] == 110 else "metadata"))
+    monkeypatch.setattr(cli, "write_meta", lambda root, cfg: maybe_fail("initial" if cfg["task_timeout"] == 110 else "metadata"))
     monkeypatch.setattr(cli.InboxWorker, "write_capabilities", write_caps)
     assert cli.serve(editor.active, root, stop_event=Stop(), editor=editor, inbox_interval=0.25) == 0
     assert errors == [failure]
@@ -1148,7 +1148,7 @@ def test_config_save_folds_completed_chat_turns_keeps_new_and_inflight_and_reset
         _finished_turn(client)
         assert 'data-refresh-seconds=' not in client.get(saved_during.headers["location"]).text
         # Save requiring activation + finished chat turn still polls until editor.activate()
-        new_text = editor.active_text.replace("timeout = 110", "timeout = 125")
+        new_text = editor.active_text.replace("task_timeout = 110", "task_timeout = 125")
         pending_save = client.post("/config", data=_fields(during_page) | {"text": new_text, "action": "save_apply"},
                                    headers=headers)
         assert pending_save.status_code == 303
@@ -1166,9 +1166,9 @@ def test_config_save_folds_completed_chat_turns_keeps_new_and_inflight_and_reset
 
 def test_pending_merge_stays_on_editor_and_transitions_to_review(editor, tmp_path, monkeypatch):
     base = editor.active_text
-    latest = base.replace("timeout = 110", "timeout = 150")
-    draft = base + "monitor_limit = 7\n"
-    merged = latest + "monitor_limit = 7\n"
+    latest = base.replace("task_timeout = 110", "task_timeout = 150")
+    draft = base + "scan_limit = 7\n"
+    merged = latest + "scan_limit = 7\n"
     started, release = threading.Event(), threading.Event()
 
     def respond(config, messages):
@@ -1190,7 +1190,7 @@ def test_pending_merge_stays_on_editor_and_transitions_to_review(editor, tmp_pat
             assert review.status_code == 303
             pending = client.get(review.headers["location"])
             assert pending.status_code == 200 and 'data-refresh-seconds="3"' in pending.text
-            assert 'id="config-text"' in pending.text and "monitor_limit = 7" in pending.text
+            assert 'id="config-text"' in pending.text and "scan_limit = 7" in pending.text
             assert "Merging your edits." in pending.text and "This updates automatically." in pending.text
             assert re.search(r'id="config-save"[^>]*disabled', pending.text)
             assert re.search(r'id="config-send"[^>]*disabled', pending.text)
@@ -1200,13 +1200,13 @@ def test_pending_merge_stays_on_editor_and_transitions_to_review(editor, tmp_pat
         _finished_turn(client)
         ready = client.get(review.headers["location"])
         assert 'data-refresh-seconds=' not in ready.text
-        assert "Review merged changes" in ready.text and "<ins>+monitor_limit = 7</ins>" in ready.text
+        assert "Review merged changes" in ready.text and "<ins>+scan_limit = 7</ins>" in ready.text
 
 
 def test_saved_config_polling_uses_local_snapshot_without_git_fetches(editor, tmp_path, monkeypatch):
     app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
     headers = {"origin": "http://testserver"}
-    updated = editor.active_text.replace("timeout = 110", "timeout = 140")
+    updated = editor.active_text.replace("task_timeout = 110", "task_timeout = 140")
     repo_calls = []
     original_repo = editor._repository
 
@@ -1224,7 +1224,7 @@ def test_saved_config_polling_uses_local_snapshot_without_git_fetches(editor, tm
         pending_page = client.get(url)
         pending_frag = client.get(url, headers={"X-Arondir-Refresh": "1"})
         assert pending_page.status_code == 200 and 'data-refresh-seconds="3"' in pending_page.text
-        assert "Configuration saved to Git." in pending_page.text and "timeout = 140" in pending_page.text
+        assert "Configuration saved to Git." in pending_page.text and "task_timeout = 140" in pending_page.text
         assert pending_frag.status_code == 200 and 'data-refresh-seconds="3"' in pending_frag.text
         assert repo_calls == []
         # After activation, polling saved=1 still skips Git
@@ -1237,7 +1237,7 @@ def test_saved_config_polling_uses_local_snapshot_without_git_fetches(editor, tm
         assert repo_calls == []
         # Explicit Reload file (plain GET /config) still fetches Git
         reloaded = client.get("/config")
-        assert reloaded.status_code == 200 and "timeout = 140" in reloaded.text
+        assert reloaded.status_code == 200 and "task_timeout = 140" in reloaded.text
         assert len(repo_calls) == 1
 
 
@@ -1321,7 +1321,7 @@ def test_config_editor_auto_migrates_legacy_git_config_on_start(tmp_path):
         f'owner = "bot"\nallowed_repos = ["ops/*"]\ndata_dir = "{tmp_path / "state"}"\n'
         f'specs_url = "{remote}"\nspecs_branch = "live/eu"\n'
         'endpoint = "http://127.0.0.1:8080/v1"\nmodel = "local"\nreasoning_effort = "medium"\n'
-        'timeout = 110\n'
+        'task_timeout = 110\n'
     )
     (writer / CONFIG_PATH).parent.mkdir(parents=True, exist_ok=True)
     (writer / CONFIG_PATH).write_text(legacy_text, encoding="utf-8")
@@ -1330,7 +1330,7 @@ def test_config_editor_auto_migrates_legacy_git_config_on_start(tmp_path):
     git(writer, "push", "origin", "live/eu")
 
     host_path = tmp_path / "host.toml"
-    host_path.write_text(legacy_text.replace("timeout = 110", "timeout = 90"), encoding="utf-8")
+    host_path.write_text(legacy_text.replace("task_timeout = 110", "task_timeout = 90"), encoding="utf-8")
     (tmp_path / "state").mkdir(mode=0o700)
     bootstrap = load(host_path)
 

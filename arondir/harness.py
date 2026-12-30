@@ -233,7 +233,7 @@ class Harness:
         self._default_model = resolve_model(config)
         self._validate_profile(self._default_model)
         self._active_model: ContextVar[ResolvedModel | None] = ContextVar("arondir_active_model", default=None)
-        self.timeout = config["timeout"]
+        self.timeout = config["task_timeout"]
         self.rules_file = config.get("rules_file", DEFAULT_RULES_FILE)
         self._rules_file_explicit = bool(config.get(
             "_rules_file_explicit",
