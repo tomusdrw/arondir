@@ -91,6 +91,10 @@ _CONFIDENCE_RANK = {level: idx for idx, level in enumerate(CONFIDENCE_LEVELS)}
 _CONFIDENCE_MAX_DIFF_BYTES = 24_576
 _CONFIDENCE_MAX_SNIPPET_BYTES = 16_384
 _TOKEN_RE = re.compile(r"[a-z0-9]{3,}")
+_PR_FILE_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9_-]{1,12})(?::(\d{1,6}))?(?![A-Za-z0-9_./-])"
+)
+_BACKTICK_TOKEN_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.:-]{2,60})`")
 
 
 def _higher_confidence(a, b):
@@ -103,15 +107,96 @@ def _higher_confidence(a, b):
     return a if rank_a >= rank_b else b
 
 
+def _read_safe_checkout_file(root: Path, rel_path: str, *, max_file_bytes: int = 2 * 1024 * 1024) -> list[str] | None:
+    """Read lines from a regular non-symlink file inside checkout, or return None."""
+    if not isinstance(rel_path, str) or not rel_path or "\0" in rel_path or "\\" in rel_path:
+        return None
+    rel = Path(rel_path)
+    if rel.is_absolute() or any(part in ("", ".", "..", ".git") for part in rel.parts):
+        return None
+    current = root
+    for part in rel.parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                return None
+        except OSError:
+            return None
+    try:
+        resolved_path = current.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved_path.is_relative_to(root):
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(resolved_path), os.O_RDONLY | nofollow)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
+            return None
+        stream = os.fdopen(fd, "rb")
+        fd = -1
+        with stream:
+            raw_bytes = stream.read(max_file_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw_bytes) > max_file_bytes:
+        return None
+    return raw_bytes.decode("utf-8", errors="replace").splitlines() or None
+
+
+def _extract_pr_finding_refs(item: dict) -> tuple[list[tuple[str, int | None]], list[str]]:
+    """Extract candidate repo file references (with optional line) and backtick tokens from a PR finding."""
+    text = f"{item.get('title') or ''}\n{item.get('body') or ''}"
+    refs: list[tuple[str, int | None]] = []
+    seen_refs: set[tuple[str, int | None]] = set()
+    for match in _PR_FILE_REF_RE.finditer(text):
+        rel_path = match.group(1)
+        raw_line = match.group(2)
+        line = int(raw_line) if raw_line is not None and int(raw_line) >= 1 else None
+        pair = (rel_path, line)
+        if pair not in seen_refs:
+            seen_refs.add(pair)
+            refs.append(pair)
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    for match in _BACKTICK_TOKEN_RE.finditer(text):
+        tok = match.group(1)
+        if tok not in seen_tokens:
+            seen_tokens.add(tok)
+            tokens.append(tok)
+    return refs, tokens
+
+
+def _locate_anchor_line(lines: list[str], tokens: list[str]) -> int:
+    for tok in tokens:
+        for idx, line_text in enumerate(lines, start=1):
+            if tok in line_text:
+                return idx
+    for tok in tokens:
+        lowered = tok.casefold()
+        for idx, line_text in enumerate(lines, start=1):
+            if lowered in line_text.casefold():
+                return idx
+    return 1
+
+
 def _load_checkout_snippets(
     checkout,
     findings: list[dict],
+    pr_findings: list[dict] = (),
     *,
     radius: int = 25,
     max_bytes: int = _CONFIDENCE_MAX_SNIPPET_BYTES,
 ) -> list[dict]:
     """Read bounded line-numbered snippets from checkout without following symlinks."""
-    if not checkout or not findings:
+    if not checkout or (not findings and not pr_findings):
         return []
     try:
         root = Path(checkout).resolve(strict=True)
@@ -119,75 +204,30 @@ def _load_checkout_snippets(
         return []
     snippets: list[dict] = []
     seen: set[tuple[str, int, int]] = set()
+    file_cache: dict[str, list[str] | None] = {}
     used_bytes = 0
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    max_file_bytes = 2 * 1024 * 1024
 
-    for item in findings:
-        rel_path = item.get("path")
-        line = item.get("line")
-        if not isinstance(rel_path, str) or not rel_path or "\0" in rel_path or "\\" in rel_path:
-            continue
-        if type(line) is not int or line < 1:
-            continue
-        rel = Path(rel_path)
-        if rel.is_absolute() or any(part in ("", ".", "..", ".git") for part in rel.parts):
-            continue
-        current = root
-        unsafe = False
-        for part in rel.parts:
-            current = current / part
-            try:
-                if current.is_symlink():
-                    unsafe = True
-                    break
-            except OSError:
-                unsafe = True
-                break
-        if unsafe:
-            continue
-        try:
-            resolved_path = current.resolve(strict=True)
-        except OSError:
-            continue
-        if not resolved_path.is_relative_to(root):
-            continue
-        try:
-            fd = os.open(str(resolved_path), os.O_RDONLY | nofollow)
-        except OSError:
-            continue
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
-                continue
-            stream = os.fdopen(fd, "rb")
-            fd = -1
-            with stream:
-                raw_bytes = stream.read(max_file_bytes + 1)
-        except OSError:
-            continue
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        if len(raw_bytes) > max_file_bytes:
-            continue
-        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    def _add_snippet(rel_path: str, line: int) -> None:
+        nonlocal used_bytes
+        if rel_path not in file_cache:
+            file_cache[rel_path] = _read_safe_checkout_file(root, rel_path)
+        lines = file_cache[rel_path]
         if not lines:
-            continue
+            return
         start = max(1, line - radius)
         end = min(len(lines), line + radius)
         if start > end:
-            continue
+            return
         key = (rel_path, start, end)
         if key in seen:
-            continue
+            return
         seen.add(key)
         snippet_text = "\n".join(f"{idx:4d}: {lines[idx - 1]}" for idx in range(start, end + 1))
         encoded = snippet_text.encode("utf-8")
         if used_bytes + len(encoded) > max_bytes:
             # Skip snippets that would exceed the budget rather than truncating their tail
             # and dropping the cited line while reporting a full start_line..end_line range.
-            continue
+            return
         used_bytes += len(encoded)
         snippets.append({
             "path": rel_path,
@@ -196,6 +236,25 @@ def _load_checkout_snippets(
             "end_line": end,
             "snippet": snippet_text,
         })
+
+    for item in findings:
+        rel_path = item.get("path")
+        line = item.get("line")
+        if not isinstance(rel_path, str) or type(line) is not int or line < 1:
+            continue
+        _add_snippet(rel_path, line)
+
+    for item in pr_findings:
+        refs, tokens = _extract_pr_finding_refs(item)
+        for rel_path, explicit_line in refs:
+            if rel_path not in file_cache:
+                file_cache[rel_path] = _read_safe_checkout_file(root, rel_path)
+            lines = file_cache[rel_path]
+            if not lines:
+                continue
+            anchor = explicit_line if explicit_line is not None else _locate_anchor_line(lines, tokens)
+            _add_snippet(rel_path, anchor)
+
     return snippets
 
 
@@ -347,9 +406,15 @@ def _merge_findings(items):
         specific_keys = [k for k in keys if merged[k]["rule_id"] not in _GENERIC_ADVISORY_RULES]
         if generic_keys and specific_keys:
             any_generic_badge = any(bool(merged[k].get("_badge")) for k in generic_keys)
-            if any_generic_badge:
-                for sk in specific_keys:
+            max_generic_conf = None
+            for gk in generic_keys:
+                max_generic_conf = _higher_confidence(max_generic_conf, merged[gk].get("confidence"))
+            for sk in specific_keys:
+                if any_generic_badge:
                     merged[sk]["_badge"] = True
+                merged_conf = _higher_confidence(merged[sk].get("confidence"), max_generic_conf)
+                if merged_conf is not None:
+                    merged[sk]["confidence"] = merged_conf
             collapsed_keys.update(generic_keys)
             surviving = list(specific_keys)
         else:
@@ -405,6 +470,28 @@ def _merge_findings(items):
     return result
 
 
+def _pr_finding_locations(item: dict) -> set[tuple[str, int]]:
+    refs, _ = _extract_pr_finding_refs(item)
+    return {(path.casefold(), line) for path, line in refs if line is not None}
+
+
+def _pr_findings_overlap(a: dict, b: dict) -> bool:
+    text_a = f"{a.get('title') or ''} {a.get('body') or ''}"
+    text_b = f"{b.get('title') or ''} {b.get('body') or ''}"
+    if _advisory_overlaps(text_a, text_b):
+        return True
+    shared_locs = _pr_finding_locations(a) & _pr_finding_locations(b)
+    if not shared_locs:
+        return False
+    ta = _finding_tokens(text_a)
+    tb = _finding_tokens(text_b)
+    if not ta or not tb:
+        return False
+    if len(ta & tb) / min(len(ta), len(tb)) >= 0.25:
+        return True
+    return (a.get("rule_id") in _GENERIC_ADVISORY_RULES) != (b.get("rule_id") in _GENERIC_ADVISORY_RULES)
+
+
 def _merge_pr_findings(items):
     merged = {}
     order = []
@@ -424,7 +511,51 @@ def _merge_pr_findings(items):
         merged_conf = _higher_confidence(existing.get("confidence"), item.get("confidence"))
         if merged_conf is not None:
             existing["confidence"] = merged_conf
-    return [merged[key] for key in order]
+
+    # Collapse overlapping cross-pass advisory PR findings (and generic-vs-specific
+    # duplicates, e.g. a demoted consistency inline finding duplicating docs-sync).
+    advisory_keys = [k for k in order if merged[k]["severity"] != "blocking"]
+    collapsed_keys = set()
+    if len(advisory_keys) >= 2:
+        ranked = sorted(
+            advisory_keys,
+            key=lambda k: (merged[k]["rule_id"] not in _GENERIC_ADVISORY_RULES, len(merged[k]["body"])),
+            reverse=True,
+        )
+        kept = []
+        for k in ranked:
+            item = merged[k]
+            dup_of = next(
+                (
+                    winner
+                    for winner in kept
+                    if (
+                        (
+                            item.get("_pass") is not None
+                            and merged[winner].get("_pass") is not None
+                            and item.get("_pass") != merged[winner].get("_pass")
+                        )
+                        or (
+                            item["rule_id"] != merged[winner]["rule_id"]
+                            and (
+                                (item["rule_id"] in _GENERIC_ADVISORY_RULES)
+                                != (merged[winner]["rule_id"] in _GENERIC_ADVISORY_RULES)
+                            )
+                        )
+                    )
+                    and _pr_findings_overlap(item, merged[winner])
+                ),
+                None,
+            )
+            if dup_of is not None:
+                merged_conf = _higher_confidence(merged[dup_of].get("confidence"), item.get("confidence"))
+                if merged_conf is not None:
+                    merged[dup_of]["confidence"] = merged_conf
+                collapsed_keys.add(k)
+            else:
+                kept.append(k)
+
+    return [merged[key] for key in order if key not in collapsed_keys]
 
 
 def _normalize_item_metadata(
@@ -539,7 +670,8 @@ def _merge_pass_results(pass_outputs, *, comment_only: bool):
         pass_key = (entry.get("pass_index"), pass_tag)
         for item in res.get("findings") or []:
             all_findings.append({**item, "_pass": pass_tag})
-        all_pr_findings.extend(res.get("pr_findings") or [])
+        for item in res.get("pr_findings") or []:
+            all_pr_findings.append({**item, "_pass": pass_tag})
 
         body = (res.get("body") or "").strip()
         include_body = True
@@ -939,14 +1071,14 @@ class ReviewMixin:
             merged["verdict"] == "REQUEST_CHANGES" and not (findings or pr_findings)
         ):
             raise _wf().WorkflowError("Blocking review verdict requires findings")
-        # Counts are invariant under demotion (severity is preserved when a
-        # finding moves from inline to PR-wide), so count before partitioning.
-        blocking_count = sum(1 for item in (*findings, *pr_findings) if item.get("severity") == "blocking")
-        advisory_count = sum(1 for item in (*findings, *pr_findings) if item.get("severity") != "blocking")
         validated, demoted = self._partition_findings(target, base, sha, findings)
         if demoted:
             self._event(job, "review_finding_demoted_to_pr", count=len(demoted))
             pr_findings = _merge_pr_findings([*pr_findings, *demoted])
+        blocking_count = sum(1 for item in validated if item.get("_severity") == "blocking") + sum(
+            1 for item in pr_findings if item.get("severity") == "blocking"
+        )
+        advisory_count = (len(validated) + len(pr_findings)) - blocking_count
         summary_paragraphs = _dedupe_texts([
             *(merged.get("blocking_summaries") or ()),
             *(merged.get("advisory_summaries") or ()),
@@ -1278,8 +1410,9 @@ class ReviewMixin:
         advisory_findings = [item for item in merged["findings"] if item["severity"] != "blocking"]
         advisory_pr_findings = [item for item in merged["pr_findings"] if item["severity"] != "blocking"]
         pass2_tagged = [{**item, "_pass": "pass2"} for item in pass2_norm["findings"]]
+        pass2_pr_tagged = [{**item, "_pass": "pass2"} for item in pass2_norm["pr_findings"]]
         final_findings = _merge_findings([*pass2_tagged, *advisory_findings])
-        final_pr_findings = _merge_pr_findings([*pass2_norm["pr_findings"], *advisory_pr_findings])
+        final_pr_findings = _merge_pr_findings([*pass2_pr_tagged, *advisory_pr_findings])
 
         reconciled_body = "\n\n".join(_dedupe_texts([pass2_norm["body"], *merged["advisory_summaries"]]))
         has_surviving_blocker = any(
@@ -1339,7 +1472,7 @@ class ReviewMixin:
         else:
             diff_excerpt = patch[:_CONFIDENCE_MAX_DIFF_BYTES]
 
-        file_snippets = _load_checkout_snippets(checkout, findings)
+        file_snippets = _load_checkout_snippets(checkout, findings, pr_findings)
         active_rules = [
             {"id": rule.id, "title": rule.title, "severity": rule.severity}
             for rule in resolved.rules
@@ -2056,6 +2189,8 @@ class ReviewMixin:
                 }
                 if item.get("confidence") in _CONFIDENCE_RANK:
                     demoted_entry["confidence"] = item["confidence"]
+                if item.get("_pass") is not None:
+                    demoted_entry["_pass"] = item["_pass"]
                 demoted.append(demoted_entry)
                 continue
             if path not in allowed_lines:
@@ -2079,12 +2214,19 @@ class ReviewMixin:
                 }
                 if item.get("confidence") in _CONFIDENCE_RANK:
                     demoted_entry["confidence"] = item["confidence"]
+                if item.get("_pass") is not None:
+                    demoted_entry["_pass"] = item["_pass"]
                 demoted.append(demoted_entry)
                 continue
-            entry = {"path": path, "line": line, "side": "RIGHT", "body": item.get("body")}
+            entry = {
+                "path": path,
+                "line": line,
+                "side": "RIGHT",
+                "body": item.get("body"),
+                "_severity": item.get("severity") or "advisory",
+            }
             if item.get("_badge"):
                 entry["_badge"] = True
-                entry["_severity"] = item["severity"]
                 entry["_rule_id"] = item["rule_id"]
             if item.get("confidence") in _CONFIDENCE_RANK:
                 entry["_confidence"] = item["confidence"]

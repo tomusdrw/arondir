@@ -176,16 +176,20 @@ def _git_fixture(tmp_path, base_files, changes):
 
 
 def test_builtin_rules_packaged_with_expected_defaults():
-    from arondir.review_rules import load_builtin_rules
+    from arondir.review_rules import load_builtin_rules, rule_matches_path
 
     rules = load_builtin_rules()
     assert [rule.id for rule in rules] == [
         "defects",
         "closing-issues",
+        "docs-sync",
         "consistency",
+        "logging-naming",
+        "api-encapsulation",
         "duplication",
         "repo-fit",
         "alternatives",
+        "test-quality",
     ]
     by_id = {rule.id: rule for rule in rules}
     assert by_id["defects"].severity == "blocking"
@@ -198,15 +202,34 @@ def test_builtin_rules_packaged_with_expected_defaults():
     assert by_id["closing-issues"].pass_name == "default"
     assert by_id["closing-issues"].requires_issues is True
 
-    for advisory_id in ("consistency", "duplication", "repo-fit", "alternatives"):
+    expected_advisory = {
+        "docs-sync": ("pr", "completeness"),
+        "consistency": ("diff", "conventions"),
+        "logging-naming": ("diff", "conventions"),
+        "api-encapsulation": ("diff", "design"),
+        "duplication": ("diff", "design"),
+        "repo-fit": ("pr", "design"),
+        "alternatives": ("pr", "design"),
+        "test-quality": ("diff", "design"),
+    }
+    for advisory_id, (scope, pass_name) in expected_advisory.items():
         assert by_id[advisory_id].severity == "advisory"
-        assert by_id[advisory_id].pass_name == "default"
+        assert by_id[advisory_id].scope == scope
+        assert by_id[advisory_id].pass_name == pass_name
         assert by_id[advisory_id].requires_issues is False
 
-    assert by_id["repo-fit"].scope == "pr"
-    assert by_id["alternatives"].scope == "pr"
-    assert by_id["consistency"].scope == "diff"
-    assert by_id["duplication"].scope == "diff"
+    assert "Boy Scout" in by_id["docs-sync"].body
+    assert "docs/superpowers/**" in by_id["docs-sync"].body
+    assert "plan/**" in by_id["docs-sync"].body
+
+    assert rule_matches_path(by_id["test-quality"], "tests/test_app.py") is True
+    assert rule_matches_path(by_id["test-quality"], "src/foo.test.ts") is True
+    assert rule_matches_path(by_id["test-quality"], "src/app.py") is False
+    assert rule_matches_path(by_id["logging-naming"], "src/app.py") is True
+    assert rule_matches_path(by_id["logging-naming"], "tests/test_app.py") is False
+    assert rule_matches_path(by_id["api-encapsulation"], "src/app.py") is True
+    assert rule_matches_path(by_id["api-encapsulation"], "src/app.test.ts") is False
+
     assert all(rule.enabled and rule.trusted and not rule.locked and rule.body.strip() for rule in rules)
 
 

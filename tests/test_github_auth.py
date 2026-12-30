@@ -284,6 +284,7 @@ def test_explicit_app_review_can_publish_on_owner_pr(app_config, tmp_path, monke
     cfg, _ = app_config
     cfg["mcp"]["enabled"] = True
     cfg["allowed_repos"] = ["example-org/widget"]
+    cfg["reviews"]["max_passes"] = 1
     url = "https://github.com/example-org/widget/pull/42"
     pull = {"state": "open", "user": {"login": "Worker"}, "requested_reviewers": [],
             "head": {"sha": "a" * 40}, "base": {"ref": "main", "sha": "b" * 40}}
@@ -497,7 +498,7 @@ def test_switching_accounts_does_not_replay_pending_writes(app_config):
 
 def test_automatic_app_review_finds_user_request_and_recovers_lost_response(app_config, tmp_path, monkeypatch):
     cfg, _ = app_config
-    cfg["reviews"].update(enabled=True, trusted_repos=["acme/lib"])
+    cfg["reviews"].update(enabled=True, trusted_repos=["acme/lib"], max_passes=1)
     url = "https://github.com/acme/lib/pull/7"
     pull = {"id": 1, "number": 7, "state": "open", "user": {"login": "dev"},
             "requested_reviewers": [{"login": "worker"}], "head": {"sha": "a" * 40},

@@ -307,7 +307,7 @@ def test_run_case_and_score_forward_api_key_env(tmp_path, monkeypatch):
     (rules_dir / "review.toml").write_text('[rules.defects]\nmodel = "or-smart"\n', encoding="utf-8")
     dry = run_case(case, mirror=mirror, rules_dir=str(rules_dir), dry_run=True)
     assert dry["status"] == "dry_run_ok"
-    assert [p["pass_name"] for p in dry["passes"]] == ["default"]
+    assert [p["pass_name"] for p in dry["passes"]] == ["default", "completeness", "conventions", "design"]
     assert any("or-smart" in w.get("reason", "") for w in dry["rule_warnings"])
 
 
@@ -1001,7 +1001,7 @@ def test_run_case_supports_named_model_profiles_and_typeberry_v2_dry_run(tmp_pat
         model="remote",
         reasoning_effort="high",
         rules_dir=str(custom_dir),
-        max_passes=3,
+        max_passes=5,
         model_profiles=profiles,
         routes=routes,
         dry_run=True,

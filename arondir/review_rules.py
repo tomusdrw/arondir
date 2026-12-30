@@ -34,10 +34,14 @@ _MAX_REPO_INSTRUCTIONS_BYTES = 8 * 1024
 _BUILTIN_ORDER = (
     "defects",
     "closing-issues",
+    "docs-sync",
     "consistency",
+    "logging-naming",
+    "api-encapsulation",
     "duplication",
     "repo-fit",
     "alternatives",
+    "test-quality",
 )
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,49}")
 _PASS_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
