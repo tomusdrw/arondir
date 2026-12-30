@@ -64,6 +64,26 @@ def test_migrate_all_old_shapes_preserves_comments_and_roundtrips():
         "trusted_review_bots"] == ["wp-kodus[bot]"]
 
 
+def test_migrate_ignores_renames_and_headers_inside_multiline_strings():
+    text = (
+        'timeout = 10\n'
+        '[reviews]\n'
+        'enabled = true\n'
+        'instructions = """First line\n'
+        'config_repo = "org/policy"\n'
+        '[reviews]\n'
+        'auto_review_owner = false\n'
+        'Last line"""\n'
+    )
+    migrated, changed = migrate_config_text(text)
+    assert changed is True
+    parsed = tomllib.loads(migrated)
+    assert parsed["task_timeout"] == 10
+    assert parsed["reviews"]["instructions"] == (
+        'First line\nconfig_repo = "org/policy"\n[reviews]\nauto_review_owner = false\nLast line')
+    assert "config_repo" not in parsed["reviews"]
+
+
 def test_migrate_is_idempotent_and_noop_on_canonical():
     migrated, _ = migrate_config_text(BASE)
     again, changed = migrate_config_text(migrated)

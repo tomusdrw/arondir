@@ -117,6 +117,49 @@ def _assignment_end(lines, start):
     return len(lines)
 
 
+def _string_continuations(lines):
+    """Indices of lines that continue a multiline (triple-quoted) string.
+
+    Rename and header handling must not touch these lines: a `key = ...` or
+    `[table]` inside a string is content, not configuration.
+    """
+    continuations = set()
+    quote = None
+    triple = False
+    for index, line in enumerate(lines):
+        if quote is not None:
+            continuations.add(index)
+        pos = 0
+        while pos < len(line):
+            char = line[pos]
+            if quote:
+                if triple and line.startswith(quote * 3, pos):
+                    quote = None
+                    triple = False
+                    pos += 3
+                    continue
+                if char == "\\" and not triple and quote == '"':
+                    pos += 2
+                    continue
+                if char == quote and not triple:
+                    quote = None
+                pos += 1
+                continue
+            if char == "#":
+                break
+            if line.startswith('"""', pos) or line.startswith("'''", pos):
+                quote = line[pos]
+                triple = True
+                pos += 3
+                continue
+            if char in "\"'":
+                quote = char
+                pos += 1
+                continue
+            pos += 1
+    return continuations
+
+
 def _validate_old_model(raw):
     endpoint_url = raw.get("endpoint")
     model_id = raw.get("model")
@@ -188,11 +231,16 @@ def migrate_config_text(text: str) -> tuple[str, bool]:
 
     drop_top = set(_OLD_MODEL_KEYS) | set(_PR_MAINTENANCE_KEYS) | {"legacy_owner"}
     lines = text.splitlines(keepends=True)
+    continuations = _string_continuations(lines)
     kept = []
     index = 0
     in_table = False
     while index < len(lines):
         line = lines[index]
+        if index in continuations:
+            kept.append(line)
+            index += 1
+            continue
         if _HEADER_RE.match(line.rstrip("\r\n")):
             in_table = True
             kept.append(line)
