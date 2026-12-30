@@ -127,6 +127,8 @@ def _validate_finding_metadata(item):
         _require_text(item, "rule_id")
     if "severity" in item and item["severity"] not in ("blocking", "advisory"):
         raise ResponseError("severity must be blocking or advisory")
+    if "confidence" in item and item["confidence"] not in ("low", "medium", "high"):
+        raise ResponseError("confidence must be low, medium or high")
 
 
 def _validate_response(stage, data, *, comment_only=False, allow_question=True, allowed_verdicts=None):

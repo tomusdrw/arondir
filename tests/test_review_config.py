@@ -421,13 +421,21 @@ def test_review_rules_dir_and_max_passes_defaults_and_resolution(tmp_path):
     assert cfg["reviews"]["rules_dir"] == str(tmp_path / "reviews")
     assert cfg["reviews"]["max_passes"] == 4
     assert cfg["reviews"]["max_diff_chunks"] == 3
+    assert cfg["reviews"]["min_confidence"] == "low"
     assert cfg["_review_rules_dir_explicit"] is False
 
-    custom = config_for(tmp_path, '[reviews]\nrules_dir = "custom-rules"\nmax_passes = 6\nmax_diff_chunks = 5\n')
+    custom = config_for(
+        tmp_path,
+        '[reviews]\nrules_dir = "custom-rules"\nmax_passes = 6\nmax_diff_chunks = 5\nmin_confidence = "medium"\n',
+    )
     assert custom["reviews"]["rules_dir"] == str(tmp_path / "custom-rules")
     assert custom["reviews"]["max_passes"] == 6
     assert custom["reviews"]["max_diff_chunks"] == 5
+    assert custom["reviews"]["min_confidence"] == "medium"
     assert custom["_review_rules_dir_explicit"] is True
+
+    high = config_for(tmp_path, '[reviews]\nmin_confidence = "high"\n')
+    assert high["reviews"]["min_confidence"] == "high"
 
     disabled = config_for(tmp_path, '[reviews]\nrules_dir = "  "\n')
     assert disabled["reviews"]["rules_dir"] == ""
@@ -443,6 +451,10 @@ def test_review_rules_dir_and_max_passes_defaults_and_resolution(tmp_path):
     '[reviews]\nmax_diff_chunks = 0\n',
     '[reviews]\nmax_diff_chunks = 7\n',
     '[reviews]\nmax_diff_chunks = true\n',
+    '[reviews]\nmin_confidence = "strict"\n',
+    '[reviews]\nmin_confidence = ""\n',
+    '[reviews]\nmin_confidence = 1\n',
+    '[reviews]\nmin_confidence = true\n',
 ])
 def test_review_rules_dir_and_max_passes_validation(tmp_path, snippet):
     with pytest.raises(ValueError, match="reviews"):
@@ -451,6 +463,32 @@ def test_review_rules_dir_and_max_passes_validation(tmp_path, snippet):
 
 def test_shared_review_policy_cannot_set_rules_dir_or_max_passes(tmp_path):
     cfg = config_for(tmp_path)
-    for snippet in ('[reviews]\nrules_dir = "/etc"\n', '[reviews]\nmax_passes = 6\n'):
+    for snippet in (
+        '[reviews]\nrules_dir = "/etc"\n',
+        '[reviews]\nmax_passes = 6\n',
+        '[reviews]\nmin_confidence = "medium"\n',
+    ):
         with pytest.raises(ValueError, match="Shared policy"):
             review_config._apply_shared(cfg, cfg["reviews"], snippet)
+
+
+def test_config_schema_accepts_min_confidence_and_max_diff_chunks():
+    from arondir.config_schema import validate_fields
+
+    validate_fields({
+        "owner": "worker",
+        "allowed_repos": ["org/app"],
+        "endpoints": {"default": {"url": "http://localhost:9000/v1"}},
+        "models": {"default": {"endpoint": "default", "model": "local"}},
+        "routing": {"default": "default"},
+        "reviews": {"max_diff_chunks": 4, "min_confidence": "medium"},
+    })
+    with pytest.raises(ValueError, match="min_confidence"):
+        validate_fields({
+            "owner": "worker",
+            "allowed_repos": ["org/app"],
+            "endpoints": {"default": {"url": "http://localhost:9000/v1"}},
+            "models": {"default": {"endpoint": "default", "model": "local"}},
+            "routing": {"default": "default"},
+            "reviews": {"min_confidence": "strict"},
+        })

@@ -353,13 +353,16 @@ class BenchmarkWorkflow(Workflow):
                 prefix = f"**[{meta['_severity']} · {meta['_rule_id']}]** "
                 if body.startswith(prefix):
                     body = body[len(prefix):]
-            cleaned_findings.append({
+            entry = {
                 "path": comment["path"],
                 "line": comment["line"],
                 "body": body,
                 "rule_id": meta.get("_rule_id") or meta.get("rule_id") or "review",
                 "severity": meta.get("_severity") or meta.get("severity") or "advisory",
-            })
+            }
+            if meta.get("_confidence"):
+                entry["confidence"] = meta["_confidence"]
+            cleaned_findings.append(entry)
 
         prose, sections = _split_review_body_sections(summary)
         cleaned_pr_findings = []
@@ -511,6 +514,7 @@ def _build_bench_config(
     model_profiles: dict[str, dict[str, str]] | None = None,
     routes: dict[str, str] | None = None,
     max_diff_chunks: int = DEFAULT_MAX_DIFF_CHUNKS,
+    min_confidence: str = "low",
 ) -> dict:
     resolved_rules_dir = str(Path(rules_dir).resolve()) if rules_dir else ""
     ep_spec: dict[str, str] = {"url": endpoint}
@@ -540,6 +544,7 @@ def _build_bench_config(
             "rules_dir": resolved_rules_dir,
             "max_passes": max_passes,
             "max_diff_chunks": max_diff_chunks,
+            "min_confidence": min_confidence,
             "instructions": instructions,
         },
         "_review_rules_dir_explicit": bool(resolved_rules_dir),
@@ -574,6 +579,7 @@ def run_case(
     model_profiles: dict[str, dict[str, str]] | None = None,
     routes: dict[str, str] | None = None,
     max_diff_chunks: int = DEFAULT_MAX_DIFF_CHUNKS,
+    min_confidence: str = "low",
     skip_checks: bool = True,
     disable_pass2: bool = False,
     dry_run: bool = False,
@@ -611,6 +617,7 @@ def run_case(
             model_profiles=model_profiles,
             routes=routes,
             max_diff_chunks=max_diff_chunks,
+            min_confidence=min_confidence,
         )
         replay_gh = ReplayGitHub(case, actor=_BENCH_ACTOR)
         job = ReplayJob(case, owner=_BENCH_ACTOR, instructions=instructions)
@@ -777,6 +784,19 @@ def run_case(
             return str(item.get("stage") or item.get("event") or "") if item.get("event") == "workflow" else str(item.get("event") or "")
 
         event_counts = Counter(_event_key(item) for item in events)
+        confidence_events = [item for item in events if _event_key(item) == "review_confidence_filtered"]
+        confidence_filter = (
+            {
+                "min_confidence": confidence_events[-1].get("min_confidence"),
+                "kept": confidence_events[-1].get("kept"),
+                "dropped": confidence_events[-1].get("dropped"),
+                "dropped_blocking": confidence_events[-1].get("dropped_blocking"),
+                "dropped_advisory": confidence_events[-1].get("dropped_advisory"),
+                "fallback": bool(confidence_events[-1].get("fallback")),
+            }
+            if confidence_events
+            else None
+        )
         return {
             "pr_number": pr_num,
             "is_clean_control": bool(case.get("is_clean_control")),
@@ -792,6 +812,7 @@ def run_case(
             "pass2_ran": wf.pass2_ran,
             "pass2_blockers_before": _count_blockers(pre_pass2) if pre_pass2 else _count_blockers(final),
             "pass2_blockers_after": _count_blockers(final),
+            "confidence_filter": confidence_filter,
             "usage": usage_totals,
             "events_summary": {
                 k: v
@@ -806,6 +827,8 @@ def run_case(
                     "review_finding_demoted_to_pr",
                     "review_diff_filtered",
                     "review_pass_chunked",
+                    "review_confidence_filtered",
+                    "review_confidence_filter_fallback",
                     "correcting_response",
                 }
             },
@@ -1401,6 +1424,7 @@ def main(argv=None) -> int:
     run_p.add_argument("--rules-dir", default="")
     run_p.add_argument("--max-passes", type=int, default=4)
     run_p.add_argument("--max-diff-chunks", type=int, default=DEFAULT_MAX_DIFF_CHUNKS)
+    run_p.add_argument("--min-confidence", choices=("low", "medium", "high"), default="low")
     run_p.add_argument("--model-profile", action="append", default=[], help="Extra named model profile LABEL=MODEL[:EFFORT]")
     run_p.add_argument("--route", action="append", default=[], help="Task routing override TASK=LABEL")
     run_p.add_argument("--instructions", default="")
@@ -1458,6 +1482,7 @@ def main(argv=None) -> int:
             "rules_dir": args.rules_dir,
             "max_passes": args.max_passes,
             "max_diff_chunks": args.max_diff_chunks,
+            "min_confidence": args.min_confidence,
             "model_profiles": model_profiles,
             "routes": routes,
             "instructions": args.instructions,
@@ -1468,6 +1493,7 @@ def main(argv=None) -> int:
         }
         comparable_defaults = {
             "max_diff_chunks": DEFAULT_MAX_DIFF_CHUNKS,
+            "min_confidence": "low",
             "model_profiles": {},
             "routes": {},
         }
@@ -1528,6 +1554,7 @@ def main(argv=None) -> int:
                 model_profiles=model_profiles,
                 routes=routes,
                 max_diff_chunks=args.max_diff_chunks,
+                min_confidence=args.min_confidence,
                 skip_checks=args.skip_checks,
                 disable_pass2=args.no_pass2,
                 dry_run=args.dry_run,
