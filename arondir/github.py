@@ -619,6 +619,16 @@ class GitHub:
     def comment(self, repo, number, body):
         return self.api(f"repos/{repo}/issues/{number}/comments", {"body": body})
 
+    def update_issue_comment(self, repo, comment_id, body):
+        if type(comment_id) is not int or comment_id <= 0:
+            raise ValueError("Invalid GitHub comment ID")
+        return self.api(f"repos/{repo}/issues/comments/{comment_id}", {"body": body},
+                        method="PATCH", endpoint="issue_comment_update")
+
+    def comment_reactions(self, repo, comment_id):
+        return self._items(f"repos/{repo}/issues/comments/{comment_id}/reactions",
+                           endpoint="comment_reactions")
+
     def react_to_comment(self, repo, comment_id, content):
         # PR conversation comments use the issue comment API. GitHub returns
         # the same reaction if the previous POST succeeded but its reply was lost.

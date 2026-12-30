@@ -27,6 +27,7 @@ from .models import resolve_model
 from .prepare_worker import prepare_runtime
 from .review import ReviewMixin
 from .review_config import CONFIDENCE_LEVELS
+from .review_help import question_help, slug_for
 from .targetgit import TargetGit
 
 
@@ -1237,7 +1238,11 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         if not posted:
             self._login()
             self._assert_current(job)
-            self.github.comment(repo, number, self._public(job, pending["body"]))
+            body = pending["body"]
+            if "/pull/" in pending["url"]:
+                if help := question_help(slug_for(self.actor, bool(self.github_app))):
+                    body += f"\n\n{help}"
+            self.github.comment(repo, number, self._public(job, body))
         self._clear(job)
 
     def _push(self, job, target, branch, sha, previous):

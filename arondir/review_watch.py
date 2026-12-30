@@ -2,6 +2,7 @@
 import re
 import shutil
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from .inbox import _read_json, _repo_allowed
 from .review_commands import acknowledge, clear_pr_reaction, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
 from .review_hook import queue_review_refresh
+from .review_help import pending_help
 from .workflow import digest
 
 _RETRY_SECONDS = 300
@@ -20,6 +22,22 @@ _REFRESH_SECONDS = 300
 _AUTO_BACKLOG_LIMIT = 2000  # Uninspected PRs per repository
 _SCAN_HISTORY = 30
 _PR_HISTORY = 100
+_PENDING_MARKER = "<!-- arondir-pending-review -->"
+_PENDING_REACTION_CONTENTS = {"rocket", "eyes"}
+_PENDING_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+
+def _utc_stamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _epoch(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _requested(pull, owner):
@@ -122,6 +140,8 @@ class ReviewJob:
         if self.outcome:
             self.watch.record(self.outcome, self.row["repo"], self.row["number"])
             review_checks.finish(self.row, self.outcome, fields.get("review_url"))
+        if fields.get("review_url"):
+            self.watch._close_pending_notice(self.row, fields["review_url"])
         self.save_local()
 
     def retry_detail(self):
@@ -278,6 +298,7 @@ class ReviewWatch:
             if not self.allowed(repo):
                 del self.trusted[repo]
         self.ledger = self.state.setdefault("ledger", {"scans": [], "events": []})
+        self._reaction_cache = {}
 
     def record(self, kind, repo, number=None):
         """Only record transitions. Never copy PR content, exception text or job state into history."""
@@ -299,6 +320,7 @@ class ReviewWatch:
 
     def begin_scan(self, source, run_id):
         self.run_id = run_id
+        self._reaction_cache = {}
         self.scan = {"at": self.now, "source": source, "total": 0, "selected": 0, "errors": 0}
         scans = self.ledger["scans"]
         scans.insert(0, self.scan)
@@ -638,6 +660,12 @@ class ReviewWatch:
         row = self.rows.get(key)
         if not row or not (idle := row.get("idle")):
             return None
+        notice = row.get("pending_notice")
+        if (isinstance(notice, dict) and type(notice.get("comment_id")) is int
+                and self.policy.get("pending_notice", True)
+                and self._pending_notice_accelerated(row, notice["comment_id"], report=False)):
+            # A reaction accelerated the pending re-review; inspect without the pull budget shortcut.
+            return None
         check = row.get("check")
         pr_reaction = row.get("pr_reaction")
         own_reaction = (
@@ -896,6 +924,156 @@ class ReviewWatch:
             snapshot["auto_review"] = True
         return self._schedule(job, snapshot)
 
+    def _pending_notice_body(self, row, head, previous_head, scheduled_at):
+        lines = [
+            _PENDING_MARKER,
+            "",
+            f"⏳ Re-review scheduled for {_utc_stamp(scheduled_at)}.",
+            f"Superseded by push `{head}` at {_utc_stamp(row['changed_at'])} "
+            f"(previous review: `{previous_head}`). The previous review remains in the history.",
+            "",
+            "To run the re-review now, react 🚀 or 👀 to this comment",
+        ]
+        if self.slug:
+            lines.append(f"or post `@{self.slug} rereview` as the whole comment.")
+        lines.append("Only a human owner, member or collaborator with write access can accelerate it.")
+        body = "\n".join(lines)
+        if help := pending_help(self.slug):
+            body += f"\n\n{help}"
+        return body
+
+    def _pending_notice_accelerated(self, row, comment_id, *, report=True):
+        # Reactions only count after the notice's last edit, so a reaction left
+        # on an earlier head cannot bypass the delay of a later push.
+        floor = row.get("pending_notice", {}).get("updated_at") or 0
+        cache_key = (comment_id, floor)
+        if cache_key in self._reaction_cache:
+            return self._reaction_cache[cache_key]
+        result = self._pending_notice_reactions(row, comment_id, floor, report=report)
+        self._reaction_cache[cache_key] = result
+        return result
+
+    def _pending_notice_reactions(self, row, comment_id, floor, *, report):
+        if not hasattr(self.github, "comment_reactions"):
+            return False
+        try:
+            reactions = self.github.comment_reactions(row["repo"], comment_id)
+        except (GitHubError, OSError, ValueError):
+            if report:
+                self.worker.emit("review_pending_notice_reaction_failed", repo=row["repo"], number=row["number"])
+            return False
+        for item in reactions:
+            if not isinstance(item, dict) or item.get("content") not in _PENDING_REACTION_CONTENTS:
+                continue
+            if floor and ((created := _epoch(item.get("created_at"))) is None or created <= floor):
+                continue
+            user = item.get("user")
+            if not isinstance(user, dict):
+                continue
+            login = user.get("login") or ""
+            if (not login or user.get("type") not in {None, "User"}
+                    or login.lower().endswith("[bot]")
+                    or login.casefold() == self.worker.actor.casefold()):
+                continue
+            if item.get("author_association") not in _PENDING_ASSOCIATIONS:
+                continue
+            # Fail closed: without a write-access check, no reaction accelerates.
+            if not callable(getattr(self.github, "can_command_review", None)):
+                continue
+            try:
+                if not self.github.can_command_review(row["repo"], user):
+                    continue
+            except (GitHubError, OSError, ValueError):
+                continue
+            return True
+        return False
+
+    def _pending_notice(self, job, snapshot, previous_head):
+        """Post or refresh the pending re-review notice; True if a reaction accelerates the review."""
+        if not self.policy.get("pending_notice", True):
+            return False
+        if not hasattr(self.github, "comment") or not hasattr(self.github, "update_issue_comment"):
+            return False
+        row = job.row
+        head, scheduled_at = snapshot["head"], self._review_after(row)
+        body = self._pending_notice_body(row, head, previous_head, scheduled_at)
+        existing = row.get("pending_notice")
+        if isinstance(existing, dict) and type(existing.get("comment_id")) is int:
+            if existing.get("head") != head or existing.get("scheduled_at") != scheduled_at:
+                try:
+                    self.github.update_issue_comment(row["repo"], existing["comment_id"], body)
+                except (GitHubError, OSError, ValueError):
+                    self.worker.emit("review_pending_notice_failed", repo=row["repo"], number=row["number"])
+                    return False
+                existing.update(head=head, scheduled_at=scheduled_at)
+                existing["updated_at"] = self.now
+                self.save()
+                return False
+            return self._pending_notice_accelerated(row, existing["comment_id"])
+        if self._adopt_pending_notice(row, head, scheduled_at, body):
+            return False
+        try:
+            created = self.github.comment(row["repo"], row["number"], body)
+        except (GitHubError, OSError, ValueError):
+            self.worker.emit("review_pending_notice_failed", repo=row["repo"], number=row["number"])
+            return False
+        comment_id = created.get("id") if isinstance(created, dict) else None
+        if type(comment_id) is not int or comment_id <= 0:
+            self.worker.emit("review_pending_notice_failed", repo=row["repo"], number=row["number"])
+            return False
+        row["pending_notice"] = {"comment_id": comment_id, "head": head,
+                                 "scheduled_at": scheduled_at, "updated_at": self.now,
+                                 "actor": self.worker.actor}
+        self.save()
+        return False
+
+    def _adopt_pending_notice(self, row, head, scheduled_at, body):
+        """Adopt a notice posted by a previous run whose response was lost.
+
+        Without this, every delayed poll after a crash between POST and save()
+        would post another notice. A fetch failure skips posting for this poll.
+        """
+        if not callable(getattr(self.github, "comments", None)):
+            return False
+        try:
+            thread = self.github.comments(row["repo"], row["number"])
+        except (GitHubError, OSError, ValueError):
+            return False
+        for item in thread:
+            if (isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0
+                    and _PENDING_MARKER in (item.get("body") or "")
+                    and (item.get("user") or {}).get("login", "").casefold() == self.worker.actor.casefold()):
+                row["pending_notice"] = {"comment_id": item["id"], "head": head,
+                                         "scheduled_at": scheduled_at, "updated_at": self.now,
+                                         "actor": self.worker.actor}
+                try:
+                    self.github.update_issue_comment(row["repo"], item["id"], body)
+                except (GitHubError, OSError, ValueError):
+                    self.worker.emit("review_pending_notice_failed", repo=row["repo"], number=row["number"])
+                self.save()
+                return True
+        return False
+
+    def _close_pending_notice(self, row, review_url):
+        existing = row.get("pending_notice")
+        if not isinstance(existing, dict) or type(existing.get("comment_id")) is not int:
+            row.pop("pending_notice", None)
+            return
+        if not hasattr(self.github, "update_issue_comment"):
+            row.pop("pending_notice", None)
+            return
+        try:
+            self.github.update_issue_comment(
+                row["repo"], existing["comment_id"],
+                f"✅ Re-review posted for `{existing.get('head', '')}`: {review_url}\n\n"
+                "This pending notice is closed.",
+            )
+        except (GitHubError, OSError, ValueError):
+            self.worker.emit("review_pending_notice_failed", repo=row["repo"], number=row["number"])
+            return
+        row.pop("pending_notice", None)
+        self.save()
+
     def _schedule(self, job, snapshot):
         """New messages and requests take priority over push delays and retries of the last attempt."""
         row = job.row
@@ -918,10 +1096,13 @@ class ReviewWatch:
             if row.get("changed_diff") != diff:
                 row.update(changed_diff=diff, changed_at=self.now)
             if self.now < self._review_after(row):
-                self.record("delayed", row["repo"], row["number"])
-                row["status"] = "delayed"
-                return
-            reason = "Inspect the latest push and verify previous findings"
+                if not self._pending_notice(job, snapshot, previous["head"]):
+                    self.record("delayed", row["repo"], row["number"])
+                    row["status"] = "delayed"
+                    return
+                reason = "Re-review accelerated by a reaction on the pending notice"
+            else:
+                reason = "Inspect the latest push and verify previous findings"
         elif previous != row.get("handled"):
             reason = job.local["review_trigger"]
         else:

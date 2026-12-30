@@ -22,6 +22,8 @@ class GitHub:
         self.request()
         self.thread = []
         self.inline = []
+        self.issue_comments = []
+        self.comment_reactions_by_id = {}
         self.submissions = []
         self.lose_response = False
         self.fail_ci = False
@@ -50,6 +52,27 @@ class GitHub:
 
     def comments(self, repo, number):
         return self.thread
+
+    def comment(self, repo, number, body):
+        item = {"id": len(self.issue_comments) + 1, "body": body}
+        self.issue_comments.append(item)
+        return item
+
+    def update_issue_comment(self, repo, comment_id, body):
+        if getattr(self, "fail_next_update", False):
+            self.fail_next_update = False
+            raise GitHubError("HTTP 502")
+        for item in self.issue_comments:
+            if item["id"] == comment_id:
+                item["body"] = body
+                return item
+        raise GitHubError("HTTP 404")
+
+    def comment_reactions(self, repo, comment_id):
+        return self.comment_reactions_by_id.get(comment_id, [])
+
+    def can_command_review(self, repo, user):
+        return user.get("type") == "User" and user.get("login") in {"maintainer", "alice"}
 
     def review_comments(self, repo, number):
         return self.inline
@@ -554,6 +577,164 @@ def test_public_review_progress_shows_only_confirmed_results_and_current_work(ca
     item, = case.state()["requests"]
     assert item["status"] == "ignored"
     assert {"review_round", "review_outcome", "review_after"}.isdisjoint(item)
+
+
+def _saved_row(case):
+    return json.loads((case.root / "review-watch.json").read_text())["requests"]["acme/lib#7"]
+
+
+def _utc(epoch):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _iso(epoch):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _reaction(epoch, **attrs):
+    return {"content": "rocket", "author_association": "MEMBER", "created_at": _iso(epoch),
+            "user": {"login": "maintainer", "type": "User", "id": 42}, **attrs}
+
+
+def test_pending_notice_posts_once_and_reaction_accelerates(case):
+    case.poll()
+    assert case.github.issue_comments == []
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    assert case.state()["requests"][0]["status"] == "delayed"
+    assert len(case.github.issue_comments) == 1
+    notice = case.github.issue_comments[0]
+    assert "Superseded by push" in notice["body"] and "b" * 40 in notice["body"]
+    assert f"Re-review scheduled for {_utc(100)}" in notice["body"]
+    assert "react" in notice["body"].lower() and "🚀" in notice["body"] and "👀" in notice["body"]
+    assert _saved_row(case)["pending_notice"] == {
+        "comment_id": notice["id"], "head": "c" * 40, "scheduled_at": 100, "updated_at": 10, "actor": "worker"}
+    # A restart re-reads state and must not duplicate the notice.
+    case.poll(20)
+    assert len(case.github.issue_comments) == 1
+    assert len(case.github.submissions) == 1
+    case.github.comment_reactions_by_id[notice["id"]] = [
+        _reaction(30),
+    ]
+    case.poll(30)
+    assert len(case.github.submissions) == 2
+    assert case.github.submissions[-1]["commit_id"] == "c" * 40
+    assert "Re-review posted" in notice["body"]
+    assert case.github.submissions[-1]["html_url"] in notice["body"]
+    assert "pending_notice" not in _saved_row(case)
+
+
+def test_pending_notice_updates_in_place_on_second_push_and_fires_on_time(case):
+    case.poll()
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    case.github.data["head"]["sha"] = "d" * 40
+    case.poll(20)
+    assert len(case.github.issue_comments) == 1
+    notice = case.github.issue_comments[0]
+    assert f"Re-review scheduled for {_utc(110)}" in notice["body"]
+    assert "d" * 40 in notice["body"]
+    assert _saved_row(case)["pending_notice"]["scheduled_at"] == 110
+    case.poll(109)
+    assert len(case.github.submissions) == 1
+    case.poll(110)
+    assert len(case.github.submissions) == 2
+    assert case.github.submissions[-1]["commit_id"] == "d" * 40
+    assert "pending_notice" not in _saved_row(case)
+
+
+def test_pending_notice_ignores_bot_and_unauthorized_reactions(case):
+    case.poll()
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    notice_id = case.github.issue_comments[0]["id"]
+    case.github.comment_reactions_by_id[notice_id] = [
+        _reaction(15, user={"login": "ci[bot]", "type": "Bot", "id": 1}),
+        _reaction(15, content="eyes", author_association="NONE",
+                  user={"login": "stranger", "type": "User", "id": 2}),
+    ]
+    case.poll(20)
+    assert len(case.github.submissions) == 1
+    assert case.state()["requests"][0]["status"] == "delayed"
+
+
+def test_pending_notice_reaction_requires_association_and_write_check(case):
+    case.poll()
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    notice_id = case.github.issue_comments[0]["id"]
+    # Write access alone is not enough without a known OWNER/MEMBER/COLLABORATOR association.
+    case.github.comment_reactions_by_id[notice_id] = [_reaction(15, author_association=None)]
+    case.github.comment_reactions_by_id[notice_id][0].pop("author_association")
+    case.poll(20)
+    assert len(case.github.submissions) == 1
+    # A missing write-access check must fail closed.
+    case.github.comment_reactions_by_id[notice_id] = [_reaction(25)]
+    case.github.can_command_review = None
+    case.poll(30)
+    assert len(case.github.submissions) == 1
+    assert case.state()["requests"][0]["status"] == "delayed"
+
+
+def test_pending_notice_stale_reaction_from_previous_head_does_not_accelerate(case):
+    case.poll()
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    case.github.data["head"]["sha"] = "d" * 40
+    case.poll(20)  # Notice edited in place; reactions from before this edit are stale.
+    notice_id = case.github.issue_comments[0]["id"]
+    case.github.comment_reactions_by_id[notice_id] = [_reaction(15)]
+    case.poll(30)
+    assert len(case.github.submissions) == 1
+    case.github.comment_reactions_by_id[notice_id] = [_reaction(25)]
+    case.poll(40)
+    assert len(case.github.submissions) == 2
+    assert case.github.submissions[-1]["commit_id"] == "d" * 40
+
+
+def test_pending_notice_failed_close_keeps_tracking_for_next_push(case):
+    case.poll()
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    case.github.comment_reactions_by_id[case.github.issue_comments[0]["id"]] = [_reaction(15)]
+    case.github.fail_next_update = True
+    case.poll(20)
+    assert len(case.github.submissions) == 2
+    assert "pending_notice" in _saved_row(case)
+    case.github.data["head"]["sha"] = "e" * 40
+    case.poll(30)
+    assert len(case.github.issue_comments) == 1
+    assert _saved_row(case)["pending_notice"]["head"] == "e" * 40
+    assert "Re-review scheduled for" in case.github.issue_comments[0]["body"]
+
+
+def test_pending_notice_adopts_existing_comment_after_lost_post(case):
+    from arondir.review_watch import _PENDING_MARKER
+    case.poll()
+    case.github.thread.append({"id": 99, "user": {"login": "worker"},
+                               "body": _PENDING_MARKER})
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    assert case.github.issue_comments == []
+    assert _saved_row(case)["pending_notice"]["comment_id"] == 99
+
+
+def test_pending_notice_reaction_check_is_cached_within_a_scan(case):
+    case.poll()
+    case.github.data["head"]["sha"] = "c" * 40
+    case.poll(10)
+    calls = []
+    original = case.github.comment_reactions
+
+    def counting(repo, comment_id):
+        calls.append(comment_id)
+        return original(repo, comment_id)
+
+    case.github.comment_reactions = counting
+    case.poll(20)
+    assert len(calls) == 1
 
 
 def test_completed_review_no_longer_appears_active_while_other_prs_are_scanned(case, monkeypatch):

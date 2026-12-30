@@ -33,6 +33,7 @@ def test_reviews_disabled_without_configuration(tmp_path):
     assert cfg["reviews"]["bots"] is False
     assert cfg["reviews"]["drafts"] is False
     assert cfg["reviews"]["publish_checks"] is False
+    assert cfg["reviews"]["pending_notice"] is True
     assert cfg["reviews"]["policy_repo"] == ""
 
 
@@ -100,6 +101,7 @@ def test_auto_review_requires_allowed_targets(tmp_path, target):
 
 @pytest.mark.parametrize("snippet", [
     "[reviews]\npublish_checks = 1",
+    "[reviews]\npending_notice = 1",
     "reviews = false", "[reviews]\nenabled = 1", "[reviews]\nunknown = 3",
     "[reviews]\npoll_seconds = false", "[reviews]\npoll_seconds = 0",
     "[reviews]\ndelay_seconds = -1", "[reviews]\ninstructions = []",

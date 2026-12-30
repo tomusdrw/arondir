@@ -26,6 +26,7 @@ class Polls:
         self.command_searches = []
         self.failure = ""
         self.comments = []
+        self.posted_comments = []
 
     def gh(self, args, op, **kwargs):
         if args[:3] == ["gh", "search", "prs"]:
@@ -60,6 +61,16 @@ class Polls:
             number = int(args[4].split("/")[-1])
             self.pulls.append(number)
             result = self.prs[number]
+        elif "/issues/" in args[4] and args[4].endswith("/comments") and "--method" in args:
+            item = {"id": len(self.posted_comments) + 1, "body": json.loads(kwargs["input"])["body"]}
+            self.posted_comments.append(item)
+            result = item
+        elif "/issues/comments/" in args[4] and "--method" in args:
+            comment_id = int(args[4].split("/")[-1])
+            item = next((c for c in self.posted_comments if c["id"] == comment_id), None)
+            assert item is not None, args
+            item["body"] = json.loads(kwargs["input"])["body"]
+            result = item
         else:
             assert "--include" in args, args
             result = self.comments if "/issues/" in args[4] and "/comments?" in args[4] else []

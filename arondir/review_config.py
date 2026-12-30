@@ -33,6 +33,7 @@ def validate_reviews(config: dict, *, config_dir: Path | None = None) -> dict:
         "rules_dir": DEFAULT_REVIEW_RULES_DIR, "max_passes": DEFAULT_MAX_PASSES,
         "max_diff_chunks": DEFAULT_MAX_DIFF_CHUNKS, "min_confidence": DEFAULT_MIN_CONFIDENCE,
         "trusted_repos": [], "auto_review_repos": [], "publish_checks": False,
+        "pending_notice": True,
         "owner": True, "self": True, "bots": False, "drafts": False,
         "policy_repo": "", "policy_branch": "main", "policy_path": "arondir.toml",
     }

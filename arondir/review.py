@@ -12,6 +12,7 @@ from .github import SHA, GitHubError
 from .models import resolve_model
 from .review_commands import acknowledge, clear_manual_pr_reaction, start_manual_pr_reaction, start_pr_reaction
 from .review_config import CONFIDENCE_LEVELS, DEFAULT_MIN_CONFIDENCE
+from .review_help import review_help, slug_for
 from .review_diff import (
     DEFAULT_MAX_DIFF_CHUNKS,
     DEFAULT_PASS2_MAX_DIFF_BYTES,
@@ -894,8 +895,14 @@ class ReviewMixin:
             # A pre-upgrade intent can contain process narration. Reconcile
             # accepted submissions first and keep the original receipt marker.
             payload = pending["payload"]
-            suffix = f"\n\n{pending['marker']}"
-            body = payload["body"].removesuffix(suffix)
+            # A trailing folded help block sits after the marker; keep it out of
+            # the wording check and re-append it unchanged after any rewrite.
+            if f"\n\n{pending['marker']}\n\n" in payload["body"]:
+                body, _, help = payload["body"].partition(f"\n\n{pending['marker']}\n\n")
+                suffix = f"\n\n{pending['marker']}\n\n{help}"
+            else:
+                body = payload["body"].removesuffix(f"\n\n{pending['marker']}")
+                suffix = f"\n\n{pending['marker']}"
             comments = payload.get("comments", [])
             if self._summary_needs_edit(body) or any(
                 review_text.needs_edit("finding", item["body"]) for item in comments
@@ -2105,7 +2112,9 @@ class ReviewMixin:
                 job, target, base, sha, merged, extra_private=resolved.private_texts,
             )
             marker = f"<!-- arondir-review:{wf.digest([job.key, sha, fingerprint])[:24]} -->"
-            payload = {"event": verdict, "body": f"{summary}\n\n{marker}", "commit_id": sha, "comments": comments}
+            help = review_help(slug_for(self.actor, bool(self.github_app)))
+            body = f"{summary}\n\n{marker}" + (f"\n\n{help}" if help else "")
+            payload = {"event": verdict, "body": body, "commit_id": sha, "comments": comments}
             self._intent(job, "review", sha=sha, base=self._review_base(pull), marker=marker, evidence=fingerprint,
                          terminal=merged.get("terminal") is True, outcome=outcomes[verdict], payload=payload)
             self._submit_review(job, repo, number, reviews)

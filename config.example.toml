@@ -124,6 +124,7 @@ default = "local-coder"
 enabled = false
 poll_seconds = 30
 delay_seconds = 1800  # Wait 30 minutes after the latest push.
+pending_notice = true  # Post a pending re-review comment during the push delay (Issues write access).
 trusted_repos = []  # Approve requests and commands, e.g. ["example-org/widget"].
 # Each entry authorizes public reviews without a request. Use exact names
 # covered by allowed_repos and set github.pr_review = "app".
