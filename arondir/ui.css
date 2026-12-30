@@ -974,12 +974,57 @@ button.ui-btn-text:hover {
 }
 .run-result h2 { margin: 0; }
 .run-result p { margin: 4px 0 0; color: var(--quiet); }
+.run-error-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--quiet);
+}
+.run-error-meta > * + span::before {
+  content: "·";
+  margin-right: 8px;
+  color: var(--quiet);
+}
+main .run-error-meta code {
+  background: var(--danger-bg);
+  border-color: transparent;
+  color: var(--danger-fg);
+  font-weight: 600;
+  font-size: 12px;
+}
+.run-repeats {
+  color: var(--danger-fg);
+  font-weight: 600;
+}
 .check-output, #diagnosis {
   grid-column: 1 / -1;
   min-width: 0;
   overflow-wrap: anywhere;
 }
 .check-output .diag { margin-top: 6px; max-height: 200px; }
+.error-trace {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.error-trace summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pine);
+  cursor: pointer;
+  padding: 2px 0;
+}
+.error-trace summary:hover,
+.error-trace[open] > summary {
+  background: transparent;
+  text-decoration: underline;
+}
+.error-trace .diag { margin-top: 6px; max-height: 200px; }
 #diagnosis {
   border-top: 1px solid var(--rule);
   padding-top: 14px;
@@ -1097,6 +1142,42 @@ form.diagnosis-action > span { color: var(--quiet); }
 .run-facts > div + div { border-top: 1px solid var(--rule); }
 .run-facts dt { display: flex; align-items: center; gap: 9px; color: var(--quiet); }
 .run-facts dd { margin: 0; font-weight: 600; text-align: right; }
+.run-attempts-list {
+  margin-top: 10px;
+  border-top: 1px solid var(--rule);
+}
+.run-attempt-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 6px;
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 8px;
+}
+.run-attempt-row + .run-attempt-row { border-top: 1px solid var(--rule); border-top-left-radius: 0; border-top-right-radius: 0; }
+.run-attempt-row:hover,
+.run-attempt-row:focus-visible { background: var(--surface-subtle); }
+.run-attempt-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.run-attempt-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--quiet);
+}
+.run-attempt-time {
+  color: var(--quiet);
+  white-space: nowrap;
+}
 @media (min-width: 681px) {
   .run-overview > :only-child .run-facts { display: flex; padding: 16px 0; }
   .run-overview > :only-child .run-facts > div {
@@ -1113,6 +1194,8 @@ form.diagnosis-action > span { color: var(--quiet); }
 @media (max-width: 680px) {
   .run-result { grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding: 16px; }
   .run-result h2 { font-size: 16px; }
+  .run-error-meta { gap: 4px 10px; }
+  .run-error-meta > * + span::before { content: none; margin-right: 0; }
   .run-links { grid-column: 2; }
   form.diagnosis-action { flex-direction: column; align-items: stretch; }
   .fix-prompt { padding-inline: 12px; }
@@ -1122,6 +1205,10 @@ form.diagnosis-action > span { color: var(--quiet); }
   .run-steps, .run-facts { padding-inline: 14px; }
   .run-step { padding: 9px 0; gap: 10px; }
   .run-facts > div { padding: 11px 0; }
+  .run-attempt-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; padding: 10px 4px; }
+  .run-attempt-detail { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
+  .run-attempt-time { grid-column: 1 / -1; font-size: 12px; }
+  .run-attempt-row .ui-row-chevron { grid-column: 2; grid-row: 1; }
 }
 @media (max-width: 360px) {
   .step-meta time { flex-basis: 100%; }

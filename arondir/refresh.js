@@ -2,6 +2,7 @@
 const main = document.querySelector("main");
 const readerToggles = new WeakSet();
 const serverOpen = new WeakSet(main.querySelectorAll("details[open]"));
+const copyLabels = new WeakMap();
 let timer;
 let request;
 let failures = 0;
@@ -211,6 +212,11 @@ main.addEventListener("click", async event => {
   if (copy) {
     const prompt = document.getElementById("fix-prompt");
     const label = copy.querySelector("span");
+    let original = copyLabels.get(copy);
+    if (!original) {
+      original = label.textContent;
+      copyLabels.set(copy, original);
+    }
     try {
       await navigator.clipboard.writeText(prompt.textContent);
     } catch {
@@ -224,7 +230,7 @@ main.addEventListener("click", async event => {
       selection.removeAllRanges();
     }
     label.textContent = "Copied";
-    setTimeout(() => { label.textContent = "Copy prompt"; }, 2500);
+    setTimeout(() => { label.textContent = original; }, 2500);
     return;
   }
   const summary = event.target.closest("details > summary");

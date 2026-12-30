@@ -76,12 +76,12 @@ def test_attention_without_a_blocker_uses_only_recorded_verification_metadata(tm
     events = [
         {"event": "workflow", "stage": "verification", "check_number": 3, "exit_status": 7},
         {"event": "job.failed", "stage": "implementing", "error_type": "VerificationFailure",
-         "error": "private-data", "detail": "private-data"},
+         "error": "Verification failed ghp_secret1234567890", "detail": "private-data"},
         {"event": "run.finished", "success": False},
     ]
     page = _page(tmp_path, events)
     assert "Verification failed on check 3" in page and "exit code 7" in page
-    assert "private-data" not in page
+    assert "ghp_secret1234567890" not in page and "private-data" not in page
     events[0].update(check_number=True, exit_status="private-data", duration_ms="private-data")
     page = _page(tmp_path, events)
     assert "private-data" not in page and "check True" not in page
@@ -436,3 +436,168 @@ def test_multipass_review_timeline_and_overview_stage(tmp_path):
     assert "<strong>Preparing review</strong>" in truncated_page
     assert "<span>Done</span>" in truncated_page
     assert "<strong>Code review</strong>" in truncated_page
+
+
+def test_failed_queue_scan_shows_github_reason_location_and_suppressed_alert(tmp_path):
+    events = [
+        {"event": "run.started", "command": "run", "time": "2026-12-30T19:37:23.692Z"},
+        {"event": "github", "command": "run", "operation": "GET", "endpoint": "repository", "exit_status": 0,
+         "elapsed": 0.12, "time": "2026-12-30T19:37:25.173Z"},
+        {"event": "github", "command": "run", "operation": "GET", "endpoint": "pull", "exit_status": 0,
+         "elapsed": 0.08, "time": "2026-12-30T19:37:25.566Z"},
+        {"event": "github", "command": "run", "operation": "assigned issues", "exit_status": 1, "http_status": 403,
+         "reason": "HTTP 403, access denied", "elapsed": 0.34, "time": "2026-12-30T19:37:25.903Z"},
+        {"event": "run.failed", "command": "run", "error_type": "GitHubError",
+         "error": "GitHub assignment reconciliation failed for acme/* (HTTP 403, access denied) <script> ghp_secret1234567890",
+         "frames": ["cli.py:865 _run_pass", "github.py:435 assigned_issue_urls"],
+         "time": "2026-12-30T19:37:25.904Z"},
+        {"event": "alert.suppressed", "command": "run", "reason": "already delivered",
+         "time": "2026-12-30T19:37:25.904Z"},
+        {"event": "run.finished", "command": "run", "success": False, "elapsed_ms": 2213,
+         "time": "2026-12-30T19:37:25.905Z"},
+    ]
+    page = _page(tmp_path, events)
+    summary, log = page.split('<details class="diag-box"><summary>')
+    assert 'class="ui-back" href="/monitoring"' in summary
+    assert "<h1>Queue scan</h1>" in summary
+    assert "Queue scan failed" in summary
+    assert "GitHub assignment reconciliation failed for acme/* (HTTP 403, access denied)" in summary
+    assert "Check the private worker log" not in summary
+    assert "<code>GitHubError</code>" in summary
+    assert "github.py:435 assigned_issue_urls" in summary
+    assert '<details class="error-trace" id="error-trace">' in summary
+    assert "Traceback (2 frames)" in summary
+    assert "cli.py:865 _run_pass" in summary
+    assert "Email alert" in summary and "Already sent" in summary
+    assert "command=run" in log
+    assert "operation=&quot;assigned issues&quot;" in log
+    assert "exit_status=1" in log and "http_status=403" in log and "elapsed=0.34" in log
+    assert "error_type=GitHubError" in log and "location=&quot;github.py:435 assigned_issue_urls&quot;" in log
+    assert "error=&quot;GitHub assignment reconciliation failed for acme/*" in log
+    assert "reason=&quot;already delivered&quot;" in log
+    assert "ghp_secret1234567890" not in page
+    assert "<script>" not in page and "&lt;script&gt;" in summary
+
+
+def test_model_endpoint_error_surfaces_in_both_harness_and_pi_event_orders(tmp_path):
+    # OpenCode harness emits model_endpoint_error after sandbox_finished.
+    harness_events = [
+        {"event": "run.started", "command": "run", "repo": "acme/app", "work_type": "pr_review"},
+        {"event": "sandbox_started", "stage": "reviewing", "model_label": "local-qwen", "endpoint": "default"},
+        {"event": "sandbox_finished", "stage": "reviewing", "status": 1, "duration_ms": 1200},
+        {"event": "model_endpoint_error", "stage": "reviewing", "detail": "Model endpoint returned HTTP 503"},
+        {"event": "job.failed", "stage": "reviewing", "error_type": "HarnessError",
+         "error": "Sandbox reviewing exited with status 1\nModel endpoint returned HTTP 503\nLine 3 password=my-secret"},
+        {"event": "run.finished", "success": False},
+    ]
+    summary, log = _page(tmp_path, harness_events).split('<details class="diag-box"><summary>')
+    assert "Model endpoint returned HTTP 503" in summary
+    assert "Error details" in summary and '<pre class="diag"' in summary
+    assert "password=[redacted]" in summary and "my-secret" not in summary + log
+    assert "Check the private worker log" not in summary
+    assert "model_label=local-qwen" in log and "endpoint=default" in log
+    assert "detail=&quot;Model endpoint returned HTTP 503&quot;" in log
+
+    # Pi harness emits model_endpoint_error immediately before sandbox_finished.
+    pi_events = [
+        {"event": "run.started", "command": "run", "repo": "acme/app", "work_type": "autoresearch"},
+        {"event": "sandbox_started", "stage": "autoresearch"},
+        {"event": "model_endpoint_error", "stage": "autoresearch", "detail": "Model endpoint request timed out"},
+        {"event": "sandbox_finished", "stage": "autoresearch", "status": "error", "duration_ms": 30000},
+        {"event": "job.failed", "stage": "autoresearch", "error_type": "HarnessError"},
+        {"event": "run.finished", "success": False},
+    ]
+    pi_summary = _page(tmp_path, pi_events).split('<details class="diag-box"><summary>')[0]
+    assert "Model endpoint request timed out." in pi_summary
+
+
+def test_target_git_and_scan_events_show_redacted_details(tmp_path):
+    git_events = [
+        {"event": "run.started", "command": "run", "repo": "acme/app", "work_type": "implementation"},
+        {"event": "target_git", "operation": "push", "exit_status": 128, "elapsed": 1.5,
+         "reason": "fatal: repository rejected push\npassword=my-secret"},
+        {"event": "job.failed", "stage": "implementing", "error_type": "TargetGitError"},
+        {"event": "run.finished", "success": False},
+    ]
+    page = _page(tmp_path, git_events)
+    assert "Git push failed (exit code 128): fatal: repository rejected push." in page
+    assert "Error details" in page and "password=[redacted]" in page
+    assert "my-secret" not in page
+    assert "Check the private worker log" not in page
+
+    git_timeout = [
+        {"event": "run.started", "command": "run", "repo": "acme/app", "work_type": "implementation"},
+        {"event": "target_git", "operation": "fetch", "elapsed": 60.0, "reason": "timeout"},
+        {"event": "job.failed", "stage": "implementing", "error_type": "TargetGitError"},
+        {"event": "run.finished", "success": False},
+    ]
+    assert "Git fetch timed out." in _page(tmp_path, git_timeout)
+
+    for event, expected in (
+        ({"event": "review_discovery_failed", "command": "reviews",
+          "reason": "Cannot list open PRs", "count": 2},
+         "Cannot list open PRs (2 repositories)."),
+        ({"event": "review_scan_failed", "command": "reviews",
+          "pull": "acme/app#12", "reason": "GitHub GET failed (HTTP 502)"},
+         "Failed to inspect acme/app#12: GitHub GET failed (HTTP 502)."),
+        ({"event": "coordination_unavailable", "command": "run",
+          "reason": "remote authentication failed"},
+         "Coordination unavailable: remote authentication failed."),
+    ):
+        rendered = _page(tmp_path, [event, {"event": "run.finished", "command": event["command"], "success": False}])
+        assert expected in rendered
+
+
+def test_execute_job_preserves_scope_and_redacted_error_before_workflow(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from arondir import cli
+    from arondir.github_auth import GitHubError
+    from arondir.telemetry import Trace
+
+    # _execute_job scopes trace events before _workflow runs.
+    monkeypatch.setattr(cli, "_workflow", lambda *a: (_ for _ in ()).throw(GitHubError("GitHub App access denied (status 403)")))
+    monkeypatch.setattr(cli, "Alerts", lambda *a: SimpleNamespace(issue=lambda *args, **kw: None))
+    trace = Trace(tmp_path, "run")
+    job = SimpleNamespace(key="job-key-42", mcp_id="mcp-42", meta={"target_repo": "acme/app", "work_type": "pr_review"})
+    assert not cli._execute_job(job, {"data_dir": str(tmp_path), "email": {}}, trace)
+    records = [json.loads(line) for line in trace.path.read_text().splitlines()]
+    failed = next(r for r in records if r["event"] == "run.failed")
+    assert failed["job"] == "job-key-42" and failed["job_id"] == "mcp-42"
+    assert failed["repo"] == "acme/app" and failed["work_type"] == "pr_review"
+    assert failed["error"] == "GitHub App access denied (status 403)"
+    rendered = render(tmp_path / "logs", f"/runs/{trace.run_id}", fragment=True)
+    assert "GitHub App access denied (status 403)." in rendered
+
+
+def test_github_api_infers_endpoint_and_emits_app_auth_errors(monkeypatch):
+    import subprocess
+
+    from arondir.github import GitHub
+    from arondir.github_auth import GitHubError
+
+    emitted = []
+    gh = GitHub(emit=lambda event, **fields: emitted.append((event, fields)))
+
+    def ok_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+    monkeypatch.setattr(subprocess, "run", ok_run)
+    gh.api("repos/acme/app/pulls/12?state=open")
+    gh.api("graphql", {"query": "{ viewer { login } }"})
+    assert emitted[0][1]["endpoint"] == "pull"
+    assert emitted[1][1]["endpoint"] == "graphql"
+
+    class BrokenApp:
+        def token(self):
+            raise GitHubError("GitHub App authentication failed (status 401)")
+
+    emitted.clear()
+    app_gh = GitHub(emit=lambda event, **fields: emitted.append((event, fields)), app=BrokenApp())
+    try:
+        app_gh.api("user")
+    except GitHubError:
+        pass
+    assert emitted and emitted[0][0] == "github"
+    assert emitted[0][1]["endpoint"] == "user"
+    assert emitted[0][1]["reason"] == "GitHub App authentication failed (status 401)"

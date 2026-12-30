@@ -14,7 +14,7 @@ from .dashboard_autoresearch import (
     normalize_allowed_hosts,
     run_summary,
 )
-from .dashboard_runs import HISTORY_SIZE, Run, RunIndex, read_run
+from .dashboard_runs import HISTORY_SIZE, Run, RunIndex, read_run, safe_event_fields
 from .dashboard_session import run_session
 from .dashboard_timeline import run_overview
 from .ui import format_time, icon, render_page, section_heading, status_pill
@@ -38,15 +38,17 @@ def _log_value(value: object) -> str:
 def _event_line(event: dict, previous: dict) -> str:
     # Private traces contain more fields than the dashboard may display.
     name = event.get("event") or "event"
+    pairs: list[tuple[str, object]] = []
     keys = _EVENT_FIELDS
     if name in ("pi_event", "harness_event"):
         if event.get("kind"):
             name = f'{name.removesuffix("_event")}.{event["kind"]}'
         keys = _AGENT_FIELDS + keys
+    else:
+        pairs.extend(safe_event_fields(event, volatile=True))
     keys += tuple(key for key in _CONTEXT_FIELDS if event.get(key) != previous.get(key))
-    fields = "  ".join(
-        f"{key}={_log_value(event[key])}" for key in keys if event.get(key) not in (None, "")
-    )
+    pairs.extend((key, event[key]) for key in keys if event.get(key) not in (None, ""))
+    fields = "  ".join(f"{key}={_log_value(val)}" for key, val in pairs)
     raw_time = event.get("time")
     stamp = format_time(
         " ".join(raw_time.split()) if isinstance(raw_time, str) else "",
@@ -138,6 +140,8 @@ def _run_row(run, queue, token, action_url, state_dir):
         )
     if run.active and run.updated:
         labels += f'<span>{format_time(run.updated)}</span>'
+    if run.failed_attempts > 1:
+        labels += f'<span class="run-repeats">Failed {run.failed_attempts} times</span>'
     href = f"/runs/{run.id}"
     link = "Live log" if run.session else "View run"
     log_link = ""
@@ -148,7 +152,8 @@ def _run_row(run, queue, token, action_url, state_dir):
         labels += f'<span class="mono" title="{run.id}">{run.id[:8]}</span>'
     glyph = _RUN_ICONS.get(run.check or run.kind, "activity")
     mark = f'<span class="{run.mark}">{icon(glyph)}</span>'
-    detail = f'<span class="ui-row-detail">{escape(run.blocker)}</span>' if run.blocker else ""
+    row_detail = run.blocker or (run.failure_summary if run.status == "Attention" else "")
+    detail = f'<span class="ui-row-detail">{escape(row_detail)}</span>' if row_detail else ""
     if run.active:
         controls = dashboard_queue.controls(queue, run.slot, token, action_url=action_url) if run.slot else ""
         if run.attention:
@@ -361,9 +366,12 @@ def render(
         advice = run_diagnostics.diagnosis(inbox_client, caps, run, failure)
         if not error and advice.get("status") == "pending" and not paused and not before:
             refresh_seconds = 2
+        index = run_index or RunIndex()
+        attempts, failed_attempts = index.related_attempts(logs, run)
         heading = run_overview(
             run, run_events, title=task_title, experiment=run_summary(state_dir, run) if autoresearch_nav else None,
             has_session=bool(session), failure=failure, advice=advice, token=diagnosis_token, error=error,
+            attempts=attempts, failed_attempts=failed_attempts,
         )
         log = _event_log(
             run_events, has_session=bool(session), refreshing=active and bool(refresh_seconds),

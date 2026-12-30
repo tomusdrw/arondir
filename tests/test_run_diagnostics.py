@@ -362,3 +362,192 @@ def test_process_diagnosis_calls_real_request_json_with_low_reasoning_and_retrie
     assert seen[2]["model"] == "diag-model"
     assert seen[2]["reasoning_effort"] == "medium"
     assert "Prettier flagged the file." in client.get(route).text
+
+
+def test_queue_scan_failure_gets_automatic_diagnosis_and_reuses_identical_fingerprint(tmp_path, monkeypatch):
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    config = _diag_config(tmp_path)
+    worker.write_capabilities(config, ["implementation"])
+
+    def write_scan(elapsed, ts, reason_secret, *, alert_event):
+        trace = Trace(tmp_path, "run")
+        trace.emit("run.started", time=ts)
+        trace.emit("github", operation="assigned issues", exit_status=1, http_status=403,
+                   reason="HTTP 403, access denied", elapsed=elapsed, time=ts)
+        trace.emit(
+            "run.failed",
+            error_type="GitHubError",
+            error=f"GitHub assignment reconciliation failed for acme/* (HTTP 403, access denied) {reason_secret}",
+            frames=["cli.py:865 _run_pass", "github.py:435 assigned_issue_urls"],
+            time=ts,
+        )
+        if alert_event == "delivered":
+            trace.emit("alert.delivered", backend="smtp", kind="failed", time=ts)
+        else:
+            trace.emit("alert.suppressed", reason="already delivered", time=ts)
+        trace.emit("run.finished", success=False, elapsed_ms=int(elapsed * 1000), time=ts)
+        return trace
+
+    first = write_scan(0.34, "2026-12-30T19:37:25.000Z", "ghp_secret1234567890", alert_event="delivered")
+    second = write_scan(0.91, "2026-12-30T19:40:10.000Z", "ghp_other9876543210", alert_event="suppressed")
+
+    model = create_autospec(
+        run_diagnostics.request_json,
+        return_value={
+            "assessment": "Queue scan failed because GitHub returned HTTP 403 while listing assigned issues.",
+            "prompt": "Check GitHub App Issues read permission and allowed_repos access, then wait for the next queue scan.",
+        },
+    )
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+
+    app = create_app(
+        logs_dir=worker.logs_dir,
+        public_state_dir=worker.public_state_dir,
+        inbox_dir=worker.inbox_dir,
+        state_dir=tmp_path / "autoresearch-state",
+        admin_password="password",
+        allowed_hosts={"testserver"},
+    )
+    with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
+        client.post("/login", data={"password": "password"})
+        before = client.get(f"/runs/{first.run_id}")
+        assert before.status_code == 200
+        assert "Ask agent" in before.text
+        assert "plain-English explanation and fix steps" in before.text
+
+        run_diagnostics.schedule_failure(config, first.run_id)
+        assert run_diagnostics.process_diagnosis(config)
+        model.assert_called_once()
+        evidence = json.loads(model.call_args.args[1][1]["content"])
+        assert evidence["repo"] == ""
+        assert evidence["command"] == "run"
+        assert evidence["kind"] == "Queue scan"
+        assert evidence["error_type"] == "GitHubError"
+        assert "HTTP 403, access denied" in evidence["error"]
+        assert "ghp_secret1234567890" not in json.dumps(evidence)
+        assert evidence["frames"] == ["cli.py:865 _run_pass", "github.py:435 assigned_issue_urls"]
+        assert any("github operation=assigned issues" in line and "http_status=403" in line for line in evidence["events"])
+        assert all("elapsed" not in line and "2026-12-30" not in line for line in evidence["events"])
+        assert all("alert." not in line for line in evidence["events"])
+
+        after = client.get(f"/runs/{first.run_id}")
+        assert "Agent assessment" in after.text
+        assert "How to fix" in after.text
+        assert "Copy steps" in after.text
+        assert "Check GitHub App Issues read permission" in after.text
+
+        # Second identical failure (different elapsed/timestamps/secret) hits fingerprint cache with no LLM call.
+        f1 = run_diagnostics.failure_for(worker.logs_dir, None, Run(worker.logs_dir, first.run_id, read_run(worker.logs_dir, first.run_id)))
+        f2 = run_diagnostics.failure_for(worker.logs_dir, None, Run(worker.logs_dir, second.run_id, read_run(worker.logs_dir, second.run_id)))
+        assert f1.fingerprint() == f2.fingerprint()
+        run_diagnostics.schedule_failure(config, second.run_id)
+        assert run_diagnostics.process_diagnosis(config)
+        model.assert_called_once()
+        reused = client.get(f"/runs/{second.run_id}")
+        assert "Check GitHub App Issues read permission" in reused.text
+
+
+def test_diagnostic_events_enforce_event_allowlist(tmp_path):
+    trace = Trace(tmp_path, "run")
+    trace.emit("run.started")
+    trace.emit("workflow", stage="implementing", reason="workflow-secret", path="/private/workflow",
+               error="workflow-error", detail="workflow-detail")
+    trace.emit("pi_event", stage="autoresearch", kind="tool", reason="pi-secret", detail="pi-detail")
+    trace.emit("harness_event", stage="implementing", kind="step", reason="harness-secret", detail="harness-detail")
+    trace.emit("job.finished", stage="failed", reason="finished-secret", path="/private/finished",
+               error="finished-error", detail="finished-detail")
+    trace.emit("run.failed", error_type="RuntimeError", error="Actual failure detail")
+    trace.emit("run.finished", success=False)
+
+    events = read_run(tmp_path / "logs", trace.run_id)
+    failure = run_diagnostics.failure_for(tmp_path / "logs", None, Run(tmp_path / "logs", trace.run_id, events))
+    rendered = "\n".join(failure.events)
+    assert "Actual failure detail" in rendered
+    for forbidden in (
+        "workflow-secret", "/private/workflow", "workflow-error", "workflow-detail",
+        "pi-secret", "pi-detail", "harness-secret", "harness-detail",
+        "finished-secret", "/private/finished", "finished-error", "finished-detail",
+    ):
+        assert forbidden not in rendered
+
+
+def test_diagnosis_index_hits_in_o1_beyond_50_files_and_respects_retention(tmp_path, monkeypatch):
+    worker = InboxWorker(tmp_path)
+    worker.ensure_dirs()
+    config = _diag_config(tmp_path)
+    logs = worker.logs_dir
+
+    def write_scan(ts):
+        trace = Trace(tmp_path, "run")
+        trace.emit("run.started", time=ts)
+        trace.emit("github", operation="assigned issues", exit_status=1, http_status=403,
+                   reason="HTTP 403, access denied", time=ts)
+        trace.emit("run.failed", error_type="GitHubError",
+                   error="GitHub assignment reconciliation failed (HTTP 403, access denied)", time=ts)
+        trace.emit("run.finished", success=False, time=ts)
+        return trace
+
+    model = create_autospec(
+        run_diagnostics.request_json,
+        return_value={
+            "assessment": "Private assessment text.",
+            "prompt": "Private remediation steps.",
+        },
+    )
+    monkeypatch.setattr(run_diagnostics, "request_json", model)
+
+    first = write_scan("2026-12-30T10:00:00.000Z")
+    run_diagnostics.schedule_failure(config, first.run_id)
+    assert run_diagnostics.process_diagnosis(config)
+    assert model.call_count == 1
+
+    index_path = logs / "diagnosis_index.json"
+    assert index_path.is_file()
+    raw_index = index_path.read_text()
+    assert first.run_id in raw_index
+    assert "Private assessment" not in raw_index and "Private remediation" not in raw_index
+
+    # Push first diagnosis beyond the 50-file fallback scan window while keeping
+    # second newer than the dummy files (simulating real chronological mtimes).
+    old_mtime = first.path.stat().st_mtime - 200
+    os.utime(first.path, (old_mtime, old_mtime))
+    os.utime(logs / f"diagnosis-{first.run_id}.json", (old_mtime, old_mtime))
+    base_mtime = old_mtime + 10
+    for i in range(60):
+        rid = f"{i + 1:032x}"
+        run_file = logs / f"run-{rid}.jsonl"
+        diag_file = logs / f"diagnosis-{rid}.json"
+        run_file.write_text('{"event": "run.finished", "success": false}\n')
+        diag_file.write_text(json.dumps({
+            "fingerprint": f"{i + 1:064x}", "status": "ready", "assessment": "x", "prompt": "y",
+        }))
+        os.utime(run_file, (base_mtime + i, base_mtime + i))
+        os.utime(diag_file, (base_mtime + i, base_mtime + i))
+
+    second = write_scan("2026-12-30T11:00:00.000Z")
+    run_diagnostics.schedule_failure(config, second.run_id)
+    assert run_diagnostics.process_diagnosis(config)
+    assert model.call_count == 1
+    assert second.run_id in index_path.read_text()
+
+    # Corrupt index is safely ignored (fallback still works) and rebuilt on next ready write.
+    index_path.write_text("{not valid json")
+    rebuilt = write_scan("2026-12-30T11:30:00.000Z")
+    run_diagnostics.schedule_failure(config, rebuilt.run_id)
+    assert run_diagnostics.process_diagnosis(config)
+    assert model.call_count == 1
+    assert rebuilt.run_id in json.loads(index_path.read_text())["entries"].values()
+
+    # Expire all cached diagnoses via Trace retention; next identical failure must miss cache and prune index.
+    for t in (first, second, rebuilt):
+        os.utime(t.path, (1, 1))
+    third = write_scan("2026-12-30T12:00:00.000Z")
+    assert not (logs / f"diagnosis-{first.run_id}.json").exists()
+    assert not (logs / f"diagnosis-{second.run_id}.json").exists()
+    assert not (logs / f"diagnosis-{rebuilt.run_id}.json").exists()
+    run_diagnostics.schedule_failure(config, third.run_id)
+    assert run_diagnostics.process_diagnosis(config)
+    assert model.call_count == 2
+    entries = json.loads(index_path.read_text())["entries"]
+    assert list(entries.values()) == [third.run_id]

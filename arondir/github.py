@@ -295,6 +295,30 @@ def _next_cursor(headers):
     return None
 
 
+_ENDPOINT_PATTERNS = (
+    (re.compile(r"repos/[^/]+/[^/]+"), "repository"),
+    (re.compile(r"repos/[^/]+/[^/]+/pulls/[0-9]+"), "pull"),
+    (re.compile(r"repos/[^/]+/[^/]+/pulls"), "pulls"),
+    (re.compile(r"repos/[^/]+/[^/]+/pulls/[0-9]+/merge"), "merge_pull"),
+    (re.compile(r"repos/[^/]+/[^/]+/pulls/[0-9]+/reviews"), "reviews"),
+    (re.compile(r"repos/[^/]+/[^/]+/pulls/[0-9]+/comments/[0-9]+/replies"), "review_reply"),
+    (re.compile(r"repos/[^/]+/[^/]+/issues/[0-9]+/comments"), "issue_comments"),
+    (re.compile(r"repos/[^/]+/[^/]+/collaborators/[^/]+/permission"), "collaborator_permission"),
+    (re.compile(r"repos/[^/]+/[^/]+/actions/runs/[0-9]+"), "actions_run"),
+    (re.compile(r"repos/[^/]+/[^/]+/actions/runs/[0-9]+/rerun-failed-jobs"), "rerun_failed_jobs"),
+)
+
+
+def _infer_endpoint(path: str) -> str | None:
+    base = path.split("?", 1)[0].strip("/")
+    if base in ("graphql", "user"):
+        return base
+    for pattern, name in _ENDPOINT_PATTERNS:
+        if pattern.fullmatch(base):
+            return name
+    return None
+
+
 class GitHub:
     def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.timeout = timeout
@@ -306,6 +330,11 @@ class GitHub:
         fields = {"endpoint": endpoint} if endpoint else {}
         try:
             env = github_env(self.app)
+        except GitHubError as exc:
+            self.emit("github", operation=operation, elapsed=round(time.monotonic() - started, 3),
+                      reason=str(exc), **fields)
+            raise
+        try:
             result = subprocess.run(argv, capture_output=True, text=True, cwd="/", env=env,
                                     timeout=self.timeout if timeout is None else timeout, **kwargs)
         except subprocess.TimeoutExpired:
@@ -336,7 +365,7 @@ class GitHub:
         if include:
             argv.append("--include")
         operation = method or ("POST" if payload is not None else "GET")
-        result = self._run(argv, operation, endpoint=endpoint, timeout=timeout,
+        result = self._run(argv, operation, endpoint=endpoint or _infer_endpoint(path), timeout=timeout,
                            input=json.dumps(payload) if payload is not None else "")
         if result.returncode:
             if partial_graphql and path == "graphql":

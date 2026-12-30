@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from . import ui
-from .dashboard_runs import _event_time, review_step_label
+from .dashboard_runs import _event_time, describe_failure, review_step_label
 from .github import REPO
 from .ui import escape, format_duration_ms, format_time, icon, section_heading
 
@@ -188,12 +188,40 @@ def _attention(run, report, last, failure):
         number, code = failure.check, failure.exit_code
     elif blocker:
         title = "Input needed" if report.get("outcome") == "awaiting_input" else "Task blocked"
-        return title if run.stage != "failed" else "Task failed", blocker
+        return (title if run.stage != "failed" else "Task failed"), blocker, "", ""
     else:
-        title = "Run failed"
-        if last and last.failed:
-            title = f"{last.title} timed out" if last.status == "timeout" else f"{last.title} failed"
-        return title, "Check the private worker log for the full error."
+        info = describe_failure(run.job_events, check=run.check, stage=run.stage, last_step=last)
+        if info.detail:
+            detail = info.detail
+        elif info.error_type:
+            if run.stage in _STAGES:
+                stage_label = _STAGES[run.stage][0].lower()
+            elif run.check:
+                stage_label = run.check.lower()
+            else:
+                stage_label = ui.humanize_label(run.stage).lower() or "execution"
+            detail = f"{info.error_type} during {stage_label}."
+        else:
+            detail = "No error details were recorded in this run trace."
+        parts = []
+        if info.error_type:
+            parts.append(f"<code>{escape(info.error_type)}</code>")
+        if info.location:
+            parts.append(f'<span class="mono">{escape(info.location)}</span>')
+        meta_html = f'<div class="run-error-meta">{"".join(parts)}</div>' if parts else ""
+        extra_html = ""
+        if info.full_error:
+            extra_html += (
+                '<div class="check-output"><strong>Error details</strong>'
+                f'<pre class="diag" tabindex="0">{escape(info.full_error)}</pre></div>'
+            )
+        if len(info.frames) >= 2:
+            extra_html += (
+                f'<details class="error-trace" id="error-trace">'
+                f'<summary>Traceback ({len(info.frames)} frames)</summary>'
+                f'<pre class="diag" tabindex="0">{escape(chr(10).join(info.frames))}</pre></details>'
+            )
+        return info.headline, detail, meta_html, extra_html
 
     retry = last and last.retry and last.check == number
     headline = f"Verification failed on check {number}"
@@ -202,7 +230,7 @@ def _attention(run, report, last, failure):
     detail = f"The check returned exit code {code}. " if code is not None else ""
     if not failure.output:
         detail += "No check output was saved. Run the same check locally to see what went wrong."
-    return headline, detail.strip()
+    return headline, detail.strip(), "", ""
 
 
 def _result(run, report, steps, failure):
@@ -210,19 +238,19 @@ def _result(run, report, steps, failure):
     if run.status == "Attention":
         return _attention(run, report, steps[-1] if steps else None, failure)
     if run.status == "Incomplete":
-        return "No final result recorded", "The worker stopped reporting before the run finished."
+        return "No final result recorded", "The worker stopped reporting before the run finished.", "", ""
     if run.active:
         if run.stage == "reviewing" and steps and steps[-1].stage == "reviewing" and steps[-1].label:
-            return steps[-1].label, ""
+            return steps[-1].label, "", "", ""
         if run.stage in _STAGES:
-            return _STAGES[run.stage][1], ""
-        return ui.humanize_label(run.stage) or "Run in progress", ""
+            return _STAGES[run.stage][1], "", "", ""
+        return ui.humanize_label(run.stage) or "Run in progress", "", "", ""
     outcome = _OUTCOMES.get(run.stage) or _OUTCOMES.get(str(report.get("outcome")))
     if not outcome and run.check:
         outcome = run.stage if run.check in ("PR monitor", "Queue scan") and not run.repo else f"{run.check} finished"
     next_step = report.get("next")
     detail = f"Waiting for {next_step}." if isinstance(next_step, str) and next_step and next_step != "complete" else ""
-    return outcome or "Run finished", detail
+    return outcome or "Run finished", detail, "", ""
 
 
 def _step_row(step):
@@ -267,9 +295,20 @@ def _facts(run, events, report):
         facts += fact("calendar", "Ended" if run.terminal else "Last update", format_time(run.updated, clock=True))
     if run.status == "Finished" and (passed := _number(report.get("verified_checks"))):
         facts += fact("check", "Checks passed", passed)
-    alert = next((e["event"] for e in reversed(run.job_events) if e.get("event") in ("alert.delivered", "alert.failed")), "")
+    alert = next(
+        (e["event"] for e in reversed(run.job_events)
+         if e.get("event") in ("alert.delivered", "alert.failed", "alert.suppressed")),
+        "",
+    )
     if alert:
-        facts += fact("send", "Email alert", "Sent" if alert == "alert.delivered" else "Delivery failed")
+        alert_label = {
+            "alert.delivered": "Sent",
+            "alert.failed": "Delivery failed",
+            "alert.suppressed": (
+                '<span title="Alert suppressed because this failure was already reported">Already sent</span>'
+            ),
+        }[alert]
+        facts += fact("send", "Email alert", alert_label)
     facts += fact("hash", "Run ID", f'<span class="mono" title="{run.id}">{run.id[:8]}</span>')
     return f'<dl class="run-facts">{facts}</dl>'
 
@@ -295,19 +334,26 @@ def _diagnosis(run, failure, advice, token):
     status = advice.get("status")
     if not status:
         return output
+    is_repo_fix = bool(run.repo)
+    prompt_heading = "Suggested prompt" if is_repo_fix else "How to fix"
+    copy_label = "Copy prompt" if is_repo_fix else "Copy steps"
     if status == "ready":
         body = (
             f'<h3>{icon("chat")} Agent assessment</h3><p>{escape(advice["assessment"])}</p>'
-            '<div class="fix-prompt"><div class="diagnosis-action"><strong>Suggested prompt</strong>'
-            f'<button data-copy-prompt type="button" class="ui-btn-secondary">{icon("copy")}<span aria-live="polite">Copy prompt</span></button>'
+            f'<div class="fix-prompt"><div class="diagnosis-action"><strong>{prompt_heading}</strong>'
+            f'<button data-copy-prompt type="button" class="ui-btn-secondary">{icon("copy")}<span aria-live="polite">{copy_label}</span></button>'
             f'</div><p id="fix-prompt">{escape(advice["prompt"])}</p></div>'
         )
     elif status == "pending":
         body = f'<h3>{icon("activity")} The local agent is reviewing the failure…</h3>'
     elif token:
         label = "Try again" if status == "failed" else "Ask agent"
-        hint = ("The agent couldn’t finish the analysis. Try again."
-                if status == "failed" else "Get a diagnosis and a fix prompt from the local agent. No changes will be made.")
+        if status == "failed":
+            hint = "The agent couldn’t finish the analysis. Try again."
+        elif is_repo_fix:
+            hint = "Get a diagnosis and a fix prompt from the local agent. No changes will be made."
+        else:
+            hint = "Get a plain-English explanation and fix steps from the local agent. No changes will be made."
         body = (
             f'<form class="diagnosis-action" method="post" action="/runs/{run.id}"><span>{hint}</span>'
             f'<input type="hidden" name="_csrf" value="{escape(token)}">'
@@ -318,11 +364,38 @@ def _diagnosis(run, failure, advice, token):
     return output + f'<div id="diagnosis" aria-live="polite">{body}</div>'
 
 
-def run_overview(run, events, *, title, experiment, has_session, failure, advice, token, error=""):
+def _attempts(attempts):
+    if not attempts:
+        return ""
+    heading = "Other attempts" if any(a.newer for a in attempts) else "Previous attempts"
+    rows = ""
+    for idx, item in enumerate(attempts):
+        badge = '<span class="step-retry">Latest</span>' if idx == 0 and item.newer else ""
+        detail = escape(item.summary) if item.summary else ""
+        stamp = format_time(item.updated, clock=True) if item.updated else ""
+        rows += (
+            f'<a class="run-attempt-row" href="/runs/{item.id}">'
+            f'<span class="run-attempt-head"><span class="mono" title="{item.id}">{item.id[:8]}</span>'
+            f'{ui.status_pill(item.status, item.color)}{badge}</span>'
+            f'<span class="run-attempt-detail">{detail}</span>'
+            f'<span class="run-attempt-time">{stamp}</span>'
+            f'{icon("chevron-right", cls="ui-icon ui-row-chevron")}</a>'
+        )
+    return (
+        f'<details class="diag-box run-attempts" id="run-attempts">'
+        f'<summary><span class="event-log-label">{heading}{ui.count_badge(len(attempts))}</span></summary>'
+        f'<div class="run-attempts-list">{rows}</div></details>'
+    )
+
+
+def run_overview(run, events, *, title, experiment, has_session, failure, advice, token, error="",
+                 attempts=(), failed_attempts=0):
     kind = run.check or ui.humanize_label(run.kind)
     repo = f"{run.repo} {run.ref}".strip() if run.repo else ""
     heading = title or (experiment and experiment[0]) or repo or kind or "Run timeline"
     meta = ui.status_pill(run.status, run.color)
+    if failed_attempts > 1:
+        meta += f'<span class="run-repeats">Failed {failed_attempts} times</span>'
     if kind and heading != kind:
         meta += f"<span>{escape(kind)}</span>"
     if run.source_url:
@@ -345,8 +418,8 @@ def run_overview(run, events, *, title, experiment, has_session, failure, advice
         return body
 
     steps = _steps(run.job_events, run.active)
-    report = next((e for e in reversed(run.job_events) if e.get("event") in ("job.finished", "job.failed")), {})
-    headline, detail = _result(run, report, steps, failure)
+    report = next((e for e in reversed(run.job_events) if e.get("event") in ("job.finished", "job.failed", "run.failed")), {})
+    headline, detail, error_meta, extra_html = _result(run, report, steps, failure)
     repair = next((e for e in reversed(run.job_events) if e.get("event") == "repair.finished"), {})
     if rounds := _number(repair.get("repair_round")):
         count = f"{rounds} repair round{'s' if rounds != 1 else ''}"
@@ -369,8 +442,8 @@ def run_overview(run, events, *, title, experiment, has_session, failure, advice
     text = f"<p>{escape(detail)}</p>" if detail else ""
     body += (
         f'<div class="ui-card run-result"><span class="{run.mark}">{icon(glyph)}</span>'
-        f'<div role="status">{section_heading(headline)}{text}</div>{actions}'
-        f'{_diagnosis(run, failure, advice, token)}</div>'
+        f'<div role="status">{section_heading(headline)}{text}{error_meta}</div>{actions}'
+        f'{extra_html}{_diagnosis(run, failure, advice, token)}</div>'
     )
     timeline = ""
     if steps:
@@ -379,4 +452,5 @@ def run_overview(run, events, *, title, experiment, has_session, failure, advice
     return (
         f'{body}<section class="run-overview">{timeline}'
         f'<div>{section_heading("Run details")}<div class="ui-card">{_facts(run, events, report)}</div></div></section>'
+        f'{_attempts(attempts)}'
     )

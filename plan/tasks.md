@@ -37,9 +37,16 @@
   The container test mounts MCP sessions without a configuration socket.
 - [RunIndex](../arondir/dashboard_runs.py) reads the last 120 complete lines
   within a 128 KiB tail. Keep `work_type` in the job scope and `executed_job`
-  on later review events. Cache classification, outcome and timestamps only.
-  Overview needs both 30-entry windows for alerts. Incomplete checks occupy
-  history rows and live checks do not.
+  on later review events. Keep `_MCP_CONTROL_EVENTS` excluded from `_check_kind`,
+  `_extract_research_id` and `Run.kind` so parallel (`workers > 1`) supervisor
+  passes with `mcp_job_submitted` and `job.dispatched` stay in Monitoring as
+  `Task dispatch`. `task_ref` falls back to `job:{job}` and `_Classification`
+  caches `task_ref`, `failed` and a hashed `failure_key` (zero private text) so
+  consecutive failure counts in Tasks and Monitoring avoid re-reading collapsed
+  traces. `RunIndex.related_attempts` powers the collapsible **Previous
+  attempts** / **Other attempts** list on run detail pages. Overview needs both
+  30-entry windows for alerts. Incomplete checks occupy history rows and live
+  checks do not.
 - [Worker slots](../arondir/dashboard_queue.py) match traces by run ID.
   For retries, prefer a live or waiting assignment over abandoned attempts.
   [Experiment results](../arondir/dashboard_autoresearch.py) must match both

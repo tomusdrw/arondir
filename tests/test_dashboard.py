@@ -2313,3 +2313,234 @@ def test_autoresearch_summary_links_repository_and_full_head_sha(tmp_path):
     assert 'href="https://github.com/acme/app"' in page
     assert f'href="https://github.com/acme/app/commit/{head_sha}"' in page
     assert f'title="{head_sha}"' in page and head_sha[:12] in page
+
+
+def test_repeated_failures_collapse_per_task_count_streak_and_reuse_cache(tmp_path, monkeypatch):
+    import os
+
+    from arondir import dashboard_runs
+
+    index = dashboard_runs.RunIndex()
+
+    def write(n, events):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        os.utime(path, (n, n))
+        return f"{n:032x}"
+
+    def fail_events(job_key, reason, *, work_type="pr_review", repo="acme/app"):
+        return [
+            {"event": "run.started", "command": "reviews", "job": job_key, "repo": repo, "work_type": work_type},
+            {"event": "github", "command": "reviews", "job": job_key, "operation": "GET", "endpoint": "pull",
+             "exit_status": 1, "http_status": 502, "reason": reason},
+            {"event": "run.failed", "command": "reviews", "job": job_key, "error_type": "GitHubError"},
+            {"event": "run.finished", "command": "reviews", "job": job_key, "success": False},
+        ]
+
+    # Review job: older failure, then success (breaks streak), then 3 consecutive failures.
+    review_key = "a" * 64
+    write(1, fail_events(review_key, "HTTP 500"))
+    write(2, [
+        {"event": "job.started", "command": "reviews", "job": review_key, "repo": "acme/app", "work_type": "pr_review"},
+        {"event": "run.finished", "command": "reviews", "job": review_key, "success": True},
+    ])
+    old_fail = write(3, fail_events(review_key, "HTTP 502"))
+    write(4, fail_events(review_key, "HTTP 502"))
+    latest_review = write(5, fail_events(review_key, "HTTP 502, bad gateway"))
+
+    # Git-backed spec job: 2 consecutive failures collapse into 1 entry.
+    spec_key = "b" * 64
+    write(6, fail_events(spec_key, "HTTP 403, access denied", work_type="implementation", repo="acme/spec"))
+    latest_spec = write(7, fail_events(spec_key, "HTTP 403, access denied", work_type="implementation", repo="acme/spec"))
+
+    page = render(tmp_path, "/", run_index=index)
+    assert re.findall('href="(/runs/[^"]+)"', page) == [f"/runs/{latest_spec}", f"/runs/{latest_review}"]
+    assert "Failed 3 times" in page
+    assert "Failed 2 times" in page
+    assert "Failed 4 times" not in page
+    assert "GitHub GET pull failed (HTTP 502, bad gateway)." in page
+    assert "GitHub GET pull failed (HTTP 403, access denied)." in page
+
+    attention = render(tmp_path, "/", query={"view": "attention"}, run_index=index)
+    assert 'id="filter-attention" href="/?view=attention" aria-current="true" class="has-alerts">Attention<span class="ui-count">2</span>' in attention
+
+    latest_detail = render(tmp_path, f"/runs/{latest_review}", run_index=index)
+    assert "Failed 3 times" in latest_detail
+    assert "Previous attempts" in latest_detail
+    assert f'href="/runs/{old_fail}"' in latest_detail and f'href="/runs/{4:032x}"' in latest_detail
+
+    older_detail = render(tmp_path, f"/runs/{old_fail}", run_index=index)
+    assert "Attention" in older_detail
+    assert "Other attempts" in older_detail
+    assert f'href="/runs/{latest_review}"' in older_detail and "Latest" in older_detail
+
+    # Cached refresh must not re-read duplicate collapsed task traces.
+    reads = []
+    orig_read = dashboard_runs.recent_events
+
+    def track(path):
+        reads.append(path.name)
+        return orig_read(path)
+
+    monkeypatch.setattr(dashboard_runs, "recent_events", track)
+    cached_page = render(tmp_path, "/", run_index=index)
+    assert "Failed 3 times" in cached_page and "Failed 2 times" in cached_page
+    assert sorted(reads) == [f"run-{latest_review}.jsonl", f"run-{latest_spec}.jsonl"]
+
+    # A later successful retry clears the failure count for that task.
+    write(8, [
+        {"event": "job.started", "command": "reviews", "job": review_key, "repo": "acme/app", "work_type": "pr_review"},
+        {"event": "run.finished", "command": "reviews", "job": review_key, "success": True},
+    ])
+    recovered = render(tmp_path, "/", run_index=index)
+    assert f"/runs/{8:032x}" in recovered and f"/runs/{latest_review}" not in recovered
+    assert "Failed 3 times" not in recovered and "Failed 2 times" in recovered
+    recovered_detail = render(tmp_path, f"/runs/{8:032x}", run_index=index)
+    assert "Previous attempts" in recovered_detail and f'href="/runs/{latest_review}"' in recovered_detail
+    assert "Failed 3 times" not in recovered_detail
+
+
+def test_repeated_failed_queue_scans_move_to_monitoring_and_clear_on_recovery(tmp_path):
+    import os
+
+    from arondir import dashboard_runs
+
+    index = dashboard_runs.RunIndex()
+
+    def write(n, events):
+        path = tmp_path / f"run-{n:032x}.jsonl"
+        path.write_text("".join(json.dumps(e) + "\n" for e in events))
+        os.utime(path, (n, n))
+        return f"{n:032x}"
+
+    ids = [
+        write(n, [
+            {"event": "run.started", "command": "run"},
+            {"event": "github", "command": "run", "operation": "assigned issues", "exit_status": 1,
+             "http_status": 403, "reason": "HTTP 403, access denied"},
+            {"event": "run.failed", "command": "run", "error_type": "GitHubError"},
+            {"event": "run.finished", "command": "run", "success": False},
+        ])
+        for n in (1, 2, 3)
+    ]
+
+    home = render(tmp_path, "/", run_index=index)
+    assert "Queue scan failed" in home
+    assert 'href="/monitoring?view=attention"' in home
+    assert not any(f"/runs/{rid}" in home for rid in ids)
+
+    monitoring = render(tmp_path, "/monitoring", query={"view": "attention"}, run_index=index)
+    assert re.findall('href="(/runs/[^"]+)"', monitoring) == [f"/runs/{ids[-1]}"]
+    assert "Failed 3 times" in monitoring
+    assert "GitHub assigned issues failed (HTTP 403, access denied)." in monitoring
+
+    latest_scan = render(tmp_path, f"/runs/{ids[-1]}", run_index=index)
+    assert "Failed 3 times" in latest_scan
+    assert "Previous attempts" in latest_scan and '<span class="ui-count">2</span>' in latest_scan
+    assert f'href="/runs/{ids[1]}"' in latest_scan and f'href="/runs/{ids[0]}"' in latest_scan
+
+    first_scan = render(tmp_path, f"/runs/{ids[0]}", run_index=index)
+    assert "Other attempts" in first_scan and "Latest" in first_scan
+    assert f'href="/runs/{ids[-1]}"' in first_scan
+
+    # A different error creates a separate row instead of collapsing into the 403 streak.
+    other_err = write(4, [
+        {"event": "run.started", "command": "run"},
+        {"event": "github", "command": "run", "operation": "assigned issues", "exit_status": 1,
+         "http_status": 502, "reason": "HTTP 502, bad gateway"},
+        {"event": "run.failed", "command": "run", "error_type": "GitHubError"},
+        {"event": "run.finished", "command": "run", "success": False},
+    ])
+    mixed = render(tmp_path, "/monitoring", query={"view": "attention"}, run_index=index)
+    assert re.findall('href="(/runs/[^"]+)"', mixed) == [f"/runs/{other_err}", f"/runs/{ids[-1]}"]
+
+    # A healthy queue.idle scan clears the overview banner and breaks the streak.
+    write(5, [
+        {"event": "run.started", "command": "run"},
+        {"event": "queue.idle", "command": "run"},
+        {"event": "run.finished", "command": "run", "success": True},
+    ])
+    assert "Queue scan failed" not in render(tmp_path, "/", run_index=index)
+
+    after_recovery = write(6, [
+        {"event": "run.started", "command": "run"},
+        {"event": "github", "command": "run", "operation": "assigned issues", "exit_status": 1,
+         "http_status": 403, "reason": "HTTP 403, access denied"},
+        {"event": "run.failed", "command": "run", "error_type": "GitHubError"},
+        {"event": "run.finished", "command": "run", "success": False},
+    ])
+    broken = render(tmp_path, "/monitoring", query={"view": "attention"}, run_index=index)
+    assert re.findall('href="(/runs/[^"]+)"', broken) == [
+        f"/runs/{after_recovery}", f"/runs/{other_err}", f"/runs/{ids[-1]}",
+    ]
+    assert "Previous attempts" not in render(tmp_path, f"/runs/{after_recovery}", run_index=index)
+
+
+def test_supervisor_dispatch_with_mcp_submission_stays_in_monitoring(tmp_path):
+    from arondir import dashboard_runs, run_diagnostics
+
+    run_id = "a" * 32
+    events = [
+        {"event": "run.started", "command": "run"},
+        {"event": "mcp_job_submitted", "assignment": "mcp-1",
+         "job_id": "mcp-111122223333444455556666", "work_type": "implementation"},
+        {"event": "job.dispatched", "assignment": "mcp-1", "job_run_id": "b" * 32},
+        {"event": "run.finished", "success": False},
+    ]
+    (tmp_path / f"run-{run_id}.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    run = dashboard_runs.Run(tmp_path, run_id, events)
+    assert run.check == "Task dispatch"
+    assert run.job_id == ""
+    assert run.kind == ""
+    assert run_diagnostics.failure_for(tmp_path, None, run, automatic=True) is None
+
+    assert f"/runs/{run_id}" in render(tmp_path, "/monitoring")
+    assert f"/runs/{run_id}" not in render(tmp_path, "/")
+
+
+def test_browser_copy_steps_restores_label_and_error_trace_stays_open_across_refresh(tmp_path):
+    fragment = (
+        '<details class="error-trace" id="error-trace"><summary>Traceback (2 frames)</summary>'
+        '<pre class="diag">cli.py:1 a\ngithub.py:2 b</pre></details>'
+        '<details class="diag-box run-attempts" id="run-attempts"><summary>Previous attempts</summary>'
+        '<div class="run-attempts-list"><a class="run-attempt-row" href="/runs/0001">0001</a></div></details>'
+        '<div id="diagnosis"><button data-copy-prompt><span>Copy steps</span></button>'
+        '<p id="fix-prompt">Check GitHub App permissions.</p></div>'
+        '<a data-refresh href="?r=1">Refresh</a>'
+    )
+    result = _exercise_refresh(tmp_path, fragment, [fragment], """
+        const copied = [];
+        const resetTimers = [];
+        const origTimeout = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => {
+          if (ms === 2500) {
+            resetTimers.push(fn);
+            return resetTimers.length;
+          }
+          return origTimeout.call(window, fn, ms, ...args);
+        };
+        Object.defineProperty(navigator, "clipboard", {configurable: true,
+          value: {writeText: async text => copied.push(text)}});
+        find("details#error-trace summary").click();
+        find("details#run-attempts summary").click();
+        await click("a[data-refresh]");
+        await click("button[data-copy-prompt]");
+        await click("button[data-copy-prompt]");
+        const whileCopied = find("button[data-copy-prompt]").textContent;
+        for (const fn of resetTimers) fn();
+        return [
+          whileCopied,
+          find("button[data-copy-prompt]").textContent,
+          find("#error-trace").open,
+          find("#run-attempts").open,
+          copied,
+        ];
+    """)
+    assert result == [
+        "Copied",
+        "Copy steps",
+        True,
+        True,
+        ["Check GitHub App permissions.", "Check GitHub App permissions."],
+    ]
