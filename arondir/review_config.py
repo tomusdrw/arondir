@@ -18,6 +18,8 @@ _SHARED_KEYS = {"enabled", "delay_seconds", "trusted_repos", "instructions"}
 DEFAULT_REVIEW_RULES_DIR = "reviews"
 DEFAULT_MAX_PASSES = 4
 MAX_REVIEW_PASSES = 6
+CONFIDENCE_LEVELS = ("low", "medium", "high")
+DEFAULT_MIN_CONFIDENCE = "low"
 
 
 def _exact_repo(value):
@@ -29,7 +31,7 @@ def validate_reviews(config: dict, *, config_dir: Path | None = None) -> dict:
     defaults = {
         "enabled": False, "poll_seconds": 30, "delay_seconds": 1800, "instructions": "",
         "rules_dir": DEFAULT_REVIEW_RULES_DIR, "max_passes": DEFAULT_MAX_PASSES,
-        "max_diff_chunks": DEFAULT_MAX_DIFF_CHUNKS,
+        "max_diff_chunks": DEFAULT_MAX_DIFF_CHUNKS, "min_confidence": DEFAULT_MIN_CONFIDENCE,
         "trusted_repos": [], "auto_review_repos": [], "publish_checks": False,
         "auto_review_owner": True, "auto_review_self": True, "auto_review_bots": False, "auto_review_drafts": False,
         "config_repo": "", "config_branch": "main", "config_path": "arondir.toml",
@@ -47,6 +49,8 @@ def validate_reviews(config: dict, *, config_dir: Path | None = None) -> dict:
         raise ValueError(f"reviews.max_passes must be an integer between 1 and {MAX_REVIEW_PASSES}")
     if type(settings["max_diff_chunks"]) is not int or not 1 <= settings["max_diff_chunks"] <= MAX_DIFF_CHUNKS:
         raise ValueError(f"reviews.max_diff_chunks must be an integer between 1 and {MAX_DIFF_CHUNKS}")
+    if not isinstance(settings["min_confidence"], str) or settings["min_confidence"] not in CONFIDENCE_LEVELS:
+        raise ValueError(f"reviews.min_confidence must be one of {', '.join(CONFIDENCE_LEVELS)}")
     instructions = settings["instructions"]
     if not isinstance(instructions, str) or len(instructions.encode()) > 16384 or "\0" in instructions:
         raise ValueError("reviews.instructions must be text of at most 16 KiB")

@@ -1757,3 +1757,440 @@ def test_merge_pass_results_scopes_chunk_summary_dedup_by_pass_index():
     )
     assert "Pass 0 clean summary." in merged["body"]
     assert "Pass 1 blocker summary." in merged["body"]
+
+
+def test_validate_finding_metadata_accepts_and_rejects_confidence():
+    ok = {
+        "verdict": "COMMENT",
+        "body": "Advisory note.",
+        "findings": [
+            {"path": "app.py", "line": 1, "body": "Check naming.", "confidence": "medium"},
+        ],
+        "pr_findings": [
+            {"title": "Boundary", "body": "Keep helper private.", "confidence": "high"},
+        ],
+    }
+    assert _validate_response("reviewing", ok) == ok
+
+    for bad in ("sure", "", 1, None, True):
+        with pytest.raises(ResponseError, match="confidence"):
+            _validate_response(
+                "reviewing",
+                {
+                    "verdict": "COMMENT",
+                    "body": "Note.",
+                    "findings": [{"path": "app.py", "line": 1, "body": "Check.", "confidence": bad}],
+                },
+            )
+        with pytest.raises(ResponseError, match="confidence"):
+            _validate_response(
+                "reviewing",
+                {
+                    "verdict": "COMMENT",
+                    "body": "Note.",
+                    "pr_findings": [{"title": "T", "body": "B", "confidence": bad}],
+                },
+            )
+
+
+def test_min_confidence_low_default_skips_confidence_filter(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": "COMMENT",
+        "body": "Minor naming suggestion.",
+        "findings": [
+            {"rule_id": "consistency", "severity": "advisory", "path": "app.py", "line": 1, "body": "Rename x.", "confidence": "low"},
+        ],
+    }))
+    harness.reason.side_effect = AssertionError("review_confidence must not run when min_confidence is low")
+    worker = Workflow(
+        {"data_dir": str(tmp_path), "owner": "worker", "allowed_repos": [repo]},
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    harness.reason.assert_not_called()
+    payload = github.review.call_args.args[2]
+    assert len(payload["comments"]) == 1
+
+
+def test_min_confidence_medium_filters_low_advisories_and_preserves_approve(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {
+            ".arondir/review.toml": '[rules.alternatives]\npass = "design"\n',
+            "app.py": "x = 1\n",
+        },
+        {"app.py": "x = 2\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    events = []
+    reason_calls = []
+
+    def ask(stage, checkout, prompt, idx):
+        if idx == 1:
+            return json.dumps({
+                "verdict": "APPROVE",
+                "body": "The updated constant initializes cleanly.",
+                "findings": [],
+            })
+        return json.dumps({
+            "verdict": "COMMENT",
+            "body": "Two minor style notes found.",
+            "findings": [
+                {"rule_id": "alternatives", "severity": "advisory", "path": "app.py", "line": 1, "body": "Pure style nitpick."},
+            ],
+            "pr_findings": [
+                {"rule_id": "alternatives", "severity": "advisory", "title": "Weak note", "body": "Speculative restructure."},
+            ],
+        })
+
+    harness, _ = _make_review_harness(ask)
+
+    def fake_reason(stage, instructions, data):
+        reason_calls.append((stage, data))
+        assert stage == "review_confidence"
+        assert len(data["findings"]) == 2
+        assert data["file_snippets"] and data["file_snippets"][0]["path"] == "app.py"
+        assert any(r["id"] == "alternatives" for r in data["active_rules"])
+        return {
+            "ratings": [
+                {"index": 0, "confidence": "low", "reason": "Pure style nitpick."},
+                {"index": 1, "confidence": "low", "reason": "Speculative."},
+            ]
+        }
+
+    harness.reason.side_effect = fake_reason
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "reviews": {"min_confidence": "medium"},
+        },
+        harness,
+        lambda ev, **fields: events.append((ev, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    assert len(reason_calls) == 1
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "APPROVE"
+    assert payload["comments"] == []
+    assert "The updated constant initializes cleanly." in payload["body"]
+    assert "Two minor style notes found." not in payload["body"]
+    assert "Suggestions & review notes" not in payload["body"]
+    assert any(
+        ev == "workflow"
+        and fields.get("stage") == "review_confidence_filtered"
+        and fields.get("kept") == 0
+        and fields.get("dropped") == 2
+        and fields.get("fallback") is False
+        for ev, fields in events
+    )
+
+
+def test_min_confidence_downgrades_request_changes_to_comment_never_approve(tmp_path):
+    from arondir import review_text
+
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    events = []
+
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": "REQUEST_CHANGES",
+        "body": "Assignment might overflow in some hypothetical caller.",
+        "findings": [
+            {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Speculative overflow."},
+        ],
+    }))
+
+    def fake_reason(stage, instructions, data):
+        assert stage == "review_confidence"
+        return {"ratings": [{"index": 0, "confidence": "low", "reason": "Speculative."}]}
+
+    harness.reason.side_effect = fake_reason
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "reviews": {"min_confidence": "medium"},
+        },
+        harness,
+        lambda ev, **fields: events.append((ev, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "COMMENT"
+    assert payload["comments"] == []
+    assert "No material issues were identified in this change." in payload["body"]
+    assert "Speculative overflow" not in payload["body"]
+    assert not review_text.has_unsuitable_content("summary", "No material issues were identified in this change.")
+    assert not review_text.needs_edit("summary", "No material issues were identified in this change.")
+    assert not review_text.has_unsuitable_content("summary", "Blocking issues are noted below.")
+    assert not review_text.has_unsuitable_content("summary", "Non-blocking suggestions are noted below.")
+    assert any(
+        ev == "workflow"
+        and fields.get("stage") == "review_verdict_downgraded"
+        and fields.get("pass_name") == "confidence_filter"
+        for ev, fields in events
+    )
+
+
+def test_min_confidence_partial_blocker_drop_replaces_stale_blocking_summary(tmp_path):
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {"app.py": "a = 1\nb = 2\n"},
+        {"app.py": "a = 10\nb = 20\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": "REQUEST_CHANGES",
+        "body": "Fix both real bug A and speculative bug B.",
+        "findings": [
+            {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 1, "body": "Real bug A."},
+            {"rule_id": "defects", "severity": "blocking", "path": "app.py", "line": 2, "body": "Speculative bug B."},
+        ],
+    }))
+    harness.reason.side_effect = lambda stage, instructions, data: {
+        "ratings": [
+            {"index": 0, "confidence": "high", "reason": "Verified."},
+            {"index": 1, "confidence": "low", "reason": "Unverified."},
+        ]
+    }
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "reviews": {"min_confidence": "medium"},
+        },
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "REQUEST_CHANGES"
+    assert len(payload["comments"]) == 1
+    assert payload["comments"][0]["line"] == 1
+    assert "Blocking issues are noted below." in payload["body"]
+    assert "speculative bug B" not in payload["body"]
+
+
+@pytest.mark.parametrize("failure_mode", ["harness_error", "incomplete", "duplicate", "bool_index", "bad_value"])
+def test_confidence_filter_fallback_uses_inline_confidence_on_error_or_malformed(tmp_path, failure_mode):
+    from arondir.sandbox import HarnessError
+
+    repo = "org/repo"
+    git, base, head = _make_git_pr(
+        tmp_path,
+        {"app.py": "a = 1\nb = 2\nc = 3\n"},
+        {"app.py": "a = 10\nb = 20\nc = 30\n"},
+        repo=repo,
+    )
+    github = _make_github(repo, base, head)
+    events = []
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": "COMMENT",
+        "body": "Three observations.",
+        "findings": [
+            {"rule_id": "consistency", "severity": "advisory", "path": "app.py", "line": 1, "body": "Keep unlabeled."},
+            {"rule_id": "consistency", "severity": "advisory", "path": "app.py", "line": 2, "body": "Keep inline medium.", "confidence": "medium"},
+            {"rule_id": "consistency", "severity": "advisory", "path": "app.py", "line": 3, "body": "Drop inline low.", "confidence": "low"},
+        ],
+    }))
+
+    def bad_reason(stage, instructions, data):
+        assert stage == "review_confidence"
+        if failure_mode == "harness_error":
+            raise HarnessError("local model unavailable")
+        if failure_mode == "incomplete":
+            return {"ratings": [{"index": 0, "confidence": "high"}]}
+        if failure_mode == "duplicate":
+            return {
+                "ratings": [
+                    {"index": 0, "confidence": "high"},
+                    {"index": 0, "confidence": "medium"},
+                    {"index": 1, "confidence": "low"},
+                ]
+            }
+        if failure_mode == "bool_index":
+            return {
+                "ratings": [
+                    {"index": False, "confidence": "high"},
+                    {"index": True, "confidence": "medium"},
+                    {"index": 2, "confidence": "low"},
+                ]
+            }
+        return {
+            "ratings": [
+                {"index": 0, "confidence": "high"},
+                {"index": 1, "confidence": "certain"},
+                {"index": 2, "confidence": "low"},
+            ]
+        }
+
+    harness.reason.side_effect = bad_reason
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "reviews": {"min_confidence": "medium"},
+        },
+        harness,
+        lambda ev, **fields: events.append((ev, fields)),
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    payload = github.review.call_args.args[2]
+    assert payload["event"] == "COMMENT"
+    kept_lines = [c["line"] for c in payload["comments"]]
+    assert kept_lines == [1, 2]
+    assert any(ev == "workflow" and fields.get("stage") == "review_confidence_filter_fallback" for ev, fields in events)
+    assert any(
+        ev == "workflow"
+        and fields.get("stage") == "review_confidence_filtered"
+        and fields.get("fallback") is True
+        and fields.get("kept") == 2
+        and fields.get("dropped") == 1
+        for ev, fields in events
+    )
+
+
+def test_load_checkout_snippets_blocks_symlinks_and_traversal(tmp_path):
+    from arondir.review import _load_checkout_snippets
+
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET\n", encoding="utf-8")
+
+    (checkout / "src").mkdir()
+    (checkout / "src" / "real.ts").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    (checkout / "src" / "link.ts").symlink_to(outside)
+    (checkout / "dirlink").symlink_to(tmp_path)
+    (checkout / ".git").mkdir()
+    (checkout / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+    snippets = _load_checkout_snippets(
+        checkout,
+        [
+            {"path": "src/real.ts", "line": 2},
+            {"path": "src/link.ts", "line": 1},
+            {"path": "dirlink/secret.txt", "line": 1},
+            {"path": "../secret.txt", "line": 1},
+            {"path": ".git/config", "line": 1},
+            {"path": str(outside), "line": 1},
+        ],
+    )
+    assert len(snippets) == 1
+    assert snippets[0]["path"] == "src/real.ts"
+    assert "   2: line2" in snippets[0]["snippet"]
+    assert all("TOP_SECRET" not in s["snippet"] for s in snippets)
+
+
+def test_load_checkout_snippets_skips_over_budget_instead_of_tail_truncating(tmp_path):
+    from arondir.review import _load_checkout_snippets
+
+    checkout = tmp_path / "repo"
+    checkout.mkdir()
+    (checkout / "a.ts").write_text("\n".join(f"const a{i} = '{'x' * 40}';" for i in range(1, 21)) + "\n", encoding="utf-8")
+    (checkout / "b.ts").write_text("\n".join(f"const b{i} = '{'y' * 40}';" for i in range(1, 21)) + "\n", encoding="utf-8")
+    (checkout / "c.ts").write_text("const c1 = 1;\nconst c2 = 2;\n", encoding="utf-8")
+
+    # Budget fits a.ts (~1080 bytes) + c.ts (~40 bytes), but cannot fit full b.ts (~1080 bytes).
+    snippets = _load_checkout_snippets(
+        checkout,
+        [
+            {"path": "a.ts", "line": 10},
+            {"path": "b.ts", "line": 18},
+            {"path": "c.ts", "line": 2},
+        ],
+        radius=25,
+        max_bytes=1300,
+    )
+    assert [s["path"] for s in snippets] == ["a.ts", "c.ts"]
+    assert "  10: const a10" in snippets[0]["snippet"]
+    assert "   2: const c2" in snippets[1]["snippet"]
+
+
+def test_confidence_filter_uses_pr_review_verify_routing_profile(tmp_path):
+    from contextlib import contextmanager
+
+    repo = "org/repo"
+    git, base, head = _make_git_pr(tmp_path, {"app.py": "x = 1\n"}, {"app.py": "x = 2\n"}, repo=repo)
+    github = _make_github(repo, base, head)
+    used_models = []
+    active_model = {"label": "default"}
+
+    harness, _ = _make_review_harness(json.dumps({
+        "verdict": "COMMENT",
+        "body": "Minor note.",
+        "findings": [
+            {"rule_id": "consistency", "severity": "advisory", "path": "app.py", "line": 1, "body": "Keep note."},
+        ],
+    }))
+
+    @contextmanager
+    def model_context(profile):
+        prev = active_model["label"]
+        active_model["label"] = profile.label
+        try:
+            yield
+        finally:
+            active_model["label"] = prev
+
+    harness.model_context = model_context
+
+    def fake_reason(stage, instructions, data):
+        used_models.append((stage, active_model["label"]))
+        return {"ratings": [{"index": 0, "confidence": "medium", "reason": "Useful."}]}
+
+    harness.reason.side_effect = fake_reason
+    worker = Workflow(
+        {
+            "data_dir": str(tmp_path),
+            "owner": "worker",
+            "allowed_repos": [repo],
+            "endpoints": {"local": {"url": "http://127.0.0.1:8080/v1"}},
+            "models": {
+                "default": {"endpoint": "local", "model": "local-review", "reasoning_effort": "high", "timeout": 60},
+                "verifier": {"endpoint": "local", "model": "local-verify", "reasoning_effort": "high", "timeout": 60},
+            },
+            "routing": {
+                "default": "default",
+                "pr_review": "default",
+                "pr_review_verify": "verifier",
+            },
+            "reviews": {"min_confidence": "medium"},
+        },
+        harness,
+        lambda *a, **k: None,
+        github=github,
+        git_factory=lambda *a: git,
+    )
+    worker.run(_make_queue_job(repo))
+
+    assert used_models == [("review_confidence", "verifier")]
