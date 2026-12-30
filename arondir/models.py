@@ -41,7 +41,7 @@ class ResolvedModel:
 
 
 def validate_models(config: dict) -> None:
-    """Validate [endpoints], [models], and [routing] tables and reject legacy top-level keys."""
+    """Validate [endpoints], [models], and [routing] tables and reject retired top-level keys."""
     legacy = {"endpoint", "model", "reasoning_effort"} & config.keys()
     if legacy:
         raise ValueError(

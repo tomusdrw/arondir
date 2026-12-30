@@ -196,22 +196,12 @@ def load(path: Path) -> dict:
             if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM, errno.EBUSY):
                 print(
                     f"Arondir: migrated configuration in memory ({path} is read-only; "
-                    "update the host file to persist [endpoints], [models], and [routing]).",
+                    "update the host file to persist the migrated configuration).",
                     file=sys.stderr,
                 )
             else:
                 raise
     return parsed
-
-
-_RETIRED_TOP_LEVEL = {
-    "endpoint", "model", "reasoning_effort", "auto_merge_assigned_prs", "trusted_review_bots",
-    "legacy_owner", "timeout", "git_timeout", "monitor_limit",
-}
-_RETIRED_REVIEW_KEYS = {
-    "auto_review_owner", "auto_review_self", "auto_review_bots", "auto_review_drafts",
-    "config_repo", "config_branch", "config_path",
-}
 
 
 def _validate_pr_maintenance(settings, repo_groups, allowed):
@@ -236,11 +226,17 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
 
     path = path.expanduser().absolute()
     config = tomllib.loads(text)
-    retired = sorted(_RETIRED_TOP_LEVEL & config.keys())
+    # Retired keys are defined once, in the migration that replaces them.
+    from .config_migrate import _OLD_MODEL_KEYS, _PR_MAINTENANCE_KEYS, _REVIEW_RENAMES, _TOP_RENAMES
+
+    retired = sorted(
+        (_OLD_MODEL_KEYS | set(_PR_MAINTENANCE_KEYS) | {"legacy_owner"}
+         | {old for old, _ in _TOP_RENAMES}) & config.keys()
+    )
     if retired:
         raise ValueError(f"retired top-level setting(s): {', '.join(retired)}; run the configuration migration")
     if isinstance(config.get("reviews"), dict):
-        retired_reviews = sorted(_RETIRED_REVIEW_KEYS & config["reviews"].keys())
+        retired_reviews = sorted({old for old, _ in _REVIEW_RENAMES} & config["reviews"].keys())
         if retired_reviews:
             raise ValueError(
                 f"retired reviews setting(s): {', '.join(retired_reviews)}; run the configuration migration"

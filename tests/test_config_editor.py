@@ -1350,3 +1350,33 @@ def test_config_editor_auto_migrates_legacy_git_config_on_start(tmp_path):
     assert "[endpoints.default]" in ed.mirror.read_text(encoding="utf-8")
     assert "[endpoints.default]" in ed.read()["text"]
 
+
+def test_config_editor_auto_migrates_pr_maintenance_on_start(tmp_path):
+    remote = tmp_path / "specs.git"
+    writer = tmp_path / "writer"
+    git(tmp_path, "init", "--bare", "--initial-branch=live/eu", str(remote))
+    git(tmp_path, "init", "--initial-branch=live/eu", str(writer))
+    git(writer, "remote", "add", "origin", str(remote))
+    old_text = (
+        f'owner = "bot"\nallowed_repos = ["ops/*"]\ndata_dir = "{tmp_path / "state"}"\n'
+        f'specs_url = "{remote}"\nspecs_branch = "live/eu"\n'
+        'endpoints = { default = { url = "http://127.0.0.1:8080/v1" } }\n'
+        'models = { default = { endpoint = "default", model = "local" } }\n'
+        'routing = { default = "default" }\n'
+        'trusted_review_bots = ["wp-kodus[bot]"]\nmonitor_limit = 3\n'
+    )
+    (writer / CONFIG_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (writer / CONFIG_PATH).write_text(old_text, encoding="utf-8")
+    git(writer, "add", CONFIG_PATH)
+    git(writer, "commit", "-m", "Old config")
+    git(writer, "push", "origin", "live/eu")
+    host_path = tmp_path / "host.toml"
+    host_path.write_text(old_text, encoding="utf-8")
+    (tmp_path / "state").mkdir(mode=0o700)
+    before_head = git(remote, "rev-parse", "live/eu")
+    active = ConfigEditor(host_path, load(host_path)).start(persist=True)
+    assert active["pr_maintenance"]["trusted_review_bots"] == ["wp-kodus[bot]"]
+    assert active["scan_limit"] == 3
+    assert git(remote, "rev-parse", "live/eu") != before_head
+    assert "[pr_maintenance]" in git(remote, "show", f"live/eu:{CONFIG_PATH}")
+

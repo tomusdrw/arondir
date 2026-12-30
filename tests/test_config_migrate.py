@@ -106,3 +106,45 @@ def test_config_load_migrates_pr_maintenance(tmp_path):
     cfg = config.load(path)
     assert cfg["pr_maintenance"]["trusted_review_bots"] == ["wp-kodus[bot]"]
     assert tomllib.loads(path.read_text())["pr_maintenance"]["trusted_review_bots"] == ["wp-kodus[bot]"]
+
+
+def test_migrate_inline_and_dotted_reviews():
+    migrated, changed = migrate_config_text(
+        'owner = "bot"\nallowed_repos = ["org/*"]\n'
+        'reviews = { enabled = true, auto_review_owner = false, config_repo = "org/policy" }\n'
+    )
+    assert changed is True
+    assert tomllib.loads(migrated)["reviews"] == {
+        "enabled": True, "owner": False, "policy_repo": "org/policy",
+    }
+    migrated, changed = migrate_config_text(
+        'owner = "bot"\nallowed_repos = ["org/*"]\n'
+        'reviews.auto_review_bots = true\nreviews.config_branch = "main"\n'
+    )
+    assert changed is True
+    assert tomllib.loads(migrated)["reviews"] == {"bots": True, "policy_branch": "main"}
+
+
+def test_migrate_ignores_brackets_in_trailing_comment_and_preserves_crlf():
+    migrated, changed = migrate_config_text(
+        'owner = "bot"\nallowed_repos = ["org/*"]\n'
+        'trusted_review_bots = ["a[bot]"] # keep ] here\n'
+    )
+    assert changed is True
+    assert tomllib.loads(migrated)["pr_maintenance"]["trusted_review_bots"] == ["a[bot]"]
+    migrated, changed = migrate_config_text(
+        'owner = "bot"\r\nallowed_repos = ["org/*"]\r\ntimeout = 5\r\n')
+    assert changed is True
+    assert "\r\n" in migrated
+    assert tomllib.loads(migrated)["task_timeout"] == 5
+
+
+def test_strict_parse_rejects_unknown_pr_maintenance_key(tmp_path):
+    with pytest.raises(ValueError, match="not a recognized setting"):
+        config.parse(
+            'owner = "bot"\nallowed_repos = ["org/*"]\n'
+            'endpoints = { default = { url = "http://127.0.0.1:8080/v1" } }\n'
+            'models = { default = { endpoint = "default", model = "test" } }\n'
+            'routing = { default = "default" }\n[pr_maintenance]\nunknown = 1\n',
+            tmp_path / "config.toml", strict=True,
+        )

@@ -13,7 +13,7 @@ import tomllib
 from .models import DEFAULT_REASONING_EFFORT, MODEL_ID_RE, REASONING_EFFORTS
 from .sandbox import HarnessError, _endpoint
 
-_LEGACY_MODEL_KEYS = frozenset({"endpoint", "model", "reasoning_effort"})
+_OLD_MODEL_KEYS = frozenset({"endpoint", "model", "reasoning_effort"})
 _NEW_MODEL_KEYS = {"endpoints", "models", "routing"}
 _PR_MAINTENANCE_KEYS = ("auto_merge_assigned_prs", "trusted_review_bots")
 _TOP_RENAMES = (
@@ -54,6 +54,25 @@ def _assignment_key(line, keys):
     return None
 
 
+def _rename_review_key(line, old, new):
+    """Rename a reviews key written plainly, as `reviews.<key>`, or inside `reviews = {...}`."""
+    renamed = _replace_key(line, old, new)
+    if renamed is not None:
+        return renamed
+    dotted = re.match(
+        rf'^(\s*["\']?reviews["\']?\s*\.\s*["\']?){re.escape(old)}(["\']?\s*=)', line.rstrip("\r\n")
+    )
+    if dotted:
+        return line[:dotted.end(1)] + new + line[dotted.start(2):]
+    start = line.find("{")
+    if start >= 0 and re.match(r'^\s*["\']?reviews["\']?\s*=\s*\{', line.rstrip("\r\n")):
+        head, tail = line[:start + 1], line[start + 1:]
+        pattern = re.compile(r"([{,]\s*[\"']?)" + re.escape(old) + r"([\"']?\s*=)")
+        if pattern.search(tail):
+            return head + pattern.sub(lambda m: m.group(1) + new + m.group(2), tail, count=1)
+    return None
+
+
 def _assignment_end(lines, start):
     """Index just past the assignment starting at `start`, including multiline values."""
     depth = 0
@@ -77,6 +96,8 @@ def _assignment_end(lines, start):
                     quote = None
                 pos += 1
                 continue
+            if char == "#":
+                break  # Rest of the line is a comment; brackets in it do not count.
             if line.startswith('"""', pos) or line.startswith("'''", pos):
                 quote = line[pos]
                 triple = True
@@ -96,18 +117,18 @@ def _assignment_end(lines, start):
     return len(lines)
 
 
-def _validate_legacy_model(raw):
+def _validate_old_model(raw):
     endpoint_url = raw.get("endpoint")
     model_id = raw.get("model")
     reasoning_effort = raw.get("reasoning_effort", DEFAULT_REASONING_EFFORT)
     if not isinstance(endpoint_url, str) or not endpoint_url.strip():
-        raise ValueError("legacy configuration requires a non-empty top-level endpoint")
+        raise ValueError("old configuration requires a non-empty top-level endpoint")
     try:
         _endpoint(endpoint_url)
     except HarnessError as exc:
-        raise ValueError("legacy endpoint must be a loopback HTTP(S) or remote HTTPS URL") from exc
+        raise ValueError("old endpoint must be a loopback HTTP(S) or remote HTTPS URL") from exc
     if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
-        raise ValueError("legacy model must be a valid model identifier")
+        raise ValueError("old model must be a valid model identifier")
     if reasoning_effort not in REASONING_EFFORTS:
         raise ValueError(f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}")
     return endpoint_url, model_id, reasoning_effort
@@ -116,10 +137,10 @@ def _validate_legacy_model(raw):
 def migrate_config_text(text: str) -> tuple[str, bool]:
     """Migrate old configuration shapes to the canonical layout."""
     raw = tomllib.loads(text)
-    legacy_model = _LEGACY_MODEL_KEYS & raw.keys()
-    if legacy_model and _NEW_MODEL_KEYS & raw.keys():
+    old_model = _OLD_MODEL_KEYS & raw.keys()
+    if old_model and _NEW_MODEL_KEYS & raw.keys():
         raise ValueError(
-            "cannot mix legacy top-level endpoint/model/reasoning_effort "
+            "cannot mix old top-level endpoint/model/reasoning_effort "
             "with [endpoints]/[models]/[routing]"
         )
     pr_top = [key for key in _PR_MAINTENANCE_KEYS if key in raw]
@@ -133,21 +154,21 @@ def migrate_config_text(text: str) -> tuple[str, bool]:
     for old, new in _REVIEW_RENAMES:
         if old in reviews and new in reviews:
             raise ValueError(f"cannot mix reviews.{old} with reviews.{new}")
-    if not legacy_model and not pr_top and "legacy_owner" not in raw \
+    if not old_model and not pr_top and "legacy_owner" not in raw \
             and not any(old in raw for old, _ in _TOP_RENAMES) \
             and not any(old in reviews for old, _ in _REVIEW_RENAMES):
         return text, False
 
     endpoint_url = model_id = reasoning_effort = None
-    if legacy_model:
-        endpoint_url, model_id, reasoning_effort = _validate_legacy_model(raw)
+    if old_model:
+        endpoint_url, model_id, reasoning_effort = _validate_old_model(raw)
     for key in pr_top:
         if not isinstance(raw[key], list) or not all(isinstance(item, str) for item in raw[key]):
             raise ValueError("Could not safely migrate config.toml automatically; fix pr_maintenance values manually.")
 
     expected = dict(raw)
-    if legacy_model:
-        for key in _LEGACY_MODEL_KEYS:
+    if old_model:
+        for key in _OLD_MODEL_KEYS:
             expected.pop(key, None)
         expected["endpoints"] = {"default": {"url": endpoint_url}}
         expected["models"] = {"default": {
@@ -165,7 +186,7 @@ def migrate_config_text(text: str) -> tuple[str, bool]:
     if reviews:
         expected["reviews"] = {dict(_REVIEW_RENAMES).get(key, key): value for key, value in reviews.items()}
 
-    drop_top = set(_LEGACY_MODEL_KEYS) | set(_PR_MAINTENANCE_KEYS) | {"legacy_owner"}
+    drop_top = set(_OLD_MODEL_KEYS) | set(_PR_MAINTENANCE_KEYS) | {"legacy_owner"}
     lines = text.splitlines(keepends=True)
     kept = []
     index = 0
@@ -187,15 +208,14 @@ def migrate_config_text(text: str) -> tuple[str, bool]:
                     line = renamed
                     break
         for old, new in _REVIEW_RENAMES:
-            renamed = _replace_key(line, old, new)
+            renamed = _rename_review_key(line, old, new)
             if renamed is not None:
                 line = renamed
-                break
         kept.append(line)
         index += 1
 
     blocks = []
-    if legacy_model:
+    if old_model:
         blocks += [
             "[endpoints.default]",
             f"url = {json.dumps(endpoint_url)}",
