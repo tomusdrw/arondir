@@ -13,6 +13,7 @@ from .inbox import _read_json, _repo_allowed
 from .review_commands import acknowledge, clear_pr_reaction, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
 from .review_hook import queue_review_refresh
+from .review_help import pending_help
 from .workflow import digest
 
 _RETRY_SECONDS = 300
@@ -925,7 +926,10 @@ class ReviewWatch:
         if self.slug:
             lines.append(f"or post `@{self.slug} rereview` as the whole comment.")
         lines.append("Only a human owner, member or collaborator with write access can accelerate it.")
-        return "\n".join(lines)
+        body = "\n".join(lines)
+        if help := pending_help(self.slug):
+            body += f"\n\n{help}"
+        return body
 
     def _pending_notice_accelerated(self, row, comment_id, *, report=True):
         if not hasattr(self.github, "comment_reactions"):
