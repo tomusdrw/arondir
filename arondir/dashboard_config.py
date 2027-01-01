@@ -171,7 +171,11 @@ def _conversation(history, draft, merge):
     latest = history.get("latest", 0)
     has_earlier = history.get("has_earlier", False)
     folded_through = history.get("folded_through", 0)
-    parts = []
+    parts = [
+        '<div class="config-chat-bar">'
+        '<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text config-chat-clear">Clear</button>'
+        '</div>'
+    ]
     active = []
     folded = []
     for turn in turns:
@@ -291,13 +295,6 @@ def _render(
         send_help = "Waiting for the agent to reply…"
     else:
         send_help = "Uses the active local model"
-    clear_bar = (
-        '<div class="config-chat-bar">'
-        '<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text config-chat-clear">Clear</button>'
-        '</div>'
-        if history["turns"]
-        else ""
-    )
     eol = "crlf" if "\r\n" in text else "lf"
     return _heading(info, mcp) + f"""
 <form id="config-editor" method="post" action="/config" autocomplete="off">
@@ -336,7 +333,6 @@ def _render(
     </div>
     <div class="ui-card config-panel" id="config-agent" data-refresh-scope>
       <input type="hidden" name="after" value="{history.get("latest", 0)}">
-      {clear_bar}
       <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
       <div class="field">
         <textarea id="config-message" name="message" rows="2" maxlength="4000" data-preserve

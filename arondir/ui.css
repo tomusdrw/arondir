@@ -1888,12 +1888,16 @@ article + .config-folded { margin-top: 16px; }
 #config-starters strong { font-size: 13px; color: var(--quiet); }
 #config-starters button { text-align: left; justify-content: flex-start; line-height: 1.45; }
 .config-panel .field { padding: 12px 18px; margin: 0; border-top: 1px solid var(--rule); }
+#config-messages:has(> .config-chat-bar) { padding-top: 0; }
 .config-chat-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   display: flex;
   justify-content: flex-end;
-  padding: 12px 20px 0;
+  padding: 12px 0 8px;
+  background: linear-gradient(to bottom, var(--paper) 72%, transparent);
 }
-.config-chat-bar + #config-messages { padding-top: 8px; }
 button.config-chat-clear {
   padding: 2px 0;
   min-height: 0;
@@ -1994,8 +1998,7 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
 }
 @media (max-width: 480px) {
   .config-view-tabs, .config-footer, .config-panel .field, #config-messages { padding: 12px; }
-  .config-chat-bar { padding: 10px 12px 0; }
-  .config-chat-bar + #config-messages { padding-top: 6px; }
+  .config-chat-bar { padding: 10px 0 6px; }
   .config-view-tabs { padding-block: 8px; }
   .config-footer .section-actions { justify-content: space-between; width: 100%; }
   .config-footer .btn-sm { padding: 8px 10px; min-height: 40px; }
