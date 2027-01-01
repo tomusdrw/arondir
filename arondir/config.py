@@ -124,11 +124,33 @@ def _validate_github(settings, directory):
     if "app" not in settings and "app" not in settings.values():
         return
     app = settings.get("app")
-    if not isinstance(app, dict) or app.keys() - {"id", "installation_id", "private_key_file"}:
-        raise ValueError("configure [github.app] with id, installation_id and optional private_key_file")
-    for key in ("id", "installation_id"):
-        if type(app.get(key)) is not int or app[key] <= 0:
-            raise ValueError(f"github.app.{key} must be a positive integer")
+    if not isinstance(app, dict) or app.keys() - {"id", "installation_id", "installations", "private_key_file"}:
+        raise ValueError(
+            "configure [github.app] with id, installation_id and/or [github.app.installations], "
+            "and optional private_key_file"
+        )
+    if type(app.get("id")) is not int or app["id"] <= 0:
+        raise ValueError("github.app.id must be a positive integer")
+    if "installation_id" in app:
+        if type(app["installation_id"]) is not int or app["installation_id"] <= 0:
+            raise ValueError("github.app.installation_id must be a positive integer")
+    if "installations" in app:
+        raw_installations = app["installations"]
+        if not isinstance(raw_installations, dict):
+            raise ValueError("github.app.installations must be a table mapping GitHub owners to installation IDs")
+        normalized = {}
+        for owner, inst_id in raw_installations.items():
+            if not isinstance(owner, str) or not LOGIN.fullmatch(owner):
+                raise ValueError(f"github.app.installations key {owner!r} must be a GitHub login")
+            lower = owner.lower()
+            if lower in normalized:
+                raise ValueError(f"github.app.installations duplicates owner {owner}")
+            if type(inst_id) is not int or inst_id <= 0:
+                raise ValueError(f"github.app.installations.{owner} must be a positive integer")
+            normalized[lower] = inst_id
+        app["installations"] = normalized
+    if "installation_id" not in app and not app.get("installations"):
+        raise ValueError("configure github.app.installation_id or a non-empty github.app.installations table")
     if "private_key_file" in app:
         path = app["private_key_file"]
         if not isinstance(path, str) or not path.strip() or "\0" in path:

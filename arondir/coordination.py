@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 from time import time
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -197,10 +198,28 @@ def specs_git(config, *, timeout=None):
                    app=app_for(config, "specs") if url.startswith("https://") else None)
 
 
+def _github_repo_from_url(url):
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return None
+    parsed = urlsplit(url)
+    if parsed.netloc.lower() != "github.com":
+        return None
+    parts = [part for part in parsed.path.strip("/").split("/") if part]
+    if len(parts) != 2:
+        return None
+    owner, name = parts
+    if name.endswith(".git"):
+        name = name[:-4]
+    if not owner or not name:
+        return None
+    return f"{owner}/{name}"
+
+
 class _Git:
     def __init__(self, directory, url, branch, timeout, *, app=None):
         self.directory = directory
         self.url = url
+        self.repo = _github_repo_from_url(url)
         self.ref = f"refs/heads/{branch}"
         self.timeout = timeout
         self.app = app
@@ -215,7 +234,7 @@ class _Git:
                    "-c", "protocol.ext.allow=never", "-c", "protocol.https.allow=always",
                    "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=never"]
         remote = self.url.startswith("https://") and args[0] in {"fetch", "push"}
-        env = github_env(self.app, remote=remote)
+        env = github_env(self.app, remote=remote, repo=self.repo)
         name, email = "Arondir", "arondir@example.invalid"
         if self.app:
             env = {key: value for key, value in env.items() if not key.startswith("GIT_")}

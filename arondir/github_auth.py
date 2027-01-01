@@ -13,10 +13,33 @@ from urllib.parse import quote
 import jwt
 
 APP_KEY_ENV = "ARONDIR_GITHUB_APP_PRIVATE_KEY"
+_OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 
 
 class GitHubError(RuntimeError):
     pass
+
+
+class MissingInstallationError(GitHubError):
+    pass
+
+
+def _normalize_installations(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise GitHubError("Invalid github.app.installations configuration")
+    validated = {}
+    for owner, inst_id in raw.items():
+        if not isinstance(owner, str) or not _OWNER_RE.fullmatch(owner):
+            raise GitHubError("Invalid GitHub App installation owner")
+        if type(inst_id) is not int or inst_id <= 0:
+            raise GitHubError(f"Invalid GitHub App installation ID for {owner}")
+        key = owner.lower()
+        if key in validated:
+            raise GitHubError(f"Duplicate GitHub App installation owner: {owner}")
+        validated[key] = inst_id
+    return validated
 
 
 def app_for(config, task):
@@ -24,17 +47,24 @@ def app_for(config, task):
     if settings.get(task, settings.get("default", "user")) == "user":
         return None
     app = settings["app"]
-    return _installation(app["id"], app["installation_id"], app.get("private_key_file"),
-                         config.get("github_timeout", 90))
+    validated = _normalize_installations(app.get("installations"))
+    installations = tuple(sorted(validated.items()))
+    return _installation(
+        app["id"],
+        app.get("installation_id"),
+        app.get("private_key_file"),
+        config.get("github_timeout", 90),
+        installations,
+    )
 
 
-@lru_cache(maxsize=4)
-def _installation(app_id, installation_id, key_file, timeout):
+@lru_cache(maxsize=8)
+def _installation(app_id, installation_id, key_file, timeout, installations=()):
     # A new workflow is built for every poll. Reuse tokens only in this process.
-    return GitHubApp(app_id, installation_id, key_file, timeout)
+    return GitHubApp(app_id, installation_id, key_file, timeout, installations=dict(installations))
 
 
-def github_env(app=None, *, remote=True):
+def github_env(app=None, *, remote=True, repo=None, owner=None, installation_id=None):
     env = os.environ.copy()
     env.pop(APP_KEY_ENV, None)
     if not remote or app:
@@ -43,21 +73,73 @@ def github_env(app=None, *, remote=True):
     if remote:
         env.update(GH_PROMPT_DISABLED="1", GH_HOST="github.com")
         if app:
-            env["GH_TOKEN"] = app.token()
+            target = repo if repo is not None else owner
+            if installation_id is not None:
+                env["GH_TOKEN"] = app.token(installation_id=installation_id)
+            elif target is not None:
+                env["GH_TOKEN"] = app.token(target)
+            else:
+                env["GH_TOKEN"] = app.token()
     return env
 
 
 class GitHubApp:
-    def __init__(self, app_id, installation_id, key_file, timeout):
+    def __init__(self, app_id, installation_id, key_file, timeout, *, installations=None):
+        if type(app_id) is not int or app_id <= 0:
+            raise GitHubError("Invalid GitHub App ID")
+        if installation_id is not None and (type(installation_id) is not int or installation_id <= 0):
+            raise GitHubError("Invalid GitHub App installation ID")
         self.app_id = app_id
         self.installation_id = installation_id
+        self.installations = _normalize_installations(installations)
         self.key_file = key_file
         self.timeout = timeout
-        # The worker and the configuration editor can use this installation concurrently.
+        # The worker and the configuration editor can use these installations concurrently.
         self._lock = RLock()
         self._login = None
-        self._token = None
-        self._expires_at = 0
+        self._tokens = {}
+
+    @property
+    def scope_key(self):
+        if not self.installations:
+            return [self.app_id, self.installation_id]
+        return [
+            self.app_id,
+            self.installation_id,
+            [[owner, inst_id] for owner, inst_id in sorted(self.installations.items())],
+        ]
+
+    @staticmethod
+    def _extract_owner(repo_or_owner):
+        if not isinstance(repo_or_owner, str):
+            return None
+        owner = repo_or_owner.strip().split("/", 1)[0].lower()
+        return owner or None
+
+    def all_installation_ids(self):
+        ids = []
+        if self.installation_id is not None:
+            ids.append(self.installation_id)
+        for owner in sorted(self.installations):
+            inst_id = self.installations[owner]
+            if inst_id not in ids:
+                ids.append(inst_id)
+        return ids
+
+    def installation_id_for(self, repo_or_owner=None):
+        owner = self._extract_owner(repo_or_owner)
+        if owner is not None and owner in self.installations:
+            return self.installations[owner]
+        if self.installation_id is not None:
+            return self.installation_id
+        if owner is None:
+            ids = self.all_installation_ids()
+            if len(ids) == 1:
+                return ids[0]
+            if not ids:
+                raise MissingInstallationError("No GitHub App installation configured")
+            raise MissingInstallationError("No GitHub App installation selected for an owner-less request")
+        raise MissingInstallationError(f"No GitHub App installation configured for {owner}")
 
     def _jwt(self):
         now = int(time.time())
@@ -104,13 +186,15 @@ class GitHubApp:
         finally:
             conn.close()
 
-    def token(self):
+    def token(self, repo_or_owner=None, *, installation_id=None):
+        inst_id = installation_id if installation_id is not None else self.installation_id_for(repo_or_owner)
         with self._lock:
-            if not self._token or self._expires_at <= time.time() + 120:
-                self._refresh()
-            return self._token
+            cached = self._tokens.get(inst_id)
+            if not cached or cached[1] <= time.time() + 120:
+                return self._refresh(inst_id)
+            return cached[0]
 
-    def _refresh(self):
+    def _refresh(self, inst_id):
         bearer = self._jwt()
         app = self._request("GET", "/app", bearer)
         slug = app.get("slug")
@@ -120,7 +204,7 @@ class GitHubApp:
         login = f"{slug}[bot]"
         if self._login and self._login != login:
             raise GitHubError("GitHub App identity changed during the run")
-        result = self._request("POST", f"/app/installations/{self.installation_id}/access_tokens", bearer)
+        result = self._request("POST", f"/app/installations/{inst_id}/access_tokens", bearer)
         try:
             expiry = datetime.fromisoformat(result["expires_at"])
         except (ValueError, KeyError, TypeError):
@@ -129,22 +213,31 @@ class GitHubApp:
         if (expiry.tzinfo is None or expiry.timestamp() <= time.time() + 120
                 or not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token)):
             raise GitHubError("Invalid or expiring GitHub App installation token")
-        self._login, self._token, self._expires_at = login, token, expiry.timestamp()
+        self._login = login
+        self._tokens[inst_id] = (token, expiry.timestamp())
+        return token
+
+    def _app_token(self):
+        ids = self.all_installation_ids()
+        if not ids:
+            raise MissingInstallationError("No GitHub App installation configured")
+        return self.token(installation_id=ids[0])
 
     def login(self):
-        self.token()
+        self._app_token()
         return self._login
 
     def invalidate(self, rejected):
         # A slow request may fail after another thread has refreshed the token.
         with self._lock:
-            if self._token == rejected:
-                self._token = None
+            for inst_id, (tok, _) in list(self._tokens.items()):
+                if tok == rejected:
+                    del self._tokens[inst_id]
 
     @cached_property
     def commit_email(self):
         login = self.login()
-        bot = self._request("GET", f"/users/{quote(login)}", self.token())
+        bot = self._request("GET", f"/users/{quote(login)}", self._app_token())
         if (bot.get("login") != login or bot.get("type") != "Bot"
                 or type(bot.get("id")) is not int or bot["id"] <= 0):
             raise GitHubError("Cannot verify the GitHub App bot account")

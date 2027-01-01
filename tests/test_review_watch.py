@@ -1716,11 +1716,11 @@ def test_installation_missing_cache_is_keyed_by_opt_ins(app_case):
 
 
 def test_installation_missing_filters_outside_ceiling(tmp_path):
+    from arondir.github_auth import GitHubApp
     from arondir.review_watch import ReviewWatch
-    from types import SimpleNamespace
 
     worker = Mock()
-    worker.github_app = SimpleNamespace(app_id=42, installation_id=88)
+    worker.github_app = GitHubApp(42, 88, None, 90)
     worker.github.owner_repos.return_value = ["acme/docs"]
     config = {"owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["acme/*"],
               "reviews": {"auto_review_repos": [], "trusted_repos": ["other/lib", "acme/docs"]}}
@@ -4223,3 +4223,147 @@ def test_pr_reaction_cleanup_retries_http_403_within_bounded_limit(checked_case)
     assert case.poll(200)
     assert attempts == [44]
     assert "pr_reaction" not in _saved_review(case)
+
+
+def test_multi_installation_missing_check_and_idle_grouping(tmp_path):
+    from arondir.github_auth import GitHubApp, MissingInstallationError
+    from arondir.review_watch import ReviewWatch
+
+    app = GitHubApp(42, None, None, 90, installations={"acme": 111, "fluffylabs": 222})
+    worker = Mock()
+    worker.github_app = app
+    worker.actor = "green-elf[bot]"
+
+    def owner_repos(owner):
+        if owner == "acme":
+            return ["acme/docs"]
+        if owner == "fluffylabs":
+            return ["fluffylabs/typeberry"]
+        raise MissingInstallationError(f"No GitHub App installation configured for {owner}")
+
+    worker.github.owner_repos.side_effect = owner_repos
+    config = {
+        "owner": "worker",
+        "data_dir": str(tmp_path),
+        "allowed_repos": ["acme/*", "fluffylabs/*", "other/*"],
+        "reviews": {
+            "enabled": True,
+            "auto_review_repos": [],
+            "trusted_repos": ["acme/docs", "fluffylabs/typeberry", "other/missing"],
+        },
+    }
+    policy = {
+        "enabled": True,
+        "delay_seconds": 0,
+        "poll_seconds": 30,
+        "trusted_repos": ["acme/docs", "fluffylabs/typeberry", "other/missing"],
+    }
+    watch = ReviewWatch(config, worker, policy, now=0)
+    assert watch._installation_missing() == ["other/missing"]
+
+    # Adding an installation for "other" changes app.scope_key and invalidates the cache.
+    worker.github_app = GitHubApp(42, None, None, 90, installations={"acme": 111, "fluffylabs": 222, "other": 333})
+    worker.github.owner_repos.side_effect = lambda owner: {
+        "acme": ["acme/docs"], "fluffylabs": ["fluffylabs/typeberry"], "other": ["other/missing"],
+    }[owner]
+    watch2 = ReviewWatch(config, worker, policy, now=1)
+    assert watch2._installation_missing() == []
+
+    # ReviewWatch.unchanged groups idle probes by installation_id.
+    watch2.rows["acme/docs#1"] = {
+        "id": "1", "repo": "acme/docs", "number": 1, "repo_id": 1, "status": "watching",
+        "idle": {"id": "PR_ACME", "until": 100, "authorized": True, "signal": ["sig-acme"]},
+    }
+    watch2.rows["fluffylabs/typeberry#2"] = {
+        "id": "2", "repo": "fluffylabs/typeberry", "number": 2, "repo_id": 2, "status": "watching",
+        "idle": {"id": "PR_FLUFFY", "until": 100, "authorized": True, "signal": ["sig-fluffy"]},
+    }
+    calls = []
+
+    def fake_activity(ids, owner, *, installation_id=None):
+        calls.append((installation_id, list(ids)))
+        return {
+            "PR_ACME": ["sig-acme"],
+            "PR_FLUFFY": ["sig-fluffy"],
+        }
+
+    worker.github.review_activity = fake_activity
+    assert watch2.unchanged(["acme/docs#1", "fluffylabs/typeberry#2"], {}) == {
+        "acme/docs#1", "fluffylabs/typeberry#2",
+    }
+    assert calls == [(111, ["PR_ACME"]), (222, ["PR_FLUFFY"])]
+
+
+def test_multi_installation_review_checks_track_per_repo_installation(tmp_path):
+    from types import SimpleNamespace
+    from arondir import review_checks
+    from arondir.github_auth import GitHubApp
+
+    app = GitHubApp(42, None, None, 90, installations={"acme": 111, "fluffylabs": 222})
+    watch = Mock()
+    watch.worker.github_app = app
+    watch.publish_checks = True
+    watch.now = 0
+    watch.checks_enabled.return_value = True
+    watch.github.api.side_effect = lambda path, payload, **kw: {
+        "id": 900 if "acme" in path else 901,
+        "name": review_checks.NAME,
+        "head_sha": payload["head_sha"],
+        "app": {"id": 42},
+        "external_id": payload["external_id"],
+    }
+
+    job_a = SimpleNamespace(
+        watch=watch, own_pr=False, assert_current=Mock(),
+        row={"repo": "acme/lib", "number": 1, "local": {}},
+        local={"review_event": {"draft": False, "auto_review": True}},
+    )
+    job_b = SimpleNamespace(
+        watch=watch, own_pr=False, assert_current=Mock(),
+        row={"repo": "fluffylabs/typeberry", "number": 2, "local": {}},
+        local={"review_event": {"draft": False, "auto_review": True}},
+    )
+    review_checks.start(job_a, "a" * 40)
+    review_checks.start(job_b, "b" * 40)
+    assert job_a.row["check"]["installation"] == 111
+    assert job_b.row["check"]["installation"] == 222
+    assert review_checks._owned(watch, job_a.row["check"], "acme/lib")
+    assert review_checks._owned(watch, job_b.row["check"], "fluffylabs/typeberry")
+
+    # Replacing only FluffyLabs's installation revokes ownership for FluffyLabs but keeps acme intact.
+    watch.worker.github_app = GitHubApp(42, None, None, 90, installations={"acme": 111, "fluffylabs": 999})
+    assert review_checks._owned(watch, job_a.row["check"], "acme/lib")
+    assert not review_checks._owned(watch, job_b.row["check"], "fluffylabs/typeberry")
+
+
+def test_expand_auto_preserves_configured_wildcards_when_one_owner_lacks_installation(tmp_path):
+    from arondir.github_auth import GitHubApp, MissingInstallationError
+    from arondir.review_watch import ReviewWatch
+
+    worker = Mock()
+    worker.github_app = GitHubApp(42, None, None, 90, installations={"acme": 111})
+    worker.actor = "green-elf[bot]"
+
+    def owner_repos(owner):
+        if owner == "acme":
+            return ["acme/lib"]
+        raise MissingInstallationError(f"No GitHub App installation configured for {owner}")
+
+    worker.github.owner_repos.side_effect = owner_repos
+    config = {
+        "owner": "worker",
+        "data_dir": str(tmp_path),
+        "allowed_repos": ["acme/*", "other/*"],
+        "reviews": {"enabled": True, "auto_review_repos": ["acme/*", "other/*"], "trusted_repos": []},
+    }
+    policy = {"enabled": True, "delay_seconds": 0, "poll_seconds": 30, "trusted_repos": []}
+    watch = ReviewWatch(config, worker, policy, now=0)
+    watch.begin_scan("github", "run-1")
+    watch._expand_auto()
+    assert watch.auto_repos == ["acme/lib"]
+    assert watch.scan["errors"] == 1
+    assert "auto_expansion" not in watch.state
+    worker.emit.assert_called_with(
+        "review_discovery_failed",
+        reason="No GitHub App installation configured for other",
+    )

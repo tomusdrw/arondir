@@ -19,7 +19,7 @@ from arondir.assigned_prs import assigned_jobs
 from arondir.config import load
 from arondir.coordination import Store
 from arondir.github import GitHub, GitHubError
-from arondir.github_auth import GitHubApp, _installation, app_for
+from arondir.github_auth import GitHubApp, MissingInstallationError, _installation, app_for
 from arondir.inbox import InboxClient
 from arondir.review_watch import poll_reviews
 from arondir.targetgit import TargetGitError
@@ -121,7 +121,7 @@ def test_installation_token_reuse_refresh_and_separate_subprocess_env(app_config
     assert "installation" not in str(run.call_args.args)
     assert app_for(config, "pr_review").token() == "installation-2"
     assert len(calls) == 2
-    app._expires_at = 0
+    app._tokens[123] = (app._tokens[123][0], 0)
     gh.api("graphql", {"query": "query { viewer { login } }"})
     assert run.call_args.kwargs["env"]["GH_TOKEN"] == "installation-4"
     assert os.environ["GH_TOKEN"] == "personal"
@@ -175,7 +175,7 @@ def test_late_401_does_not_discard_a_replacement_token(app_config, monkeypatch):
 
     def reject_old_token(argv, **kwargs):
         assert kwargs["env"]["GH_TOKEN"] == "installation-2"
-        app._expires_at = 0
+        app._tokens[123] = (app._tokens[123][0], 0)
         assert app.token() == "installation-4"
         return subprocess.CompletedProcess(argv, 1, "", "HTTP 401")
 
@@ -728,3 +728,313 @@ def test_only_send_app_jwt_to_github_and_sanitize_errors(tmp_path, monkeypatch, 
     assert call.kwargs["headers"]["Authorization"].startswith("Bearer ")
     assert "secret-response" not in str(error.value)
     conn.return_value.close.assert_called_once()
+
+
+def test_multi_installation_config_validation(tmp_path):
+    from arondir.config import parse
+
+    only_map = (
+        '[github]\npr_review = "app"\n[github.app]\nid = 42\n'
+        '[github.app.installations]\ntomusdrw = 111\nFluffyLabs = 222\n'
+    )
+    cfg = settings(tmp_path, only_map)
+    assert cfg["github"]["app"] == {"id": 42, "installations": {"tomusdrw": 111, "fluffylabs": 222}}
+    # Strict schema validation also accepts installations without installation_id.
+    strict_cfg = parse((tmp_path / "config.toml").read_text(), tmp_path / "config.toml", strict=True)
+    assert strict_cfg["github"]["app"]["installations"] == {"tomusdrw": 111, "fluffylabs": 222}
+
+    with_default = (
+        '[github]\npr_review = "app"\n[github.app]\nid = 42\ninstallation_id = 111\n'
+        '[github.app.installations]\nFluffyLabs = 222\n'
+    )
+    cfg_default = settings(tmp_path, with_default)
+    assert cfg_default["github"]["app"]["installation_id"] == 111
+    assert cfg_default["github"]["app"]["installations"] == {"fluffylabs": 222}
+
+
+@pytest.mark.parametrize("extra", [
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\n',
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\n[github.app.installations]\n',
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\ninstallations = [123]\n',
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\n[github.app.installations]\n"org/repo" = 111\n',
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\n[github.app.installations]\n"-bad" = 111\n',
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\n[github.app.installations]\nFluffyLabs = 111\nfluffylabs = 222\n',
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\n[github.app.installations]\nFluffyLabs = true\n',
+    '[github]\npr_review = "app"\n[github.app]\nid = 42\n[github.app.installations]\nFluffyLabs = 0\n',
+])
+def test_bad_multi_installation_config_fails_at_load(tmp_path, extra):
+    with pytest.raises(ValueError, match="github"):
+        settings(tmp_path, extra)
+
+
+def _patch_multi_install_app(monkeypatch, signing_key):
+    _installation.cache_clear()
+    pem = signing_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ).decode()
+    monkeypatch.setenv(KEY, pem.replace("\n", "\\n"))
+    minted = []
+
+    def request(self, method, path, bearer):
+        if path == "/users/green-elf%5Bbot%5D":
+            return {"id": 789, "type": "Bot", "login": "green-elf[bot]"}
+        claims = jwt.decode(bearer, signing_key.public_key(), algorithms=["RS256"], issuer="42")
+        if path == "/app":
+            return {"id": 42, "slug": "green-elf"}
+        inst_id = int(path.split("/")[3])
+        assert path == f"/app/installations/{inst_id}/access_tokens"
+        minted.append(inst_id)
+        return {
+            "token": f"tok-{inst_id}-{len(minted)}",
+            "expires_at": datetime.fromtimestamp(claims["iat"] + 3660, UTC).isoformat(),
+        }
+
+    monkeypatch.setattr(GitHubApp, "_request", request)
+    return minted
+
+
+def test_multi_installation_routing_caching_invalidation_and_git(tmp_path, monkeypatch, signing_key):
+    minted = _patch_multi_install_app(monkeypatch, signing_key)
+    try:
+        cfg = settings(
+            tmp_path,
+            'specs_url = "https://github.com/FluffyLabs/specs.git"\n'
+            '[github]\ndefault = "app"\n'
+            '[github.app]\nid = 42\n'
+            '[github.app.installations]\nacme = 111\nFluffyLabs = 222\n',
+        )
+        cfg["allowed_repos"] = ["acme/*", "fluffylabs/*"]
+        app = app_for(cfg, "pr_review")
+        gh = GitHub(app=app)
+        seen_tokens = []
+
+        def fake_run(argv, **kwargs):
+            seen_tokens.append((argv, kwargs["env"].get("GH_TOKEN")))
+            if argv[0] == "git":
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            if argv[:3] == ["gh", "api", "--hostname"] and argv[4] == "graphql":
+                payload = json.loads(kwargs["input"])
+                if "reviewThreads" in payload["query"]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"repository": {"pullRequest": {
+                        "reviewThreads": {"nodes": [{"id": "T_ACME", "isResolved": False}],
+                                          "pageInfo": {"hasNextPage": False}},
+                    }}}}), "")
+                if "resolveReviewThread" in payload["query"]:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {
+                        "resolveReviewThread": {"thread": {"isResolved": True}},
+                    }}), "")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"data": {"repository": {
+                    "pullRequest": {"mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"},
+                }}}), "")
+            if argv[:3] == ["gh", "search", "issues"]:
+                return subprocess.CompletedProcess(argv, 0, "[]", "")
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        gh.pull("acme/lib", 1)
+        gh.pull("FluffyLabs/typeberry", 2)
+        gh.decision("FluffyLabs/typeberry", 2)
+        gh.review_threads("acme/lib", 1)
+        gh.resolve_thread("T_ACME", repo="acme/lib")
+        gh.resolve_thread("T_FLUFFY", repo="FluffyLabs/typeberry")
+        gh.assigned_issue_urls("FluffyLabs/*", "worker")
+        gh.failed_logs("FluffyLabs/typeberry", [{"details_url": "https://github.com/FluffyLabs/typeberry/actions/runs/9"}])
+
+        assert minted == [111, 222]
+        assert [tok for _, tok in seen_tokens] == [
+            "tok-111-1", "tok-222-2", "tok-222-2", "tok-111-1",
+            "tok-111-1", "tok-222-2", "tok-222-2", "tok-222-2",
+        ]
+
+        # Owner-less calls fail closed when multiple installations exist without a default,
+        # while app-identity methods (login, commit_email) still work.
+        assert app.login() == "green-elf[bot]"
+        assert app.commit_email == "789+green-elf[bot]@users.noreply.github.com"
+        with pytest.raises(MissingInstallationError, match="owner-less"):
+            app.installation_id_for(None)
+        with pytest.raises(MissingInstallationError, match="owner-less"):
+            gh.resolve_thread("T_ACME")
+
+        # TargetGit routes remote operations by target repository owner and maps missing
+        # installations to TargetGitError (matching maintenance blocker detection).
+        worker = Workflow(cfg, None, Mock())
+        job = SimpleNamespace(key="job")
+        with worker.github_task("implementation"):
+            target_a = worker._target(job, "acme/lib")
+            target_b = worker._target(job, "FluffyLabs/typeberry")
+            target_missing = worker._target(job, "other/repo")
+        seen_tokens.clear()
+        target_a.git("fetch")
+        target_b.git("fetch")
+        assert [tok for _, tok in seen_tokens] == ["tok-111-1", "tok-222-2"]
+        with pytest.raises(TargetGitError, match="authentication failed.*other"):
+            target_missing.git("fetch")
+
+        # Coordination specs git routes by GitHub specs_url owner.
+        seen_tokens.clear()
+        with Store(cfg, Mock())._git() as specs_git:
+            specs_git.run("push")
+        remote_tokens = [tok for argv, tok in seen_tokens if any(op in argv for op in ("fetch", "push"))]
+        assert remote_tokens == ["tok-222-2", "tok-222-2"]
+
+        # Unknown owner without fallback default fails closed without invoking gh.
+        seen_tokens.clear()
+        with pytest.raises(MissingInstallationError, match="other"):
+            gh.pull("other/repo", 1)
+        assert seen_tokens == []
+
+        # 401 on acme invalidates only installation 111; FluffyLabs keeps its cached token.
+        monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "HTTP 401"))
+        with pytest.raises(GitHubError, match="401"):
+            gh.pull("acme/lib", 1)
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        seen_tokens.clear()
+        gh.pull("FluffyLabs/typeberry", 2)
+        gh.pull("acme/lib", 1)
+        assert [tok for _, tok in seen_tokens] == ["tok-222-2", "tok-111-3"]
+        assert minted == [111, 222, 111]
+
+        # With default installation_id set, unlisted owners fall back to the default.
+        cfg_fallback = settings(
+            tmp_path,
+            '[github]\ndefault = "app"\n[github.app]\nid = 42\ninstallation_id = 111\n'
+            '[github.app.installations]\nFluffyLabs = 222\n',
+        )
+        fallback_app = app_for(cfg_fallback, "pr_review")
+        assert fallback_app.installation_id_for("other/repo") == 111
+        assert fallback_app.installation_id_for("FluffyLabs/typeberry") == 222
+    finally:
+        _installation.cache_clear()
+
+
+def test_multi_installation_open_review_pulls_splits_batches_and_marks_missing_failed(tmp_path, monkeypatch, signing_key):
+    _patch_multi_install_app(monkeypatch, signing_key)
+    try:
+        cfg = settings(
+            tmp_path,
+            '[github]\npr_review = "app"\n[github.app]\nid = 42\n'
+            '[github.app.installations]\nacme = 111\nFluffyLabs = 222\n',
+        )
+        gh = GitHub(app=app_for(cfg, "pr_review"))
+        batches_seen = []
+
+        def fake_run(argv, **kwargs):
+            payload = json.loads(kwargs["input"])
+            variables = payload["variables"]
+            repos_in_call = [
+                f'{variables[f"owner{i}"]}/{variables[f"name{i}"]}'
+                for i in range(len(variables) // 3)
+            ]
+            batches_seen.append((kwargs["env"]["GH_TOKEN"], repos_in_call))
+            data = {
+                f"r{i}": {
+                    "nameWithOwner": repo,
+                    "pullRequests": {"nodes": [{"number": i + 10}], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+                }
+                for i, repo in enumerate(repos_in_call)
+            }
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"data": data}), "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        urls, failed = gh.open_review_pulls(["acme/a", "fluffylabs/typeberry", "unknown/repo", "acme/b"])
+        assert failed == {"unknown/repo"}
+        assert urls == [
+            "https://github.com/acme/a/pull/10",
+            "https://github.com/acme/b/pull/11",
+            "https://github.com/fluffylabs/typeberry/pull/10",
+        ]
+        assert batches_seen == [
+            ("tok-111-1", ["acme/a", "acme/b"]),
+            ("tok-222-2", ["fluffylabs/typeberry"]),
+        ]
+    finally:
+        _installation.cache_clear()
+
+
+def test_multi_installation_review_search_and_activity_union(tmp_path, monkeypatch, signing_key):
+    _patch_multi_install_app(monkeypatch, signing_key)
+    try:
+        cfg = settings(
+            tmp_path,
+            '[github]\npr_review = "app"\n[github.app]\nid = 42\n'
+            '[github.app.installations]\nacme = 111\nFluffyLabs = 222\n',
+        )
+        gh = GitHub(app=app_for(cfg, "pr_review"))
+        search_tokens = []
+        activity_calls = []
+
+        def fake_run(argv, **kwargs):
+            tok = kwargs["env"]["GH_TOKEN"]
+            if argv[:3] == ["gh", "search", "prs"]:
+                search_tokens.append(tok)
+                if tok.startswith("tok-111-"):
+                    items = [{"url": "https://github.com/acme/lib/pull/1"},
+                             {"url": "https://github.com/shared/pub/pull/9"}]
+                else:
+                    items = [{"url": "https://github.com/shared/pub/pull/9"},
+                             {"url": "https://github.com/fluffylabs/typeberry/pull/42"}]
+                return subprocess.CompletedProcess(argv, 0, json.dumps(items), "")
+            assert argv[:3] == ["gh", "api", "--hostname"] and argv[4] == "graphql"
+            ids = json.loads(kwargs["input"])["variables"]["ids"]
+            activity_calls.append((tok, list(ids)))
+            if tok.startswith("tok-111-"):
+                return subprocess.CompletedProcess(argv, 0, json.dumps({
+                    "data": {"nodes": [
+                        {"id": "PR_ACME", "url": "https://github.com/acme/lib/pull/1", "state": "OPEN",
+                         "updatedAt": "2026-01-01T00:00:00Z", "headRefOid": "a" * 40, "baseRefName": "main",
+                         "isDraft": False, "reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []}},
+                    ]},
+                }), "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({
+                "data": {"nodes": [
+                    {"id": "PR_FLUFFY", "url": "https://github.com/fluffylabs/typeberry/pull/42", "state": "OPEN",
+                     "updatedAt": "2026-01-02T00:00:00Z", "headRefOid": "b" * 40, "baseRefName": "main",
+                     "isDraft": False, "reviewRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []}},
+                ]},
+            }), "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        urls = gh.review_requests("worker")
+        assert urls == [
+            "https://github.com/acme/lib/pull/1",
+            "https://github.com/shared/pub/pull/9",
+            "https://github.com/fluffylabs/typeberry/pull/42",
+        ]
+        assert len(search_tokens) == 2 and {t.split("-")[1] for t in search_tokens} == {"111", "222"}
+
+        # review_activity routes explicitly by installation_id and fails closed without one.
+        act_a = gh.review_activity(["PR_ACME"], "worker", installation_id=111)
+        act_b = gh.review_activity(["PR_FLUFFY"], "worker", installation_id=222)
+        assert set(act_a) == {"PR_ACME"} and set(act_b) == {"PR_FLUFFY"}
+        assert activity_calls[0][1] == ["PR_ACME"] and activity_calls[0][0].startswith("tok-111-")
+        assert activity_calls[1][1] == ["PR_FLUFFY"] and activity_calls[1][0].startswith("tok-222-")
+        with pytest.raises(MissingInstallationError, match="owner-less"):
+            gh.review_activity(["PR_ACME"], "worker")
+
+        # Multi-installation search errors identify the failing installation ID.
+        def fail_second(argv, **kwargs):
+            if kwargs["env"]["GH_TOKEN"].startswith("tok-222-"):
+                return subprocess.CompletedProcess(argv, 1, "", "HTTP 403 rate limit exceeded")
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+        monkeypatch.setattr(subprocess, "run", fail_second)
+        with pytest.raises(GitHubError, match=r"installation 222.*HTTP 403"):
+            gh.review_requests("worker")
+    finally:
+        _installation.cache_clear()
+
+
+@pytest.mark.parametrize("installations", [
+    "not-a-dict",
+    {"": 111},
+    {"org/repo": 111},
+    {"acme": 0},
+    {"acme": True},
+    {"FluffyLabs": 111, "fluffylabs": 222},
+])
+def test_app_for_rejects_malformed_programmatic_installations(installations):
+    _installation.cache_clear()
+    cfg = {"github": {"pr_review": "app", "app": {"id": 42, "installations": installations}}}
+    with pytest.raises(GitHubError):
+        app_for(cfg, "pr_review")

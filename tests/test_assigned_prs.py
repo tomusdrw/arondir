@@ -535,7 +535,7 @@ def test_verify_and_push_before_merging_new_head(monitor, monkeypatch, case):
     else:
         assert git("show", "feature:file") == "fixed"
         gh.reply.assert_called_once()
-        gh.resolve_thread.assert_called_once_with("T")
+        gh.resolve_thread.assert_called_once_with("T", repo=REPO)
         gh.review_threads.return_value[0]["isResolved"] = True
     gh.decision.return_value["mergeStateStatus"] = "CLEAN"
     gh.checks.return_value = [{"name": "CI", "status": "completed", "conclusion": "success"}]
@@ -615,7 +615,7 @@ def test_trusted_review_bot_trust_rules(monitor, monkeypatch, kind):
         assert git("show", "feature:file") == "fixed"
         if kind == "inline":
             gh.reply.assert_called_once()
-            gh.resolve_thread.assert_called_once_with("T_77")
+            gh.resolve_thread.assert_called_once_with("T_77", repo=REPO)
     else:
         harness.ask.assert_not_called()
         gh.reply.assert_not_called()

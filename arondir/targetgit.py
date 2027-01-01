@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .github import SHA
-from .github_auth import github_env
+from .github_auth import GitHubError, MissingInstallationError, github_env
 
 _SAFE_WORK_GIT_CONFIG = (
     "[core]\n"
@@ -46,7 +46,17 @@ class TargetGit:
 
     def git(self, *args, cwd=None, soft=False, local_only=False, git_dir=None, work_tree=None, index_file=None):
         remote = not local_only and args[0] in {"ls-remote", "fetch", "push"}
-        env = {k: v for k, v in github_env(self.app, remote=remote).items() if not k.startswith("GIT_")}
+        try:
+            env = {
+                k: v for k, v in github_env(self.app, remote=remote, repo=self.repo).items()
+                if not k.startswith("GIT_")
+            }
+        except MissingInstallationError as error:
+            self.emit("target_git", operation=args[0], elapsed=0.0, reason=str(error))
+            raise TargetGitError(f"Git {args[0]} authentication failed: {error}") from None
+        except GitHubError as error:
+            self.emit("target_git", operation=args[0], elapsed=0.0, reason=str(error))
+            raise TargetGitError(f"Git {args[0]} failed: {error}") from None
         env.update(
             GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
             GIT_TERMINAL_PROMPT="0",
@@ -68,7 +78,11 @@ class TargetGit:
         else:
             email = f"{self.owner}@users.noreply.github.com"
             if self.app and args[0] in {"commit", "merge"}:
-                email = self.app.commit_email
+                try:
+                    email = self.app.commit_email
+                except GitHubError as error:
+                    self.emit("target_git", operation=args[0], elapsed=0.0, reason=str(error))
+                    raise TargetGitError(f"Git {args[0]} failed: {error}") from None
             argv.extend([
                 "-c", "protocol.https.allow=always",
                 "-c", "credential.helper=!gh auth git-credential",

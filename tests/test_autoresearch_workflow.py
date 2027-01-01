@@ -2261,7 +2261,7 @@ def test_autoresearch_ci_and_review_fix_survives_restart_without_overwriting_pi(
             self.review_comments_list.append({"id": 11, "user": {"login": "worker"}, "body": body})
             raise ConnectionError("response lost after publishing the reply")
 
-        def resolve_thread(self, thread_id):
+        def resolve_thread(self, thread_id, *, repo=None):
             assert thread_id == "T"
             self.resolved = True
 

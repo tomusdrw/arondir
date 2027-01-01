@@ -137,9 +137,14 @@ pr_review = "app"
 id = 123456
 installation_id = 789012
 private_key_file = "github-app.pem"
+
+# Optional: map additional GitHub users or organizations to their own installation IDs
+# [github.app.installations]
+# example-org = 789012
+# partner-org = 998877
 ```
 
-1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) and install it on the repositories it needs. Use the numeric App ID from the app settings and the installation ID from the installation settings URL. One worker configuration uses one installation.
+1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) and install it on the repositories it needs. Use the numeric App ID from the app settings and each installation ID from the installation settings URL. To work across multiple GitHub users or organizations with one worker, list each owner under `[github.app.installations]` (case-insensitive); `installation_id` then becomes an optional fallback default.
 2. Store the app's private PEM file outside repositories, shared volumes and sandbox mounts. Keep it readable only by the worker. Relative paths start at the TOML directory. To use a secret store, omit `private_key_file` and supply the PEM in `ARONDIR_GITHUB_APP_PRIVATE_KEY`. Actual line breaks and literal `\n` separators both work.
 3. Grant each identity access to its repositories and operations. For reviews, allow reading contents, issues, checks and commit statuses, and writing pull requests. Add contents write access for pushes and Actions access for reading logs or rerunning jobs. Give the queue identity read/write access to the specs repository. Check the [GitHub App permission reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) for the endpoints you use.
 
