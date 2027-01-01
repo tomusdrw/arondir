@@ -9,9 +9,10 @@ from difflib import SequenceMatcher
 from http import HTTPStatus
 from threading import Lock, Thread
 
-from .config_editor import CHAT_HISTORY_PAIRS, EditorError
+from .config_editor import CHAT_HISTORY_PAIRS, MAX_MESSAGE_CHARS, EditorError
 
 CHAT_PAGE_SIZE = 10
+MERGE_MESSAGE = "Merge my edits into the latest configuration."
 CHAT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS editor_chat (
     id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, message TEXT NOT NULL,
@@ -160,7 +161,7 @@ class EditorChat:
                 ).fetchone()
                 if base is None:
                     raise EditorError(409, "The original version is unavailable. Copy your draft before reloading.")
-                message = "Merge my edits into the latest configuration."
+                message = MERGE_MESSAGE
                 complete = editor.prepare_merge(base["text"], body["text"], merge_target)
             else:
                 latest = conn.execute(
@@ -186,13 +187,17 @@ class EditorChat:
 
     def _messages(self, conn):
         rows = conn.execute(
-            "SELECT message, result FROM editor_chat WHERE scope=? AND result IS NOT NULL "
+            "SELECT message, result, error FROM editor_chat WHERE scope=? AND (result IS NOT NULL OR error IS NOT NULL) "
             "ORDER BY id DESC LIMIT ?", (self.scope, CHAT_HISTORY_PAIRS),
         ).fetchall()
         messages = []
         for row in reversed(rows):
             messages.append({"role": "user", "content": row["message"]})
-            messages.append({"role": "assistant", "content": json.loads(row["result"])["reply"]})
+            if row["result"] is not None:
+                messages.append({"role": "assistant", "content": json.loads(row["result"])["reply"]})
+            else:
+                reason = row["error"] or "The agent could not finish this request."
+                messages.append({"role": "assistant", "content": f"[Previous attempt failed: {reason}]"[:MAX_MESSAGE_CHARS]})
         return messages
 
     def _finish(self, turn, complete):

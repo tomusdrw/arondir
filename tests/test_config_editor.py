@@ -300,9 +300,17 @@ def test_invalid_proposal_and_credentials_do_not_get_saved_or_sent(editor, monke
             editor.save({"text": draft + "# " + secret})
     assert calls == []
     assert editor.chat.read()["turns"] == []
-    with pytest.raises(EditorError):
+    with pytest.raises(EditorError) as exc_info:
         editor.prepare_chat({"messages": [{"role": "user", "content": "change"}], "text": draft})()
-    assert len(calls) == 1
+    assert len(calls) == config_editor._MAX_CHAT_ATTEMPTS
+    for attempt_index in range(1, len(calls)):
+        system_prompt = calls[attempt_index][0]["content"]
+        assert "Earlier proposals failed validation:" in system_prompt
+        assert f"Attempt {attempt_index}:" in system_prompt
+        assert "broken = [" not in system_prompt
+    message = str(exc_info.value)
+    assert f"after {config_editor._MAX_CHAT_ATTEMPTS} attempts" in message
+    assert "Your draft is unchanged" in message
     assert head(editor) == snapshot["head"]
 
 
@@ -1394,4 +1402,209 @@ def test_config_editor_auto_migrates_pr_maintenance_on_start(tmp_path):
     assert active["scan_limit"] == 3
     assert git(remote, "rev-parse", "live/eu") != before_head
     assert "[pr_maintenance]" in git(remote, "show", f"live/eu:{CONFIG_PATH}")
+
+
+def test_chat_self_corrects_on_host_only_github_app_edit(editor, monkeypatch):
+    app_text = editor.active_text + (
+        '\n[github]\npr_review = "app"\n[github.app]\nid = 42\ninstallation_id = 123\n'
+    )
+    app_editor = ConfigEditor(editor.path, parse(app_text, editor.path))
+    calls = []
+
+    def respond(active, messages):
+        calls.append(messages)
+        if len(calls) == 1:
+            return (
+                "Added installation.",
+                app_text + "\n[github.app.installations]\nfluffylabs = 200343787\n",
+            )
+        return (
+            "Update [github.app.installations] in the host config.toml and restart the worker.",
+            app_text,
+        )
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    result = app_editor.prepare_chat(
+        {"messages": [{"role": "user", "content": "Add fluffylabs = 200343787"}], "text": app_text}
+    )()
+    assert len(calls) == 2
+    retry_system = calls[1][0]["content"]
+    assert re.search(r"Attempt 1: Line \d+: github\.app must match the deployment", retry_system)
+    assert "200343787" not in retry_system
+    assert result["text"] is None
+    assert "host config.toml" in result["reply"]
+
+
+def test_chat_exhausted_deployment_lock_error_gives_actionable_guidance(editor, monkeypatch):
+    app_text = editor.active_text + (
+        '\n[github]\npr_review = "app"\n[github.app]\nid = 42\ninstallation_id = 123\n'
+    )
+    app_editor = ConfigEditor(editor.path, parse(app_text, editor.path))
+    calls = []
+
+    def always_bad(active, messages):
+        calls.append(messages)
+        return (
+            "Added installation.",
+            app_text + "\n[github.app.installations]\nfluffylabs = 200343787\n",
+        )
+
+    monkeypatch.setattr(config_editor, "_complete", always_bad)
+    with pytest.raises(EditorError) as exc_info:
+        app_editor.prepare_chat(
+            {"messages": [{"role": "user", "content": "Add fluffylabs"}], "text": app_text}
+        )()
+    assert len(calls) == config_editor._MAX_CHAT_ATTEMPTS
+    assert exc_info.value.status == 422
+    msg = str(exc_info.value)
+    assert "github.app must match the deployment" in msg
+    assert "host config.toml" in msg
+    assert "arondir/config.toml" in msg
+    assert "restart the worker" in msg
+    assert ".." not in msg
+
+
+def test_chat_does_not_retry_transport_or_http_errors(editor, monkeypatch):
+    calls = []
+
+    def fail(active, messages):
+        calls.append(messages)
+        raise EditorError(502, "The local model returned HTTP 503.")
+
+    monkeypatch.setattr(config_editor, "_complete", fail)
+    with pytest.raises(EditorError, match="HTTP 503") as exc_info:
+        editor.prepare_chat(
+            {"messages": [{"role": "user", "content": "Change limit"}], "text": editor.active_text}
+        )()
+    assert exc_info.value.status == 502
+    assert len(calls) == 1
+
+
+def test_failed_chat_turn_is_preserved_in_followup_history(editor, monkeypatch):
+    draft = editor.active_text
+    calls = []
+
+    def respond(active, messages):
+        calls.append(messages)
+        if len(calls) <= config_editor._MAX_CHAT_ATTEMPTS:
+            return "Bad edit", draft + "broken = ["
+        return "Got it, previous edit failed.", None
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    editor.chat.submit(editor, {"message": "Break something", "text": draft})
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        turn = editor.chat.read()["turns"][-1]
+        if turn["result"] or turn["error"]:
+            break
+        time.sleep(0.01)
+    assert turn["error"]
+
+    editor.chat.submit(editor, {"message": "Why did that fail?", "text": draft, "after": turn["id"]})
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        second = editor.chat.read()["turns"][-1]
+        if second["id"] != turn["id"] and (second["result"] or second["error"]):
+            break
+        time.sleep(0.01)
+    assert second["result"] and not second["error"]
+    followup_history = calls[-1][1:-1]
+    assert followup_history[0] == {"role": "user", "content": "Break something"}
+    assert followup_history[1]["role"] == "assistant"
+    assert followup_history[1]["content"].startswith("[Previous attempt failed:")
+    assert "couldn't produce a valid configuration proposal" in followup_history[1]["content"]
+
+
+def test_dashboard_config_retry_button_and_merge_exclusion(editor, tmp_path, monkeypatch):
+    from arondir.config_chat import MERGE_MESSAGE
+
+    draft = editor.active_text
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def respond(active, messages):
+        calls.append(messages)
+        if len(calls) <= config_editor._MAX_CHAT_ATTEMPTS:
+            return "Invalid", draft + "broken = ["
+        if len(calls) == config_editor._MAX_CHAT_ATTEMPTS + 1:
+            started.set()
+            assert release.wait(5)
+            return "Worked on retry.", None
+        return "Merged", None
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    app = create_app(logs_dir=tmp_path, config_socket=tmp_path / "config-editor/worker.sock", config_trust_proxy=True)
+    headers = {"origin": "http://testserver"}
+    with serve_editor(tmp_path, editor), TestClient(app, follow_redirects=False) as client:
+        form = _fields(client.get("/config"))
+        sent = client.post(
+            "/config",
+            data=form | {"text": draft, "message": "Set review delay", "action": "ask"},
+            headers=headers,
+        )
+        assert sent.status_code == 303
+        first = _finished_turn(client)
+        assert first["error"]
+
+        page = client.get("/config")
+        assert 'class="banner error config-turn-error"' in page.text
+        assert f'value="retry-{first["id"]}"' in page.text
+        assert ">Try again</button>" in page.text
+
+        bad_retry = client.post(
+            "/config",
+            data=_fields(page) | {"text": draft, "action": "retry-abc"},
+            headers=headers,
+        )
+        assert bad_retry.status_code == 400
+
+        retried = client.post(
+            "/config",
+            data=_fields(page) | {"text": draft, "action": f'retry-{first["id"]}'},
+            headers=headers,
+        )
+        assert retried.status_code == 303
+        assert started.wait(5)
+        try:
+            busy_page = client.get(retried.headers["location"])
+            assert "value=\"retry-" not in busy_page.text
+        finally:
+            release.set()
+        second = _finished_turn(client)
+        assert second["id"] != first["id"]
+        assert second["message"] == "Set review delay"
+        assert second["result"]["reply"] == "Worked on retry."
+        done_page = client.get("/config")
+        assert "value=\"retry-" not in done_page.text
+
+        # Failed merge turns must never expose Try again.
+        latest = draft.replace("task_timeout = 110", "task_timeout = 150")
+        publish(tmp_path / "writer", CONFIG_PATH, latest)
+        conflict = client.post(
+            "/config",
+            data=_fields(done_page) | {"text": draft + "scan_limit = 7\n", "action": "save_apply"},
+            headers=headers,
+        )
+        assert conflict.status_code == 409
+        merge_turn = _finished_turn(client)
+        assert merge_turn["message"] == MERGE_MESSAGE and merge_turn["error"]
+        merge_page = client.get("/config")
+        assert f'value="retry-{merge_turn["id"]}"' not in merge_page.text
+        denied = client.post(
+            "/config",
+            data=_fields(merge_page) | {"text": draft + "scan_limit = 7\n", "action": f'retry-{merge_turn["id"]}'},
+            headers=headers,
+        )
+        assert denied.status_code == 409
+
+
+def test_schema_marks_github_app_fields_host_only():
+    from arondir.config_schema import SCHEMA
+
+    app_schema = SCHEMA["properties"]["github"]["properties"]["app"]
+    assert "host" in app_schema["description"].lower()
+    assert "host" in app_schema["properties"]["id"]["description"].lower()
+    assert "host" in app_schema["properties"]["installation_id"]["description"].lower()
+    assert "host" in app_schema["properties"]["installations"]["description"].lower()
 

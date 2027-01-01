@@ -7,6 +7,7 @@ from difflib import unified_diff
 
 from starlette.responses import RedirectResponse
 
+from .config_chat import MERGE_MESSAGE
 from .config_editor import EditorError
 from .config_schema import SCHEMA
 from .config_socket import request_editor
@@ -140,9 +141,14 @@ def _merge_review(turn, draft):
     )
 
 
-def _turn_article(turn, draft, merge):
+def _turn_article(turn, draft, merge, *, can_retry=False):
     if turn["error"]:
-        reply = f'<p class="banner error" role="alert">{escape(turn["error"])}</p>'
+        retry = (
+            f'<button name="action" value="retry-{int(turn["id"])}" class="ui-btn-secondary btn-sm">Try again</button>'
+            if can_retry
+            else ""
+        )
+        reply = f'<div class="banner error config-turn-error" role="alert"><span>{escape(turn["error"])}</span>{retry}</div>'
     elif turn["result"]:
         reply = f'<div class="markdown">{render_markdown(turn["result"]["reply"])}</div>' if turn["result"]["reply"] else ""
         if turn is not merge:
@@ -160,7 +166,7 @@ def _turn_article(turn, draft, merge):
     )
 
 
-def _conversation(history, draft, merge):
+def _conversation(history, draft, merge, *, chat_busy=False):
     turns = history["turns"]
     if not turns:
         starters = "".join(
@@ -186,13 +192,26 @@ def _conversation(history, draft, merge):
     if earlier:
         parts.append(earlier)
     if folded:
-        folded_html = "".join(_turn_article(turn, draft, merge) for turn in folded)
+        folded_html = "".join(_turn_article(turn, draft, merge, can_retry=False) for turn in folded)
         parts.append(
             f'<details class="config-folded" id="config-folded-{int(folded_through)}">'
             f'<summary>Previous conversation {count_badge(len(folded))}{_CHEVRON}</summary>'
             f'<div class="config-folded-body">{folded_html}</div></details>'
         )
-    parts.extend(_turn_article(turn, draft, merge) for turn in active)
+    parts.extend(
+        _turn_article(
+            turn,
+            draft,
+            merge,
+            can_retry=(
+                not chat_busy
+                and turn is active[-1]
+                and turn["id"] == latest
+                and turn["message"] != MERGE_MESSAGE
+            ),
+        )
+        for turn in active
+    )
     if latest > turns[-1]["id"]:
         parts.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
     return "".join(parts)
@@ -340,7 +359,7 @@ def _render(
       <input type="hidden" name="after" value="{history.get("latest", 0)}">
       <div class="config-messages-scroll">
         {clear_bar}
-        <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
+        <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge, chat_busy=chat_busy)}</div>
       </div>
       <div class="field">
         <textarea id="config-message" name="message" rows="2" maxlength="4000" data-preserve
@@ -444,6 +463,23 @@ async def page(socket, csrf, form, query, render, *, mcp=False):
                 prompt = _STARTERS[int(action[-1])] if action.startswith("starter-") else message.strip()
                 result = await call("message", **draft, after=int(form["after"]), repair=action == "repair",
                                     message=_REPAIR if action == "repair" else prompt)
+                return _wait_for(f'turn={result["submitted"]}')
+            elif action.startswith("retry-"):
+                try:
+                    turn_id = int(action.split("-", 1)[1])
+                except ValueError:
+                    raise EditorError(400, "Unknown configuration action.") from None
+                history = await call("conversation", before=turn_id + 1)
+                turn = history["turns"][-1] if history["turns"] else None
+                if not turn or turn["id"] != turn_id or not turn["error"] or turn["message"] == MERGE_MESSAGE:
+                    raise EditorError(409, "That failed request is no longer available to retry.")
+                result = await call(
+                    "message",
+                    **draft,
+                    after=int(form["after"]),
+                    repair=turn["message"] == _REPAIR,
+                    message=turn["message"],
+                )
                 return _wait_for(f'turn={result["submitted"]}')
             elif action.startswith(("use-", "review-")):
                 turn_id = int(action.split("-", 1)[1])
