@@ -171,11 +171,7 @@ def _conversation(history, draft, merge):
     latest = history.get("latest", 0)
     has_earlier = history.get("has_earlier", False)
     folded_through = history.get("folded_through", 0)
-    parts = [
-        '<div class="config-chat-bar">'
-        '<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text config-chat-clear">Clear</button>'
-        '</div>'
-    ]
+    parts = []
     active = []
     folded = []
     for turn in turns:
@@ -295,6 +291,13 @@ def _render(
         send_help = "Waiting for the agent to reply…"
     else:
         send_help = "Uses the active local model"
+    clear_bar = (
+        '<div class="config-chat-bar">'
+        '<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text config-chat-clear">Clear</button>'
+        '</div>'
+        if history["turns"]
+        else ""
+    )
     eol = "crlf" if "\r\n" in text else "lf"
     return _heading(info, mcp) + f"""
 <form id="config-editor" method="post" action="/config" autocomplete="off">
@@ -304,11 +307,13 @@ def _render(
   {banner}
   <div class="config-layout">
     <div class="ui-card config-panel">
-      <div class="config-view-tabs" role="tablist" aria-label="Editor view">
-        <input type="radio" name="config-view" id="config-view-file" value="file" checked form="">
-        <input type="radio" name="config-view" id="config-view-reference" value="reference" form="">
-        <label for="config-view-file" role="tab" aria-controls="config-file-pane">{icon("file")}<span>{escape(info["config_path"])}</span></label>
-        <label for="config-view-reference" role="tab" aria-controls="config-reference">Reference</label>
+      <div class="config-view-tabs-bar">
+        <div class="config-view-tabs" role="tablist" aria-label="Editor view">
+          <input type="radio" name="config-view" id="config-view-file" value="file" checked form="">
+          <input type="radio" name="config-view" id="config-view-reference" value="reference" form="">
+          <label for="config-view-file" role="tab" aria-controls="config-file-pane">{icon("file")}<span>{escape(info["config_path"])}</span></label>
+          <label for="config-view-reference" role="tab" aria-controls="config-reference">Reference</label>
+        </div>
         {refresh_link("/config", "Reload file", title="Discard edits and reload from Git", reload_draft=True)}
       </div>
       <div class="config-pane" id="config-file-pane" role="tabpanel">
@@ -333,7 +338,10 @@ def _render(
     </div>
     <div class="ui-card config-panel" id="config-agent" data-refresh-scope>
       <input type="hidden" name="after" value="{history.get("latest", 0)}">
-      <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
+      <div class="config-messages-scroll">
+        {clear_bar}
+        <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
+      </div>
       <div class="field">
         <textarea id="config-message" name="message" rows="2" maxlength="4000" data-preserve
           aria-label="Ask about this draft or describe a change"

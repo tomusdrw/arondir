@@ -2278,7 +2278,7 @@ def test_browser_config_messages_scroll_to_latest_on_load_and_update(tmp_path):
                                  result=dict(reply="Final reply\n\n" + ("More\n" * 8), text=""))]),
     )
     result = _exercise_refresh(tmp_path, initial, [replied], """
-        const box = find("#config-messages");
+        const box = find(".config-messages-scroll");
         const initialAtBottom = box.scrollHeight > box.clientHeight &&
           Math.abs(box.scrollHeight - box.clientHeight - box.scrollTop) <= 2;
         box.scrollTop = 0;

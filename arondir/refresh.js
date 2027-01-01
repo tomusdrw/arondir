@@ -76,8 +76,8 @@ function patch(current, incoming, preservePoll = false) {
 }
 
 function scrollConfigMessages() {
-  const messages = main.querySelector("#config-messages");
-  if (messages) messages.scrollTop = messages.scrollHeight;
+  const scroller = main.querySelector(".config-messages-scroll") ?? main.querySelector("#config-messages");
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
 }
 
 function update(next, trigger, url) {

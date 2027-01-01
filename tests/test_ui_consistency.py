@@ -468,7 +468,9 @@ def test_config_render_is_chronological_and_reference_is_a_tab(tmp_path):
     assert "main:has(.config-layout)" in ui.STYLE
     assert "config-toolbar" not in page
     assert "Configuration agent" not in page
-    assert page.index('id="config-chat-clear"') < page.index("First question")
+    assert page.index('id="config-chat-clear"') < page.index('id="config-messages"')
+    empty = _render("csrf", draft, info, dict(latest=0, folded_through=0, has_earlier=False, turns=[]))
+    assert 'id="config-chat-clear"' not in empty
 
     applied = _render(
         "csrf", {"revision": "a" * 64, "text": "version = 2"}, info,
