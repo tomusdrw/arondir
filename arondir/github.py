@@ -341,6 +341,10 @@ def _infer_owner(path: str, payload=None) -> str | None:
     return None
 
 
+def _valid_repo_name(value):
+    return isinstance(value, str) and bool(REPO.fullmatch(value)) and value.split("/", 1)[1] not in {".", ".."}
+
+
 class GitHub:
     def __init__(self, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.timeout = timeout
@@ -449,6 +453,26 @@ class GitHub:
     def repository(self, repo):
         return self.api(f"repos/{repo}")
 
+    def probe_repository(self, repo):
+        if not _valid_repo_name(repo):
+            return "transient", None
+        try:
+            data = self.repository(repo)
+        except MissingInstallationError:
+            return "transient", None
+        except GitHubError as error:
+            if "HTTP 404" in str(error) or "HTTP 410" in str(error):
+                return "not_found", None
+            return "transient", None
+        if not isinstance(data, dict):
+            return "transient", None
+        actual = data.get("full_name")
+        if not _valid_repo_name(actual):
+            return "transient", None
+        if actual.lower() != repo.lower():
+            return "renamed", actual
+        return "ok", None
+
     def owner_repos(self, owner):
         """Exact repo names visible to this identity, org first then user."""
         items = None
@@ -504,7 +528,7 @@ class GitHub:
     def review_requests(self, login):
         return self._review_search("--review-requested", login)
 
-    def open_review_pulls(self, repos, *, progress=None, capacity=None):
+    def open_review_pulls(self, repos, *, progress=None, capacity=None, repo_issues=None):
         """Resume bounded discovery windows. URLs are only hints for a live PR read."""
         urls, failed = {}, set()
         deadline = time.monotonic() + self.timeout
@@ -562,9 +586,21 @@ class GitHub:
                     cursors.pop(repo, None)
                     alias = f"r{i}"
                     result = data.get(alias)
-                    if (alias in rejected or not isinstance(result, dict)
-                            or str(result.get("nameWithOwner")).lower() != repo
-                            or not isinstance(result.get("pullRequests"), dict)):
+                    if alias in rejected:
+                        if repo_issues is not None and "NOT_FOUND" in rejected[alias]:
+                            repo_issues[repo] = ("not_found", None)
+                        failed.add(repo)
+                        continue
+                    if not isinstance(result, dict):
+                        failed.add(repo)
+                        continue
+                    actual = result.get("nameWithOwner")
+                    if not isinstance(actual, str) or actual.lower() != repo:
+                        if repo_issues is not None and _valid_repo_name(actual):
+                            repo_issues[repo] = ("renamed", actual)
+                        failed.add(repo)
+                        continue
+                    if not isinstance(result.get("pullRequests"), dict):
                         failed.add(repo)
                         continue
                     pulls = result["pullRequests"]
@@ -621,7 +657,12 @@ class GitHub:
             for error in errors
         ):
             raise GitHubError("Cannot attribute open PR discovery error to a repository")
-        return response["data"], {error["path"][0] for error in errors}
+        rejected = {}
+        for error in errors:
+            types = rejected.setdefault(error["path"][0], set())
+            if len(error["path"]) == 1 and isinstance(error.get("type"), str):
+                types.add(error["type"])
+        return response["data"], rejected
 
     def review_command_pulls(self, slug):
         # A text search also finds app slugs that GitHub doesn't resolve as user mentions.
@@ -703,7 +744,15 @@ class GitHub:
         return [item for item in self._assigned_items(repo, login) if "pull_request" not in item]
 
     def assigned_pull_numbers(self, repo, login):
-        return [item["number"] for item in self._assigned_items(repo, login) if "pull_request" in item]
+        items = self._assigned_items(repo, login)
+        prefix = "https://api.github.com/repos/"
+        for item in items:
+            repo_url = item.get("repository_url") if isinstance(item, dict) else None
+            if isinstance(repo_url, str) and repo_url.startswith(prefix):
+                actual = repo_url[len(prefix):].rstrip("/")
+                if _valid_repo_name(actual) and actual.lower() != repo.lower():
+                    raise GitHubError(f"Repository {repo} was renamed to {actual}")
+        return [item["number"] for item in items if "pull_request" in item]
 
     def comments(self, repo, number):
         return self._items(f"repos/{repo}/issues/{number}/comments", endpoint="issue_comments")

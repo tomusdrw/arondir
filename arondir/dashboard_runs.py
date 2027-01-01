@@ -22,7 +22,7 @@ _ERROR_TYPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,79}")
 _FRAME_RE = re.compile(r"[A-Za-z0-9_.-]+\.py:[1-9][0-9]{0,7} [A-Za-z_<>][A-Za-z0-9_<>.]{0,79}")
 _QUEUE_FAULT_EVENTS = frozenset({
     "coordination_unavailable", "invalid_spec", "identity_conflict",
-    "assignment_deferred", "assignment_blocked",
+    "assignment_deferred", "assignment_blocked", "repo_unavailable",
 })
 _JOB_EVENTS = frozenset({
     "job.started", "job.finished", "job.failed", "workflow",
@@ -198,6 +198,18 @@ def safe_event_fields(event: dict, *, volatile: bool = True) -> list[tuple[str, 
         "review_reaction_failed", "review_pr_reaction_failed",
     ):
         add_int("number")
+    elif name == "repo_unavailable":
+        if volatile:
+            add_str("assignment", clean=True, max_chars=120)
+        add_str("kind", max_chars=32)
+        add_str("renamed_to", clean=True, max_chars=120)
+        add_int("backoff_seconds", lo=0)
+        add_str("reason", clean=True)
+    elif name == "repo_backoff_skipped":
+        if volatile:
+            add_str("assignment", clean=True, max_chars=120)
+        add_str("kind", max_chars=32)
+        add_int("retry_in_seconds", lo=0)
     elif name in _QUEUE_FAULT_EVENTS:
         add_str("path", clean=True, max_chars=120)
         if volatile:
@@ -329,6 +341,10 @@ def describe_failure(events: list[dict], *, check: str = "", stage: str = "", la
                     count = event.get("count")
                     suffix = f" ({count} repositories)" if type(count) is int and count > 0 else ""
                     detail = _sentence(f"{reason}{suffix}")
+                    break
+            elif name == "repo_unavailable":
+                if reason := clean_text(event.get("reason"), 200):
+                    detail = _sentence(reason)
                     break
             elif name in _QUEUE_FAULT_EVENTS:
                 if reason := clean_text(event.get("reason"), 200):

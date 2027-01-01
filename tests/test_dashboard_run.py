@@ -601,3 +601,60 @@ def test_github_api_infers_endpoint_and_emits_app_auth_errors(monkeypatch):
     assert emitted and emitted[0][0] == "github"
     assert emitted[0][1]["endpoint"] == "user"
     assert emitted[0][1]["reason"] == "GitHub App authentication failed (status 401)"
+
+
+def test_queue_scan_repo_unavailable_renders_remediation_without_repo_header(tmp_path):
+    events = [
+        {"event": "run.started", "command": "run", "time": "2026-12-30T19:37:23.692Z"},
+        {
+            "event": "repo_unavailable",
+            "command": "run",
+            "scanner": "intake",
+            "assignment": "tomusdrw/website-creator",
+            "kind": "renamed",
+            "renamed_to": "tomusdrw/mojastrona-cloud",
+            "backoff_seconds": 1800,
+            "reason": "Repository tomusdrw/website-creator was renamed to tomusdrw/mojastrona-cloud; update your configuration",
+            "time": "2026-12-30T19:37:24.000Z",
+        },
+        {"event": "queue.idle", "command": "run", "time": "2026-12-30T19:37:24.100Z"},
+        {"event": "run.finished", "command": "run", "success": False, "time": "2026-12-30T19:37:24.200Z"},
+    ]
+    page = _page(tmp_path, events)
+    summary, log = page.split('<details class="diag-box"><summary>')
+    assert "<h1>Queue scan</h1>" in summary
+    assert "Queue scan failed" in summary
+    assert (
+        "Repository tomusdrw/website-creator was renamed to tomusdrw/mojastrona-cloud; update your configuration."
+        in summary
+    )
+    assert "assignment=tomusdrw/website-creator" in log
+    assert "kind=renamed" in log
+    assert "renamed_to=tomusdrw/mojastrona-cloud" in log
+    assert "backoff_seconds=1800" in log
+
+
+def test_queue_scan_repo_backoff_skipped_renders_finished_idle(tmp_path):
+    events = [
+        {"event": "run.started", "command": "run", "time": "2026-12-30T19:47:23.692Z"},
+        {
+            "event": "repo_backoff_skipped",
+            "command": "run",
+            "scanner": "intake",
+            "assignment": "tomusdrw/website-creator",
+            "kind": "renamed",
+            "retry_in_seconds": 1200,
+            "time": "2026-12-30T19:47:24.000Z",
+        },
+        {"event": "queue.idle", "command": "run", "time": "2026-12-30T19:47:24.100Z"},
+        {"event": "run.finished", "command": "run", "success": True, "time": "2026-12-30T19:47:24.200Z"},
+    ]
+    page = _page(tmp_path, events)
+    summary, log = page.split('<details class="diag-box"><summary>')
+    assert "<h1>Queue scan</h1>" in summary
+    assert "Finished" in summary
+    assert "No tasks ready" in summary
+    assert "Queue scan failed" not in summary
+    assert "assignment=tomusdrw/website-creator" in log
+    assert "kind=renamed" in log
+    assert "retry_in_seconds=1200" in log
