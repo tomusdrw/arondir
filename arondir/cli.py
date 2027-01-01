@@ -100,8 +100,11 @@ def missing_intake(config, store, trace, *, events=None, alerts=None, now=None):
     known = {url.lower().rstrip("/") for url in store.known_issue_urls}
     seen = set()
     try:
-        for stale in backoff.prune(config["allowed_repos"]):
-            clear_repo_alert(active_alerts, "intake", stale)
+        stale_repos = backoff.prune(config["allowed_repos"])
+        if stale_repos:
+            backoff.save()
+            for stale in stale_repos:
+                clear_repo_alert(active_alerts, "intake", stale)
         for scope in config["allowed_repos"]:
             if deferred := backoff.is_deferred(scope, clock):
                 trace.emit(
@@ -118,6 +121,7 @@ def missing_intake(config, store, trace, *, events=None, alerts=None, now=None):
                 kind, target = classify_repository_error(client, scope, error)
                 if kind in PERMANENT_KINDS:
                     entry = backoff.record_unavailable(scope, kind, target, now=clock)
+                    backoff.save()
                     reason = unavailable_reason(scope, kind, target)
                     fields = {
                         "scanner": "intake",
@@ -143,6 +147,7 @@ def missing_intake(config, store, trace, *, events=None, alerts=None, now=None):
                         print(trace.clean(f"{scope}: {error}"), file=sys.stderr)
                 continue
             if backoff.record_success(scope):
+                backoff.save()
                 clear_repo_alert(active_alerts, "intake", scope)
             seen.update(url.lower().rstrip("/") for url in urls)
     finally:

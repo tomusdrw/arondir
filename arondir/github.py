@@ -660,7 +660,7 @@ class GitHub:
         rejected = {}
         for error in errors:
             types = rejected.setdefault(error["path"][0], set())
-            if isinstance(error.get("type"), str):
+            if len(error["path"]) == 1 and isinstance(error.get("type"), str):
                 types.add(error["type"])
         return response["data"], rejected
 

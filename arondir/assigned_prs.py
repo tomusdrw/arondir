@@ -14,6 +14,7 @@ from .repo_backoff import (
     classify_repository_error,
     clear_repo_alert,
     context_digest,
+    prune_scanner_backoff,
     unavailable_reason,
 )
 
@@ -134,9 +135,10 @@ def assigned_jobs(worker, managed_prs):
     config = worker.config
     scoped = [repo for repo in config.get("pr_maintenance", {}).get("auto_merge_assigned_prs", [])
              if _repo_allowed(repo, config["allowed_repos"])]
+    root = Path(config["data_dir"]) if config.get("data_dir") else None
     if not scoped or not config.get("mcp", {}).get("allow_pr_maintenance", True):
+        prune_scanner_backoff(root, "assigned_prs", [], worker.emit)
         return
-    root = Path(config["data_dir"])
     state = _read_json_file(root / "assigned-prs.json", missing_ok=True) or {}
     state_lock = Lock()
     if state.get("owner") != worker.owner.lower():
@@ -178,8 +180,11 @@ def assigned_jobs(worker, managed_prs):
         backoff = RepoBackoff(root, "assigned_prs", context_key=context_digest(worker.owner, worker.github_app))
         now = time.time()
         try:
-            for stale in backoff.prune(scoped):
-                clear_repo_alert(worker.emit, "assigned_prs", stale)
+            stale_repos = backoff.prune(scoped)
+            if stale_repos:
+                backoff.save()
+                for stale in stale_repos:
+                    clear_repo_alert(worker.emit, "assigned_prs", stale)
             for entry in scoped:
                 if entry.endswith("/*"):
                     try:
@@ -221,6 +226,7 @@ def assigned_jobs(worker, managed_prs):
                     kind, target = classify_repository_error(worker.github, entry, error)
                     if kind in PERMANENT_KINDS:
                         record = backoff.record_unavailable(entry, kind, target, now=now)
+                        backoff.save()
                         fields = {
                             "scanner": "assigned_prs",
                             "assignment": entry,
@@ -235,6 +241,7 @@ def assigned_jobs(worker, managed_prs):
                         worker.emit("assignment_deferred", assignment=entry, reason=str(error))
                     continue
                 if backoff.record_success(entry):
+                    backoff.save()
                     clear_repo_alert(worker.emit, "assigned_prs", entry)
                 yield from discover_repo(entry, numbers)
         finally:

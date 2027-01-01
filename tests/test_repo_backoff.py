@@ -511,3 +511,169 @@ class _null_ctx:
 
     def __exit__(self, *args):
         return False
+
+
+@pytest.mark.parametrize("reason", ["disabled_mcp", "outside_allowed"])
+def test_assigned_jobs_prunes_backoff_and_alerts_on_early_returns(tmp_path, monkeypatch, reason):
+    cfg = parse(BASE_TOML + '[pr_maintenance]\nauto_merge_assigned_prs = ["acme/old"]\n', tmp_path / "cfg")
+    cfg.update(data_dir=str(tmp_path))
+    trace = Trace(tmp_path, "monitor")
+    alerts = Alerts(tmp_path, {"enabled": True, "host": "localhost", "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    monkeypatch.setattr(alerts, "_send", lambda msg: {})
+    alerts.issue(alert_source("assigned_prs", "acme/old"), "blocked", "old alert", repo="acme/old")
+    backoff = RepoBackoff(tmp_path, "assigned_prs", context_key="ctx")
+    backoff.record_unavailable("acme/old", "not_found", now=1000.0)
+    backoff.save()
+
+    if reason == "disabled_mcp":
+        cfg["mcp"]["allow_pr_maintenance"] = False
+    else:
+        cfg["allowed_repos"] = ["acme/good"]
+
+    events = cli.QueueEvents(trace, alerts)
+    worker = Workflow(cfg, None, events, github=Mock(spec=GitHub))
+    assert list(assigned_jobs(worker, set())) == []
+    assert _alert_keys(tmp_path) == set()
+    assert json.loads((tmp_path / FILENAME).read_text())["scanners"] == {}
+
+
+def test_missing_intake_persists_backoff_before_emitting_repo_unavailable(tmp_path, monkeypatch):
+    cfg = {"owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["acme/old"]}
+    gh = Mock(spec=GitHub)
+    gh.assigned_issue_urls.side_effect = GitHubError("gh exit 1")
+    gh.probe_repository.return_value = ("renamed", "acme/new")
+    monkeypatch.setattr("arondir.cli.GitHub", lambda *a, **kw: gh)
+    trace = Trace(tmp_path, "run")
+    seen_persisted = []
+
+    def events(event, **fields):
+        if event == "repo_unavailable":
+            data = json.loads((tmp_path / FILENAME).read_text())
+            seen_persisted.append(data["scanners"]["intake"]["repos"]["acme/old"]["target"])
+
+    cli.missing_intake(cfg, SimpleNamespace(known_issue_urls=set()), trace, events=events, now=1000.0)
+    assert seen_persisted == ["acme/new"]
+
+
+def test_open_review_pulls_ignores_nested_not_found_errors(monkeypatch):
+    client = GitHub()
+
+    def api(path, payload, **kwargs):
+        return {
+            "data": {"r0": None, "r1": None},
+            "errors": [
+                {"path": ["r0", "pullRequests"], "type": "NOT_FOUND", "message": "Invalid cursor"},
+                {"path": ["r1"], "type": "NOT_FOUND", "message": "Could not resolve to a Repository"},
+            ],
+        }
+
+    monkeypatch.setattr(client, "api", api)
+    issues = {}
+    urls, failed = client.open_review_pulls(["acme/cursor", "acme/gone"], repo_issues=issues)
+    assert urls == []
+    assert failed == {"acme/cursor", "acme/gone"}
+    assert issues == {"acme/gone": ("not_found", None)}
+
+
+def test_review_watch_does_not_clear_backoff_for_budget_zero_repo(tmp_path, monkeypatch):
+    cfg = parse(
+        BASE_TOML + '[github]\ndefault = "app"\n[github.app]\nid = 1\ninstallation_id = 2\n'
+        + '[reviews]\nenabled = true\nauto_review_repos = ["acme/old"]\n',
+        tmp_path / "cfg",
+    )
+    cfg.update(data_dir=str(tmp_path))
+    policy = {
+        "enabled": True, "poll_seconds": 30, "delay_seconds": 0, "instructions": "",
+        "owner": True, "self": True, "bots": False, "drafts": False,
+        "publish_checks": False, "pending_notice": False,
+        "trusted_repos": [], "auto_review_repos": ["acme/old"],
+    }
+    monkeypatch.setattr(review_watch, "effective_reviews", lambda *a: dict(policy))
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "reviewer[bot]"
+    gh.review_requests.return_value = []
+    gh.review_command_pulls.return_value = []
+    gh.owner_repos.return_value = ["acme/old"]
+    gh.open_review_pulls.return_value = ([], set())
+
+    trace = Trace(tmp_path, "reviews")
+    alerts = Alerts(tmp_path, {"enabled": True, "host": "localhost", "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    monkeypatch.setattr(alerts, "_send", lambda msg: {})
+    alerts.issue(alert_source("reviews", "acme/old"), "blocked", "old alert", repo="acme/old")
+    events = cli.QueueEvents(trace, alerts)
+    fake_app = SimpleNamespace(scope_key=[1, 2])
+    worker = SimpleNamespace(
+        owner="reviewer[bot]", actor="reviewer[bot]", github=gh, github_app=fake_app,
+        emit=events, _login=lambda: None, github_task=lambda name: _null_ctx(),
+    )
+
+    from arondir.repo_backoff import context_digest
+
+    backoff = RepoBackoff(tmp_path, "reviews", context_key=context_digest("worker", fake_app))
+    backoff.record_unavailable("acme/old", "not_found", now=10_000.0)
+    backoff.save()
+
+    from arondir.workflow import digest
+
+    # Fill backlog to 1950 items -> remaining capacity 50 < _REVIEW_PAGE_SIZE (100) -> page budget 0.
+    backlog = {f"acme/old#{n}": ["acme/old", n] for n in range(1, 1951)}
+    (tmp_path / "review-watch.json").write_text(json.dumps({
+        "owner": "worker",
+        "scope": digest([cfg["allowed_repos"], fake_app.scope_key]),
+        "auto_review_repos": ["acme/old"],
+        "auto_patterns": ["acme/old"],
+        "auto_filters": [True, True, False, False, False],
+        "requests": {},
+        "trusted_repos": {},
+        "auto_scan": {"backlog": backlog},
+    }))
+
+    assert review_watch.poll_reviews(cfg, worker, lambda job: True, now=12_000.0, force_scan=True, run_id="r1") is True
+    assert _alert_keys(tmp_path) == {alert_source("reviews", "acme/old")}
+    saved = json.loads((tmp_path / FILENAME).read_text())
+    assert "acme/old" in saved["scanners"]["reviews"]["repos"]
+
+
+def test_review_watch_skips_pruning_when_wildcard_expansion_fails(tmp_path, monkeypatch):
+    cfg = parse(
+        BASE_TOML.replace('["acme/old", "acme/good"]', '["acme/*"]')
+        + '[github]\ndefault = "app"\n[github.app]\nid = 1\ninstallation_id = 2\n'
+        + '[reviews]\nenabled = true\nauto_review_repos = ["acme/*"]\n',
+        tmp_path / "cfg",
+    )
+    cfg.update(data_dir=str(tmp_path))
+    policy = {
+        "enabled": True, "poll_seconds": 30, "delay_seconds": 0, "instructions": "",
+        "owner": True, "self": True, "bots": False, "drafts": False,
+        "publish_checks": False, "pending_notice": False,
+        "trusted_repos": [], "auto_review_repos": ["acme/*"],
+    }
+    monkeypatch.setattr(review_watch, "effective_reviews", lambda *a: dict(policy))
+    gh = Mock(spec=GitHub)
+    gh.login.return_value = "reviewer[bot]"
+    gh.review_requests.return_value = []
+    gh.review_command_pulls.return_value = []
+    gh.owner_repos.side_effect = GitHubError("HTTP 503")
+    gh.open_review_pulls.return_value = ([], set())
+
+    trace = Trace(tmp_path, "reviews")
+    alerts = Alerts(tmp_path, {"enabled": True, "host": "localhost", "from": "a@example.org", "to": ["b@example.org"]}, trace)
+    monkeypatch.setattr(alerts, "_send", lambda msg: {})
+    alerts.issue(alert_source("reviews", "acme/old"), "blocked", "old alert", repo="acme/old")
+    events = cli.QueueEvents(trace, alerts)
+    fake_app = SimpleNamespace(scope_key=[1, 2])
+    worker = SimpleNamespace(
+        owner="reviewer[bot]", actor="reviewer[bot]", github=gh, github_app=fake_app,
+        emit=events, _login=lambda: None, github_task=lambda name: _null_ctx(),
+    )
+
+    from arondir.repo_backoff import context_digest
+
+    backoff = RepoBackoff(tmp_path, "reviews", context_key=context_digest("worker", fake_app))
+    backoff.record_unavailable("acme/old", "renamed", "acme/new", now=10_000.0)
+    backoff.save()
+
+    assert review_watch.poll_reviews(cfg, worker, lambda job: True, now=10_030.0, force_scan=True, run_id="r1") is False
+    assert _alert_keys(tmp_path) == {alert_source("reviews", "acme/old")}
+    saved = json.loads((tmp_path / FILENAME).read_text())
+    assert saved["scanners"]["reviews"]["repos"]["acme/old"]["target"] == "acme/new"

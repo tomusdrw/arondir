@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from . import review_checks
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
-from .github import GitHubError, REPO, SOURCE
+from .github import GitHubError, REPO, SOURCE, _REVIEW_PAGE_SIZE
 from .github_auth import MissingInstallationError
 from .inbox import _read_json, _repo_allowed
 from .repo_backoff import (
@@ -574,12 +574,12 @@ class ReviewWatch:
         wildcards = [pattern for pattern in self.auto_patterns if pattern.endswith("/*")]
         if not wildcards:
             self.auto_repos = exact
-            return
+            return True
         cache = self.state.get("auto_expansion")
         if (isinstance(cache, dict) and cache.get("patterns") == wildcards
                 and isinstance(cache.get("repos"), list) and 0 <= self.now - cache.get("at", -1) < _DISCOVERY_SECONDS):
             self.auto_repos = list(dict.fromkeys(exact + cache["repos"]))
-            return
+            return True
         try:
             expanded = []
             missing_owners = []
@@ -597,7 +597,7 @@ class ReviewWatch:
             self.auto_repos = exact
             self.scan["errors"] += 1
             self.worker.emit("review_discovery_failed", reason="Cannot list owner repositories for auto-review expansion")
-            return
+            return False
         if missing_owners:
             self.scan["errors"] += len(missing_owners)
             self.worker.emit(
@@ -605,14 +605,15 @@ class ReviewWatch:
                 reason=f"No GitHub App installation configured for {', '.join(missing_owners)}",
             )
             self.auto_repos = list(dict.fromkeys(exact + expanded))
-            return
+            return False
         self.state["auto_expansion"] = {"patterns": wildcards, "at": self.now, "repos": expanded}
         self.auto_repos = list(dict.fromkeys(exact + expanded))
+        return True
 
     def _repo_backoff(self):
         return RepoBackoff(self.root, "reviews", context_key=context_digest(self.owner, self.worker.github_app))
 
-    def _discover_auto(self, found):
+    def _discover_auto(self, found, *, prune=True):
         """Resume a repository only when there is room for the next page of hints."""
         progress = self.state.setdefault("auto_scan", {})
         capacity = dict.fromkeys(self.auto_repos, _AUTO_BACKLOG_LIMIT)
@@ -634,8 +635,12 @@ class ReviewWatch:
             remember(repo, number)
         backoff = self._repo_backoff()
         try:
-            for stale in backoff.prune(self.auto_repos):
-                clear_repo_alert(self.worker.emit, "reviews", stale)
+            if prune:
+                stale_repos = backoff.prune(self.auto_repos)
+                if stale_repos:
+                    backoff.save()
+                    for stale in stale_repos:
+                        clear_repo_alert(self.worker.emit, "reviews", stale)
             due_repos = []
             for repo in self.auto_repos:
                 if deferred := backoff.is_deferred(repo, self.now):
@@ -655,13 +660,19 @@ class ReviewWatch:
                 )
             else:
                 pulls, failed = [], set()
-            for repo in due_repos:
-                if repo not in failed and backoff.record_success(repo):
+            recovered = [
+                repo for repo in due_repos
+                if capacity.get(repo, 0) >= _REVIEW_PAGE_SIZE and repo not in failed and backoff.record_success(repo)
+            ]
+            if recovered:
+                backoff.save()
+                for repo in recovered:
                     clear_repo_alert(self.worker.emit, "reviews", repo)
             permanent = sorted(
                 repo for repo in failed if repo in repo_issues and repo_issues[repo][0] in PERMANENT_KINDS
             )
             transient = failed - set(permanent)
+            pending_events = []
             for repo in permanent:
                 kind, target = repo_issues[repo]
                 entry = backoff.record_unavailable(repo, kind, target, now=self.now)
@@ -676,7 +687,11 @@ class ReviewWatch:
                 }
                 if target:
                     fields["renamed_to"] = target
-                self.worker.emit("repo_unavailable", **fields)
+                pending_events.append(fields)
+            if pending_events:
+                backoff.save()
+                for fields in pending_events:
+                    self.worker.emit("repo_unavailable", **fields)
         finally:
             backoff.save()
         for url in pulls:
@@ -722,8 +737,8 @@ class ReviewWatch:
                 repo, number = match["repo"].lower(), int(match["number"])
                 found[f"{repo}#{number}"] = [repo, number]
             if self.slug and self.auto_patterns:
-                self._expand_auto()
-                self._discover_auto(found)
+                expansion_complete = self._expand_auto()
+                self._discover_auto(found, prune=expansion_complete)
             elif not self.auto_patterns:
                 prune_scanner_backoff(self.root, "reviews", [], self.worker.emit)
             if self.scan["errors"]:
