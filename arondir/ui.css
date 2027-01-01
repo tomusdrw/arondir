@@ -1699,12 +1699,17 @@ main .chat-job code { font-size: 12px; }
 .chat-job + p:last-child { margin-bottom: 0; }
 
 /* Configuration */
+body:has(.config-layout) .wrap,
+main:has(.config-layout) {
+  max-width: 1600px;
+}
 .config-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
-  gap: 18px;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 22px;
   align-items: stretch;
   min-height: 560px;
+  min-height: clamp(560px, calc(100dvh - 320px), 860px);
 }
 .config-layout .config-panel {
   display: flex;
@@ -1760,7 +1765,7 @@ main .chat-job code { font-size: 12px; }
 }
 .config-toolbar {
   min-height: 60px;
-  padding: 10px 18px;
+  padding: 10px 20px;
   border-bottom: 1px solid var(--rule);
 }
 .config-toolbar h2 { margin: 0; font-size: 16px; }
@@ -1772,7 +1777,7 @@ main .chat-job code { font-size: 12px; }
   flex: 1 0 auto;
   min-height: 390px;
   resize: vertical;
-  padding: 16px 18px;
+  padding: 16px 20px;
   border: none;
   background: var(--surface-subtle);
   color: var(--ink);
@@ -1782,7 +1787,7 @@ main .chat-job code { font-size: 12px; }
 #config-text:focus-visible { outline-offset: -3px; }
 .config-footer {
   border-top: 1px solid var(--rule);
-  padding: 14px 18px;
+  padding: 14px 20px;
 }
 .config-footer .help { flex: 1 1 160px; margin: 0; }
 .config-footer .section-actions { flex-wrap: wrap; gap: 6px; }
@@ -1797,7 +1802,7 @@ main .chat-job code { font-size: 12px; }
 #config-messages {
   flex: 1 1 0;
   min-height: 320px;
-  padding: 18px;
+  padding: 20px;
   overflow: auto;
   overflow-wrap: anywhere;
 }
@@ -1882,7 +1887,7 @@ article + .config-folded { margin-top: 16px; }
 #config-starters { display: grid; gap: 10px; }
 #config-starters strong { font-size: 13px; color: var(--quiet); }
 #config-starters button { text-align: left; justify-content: flex-start; line-height: 1.45; }
-.config-panel .field { padding: 16px 18px; margin: 0; border-top: 1px solid var(--rule); }
+.config-panel .field { padding: 16px 20px; margin: 0; border-top: 1px solid var(--rule); }
 .config-panel .field label { font-size: 13px; }
 #config-message { display: block; min-height: 78px; }
 .config-send { margin-top: 10px; }
@@ -1890,7 +1895,7 @@ article + .config-folded { margin-top: 16px; }
 .config-proposal pre {
   border: 1px solid var(--rule);
   border-radius: 8px;
-  padding: 8px;
+  padding: 10px 12px;
   margin: 8px 0;
   max-height: 240px;
   overflow: auto;

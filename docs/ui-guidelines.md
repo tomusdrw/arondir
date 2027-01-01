@@ -50,7 +50,7 @@ Ten dokument jest kanonicznym przewodnikiem po systemie UI projektu Arondir. Ka�
 - **Nagłówki `h1` i marka `.brand`:** `Georgia, serif` (`h1` `41px` desktop / `36px` tablet, `letter-spacing: -1.6px`).
 - **Nagłówki sekcji `h2`:** `17px`, `font-weight: 650`, układ `flex` z licznikiem `.ui-count` i opcjonalną akcją po prawej (`.ui-refresh`).
 - **Karty `.ui-card`:** białe tło `var(--paper)`, ramka `1px solid var(--rule)`, zaokrąglenie `14px`, delikatny cień `0 2px 4px #16392f05, 0 1px 1px #16392f04`.
-- **Szerokość kontenera:** `max-width: 1020px` (standard) lub `max-width: 480px` (`main_class="ui-main-narrow"` np. dla `/login`).
+- **Szerokość kontenera:** `max-width: 1020px` (standard), `max-width: 1600px` (szeroki edytor `/config` z `.config-layout`) lub `max-width: 480px` (`main_class="ui-main-narrow"` np. dla `/login`).
 
 ## 4. Katalog komponentów
 

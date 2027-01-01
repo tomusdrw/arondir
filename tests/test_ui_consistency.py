@@ -464,3 +464,5 @@ def test_config_render_is_chronological_and_reference_is_a_tab(tmp_path):
     assert page.index("First question") < page.index("Second question")
     assert page.index('id="config-folded-1"') < page.index("First question")
     assert "<strong>First</strong> reply" in page
+    assert "body:has(.config-layout) .wrap" in ui.STYLE
+    assert "main:has(.config-layout)" in ui.STYLE
