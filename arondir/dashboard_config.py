@@ -10,7 +10,10 @@ from starlette.responses import RedirectResponse
 from .config_editor import EditorError
 from .config_schema import SCHEMA
 from .config_socket import request_editor
-from .ui import count_badge, escape, icon, refresh_link, render_markdown, settings_heading, status_pill
+from .ui import (
+    count_badge, escape, highlight_toml, highlight_toml_lines, icon, refresh_link,
+    render_markdown, settings_heading, status_pill,
+)
 
 
 def _reference():
@@ -61,27 +64,22 @@ _CHEVRON = icon("down", cls="ui-icon ui-chevron")
 
 def _preview(text, error_line=None):
     """Render a numbered snapshot of the validation input, with context around an error."""
-    lines = text.replace("\r\n", "\n").split("\n")
+    lines = highlight_toml_lines(text)
     start = max(0, error_line - 3) if error_line else 0
     end = error_line + 2 if error_line else len(lines)
     rows = []
-    for number, line in enumerate(lines[start:end], start + 1):
-        source = escape(line)
-        if line.lstrip().startswith("#"):
-            source = f"<i>{source}</i>"
-        elif line.lstrip().startswith("["):
-            source = f"<strong>{source}</strong>"
-        elif "=" in line:
-            key, _, value = line.partition("=")
-            source = f"<b>{escape(key)}</b>={escape(value)}"
+    for number, source in enumerate(lines[start:end], start + 1):
         if number == error_line:
             source = f"<mark>{source or ' '}</mark>"
-        rows.append(f'<span aria-hidden="true">{number:4}  </span>{source}')
+        rows.append(f'<span class="config-preview-ln" aria-hidden="true">{number:4}  </span>{source}')
     return '<pre class="config-preview" tabindex="0">' + "\n".join(rows) + '</pre>'
 
 
 def _matches(turn, draft):
     return turn["draft"] == draft["text"] and (not turn["revision"] or turn["revision"] == draft["revision"])
+
+
+_DIFF_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def _proposal(turn, draft):
@@ -91,16 +89,37 @@ def _proposal(turn, draft):
     # If Git already contains the merged result, show what adopting it changes in the draft.
     latest = turn["result"].get("latest")
     before = latest if latest is not None and latest != proposed else turn["draft"]
+    before_lines = highlight_toml_lines(before)
+    after_lines = highlight_toml_lines(proposed)
     lines = unified_diff(before.splitlines(), proposed.splitlines(), n=1, lineterm="")
     diff = []
+    old_idx = new_idx = 0
     for index, line in enumerate(lines):
         if index < 2:
             continue
         if index == 102:
             diff.append("… See full proposal below.")
             break
-        tag = {"+": "ins", "-": "del"}.get(line[:1], "span")
-        diff.append(f"<{tag}>{escape(line)}</{tag}>")
+        hunk = _DIFF_HUNK.match(line)
+        if hunk:
+            old_idx = int(hunk.group(1)) - 1
+            new_idx = int(hunk.group(2)) - 1
+            diff.append(f'<span class="config-diff-hunk">{escape(line)}</span>')
+        elif line.startswith("-"):
+            body = before_lines[old_idx] if 0 <= old_idx < len(before_lines) else escape(line[1:])
+            old_idx += 1
+            diff.append(f'<del><span class="config-diff-sign">-</span>{body}</del>')
+        elif line.startswith("+"):
+            body = after_lines[new_idx] if 0 <= new_idx < len(after_lines) else escape(line[1:])
+            new_idx += 1
+            diff.append(f'<ins><span class="config-diff-sign">+</span>{body}</ins>')
+        elif line.startswith(" "):
+            body = after_lines[new_idx] if 0 <= new_idx < len(after_lines) else escape(line[1:])
+            old_idx += 1
+            new_idx += 1
+            diff.append(f'<span><span class="config-diff-sign"> </span>{body}</span>')
+        else:
+            diff.append(f'<span class="config-diff-hunk">{escape(line)}</span>')
     if "latest" in turn["result"] and _matches(turn, draft):
         control = (f'<button class="btn-sm" name="action" value="use-{turn["id"]}">'
                    'Use merged draft</button>')
@@ -116,7 +135,8 @@ def _proposal(turn, draft):
         control = '<p class="help">Draft changed. Ask the agent for an updated proposal.</p>'
         open_diff = False
     diff_pre = '<pre class="config-diff">' + "\n".join(diff) + '</pre>'
-    full_details = f'<details><summary>Full proposal{_CHEVRON}</summary><pre>{escape(proposed)}</pre></details>'
+    full_toml = "\n".join(after_lines)
+    full_details = f'<details><summary>Full proposal{_CHEVRON}</summary><pre class="toml-code">{full_toml}</pre></details>'
     if open_diff:
         return f'<div class="config-proposal">{diff_pre}{control}{full_details}</div>'
     diff_details = f'<details><summary>Show diff{_CHEVRON}</summary>{diff_pre}</details>'
@@ -299,6 +319,9 @@ def _render(
         else ""
     )
     eol = "crlf" if "\r\n" in text else "lf"
+    highlighted_editor = highlight_toml(text)
+    if text.endswith(("\n", "\r")):
+        highlighted_editor += " "
     return _heading(info, mcp) + f"""
 <form id="config-editor" method="post" action="/config" autocomplete="off">
   <input type="hidden" name="_csrf" value="{escape(csrf)}">
@@ -317,9 +340,12 @@ def _render(
         {refresh_link("/config", "Reload file", title="Discard edits and reload from Git", reload_draft=True)}
       </div>
       <div class="config-pane" id="config-file-pane" role="tabpanel">
-        <textarea id="config-text" name="text" aria-label="Configuration TOML" wrap="off" spellcheck="false"
-          autocapitalize="off" aria-describedby="config-help" data-preserve-poll>
+        <div class="config-editor-wrap">
+          <pre id="config-highlight" class="config-highlight" aria-hidden="true" data-preserve-poll><code id="config-highlight-code" data-preserve-poll>{highlighted_editor}</code></pre>
+          <textarea id="config-text" name="text" aria-label="Configuration TOML" wrap="off" spellcheck="false"
+            autocapitalize="off" aria-describedby="config-help" data-preserve-poll>
 {escape(text)}</textarea>
+        </div>
         <div class="config-footer">
           <p class="help" id="config-help">{escape(help_text)}</p>
           <div class="section-actions">

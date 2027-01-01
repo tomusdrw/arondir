@@ -560,7 +560,8 @@ def test_stale_tab_merges_onto_the_winning_version_without_publishing(editor, tm
         assert fragment.text.startswith("<main>") and "Review merged changes" in fragment.text
         assert _fields(fragment)["revision"] == two["revision"]
         assert _fields(result)["revision"] == two["revision"]
-        assert "<ins>+scan_limit = 7</ins>" in result.text and "<ins>+task_timeout" not in result.text
+        assert '<ins><span class="config-diff-sign">+</span><span class="toml-key">scan_limit</span> = <span class="toml-num">7</span></ins>' in result.text
+        assert '<ins><span class="config-diff-sign">+</span><span class="toml-key">task_timeout</span>' not in result.text
         accept = two | {"action": "use-1"}
         for edit in ({"text": second + "# changed"}, {"revision": winner["revision"]}):
             assert client.post("/config", data=accept | edit, headers=headers).status_code == 409
@@ -621,7 +622,7 @@ def test_merge_can_adopt_latest_when_it_already_includes_the_local_edit(editor, 
         assert not turn["error"] and turn["result"]["text"] == latest
         review = client.get(f'/config?merge={turn["id"]}')
         assert "matches the latest file in Git" in review.text
-        assert "<ins>+scan_limit = 7</ins>" in review.text
+        assert '<ins><span class="config-diff-sign">+</span><span class="toml-key">scan_limit</span> = <span class="toml-num">7</span></ins>' in review.text
         assert _fields(review)["revision"] == form["revision"]
         accepted = client.post("/config", data=form | {"action": f'use-{turn["id"]}'}, headers=headers)
         assert _fields(accepted)["revision"] == winner["revision"]
@@ -645,7 +646,8 @@ def test_overlapping_edit_shows_both_values_even_when_proposal_matches_draft(edi
         assert _finished_turn(client)["result"]
         response = client.get("/config?turn=1")
         assert "Both versions changed" in response.text and "<code>task_timeout</code>" in response.text
-        assert "<del>-task_timeout = 150</del>" in response.text and "<ins>+task_timeout = 125</ins>" in response.text
+        assert '<del><span class="config-diff-sign">-</span><span class="toml-key">task_timeout</span> = <span class="toml-num">150</span></del>' in response.text
+        assert '<ins><span class="config-diff-sign">+</span><span class="toml-key">task_timeout</span> = <span class="toml-num">125</span></ins>' in response.text
         assert 'value="use-1"' in response.text
         accepted = client.post("/config", data=form | {"action": "use-1"}, headers=headers)
         assert _fields(accepted)["revision"] == editor.read()["revision"] != form["revision"]
@@ -737,7 +739,8 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         assert history.text.startswith("<main>") and "&lt;script&gt;reply&lt;/script&gt;" in history.text
         assert client.post("/config", data=data | {"action": "latest", "_csrf": ""}, headers=refresh_headers).status_code == 403
         assert "&lt;script&gt;reply&lt;/script&gt;" in result.text and "<unsafe>" not in result.text
-        assert '<ins>+task_timeout = 120</ins>' in result.text and '<del>-task_timeout = 110</del>' in result.text
+        assert '<ins><span class="config-diff-sign">+</span><span class="toml-key">task_timeout</span> = <span class="toml-num">120</span></ins>' in result.text
+        assert '<del><span class="config-diff-sign">-</span><span class="toml-key">task_timeout</span> = <span class="toml-num">110</span></del>' in result.text
         accept = _fields(result) | {"text": draft, "action": "use-1"}
         stale = client.post("/config", data=accept | {"text": draft + "# newer"}, headers=headers)
         assert stale.status_code == 409 and "# newer" in stale.text
@@ -749,10 +752,10 @@ def test_config_forms_preserve_drafts_until_save_and_apply(editor, tmp_path, mon
         saving = _fields(chosen) | {"text": proposed, "action": "save_apply"}
         valid = client.post("/config", data=saving | {"action": "check"}, headers=headers)
         assert valid.status_code == 200 and '<pre class="config-preview"' in valid.text
-        assert "<b>task_timeout </b>= 120" in valid.text and "<unsafe>" not in valid.text
+        assert '<span class="toml-key">task_timeout</span> = <span class="toml-num">120</span>' in valid.text and "<unsafe>" not in valid.text
         invalid = client.post("/config", data=saving | {"text": "broken = ["}, headers=headers)
         assert invalid.status_code == 422 and "Line 1" in invalid.text and "Ask agent to repair" in invalid.text
-        assert "<mark><b>broken </b>= [</mark>" in invalid.text
+        assert '<mark><span class="toml-key">broken</span> = [</mark>' in invalid.text
         assert head(editor) == base and not editor.pending
         applying = client.post("/config", data=saving, headers=headers)
         assert applying.status_code == 303 and editor.pending
@@ -1215,7 +1218,8 @@ def test_pending_merge_stays_on_editor_and_transitions_to_review(editor, tmp_pat
         _finished_turn(client)
         ready = client.get(review.headers["location"])
         assert 'data-refresh-seconds=' not in ready.text
-        assert "Review merged changes" in ready.text and "<ins>+scan_limit = 7</ins>" in ready.text
+        assert "Review merged changes" in ready.text
+        assert '<ins><span class="config-diff-sign">+</span><span class="toml-key">scan_limit</span> = <span class="toml-num">7</span></ins>' in ready.text
 
 
 def test_saved_config_polling_uses_local_snapshot_without_git_fetches(editor, tmp_path, monkeypatch):
