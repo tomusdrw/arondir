@@ -2306,9 +2306,11 @@ def test_browser_config_editor_updates_toml_highlight_overlay_on_input_scroll_an
         const initialHighlighted = wrap.classList.contains("is-highlighted");
         editor.value = '[reviews]\\nenabled = false # changed\\n';
         editor.dispatchEvent(new Event("input", {bubbles: true}));
+        await new Promise(resolve => setTimeout(resolve, 20));
         const typedHtml = code.innerHTML;
         editor.value = Array.from({length: 50}, (_, i) => `item_${i} = ${i}`).join("\\n");
         editor.dispatchEvent(new Event("input", {bubbles: true}));
+        await new Promise(resolve => setTimeout(resolve, 20));
         editor.scrollTop = 120;
         editor.dispatchEvent(new Event("scroll"));
         const scrolledTransform = code.style.transform;

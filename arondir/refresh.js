@@ -6,6 +6,7 @@ const copyLabels = new WeakMap();
 const copyTimers = new WeakMap();
 const renderedToml = new WeakMap();
 let timer;
+let pendingTomlTimer = 0;
 let request;
 let failures = 0;
 let retryAt = 0;
@@ -327,6 +328,8 @@ function syncConfigScroll(textarea) {
 }
 
 function syncConfigEditor(textarea) {
+  clearTimeout(pendingTomlTimer);
+  pendingTomlTimer = 0;
   const wrap = textarea?.closest(".config-editor-wrap");
   const code = wrap?.querySelector("#config-highlight-code");
   if (!wrap || !code) return;
@@ -336,6 +339,11 @@ function syncConfigEditor(textarea) {
   }
   wrap.classList.add("is-highlighted");
   syncConfigScroll(textarea);
+}
+
+function scheduleConfigEditor(textarea) {
+  clearTimeout(pendingTomlTimer);
+  pendingTomlTimer = setTimeout(() => syncConfigEditor(textarea), 16);
 }
 
 function schedule() {
@@ -513,7 +521,7 @@ main.addEventListener("submit", event => {
 });
 
 main.addEventListener("input", event => {
-  if (event.target.id === "config-text") syncConfigEditor(event.target);
+  if (event.target.id === "config-text") scheduleConfigEditor(event.target);
 });
 
 main.addEventListener("scroll", event => {

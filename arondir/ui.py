@@ -10,6 +10,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
 _DIR = Path(__file__).resolve().parent
@@ -315,7 +316,8 @@ def _scan_toml_single_string(line: str, start: int) -> int:
     return n
 
 
-def highlight_toml_lines(text: str) -> list[str]:
+@lru_cache(maxsize=64)
+def highlight_toml_lines(text: str) -> tuple[str, ...]:
     """Highlight TOML source into HTML-safe per-line fragments preserving multiline state."""
     lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     highlighted: list[str] = []
@@ -440,7 +442,7 @@ def highlight_toml_lines(text: str) -> list[str]:
 
         highlighted.append("".join(out))
 
-    return highlighted
+    return tuple(highlighted)
 
 
 def highlight_toml(text: str) -> str:
