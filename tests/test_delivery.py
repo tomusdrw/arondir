@@ -232,8 +232,8 @@ def test_thread_reply_recovery_resolves_only_after_published_fix(tmp_path):
             raise ConnectionError("response lost")
         def review_threads(self, repo, number):
             return [{"id": "T", "isResolved": self.resolved}]
-        def resolve_thread(self, thread_id):
-            assert thread_id == "T" and self.posted
+        def resolve_thread(self, thread_id, *, repo=None):
+            assert thread_id == "T" and repo == "example/project" and self.posted
             self.resolved = True
     forge = Forge()
     harness = Mock()

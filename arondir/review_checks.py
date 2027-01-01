@@ -2,7 +2,6 @@
 from uuid import uuid4
 
 from .github import GitHubError
-from .github_auth import app_installation_id
 
 
 NAME = "Arondir Review"
@@ -66,7 +65,7 @@ def _owned(watch, check, repo):
     if not app:
         return False
     try:
-        inst_id = app_installation_id(app, repo)
+        inst_id = app.installation_id_for(repo)
     except GitHubError:
         return False
     return (app.app_id, inst_id) == (check["app_id"], check["installation"])
@@ -93,7 +92,7 @@ def start(job, head):
     if first:
         app = watch.worker.github_app
         try:
-            inst_id = app_installation_id(app, row["repo"])
+            inst_id = app.installation_id_for(row["repo"])
         except GitHubError:
             row["check_warning"] = "Could not publish the review check. Verify GitHub App installation for this repository."
             watch.save()

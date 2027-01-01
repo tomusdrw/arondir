@@ -346,7 +346,6 @@ class GitHub:
         self.timeout = timeout
         self.emit = emit
         self.app = app
-        self._thread_owners = {}
 
     def _run(self, argv, operation, *, endpoint=None, timeout=None, owner=None, installation_id=None, **kwargs):
         started = time.monotonic()
@@ -639,7 +638,10 @@ class GitHub:
             for inst_id in inst_ids:
                 result = self._run(argv, "review requests", installation_id=inst_id)
                 if result.returncode:
-                    raise GitHubError("GitHub review request discovery failed")
+                    _, detail = _failure(result)
+                    raise GitHubError(
+                        f"GitHub review request discovery failed for installation {inst_id} ({detail})"
+                    )
                 urls.extend(item["url"] for item in json.loads(result.stdout))
             return list(dict.fromkeys(urls))
         result = self._run(argv, "review requests")
@@ -661,30 +663,6 @@ class GitHub:
         return ((data.get("user") or {}).get("id") == user["id"]
                 and data.get("permission") in {"write", "maintain", "admin"})
 
-    @staticmethod
-    def _parse_review_activity(result, login, activity, resolved=None, *, partial=False):
-        if not result:
-            return
-        errors = result.get("errors") or []
-        if not partial and errors:
-            return
-        if partial and any(not isinstance(err, dict) or err.get("type") != "NOT_FOUND" for err in errors):
-            return
-        for node in (result.get("data") or {}).get("nodes") or []:
-            if not node or not node.get("id"):
-                continue
-            if resolved is not None:
-                resolved.add(node["id"])
-            if node.get("state") != "OPEN":
-                continue
-            requests = node.get("reviewRequests") or {}
-            if (requests.get("pageInfo") or {}).get("hasNextPage") is not False or requests.get("nodes") is None:
-                continue
-            direct = any(((entry or {}).get("requestedReviewer") or {}).get("login", "").lower() == login
-                         for entry in requests["nodes"])
-            activity[node["id"]] = [(node.get("url") or "").lower(), node.get("updatedAt"),
-                                    node.get("headRefOid"), node.get("baseRefName"), node.get("isDraft"), direct]
-
     def review_activity(self, ids, login, *, installation_id=None):
         """Return freshness signals only. Missing or partial nodes require a regular PR read."""
         query = """query($ids: [ID!]!) {
@@ -697,32 +675,21 @@ class GitHub:
           } }
         }"""
         activity = {}
-        if installation_id is not None:
-            for start in range(0, len(ids), 50):
-                result = self.api(
-                    "graphql", {"query": query, "variables": {"ids": ids[start:start + 50]}},
-                    installation_id=installation_id,
-                )
-                self._parse_review_activity(result, login, activity)
-            return activity
-        inst_ids = self.app.all_installation_ids() if self.app else []
-        if len(inst_ids) > 1:
-            remaining = list(dict.fromkeys(ids))
-            resolved = set()
-            for inst_id in inst_ids:
-                if not remaining:
-                    break
-                for start in range(0, len(remaining), 50):
-                    result = self.api(
-                        "graphql", {"query": query, "variables": {"ids": remaining[start:start + 50]}},
-                        partial_graphql=True, installation_id=inst_id,
-                    )
-                    self._parse_review_activity(result, login, activity, resolved, partial=True)
-                remaining = [node_id for node_id in remaining if node_id not in resolved]
-            return activity
+        extra = {"installation_id": installation_id} if installation_id is not None else {}
         for start in range(0, len(ids), 50):
-            result = self.api("graphql", {"query": query, "variables": {"ids": ids[start:start + 50]}})
-            self._parse_review_activity(result, login, activity)
+            result = self.api("graphql", {"query": query, "variables": {"ids": ids[start:start + 50]}}, **extra)
+            if not result or result.get("errors"):
+                continue
+            for node in (result.get("data") or {}).get("nodes") or []:
+                if not node or node.get("state") != "OPEN" or not node.get("id"):
+                    continue
+                requests = node.get("reviewRequests") or {}
+                if (requests.get("pageInfo") or {}).get("hasNextPage") is not False or requests.get("nodes") is None:
+                    continue
+                direct = any(((entry or {}).get("requestedReviewer") or {}).get("login", "").lower() == login
+                             for entry in requests["nodes"])
+                activity[node["id"]] = [(node.get("url") or "").lower(), node.get("updatedAt"),
+                                        node.get("headRefOid"), node.get("baseRefName"), node.get("isDraft"), direct]
         return activity
 
     def issue(self, repo, number):
@@ -915,11 +882,6 @@ class GitHub:
         while True:
             response = self.api("graphql", {"query": query, "variables": variables})
             page = response["data"]["repository"]["pullRequest"]["reviewThreads"]
-            for node in page["nodes"]:
-                if isinstance(node, dict) and isinstance(node.get("id"), str):
-                    if len(self._thread_owners) >= 1024:
-                        self._thread_owners.pop(next(iter(self._thread_owners)))
-                    self._thread_owners[node["id"]] = owner
             threads.extend(page["nodes"])
             if not page["pageInfo"]["hasNextPage"]:
                 return threads
@@ -929,7 +891,7 @@ class GitHub:
         query = """mutation($id:ID!) {
           resolveReviewThread(input:{threadId:$id}) { thread { isResolved } }
         }"""
-        owner = repo.split("/", 1)[0] if isinstance(repo, str) and "/" in repo else self._thread_owners.get(thread_id)
+        owner = repo.split("/", 1)[0] if isinstance(repo, str) and "/" in repo else None
         extra = {"owner": owner} if owner else {}
         response = self.api("graphql", {"query": query, "variables": {"id": thread_id}}, **extra)
         if not response["data"]["resolveReviewThread"]["thread"]["isResolved"]:

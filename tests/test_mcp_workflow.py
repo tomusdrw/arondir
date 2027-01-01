@@ -812,7 +812,7 @@ class _FakeMaintainGitHub:
         })
         return {"id": 9000 + len(self.replies), "body": body}
 
-    def resolve_thread(self, thread_id):
+    def resolve_thread(self, thread_id, *, repo=None):
         self.resolved_threads.append(thread_id)
         for thread in self.threads_list:
             if thread["id"] == thread_id:

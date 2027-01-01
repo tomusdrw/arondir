@@ -9,7 +9,7 @@ from uuid import uuid4
 from . import review_checks
 from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_json_file
 from .github import GitHubError, REPO, SOURCE
-from .github_auth import MissingInstallationError, app_scope_key
+from .github_auth import MissingInstallationError
 from .inbox import _read_json, _repo_allowed
 from .review_commands import acknowledge, clear_pr_reaction, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
@@ -266,7 +266,7 @@ class ReviewWatch:
         self.auto_bots = local.get("bots") is True
         self.auto_drafts = local.get("drafts") is True
         self.publish_checks = bool(app) and local.get("publish_checks") is True
-        scope = digest([config["allowed_repos"], app_scope_key(app)])
+        scope = digest([config["allowed_repos"], app.scope_key if app else None])
         if self.state.get("scope") != scope:
             self.state["scope"] = scope
             self.state.pop("discovery", None)
@@ -453,7 +453,7 @@ class ReviewWatch:
             pattern.lower() for pattern in self.policy["trusted_repos"] + self.auto_patterns
             if not pattern.endswith("/*")) if self.allowed(repo)]
         app = getattr(self.worker, "github_app", None)
-        key = digest([exact, self.config.get("allowed_repos"), app_scope_key(app)])
+        key = digest([exact, self.config.get("allowed_repos"), app.scope_key if app else None])
         if (isinstance(cache, dict) and cache.get("key") == key
                 and isinstance(cache.get("missing"), list)
                 and 0 <= self.now - cache.get("at", -1) < _DISCOVERY_SECONDS):
@@ -574,14 +574,29 @@ class ReviewWatch:
             return
         try:
             expanded = []
+            missing_owners = []
             for wildcard in wildcards:
-                for repo in self.github.owner_repos(wildcard.split("/")[0]):
+                owner = wildcard.split("/")[0]
+                try:
+                    owner_repos = self.github.owner_repos(owner)
+                except MissingInstallationError:
+                    missing_owners.append(owner)
+                    continue
+                for repo in owner_repos:
                     if _repo_allowed(repo, [wildcard]) and repo.lower() not in expanded:
                         expanded.append(repo.lower())
         except GitHubError:
             self.auto_repos = exact
             self.scan["errors"] += 1
             self.worker.emit("review_discovery_failed", reason="Cannot list owner repositories for auto-review expansion")
+            return
+        if missing_owners:
+            self.scan["errors"] += len(missing_owners)
+            self.worker.emit(
+                "review_discovery_failed",
+                reason=f"No GitHub App installation configured for {', '.join(missing_owners)}",
+            )
+            self.auto_repos = list(dict.fromkeys(exact + expanded))
             return
         self.state["auto_expansion"] = {"patterns": wildcards, "at": self.now, "repos": expanded}
         self.auto_repos = list(dict.fromkeys(exact + expanded))
@@ -695,7 +710,7 @@ class ReviewWatch:
         if not probes:
             return set()
         app = getattr(self.worker, "github_app", None)
-        multi = bool(app and hasattr(app, "all_installation_ids") and len(app.all_installation_ids()) > 1)
+        multi = bool(app and len(app.all_installation_ids()) > 1)
         if not multi:
             try:
                 activity = self.github.review_activity([entry["id"] for entry in probes.values()], self.owner)

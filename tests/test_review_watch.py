@@ -1716,11 +1716,11 @@ def test_installation_missing_cache_is_keyed_by_opt_ins(app_case):
 
 
 def test_installation_missing_filters_outside_ceiling(tmp_path):
+    from arondir.github_auth import GitHubApp
     from arondir.review_watch import ReviewWatch
-    from types import SimpleNamespace
 
     worker = Mock()
-    worker.github_app = SimpleNamespace(app_id=42, installation_id=88)
+    worker.github_app = GitHubApp(42, 88, None, 90)
     worker.github.owner_repos.return_value = ["acme/docs"]
     config = {"owner": "worker", "data_dir": str(tmp_path), "allowed_repos": ["acme/*"],
               "reviews": {"auto_review_repos": [], "trusted_repos": ["other/lib", "acme/docs"]}}
@@ -4334,3 +4334,36 @@ def test_multi_installation_review_checks_track_per_repo_installation(tmp_path):
     watch.worker.github_app = GitHubApp(42, None, None, 90, installations={"acme": 111, "fluffylabs": 999})
     assert review_checks._owned(watch, job_a.row["check"], "acme/lib")
     assert not review_checks._owned(watch, job_b.row["check"], "fluffylabs/typeberry")
+
+
+def test_expand_auto_preserves_configured_wildcards_when_one_owner_lacks_installation(tmp_path):
+    from arondir.github_auth import GitHubApp, MissingInstallationError
+    from arondir.review_watch import ReviewWatch
+
+    worker = Mock()
+    worker.github_app = GitHubApp(42, None, None, 90, installations={"acme": 111})
+    worker.actor = "green-elf[bot]"
+
+    def owner_repos(owner):
+        if owner == "acme":
+            return ["acme/lib"]
+        raise MissingInstallationError(f"No GitHub App installation configured for {owner}")
+
+    worker.github.owner_repos.side_effect = owner_repos
+    config = {
+        "owner": "worker",
+        "data_dir": str(tmp_path),
+        "allowed_repos": ["acme/*", "other/*"],
+        "reviews": {"enabled": True, "auto_review_repos": ["acme/*", "other/*"], "trusted_repos": []},
+    }
+    policy = {"enabled": True, "delay_seconds": 0, "poll_seconds": 30, "trusted_repos": []}
+    watch = ReviewWatch(config, worker, policy, now=0)
+    watch.begin_scan("github", "run-1")
+    watch._expand_auto()
+    assert watch.auto_repos == ["acme/lib"]
+    assert watch.scan["errors"] == 1
+    assert "auto_expansion" not in watch.state
+    worker.emit.assert_called_with(
+        "review_discovery_failed",
+        reason="No GitHub App installation configured for other",
+    )

@@ -769,7 +769,7 @@ class MaintenanceMixin:
             if thread_id and any(t["id"] == thread_id and not t["isResolved"]
                                  for t in self.github.review_threads(repo, number)):
                 self._assert_current(job, head=head)
-                self.github.resolve_thread(thread_id)
+                self.github.resolve_thread(thread_id, repo=repo)
         job.local["addressed"] = sorted({*job.local.get("addressed", []), *actions["addressed"],
                                          *(reply["id"] for reply in actions["replies"])})
         steering_refs = actions.get("steering") or []
