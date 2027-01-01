@@ -85,9 +85,9 @@ function update(next, trigger, url) {
   const follow = !trigger && main.querySelector("#session-log") && !main.querySelector("#diagnosis") &&
     window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
   const beforeMessages = main.querySelector("#config-messages");
-  const beforeLast = beforeMessages?.lastElementChild;
-  const beforeKey = beforeLast?.dataset.key;
-  const beforeHtml = beforeLast?.innerHTML;
+  const beforeArticle = beforeMessages?.querySelector(":scope > article:last-of-type");
+  const beforeKey = beforeArticle?.dataset.key ?? beforeMessages?.lastElementChild?.className;
+  const beforeHtml = beforeArticle?.innerHTML ?? beforeMessages?.lastElementChild?.innerHTML;
   // Only the original POST response contains a newly created MCP token.
   const token = main.querySelector("#created-token");
   if (token) (next.querySelector(".ui-toolbar") || next.querySelector(".ui-heading")).after(token.cloneNode(true));
@@ -114,10 +114,12 @@ function update(next, trigger, url) {
     replacement?.focus({ preventScroll: true });
   }
   if (follow) window.scrollTo(0, document.documentElement.scrollHeight);
-  const afterLast = main.querySelector("#config-messages")?.lastElementChild;
-  if (!trigger?.matches('button[value^="before-"]') && afterLast &&
-      (afterLast.dataset.key !== beforeKey || afterLast.innerHTML !== beforeHtml ||
-       trigger?.matches('button[value="latest"]'))) {
+  const afterMessages = main.querySelector("#config-messages");
+  const afterArticle = afterMessages?.querySelector(":scope > article:last-of-type");
+  const afterKey = afterArticle?.dataset.key ?? afterMessages?.lastElementChild?.className;
+  const afterHtml = afterArticle?.innerHTML ?? afterMessages?.lastElementChild?.innerHTML;
+  if (!trigger?.matches('button[value^="before-"]') && afterMessages &&
+      (afterKey !== beforeKey || afterHtml !== beforeHtml || trigger?.matches('button[value="latest"]'))) {
     scrollConfigMessages();
   }
 }

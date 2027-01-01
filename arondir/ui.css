@@ -1888,22 +1888,21 @@ article + .config-folded { margin-top: 16px; }
 #config-starters strong { font-size: 13px; color: var(--quiet); }
 #config-starters button { text-align: left; justify-content: flex-start; line-height: 1.45; }
 .config-panel .field { padding: 12px 18px; margin: 0; border-top: 1px solid var(--rule); }
-.config-composer-head {
+.config-chat-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
+  gap: 12px;
+  margin-top: 14px;
 }
-.config-composer-head label {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin: 0;
-  font-size: 13px;
+button.config-chat-clear {
+  padding: 2px 0;
+  min-height: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--quiet);
 }
-.config-composer-head label .ui-icon { color: var(--pine); width: 15px; height: 15px; }
-.config-composer-head button.ui-btn-text { padding-block: 2px; min-height: 0; margin-right: -4px; }
+button.config-chat-clear:hover { color: var(--ink); }
 #config-message { display: block; min-height: 50px; padding: 8px 12px; }
 .config-send { margin-top: 8px; }
 .config-send .help { margin: 0; }

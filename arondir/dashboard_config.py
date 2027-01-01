@@ -193,8 +193,10 @@ def _conversation(history, draft, merge):
             f'<div class="config-folded-body">{folded_html}</div></details>'
         )
     parts.extend(_turn_article(turn, draft, merge) for turn in active)
+    footer = ['<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text config-chat-clear">Clear</button>']
     if latest > turns[-1]["id"]:
-        parts.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
+        footer.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
+    parts.append(f'<div class="config-chat-footer">{"".join(footer)}</div>')
     return "".join(parts)
 
 
@@ -291,8 +293,6 @@ def _render(
         send_help = "Waiting for the agent to reply…"
     else:
         send_help = "Uses the active local model"
-    clear = ('<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text">Clear</button>'
-             if history["turns"] else "")
     eol = "crlf" if "\r\n" in text else "lf"
     return _heading(info, mcp) + f"""
 <form id="config-editor" method="post" action="/config" autocomplete="off">
@@ -333,11 +333,8 @@ def _render(
       <input type="hidden" name="after" value="{history.get("latest", 0)}">
       <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
       <div class="field">
-        <div class="config-composer-head">
-          <label for="config-message">{icon("chat")}Configuration agent</label>
-          {clear}
-        </div>
         <textarea id="config-message" name="message" rows="2" maxlength="4000" data-preserve
+          aria-label="Ask about this draft or describe a change"
           placeholder="Ask about this draft or describe a change…">
 {escape(message)}</textarea>
         <div class="config-send">
