@@ -135,7 +135,8 @@ def _proposal(turn, draft):
         control = '<p class="help">Draft changed. Ask the agent for an updated proposal.</p>'
         open_diff = False
     diff_pre = '<pre class="config-diff">' + "\n".join(diff) + '</pre>'
-    full_details = f'<details><summary>Full proposal{_CHEVRON}</summary><pre class="toml-code">{"\n".join(after_lines)}</pre></details>'
+    full_toml = "\n".join(after_lines)
+    full_details = f'<details><summary>Full proposal{_CHEVRON}</summary><pre class="toml-code">{full_toml}</pre></details>'
     if open_diff:
         return f'<div class="config-proposal">{diff_pre}{control}{full_details}</div>'
     diff_details = f'<details><summary>Show diff{_CHEVRON}</summary>{diff_pre}</details>'
