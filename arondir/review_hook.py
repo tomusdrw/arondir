@@ -60,12 +60,12 @@ def queue_review_refresh(inbox: Path, repo: str, number: int, *, webhook_times: 
 def _is_allowed_repo(meta_dir: Path, repo: str) -> bool:
     try:
         meta = read_meta(meta_dir)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(meta, dict):
         return False
     allowed = meta.get("allowed_repos")
-    if not isinstance(allowed, list):
+    if not isinstance(allowed, list) or not all(isinstance(entry, str) for entry in allowed):
         return False
     return _repo_allowed(repo, allowed)
 
@@ -109,7 +109,7 @@ def review_webhook(inbox: Path, secret: str, *, meta_dir: Path | None = None):
         except (ValueError, KeyError, TypeError, RecursionError):
             return Response(status_code=400)
 
-        if meta_dir is not None and not _is_allowed_repo(meta_dir, repo):
+        if meta_dir is None or not _is_allowed_repo(meta_dir, repo):
             return Response(status_code=204)
 
         if not queue_review_refresh(inbox, repo, number, webhook_times=webhook_times):

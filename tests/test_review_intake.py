@@ -17,7 +17,16 @@ from arondir.github import GitHub, GitHubError
 from arondir.web import create_app
 
 
-def hook_client(root, secret, *, meta_dir=None):
+_DEFAULT_META = object()
+
+
+def hook_client(root, secret, *, meta_dir=_DEFAULT_META):
+    if meta_dir is _DEFAULT_META:
+        meta_dir = root / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        meta_file = meta_dir / "allowed-repos.json"
+        if not meta_file.exists():
+            meta_file.write_text(json.dumps({"allowed_repos": ["acme/*"]}))
     return TestClient(create_app(
         logs_dir=root / "logs", public_state_dir=root / "public-state", inbox_dir=root / "inbox",
         meta_dir=meta_dir, admin_password="admin-only", webhook_secret=secret,
@@ -174,6 +183,9 @@ def test_webhook_fails_closed_when_meta_missing_invalid_or_symlink(tmp_path):
     meta = tmp_path / "meta"
     meta.mkdir()
     payload = {"repository": {"full_name": "acme/lib"}, "number": 7}
+    # Omitting meta_dir fails closed (204) so unfiltered webhooks cannot consume shared limits.
+    with hook_client(tmp_path, "hook-secret", meta_dir=None) as client:
+        assert send(client, "pull_request", payload).status_code == 204
     with hook_client(tmp_path, "hook-secret", meta_dir=meta) as client:
         # Missing allowed-repos.json -> closed defaults -> 204.
         assert send(client, "pull_request", payload).status_code == 204
@@ -183,8 +195,16 @@ def test_webhook_fails_closed_when_meta_missing_invalid_or_symlink(tmp_path):
         meta_file.write_text("{not-json")
         assert send(client, "pull_request", payload).status_code == 204
 
+        # Deeply nested JSON (RecursionError in json.load) -> fail closed -> 204.
+        meta_file.write_text("[" * 2000 + "]" * 2000)
+        assert send(client, "pull_request", payload).status_code == 204
+
         # Wrong allowed_repos type -> fail closed -> 204.
         meta_file.write_text(json.dumps({"allowed_repos": "acme/*"}))
+        assert send(client, "pull_request", payload).status_code == 204
+
+        # Non-string entry in allowed_repos -> fail closed -> 204.
+        meta_file.write_text(json.dumps({"allowed_repos": ["acme/*", 123]}))
         assert send(client, "pull_request", payload).status_code == 204
 
         # Symlinked allowed-repos.json -> fail closed -> 204.
