@@ -17,10 +17,10 @@ from arondir.github import GitHub, GitHubError
 from arondir.web import create_app
 
 
-def hook_client(root, secret):
+def hook_client(root, secret, *, meta_dir=None):
     return TestClient(create_app(
         logs_dir=root / "logs", public_state_dir=root / "public-state", inbox_dir=root / "inbox",
-        admin_password="admin-only", webhook_secret=secret,
+        meta_dir=meta_dir, admin_password="admin-only", webhook_secret=secret,
     ))
 
 
@@ -133,6 +133,67 @@ def test_issue_or_bad_webhook_cannot_enqueue_work(tmp_path):
         for repo, number in [("acme/" + "a" * 2048, 7), ("acme/lib", 10 ** 1500)]:
             data = {"repository": {"full_name": repo}, "number": number}
             assert send(client, "pull_request", data).status_code == 400
+    assert not list((tmp_path / "inbox").rglob("*.json"))
+
+
+def test_webhook_filters_disallowed_repos_before_rate_limit_and_backlog(tmp_path, monkeypatch):
+    monkeypatch.setattr(review_hook, "_HINTS_PER_MINUTE", 1)
+    monkeypatch.setattr(review_hook, "_MAX_PENDING_HINTS", 1)
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    (meta / "allowed-repos.json").write_text(json.dumps({
+        "allowed_repos": ["acme/*", "FluffyLabs/typeberry"],
+    }))
+    with hook_client(tmp_path, "hook-secret", meta_dir=meta) as client:
+        # Foreign repositories are ignored with 204 and do not consume rate limit or backlog.
+        for number in range(1, 5):
+            foreign = {"repository": {"full_name": "stranger/spam"}, "number": number}
+            assert send(client, "pull_request", foreign).status_code == 204
+        assert not list((tmp_path / "inbox").rglob("*.json"))
+
+        # Allowed exact repository (case-insensitive) still succeeds immediately.
+        allowed = {"repository": {"full_name": "fluffylabs/Typeberry"}, "number": 42}
+        assert send(client, "pull_request", allowed).status_code == 202
+        queued, = (tmp_path / "inbox/review-events").glob("*.json")
+        assert json.loads(queued.read_text()) == {"repo": "fluffylabs/typeberry", "number": 42}
+        queued.unlink()
+
+        # Live meta update immediately enables newly added repositories without restart.
+        (meta / "allowed-repos.json").write_text(json.dumps({
+            "allowed_repos": ["acme/*", "FluffyLabs/typeberry", "partner/app"],
+        }))
+        monkeypatch.setattr(review_hook, "_HINTS_PER_MINUTE", 5)
+        assert send(client, "pull_request", {"repository": {"full_name": "Partner/App"}, "number": 3}).status_code == 202
+        assert send(client, "pull_request", {"repository": {"full_name": "ACME/widget"}, "number": 4}).status_code == 429
+        for path in (tmp_path / "inbox/review-events").glob("*.json"):
+            path.unlink()
+        assert send(client, "pull_request", {"repository": {"full_name": "ACME/widget"}, "number": 4}).status_code == 202
+
+
+def test_webhook_fails_closed_when_meta_missing_invalid_or_symlink(tmp_path):
+    meta = tmp_path / "meta"
+    meta.mkdir()
+    payload = {"repository": {"full_name": "acme/lib"}, "number": 7}
+    with hook_client(tmp_path, "hook-secret", meta_dir=meta) as client:
+        # Missing allowed-repos.json -> closed defaults -> 204.
+        assert send(client, "pull_request", payload).status_code == 204
+
+        # Malformed JSON -> fail closed -> 204.
+        meta_file = meta / "allowed-repos.json"
+        meta_file.write_text("{not-json")
+        assert send(client, "pull_request", payload).status_code == 204
+
+        # Wrong allowed_repos type -> fail closed -> 204.
+        meta_file.write_text(json.dumps({"allowed_repos": "acme/*"}))
+        assert send(client, "pull_request", payload).status_code == 204
+
+        # Symlinked allowed-repos.json -> fail closed -> 204.
+        target = tmp_path / "outside.json"
+        target.write_text(json.dumps({"allowed_repos": ["acme/*"]}))
+        meta_file.unlink()
+        meta_file.symlink_to(target)
+        assert send(client, "pull_request", payload).status_code == 204
+
     assert not list((tmp_path / "inbox").rglob("*.json"))
 
 

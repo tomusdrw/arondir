@@ -1137,7 +1137,17 @@ def create_app(
         ])
 
     if webhook_secret and inbox_dir is not None:
-        routes.append(Route("/hooks/github", review_webhook(Path(inbox_dir), webhook_secret), methods=["POST"]))
+        routes.append(
+            Route(
+                "/hooks/github",
+                review_webhook(
+                    Path(inbox_dir),
+                    webhook_secret,
+                    meta_dir=Path(meta_dir) if meta_dir is not None else None,
+                ),
+                methods=["POST"],
+            )
+        )
 
     if dashboard_app.autoresearch_enabled:
         routes.extend(

@@ -12,9 +12,10 @@ from time import monotonic
 from starlette.requests import Request
 from starlette.responses import Response
 
-from .autoresearch_store import _atomic_write_json, _check_not_symlink
+from .autoresearch_store import _atomic_write_json, _check_not_symlink, read_meta
 from .cache import cache_lock
 from .github import REPO
+from .inbox import _repo_allowed
 
 _BODY_TIMEOUT_SECONDS = 30
 _HINTS_PER_MINUTE = 60
@@ -56,7 +57,20 @@ def queue_review_refresh(inbox: Path, repo: str, number: int, *, webhook_times: 
         return False
 
 
-def review_webhook(inbox: Path, secret: str):
+def _is_allowed_repo(meta_dir: Path, repo: str) -> bool:
+    try:
+        meta = read_meta(meta_dir)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    allowed = meta.get("allowed_repos")
+    if not isinstance(allowed, list):
+        return False
+    return _repo_allowed(repo, allowed)
+
+
+def review_webhook(inbox: Path, secret: str, *, meta_dir: Path | None = None):
     webhook_times = deque()
 
     async def receive(request: Request) -> Response:
@@ -94,6 +108,9 @@ def review_webhook(inbox: Path, secret: str):
                 return Response(status_code=400)
         except (ValueError, KeyError, TypeError, RecursionError):
             return Response(status_code=400)
+
+        if meta_dir is not None and not _is_allowed_repo(meta_dir, repo):
+            return Response(status_code=204)
 
         if not queue_review_refresh(inbox, repo, number, webhook_times=webhook_times):
             return Response(status_code=429, headers={"Retry-After": "60"})
