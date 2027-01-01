@@ -42,13 +42,23 @@ from .coordination import WORK_TYPES
 from .dashboard_runs import source_for_url
 from .discovery import PreparationBlocked
 from .draft_agent import serve_drafts
-from .github import GitHub
+from .github import GitHub, GitHubError
 from .github_auth import APP_KEY_ENV, app_for
 from .inbox import DEFER_BASE_SECONDS, DEFER_MAX_SECONDS, InboxWorker, _repo_allowed
 from .job_queue import QueueOrder, queue_lock
 from .mcp_auth import AuthStore
 from .mcp_server import run_stdio
 from .models import endpoint_secret_envs
+from .repo_backoff import (
+    PERMANENT_KINDS,
+    RepoBackoff,
+    alert_source,
+    classify_repository_error,
+    clear_repo_alert,
+    context_digest,
+    prune_scanner_backoff,
+    unavailable_reason,
+)
 from .run_diagnostics import schedule_failure
 from .telemetry import Alerts, Trace
 
@@ -80,12 +90,63 @@ def _trace(root, command, config):
     )
 
 
-def missing_intake(config, store, trace):
-    client = GitHub(config.get("github_timeout", 90), emit=trace.emit, app=app_for(config, "implementation"))
+def missing_intake(config, store, trace, *, events=None, alerts=None, now=None):
+    app = app_for(config, "implementation")
+    client = GitHub(config.get("github_timeout", 90), emit=trace.emit, app=app)
+    root = Path(config["data_dir"]) if config.get("data_dir") else None
+    backoff = RepoBackoff(root, "intake", context_key=context_digest(config["owner"], app))
+    active_alerts = alerts or (getattr(events, "alerts", None) if events is not None else None)
+    clock = time.time() if now is None else float(now)
     known = {url.lower().rstrip("/") for url in store.known_issue_urls}
     seen = set()
-    for scope in config["allowed_repos"]:
-        seen.update(url.lower().rstrip("/") for url in client.assigned_issue_urls(scope, config["owner"]))
+    try:
+        for stale in backoff.prune(config["allowed_repos"]):
+            clear_repo_alert(active_alerts, "intake", stale)
+        for scope in config["allowed_repos"]:
+            if deferred := backoff.is_deferred(scope, clock):
+                trace.emit(
+                    "repo_backoff_skipped",
+                    scanner="intake",
+                    assignment=scope,
+                    kind=deferred["kind"],
+                    retry_in_seconds=max(0, int(deferred["next_retry_at"] - clock)),
+                )
+                continue
+            try:
+                urls = client.assigned_issue_urls(scope, config["owner"])
+            except GitHubError as error:
+                kind, target = classify_repository_error(client, scope, error)
+                if kind in PERMANENT_KINDS:
+                    entry = backoff.record_unavailable(scope, kind, target, now=clock)
+                    reason = unavailable_reason(scope, kind, target)
+                    fields = {
+                        "scanner": "intake",
+                        "assignment": scope,
+                        "kind": kind,
+                        "reason": reason,
+                        "backoff_seconds": entry["backoff_seconds"],
+                    }
+                    if target:
+                        fields["renamed_to"] = target
+                    if events is not None:
+                        events("repo_unavailable", **fields)
+                    else:
+                        trace.emit("repo_unavailable", **fields)
+                        print(trace.clean(f"{scope}: {reason}"), file=sys.stderr)
+                        if isinstance(active_alerts, Alerts):
+                            active_alerts.issue(alert_source("intake", scope), "blocked", reason, repo=scope)
+                else:
+                    if events is not None:
+                        events("assignment_deferred", assignment=scope, reason=str(error))
+                    else:
+                        trace.emit("assignment_deferred", assignment=scope, reason=str(error))
+                        print(trace.clean(f"{scope}: {error}"), file=sys.stderr)
+                continue
+            if backoff.record_success(scope):
+                clear_repo_alert(active_alerts, "intake", scope)
+            seen.update(url.lower().rstrip("/") for url in urls)
+    finally:
+        backoff.save()
     for url in sorted(seen - known):
         trace.emit("intake.missing", issue=url)
         print(f"Assigned issue awaiting external intake: {url}")
@@ -99,7 +160,7 @@ def error_fields(exc):
 
 class QueueEvents:
     faults = {"invalid_spec", "identity_conflict", "assignment_deferred", "coordination_unavailable",
-              "assignment_blocked"}
+              "assignment_blocked", "repo_unavailable"}
 
     def __init__(self, trace, alerts):
         self.trace = trace
@@ -111,11 +172,18 @@ class QueueEvents:
         self.trace.emit(event, **fields)
         if event in self.faults:
             identity = fields.get("path") or fields.get("assignment") or "remote"
-            source = f"queue:{event}:{identity}"
+            if event == "repo_unavailable":
+                scanner = fields.get("scanner") or "queue"
+                source = alert_source(scanner, identity)
+            else:
+                source = f"queue:{event}:{identity}"
             reason = fields.get("reason", event)
             if source not in self.observed:
                 print(self.trace.clean(f"{identity}: {reason}"), file=sys.stderr)
-                self.alerts.issue(source, "blocked", reason)
+                if event == "repo_unavailable":
+                    self.alerts.issue(source, "blocked", reason, repo=identity)
+                else:
+                    self.alerts.issue(source, "blocked", reason)
             self.observed.add(source)
             self.unavailable |= event == "coordination_unavailable"
 
@@ -606,7 +674,7 @@ def supervise(args, config, trace, alerts, events):
                 if result is not None:
                     return result
         if not args.file and not inbox_only and config["specs_url"]:
-            missing_intake(config, store, trace)
+            missing_intake(config, store, trace, events=events, alerts=alerts)
         trace.emit("queue.idle")
         print("No actionable assignment.")
         return True
@@ -625,6 +693,8 @@ def supervise(args, config, trace, alerts, events):
             from .assigned_prs import assigned_jobs
 
             jobs.extend(assigned_jobs(worker, store.managed_prs))
+        elif not events.unavailable:
+            prune_scanner_backoff(Path(config["data_dir"]), "assigned_prs", [], alerts)
         jobs.sort(key=lambda j: j.key)
         cursor = Path(config["data_dir"]) / "monitor-cursor"
         last = cursor.read_text() if cursor.exists() else ""

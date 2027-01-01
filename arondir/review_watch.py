@@ -11,6 +11,14 @@ from .autoresearch_store import _atomic_write_json, _check_not_symlink, _read_js
 from .github import GitHubError, REPO, SOURCE
 from .github_auth import MissingInstallationError
 from .inbox import _read_json, _repo_allowed
+from .repo_backoff import (
+    PERMANENT_KINDS,
+    RepoBackoff,
+    clear_repo_alert,
+    context_digest,
+    prune_scanner_backoff,
+    unavailable_reason,
+)
 from .review_commands import acknowledge, clear_pr_reaction, command_text, latest_command, remember_command, stopped
 from .review_config import effective_reviews
 from .review_hook import queue_review_refresh
@@ -601,6 +609,9 @@ class ReviewWatch:
         self.state["auto_expansion"] = {"patterns": wildcards, "at": self.now, "repos": expanded}
         self.auto_repos = list(dict.fromkeys(exact + expanded))
 
+    def _repo_backoff(self):
+        return RepoBackoff(self.root, "reviews", context_key=context_digest(self.owner, self.worker.github_app))
+
     def _discover_auto(self, found):
         """Resume a repository only when there is room for the next page of hints."""
         progress = self.state.setdefault("auto_scan", {})
@@ -621,7 +632,53 @@ class ReviewWatch:
 
         for repo, number in progress.get("backlog", {}).values():
             remember(repo, number)
-        pulls, failed = self.github.open_review_pulls(self.auto_repos, progress=progress, capacity=capacity)
+        backoff = self._repo_backoff()
+        try:
+            for stale in backoff.prune(self.auto_repos):
+                clear_repo_alert(self.worker.emit, "reviews", stale)
+            due_repos = []
+            for repo in self.auto_repos:
+                if deferred := backoff.is_deferred(repo, self.now):
+                    self.worker.emit(
+                        "repo_backoff_skipped",
+                        scanner="reviews",
+                        assignment=repo,
+                        kind=deferred["kind"],
+                        retry_in_seconds=max(0, int(deferred["next_retry_at"] - self.now)),
+                    )
+                    continue
+                due_repos.append(repo)
+            repo_issues = {}
+            if due_repos:
+                pulls, failed = self.github.open_review_pulls(
+                    due_repos, progress=progress, capacity=capacity, repo_issues=repo_issues,
+                )
+            else:
+                pulls, failed = [], set()
+            for repo in due_repos:
+                if repo not in failed and backoff.record_success(repo):
+                    clear_repo_alert(self.worker.emit, "reviews", repo)
+            permanent = sorted(
+                repo for repo in failed if repo in repo_issues and repo_issues[repo][0] in PERMANENT_KINDS
+            )
+            transient = failed - set(permanent)
+            for repo in permanent:
+                kind, target = repo_issues[repo]
+                entry = backoff.record_unavailable(repo, kind, target, now=self.now)
+                reason = unavailable_reason(repo, kind, target)
+                self.scan["errors"] += 1
+                fields = {
+                    "scanner": "reviews",
+                    "assignment": repo,
+                    "kind": kind,
+                    "reason": reason,
+                    "backoff_seconds": entry["backoff_seconds"],
+                }
+                if target:
+                    fields["renamed_to"] = target
+                self.worker.emit("repo_unavailable", **fields)
+        finally:
+            backoff.save()
         for url in pulls:
             match = SOURCE.fullmatch(url)
             if match and match["kind"] == "pull":
@@ -634,9 +691,9 @@ class ReviewWatch:
                 progress.get("cursors", {}).pop(repo, None)
             self.scan["errors"] += len(overflow)
             self.worker.emit("review_discovery_failed", reason="Review backlog limit exceeded", count=len(overflow))
-        if failed:
-            self.scan["errors"] += len(failed)
-            self.worker.emit("review_discovery_failed", reason="Cannot list open PRs", count=len(failed))
+        if transient:
+            self.scan["errors"] += len(transient)
+            self.worker.emit("review_discovery_failed", reason="Cannot list open PRs", count=len(transient))
 
     def discover(self, *, force):
         """Keep the entire allowed search page so later rotations can reach the remaining PRs."""
@@ -667,6 +724,8 @@ class ReviewWatch:
             if self.slug and self.auto_patterns:
                 self._expand_auto()
                 self._discover_auto(found)
+            elif not self.auto_patterns:
+                prune_scanner_backoff(self.root, "reviews", [], self.worker.emit)
             if self.scan["errors"]:
                 self.scan.update(source="search_failed", found=len(found), excluded=excluded)
                 return found

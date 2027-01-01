@@ -1,4 +1,5 @@
 """Private, revocable PR maintenance assignments discovered by the full monitor."""
+import time
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock
@@ -7,6 +8,14 @@ from .autoresearch_store import _atomic_write_json, _read_json_file
 from .coordination import PR_MAINTENANCE
 from .github import GitHubError, SOURCE
 from .inbox import _repo_allowed
+from .repo_backoff import (
+    PERMANENT_KINDS,
+    RepoBackoff,
+    classify_repository_error,
+    clear_repo_alert,
+    context_digest,
+    unavailable_reason,
+)
 
 
 def _repository(pull, side):
@@ -166,35 +175,67 @@ def assigned_jobs(worker, managed_prs):
                         yielded.add(job.url)
                         yield job
 
-        for entry in scoped:
-            if entry.endswith("/*"):
-                try:
-                    urls = worker.github.assigned_issue_urls(entry, worker.owner)
-                except GitHubError as error:
-                    worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+        backoff = RepoBackoff(root, "assigned_prs", context_key=context_digest(worker.owner, worker.github_app))
+        now = time.time()
+        try:
+            for stale in backoff.prune(scoped):
+                clear_repo_alert(worker.emit, "assigned_prs", stale)
+            for entry in scoped:
+                if entry.endswith("/*"):
+                    try:
+                        urls = worker.github.assigned_issue_urls(entry, worker.owner)
+                    except GitHubError as error:
+                        worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+                        continue
+                    by_repo = {}
+                    # Seed tracked repos so discover_repo reconciles (expiry and
+                    # accepted-merge reporting) even when the search has no hits.
+                    for url in state["pulls"]:
+                        match = SOURCE.fullmatch(url)
+                        if match and match["kind"] == "pull" and _repo_allowed(match["repo"], [entry]) \
+                                and _repo_allowed(match["repo"], config["allowed_repos"]):
+                            by_repo.setdefault(match["repo"].lower(), set())
+                    for url in urls:
+                        match = SOURCE.fullmatch(url)
+                        if not match or match["kind"] != "pull":
+                            continue
+                        repo = match["repo"].lower()
+                        if not _repo_allowed(repo, config["allowed_repos"]):
+                            continue
+                        by_repo.setdefault(repo, set()).add(int(match["number"]))
+                    for repo, numbers in by_repo.items():
+                        yield from discover_repo(repo, numbers)
                     continue
-                by_repo = {}
-                # Seed tracked repos so discover_repo reconciles (expiry and
-                # accepted-merge reporting) even when the search has no hits.
-                for url in state["pulls"]:
-                    match = SOURCE.fullmatch(url)
-                    if match and match["kind"] == "pull" and _repo_allowed(match["repo"], [entry]) \
-                            and _repo_allowed(match["repo"], config["allowed_repos"]):
-                        by_repo.setdefault(match["repo"].lower(), set())
-                for url in urls:
-                    match = SOURCE.fullmatch(url)
-                    if not match or match["kind"] != "pull":
-                        continue
-                    repo = match["repo"].lower()
-                    if not _repo_allowed(repo, config["allowed_repos"]):
-                        continue
-                    by_repo.setdefault(repo, set()).add(int(match["number"]))
-                for repo, numbers in by_repo.items():
-                    yield from discover_repo(repo, numbers)
-                continue
-            try:
-                numbers = set(worker.github.assigned_pull_numbers(entry, worker.owner))
-            except GitHubError as error:
-                worker.emit("assignment_deferred", assignment=entry, reason=str(error))
-                continue
-            yield from discover_repo(entry, numbers)
+                if deferred := backoff.is_deferred(entry, now):
+                    worker.emit(
+                        "repo_backoff_skipped",
+                        scanner="assigned_prs",
+                        assignment=entry,
+                        kind=deferred["kind"],
+                        retry_in_seconds=max(0, int(deferred["next_retry_at"] - now)),
+                    )
+                    continue
+                try:
+                    numbers = set(worker.github.assigned_pull_numbers(entry, worker.owner))
+                except GitHubError as error:
+                    kind, target = classify_repository_error(worker.github, entry, error)
+                    if kind in PERMANENT_KINDS:
+                        record = backoff.record_unavailable(entry, kind, target, now=now)
+                        fields = {
+                            "scanner": "assigned_prs",
+                            "assignment": entry,
+                            "kind": kind,
+                            "reason": unavailable_reason(entry, kind, target),
+                            "backoff_seconds": record["backoff_seconds"],
+                        }
+                        if target:
+                            fields["renamed_to"] = target
+                        worker.emit("repo_unavailable", **fields)
+                    else:
+                        worker.emit("assignment_deferred", assignment=entry, reason=str(error))
+                    continue
+                if backoff.record_success(entry):
+                    clear_repo_alert(worker.emit, "assigned_prs", entry)
+                yield from discover_repo(entry, numbers)
+        finally:
+            backoff.save()
