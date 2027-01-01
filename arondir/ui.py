@@ -264,6 +264,190 @@ def _inline_markdown(text: str) -> str:
     return "".join(out)
 
 
+_TOML_WS = re.compile(r"[ \t]+")
+_TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_TOML_BOOL = re.compile(r"(?:true|false)(?![A-Za-z0-9_-])")
+_TOML_NUM_OR_DATE = re.compile(
+    r"(?:"
+    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?"
+    r"|\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"|[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d[\d_]*)?|inf|nan)"
+    r")(?![A-Za-z0-9_.-])"
+)
+_TOML_PLAIN = re.compile(r'[^\s#"\'=\[\]{},]+')
+
+
+def _scan_toml_multiline_end(line: str, start: int, delim: str) -> int | None:
+    n = len(line)
+    if delim == '"""':
+        j = start
+        while j < n:
+            if line[j] == "\\":
+                j += 2
+            elif line.startswith('"""', j):
+                end = j + 3
+                while end < n and line[end] == '"' and end < j + 5:
+                    end += 1
+                return end
+            else:
+                j += 1
+        return None
+    idx = line.find("'''", start)
+    if idx == -1:
+        return None
+    end = idx + 3
+    while end < n and line[end] == "'" and end < idx + 5:
+        end += 1
+    return end
+
+
+def _scan_toml_single_string(line: str, start: int) -> int:
+    quote = line[start]
+    j = start + 1
+    n = len(line)
+    while j < n:
+        if quote == '"' and line[j] == "\\":
+            j += 2
+        elif line[j] == quote:
+            return j + 1
+        else:
+            j += 1
+    return n
+
+
+def highlight_toml_lines(text: str) -> list[str]:
+    """Highlight TOML source into HTML-safe per-line fragments preserving multiline state."""
+    lines = str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    highlighted: list[str] = []
+    multiline: str | None = None
+    containers: list[str] = []
+
+    for line in lines:
+        out: list[str] = []
+        n = len(line)
+        i = 0
+
+        def emit(cls: str | None, chunk: str) -> None:
+            if not chunk:
+                return
+            escaped = escape(chunk)
+            out.append(f'<span class="{cls}">{escaped}</span>' if cls else escaped)
+
+        if multiline is not None:
+            end = _scan_toml_multiline_end(line, 0, multiline)
+            if end is None:
+                emit("toml-str", line)
+                highlighted.append("".join(out))
+                continue
+            emit("toml-str", line[:end])
+            i = end
+            multiline = None
+
+        expect_key = not containers
+        if i == 0 and not containers:
+            ws = _TOML_WS.match(line, i)
+            if ws:
+                emit(None, ws.group(0))
+                i = ws.end()
+            if i < n and line[i] == "[":
+                double = line.startswith("[[", i)
+                j = i + (2 if double else 1)
+                while j < n:
+                    if line[j] in ('"', "'"):
+                        j = _scan_toml_single_string(line, j)
+                    elif line[j] == "#":
+                        break
+                    elif double and line.startswith("]]", j):
+                        j += 2
+                        break
+                    elif not double and line[j] == "]":
+                        j += 1
+                        break
+                    else:
+                        j += 1
+                emit("toml-section", line[i:j])
+                i = j
+                expect_key = False
+
+        while i < n:
+            ch = line[i]
+            if ch in " \t":
+                ws = _TOML_WS.match(line, i)
+                emit(None, ws.group(0))
+                i = ws.end()
+            elif ch == "#":
+                emit("toml-comment", line[i:])
+                break
+            elif not expect_key and line.startswith(('"""', "'''"), i):
+                delim = line[i:i + 3]
+                end = _scan_toml_multiline_end(line, i + 3, delim)
+                if end is None:
+                    emit("toml-str", line[i:])
+                    multiline = delim
+                    break
+                emit("toml-str", line[i:end])
+                i = end
+            elif ch in ('"', "'"):
+                end = _scan_toml_single_string(line, i)
+                emit("toml-key" if expect_key else "toml-str", line[i:end])
+                i = end
+            elif ch == "=":
+                emit(None, "=")
+                i += 1
+                expect_key = False
+            elif ch in "[{":
+                emit(None, ch)
+                containers.append(ch)
+                expect_key = ch == "{"
+                i += 1
+            elif ch in "]}":
+                emit(None, ch)
+                if containers:
+                    containers.pop()
+                expect_key = False
+                i += 1
+            elif ch == ",":
+                emit(None, ",")
+                expect_key = bool(containers and containers[-1] == "{")
+                i += 1
+            elif expect_key:
+                key = _TOML_BARE_KEY.match(line, i)
+                if key:
+                    emit("toml-key", key.group(0))
+                    i = key.end()
+                else:
+                    emit(None, ch)
+                    i += 1
+            else:
+                boundary = i == 0 or not (line[i - 1].isalnum() or line[i - 1] in "_-")
+                atom = _TOML_BOOL.match(line, i) if boundary else None
+                if atom:
+                    emit("toml-atom", atom.group(0))
+                    i = atom.end()
+                    continue
+                num = _TOML_NUM_OR_DATE.match(line, i) if boundary else None
+                if num:
+                    emit("toml-num", num.group(0))
+                    i = num.end()
+                    continue
+                plain = _TOML_PLAIN.match(line, i)
+                if plain:
+                    emit(None, plain.group(0))
+                    i = plain.end()
+                else:
+                    emit(None, ch)
+                    i += 1
+
+        highlighted.append("".join(out))
+
+    return highlighted
+
+
+def highlight_toml(text: str) -> str:
+    """Highlight TOML source into HTML-safe markup."""
+    return "\n".join(highlight_toml_lines(text))
+
+
 def render_markdown(text: str) -> str:
     """Render headings, lists, quotes, fenced code and paragraphs from agent replies.
 
@@ -281,14 +465,18 @@ def render_markdown(text: str) -> str:
             continue
         if stripped.startswith(("```", "~~~")):
             fence = stripped[:3]
+            lang = stripped[3:].strip().lower()
             body: list[str] = []
             i += 1
             while i < len(lines) and not lines[i].strip().startswith(fence):
                 body.append(lines[i])
                 i += 1
             i += 1  # Closing fence (or EOF for an unclosed block).
-            code = escape("\n".join(body))
-            blocks.append(f'<pre class="markdown-code"><code>{code}</code></pre>')
+            raw_code = "\n".join(body)
+            if lang == "toml":
+                blocks.append(f'<pre class="markdown-code"><code class="language-toml">{highlight_toml(raw_code)}</code></pre>')
+            else:
+                blocks.append(f'<pre class="markdown-code"><code>{escape(raw_code)}</code></pre>')
             continue
         heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
         if heading:

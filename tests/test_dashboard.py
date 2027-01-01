@@ -2290,6 +2290,39 @@ def test_browser_config_messages_scroll_to_latest_on_load_and_update(tmp_path):
     assert result == [True, True]
 
 
+def test_browser_config_editor_updates_toml_highlight_overlay_on_input_scroll_and_reload(tmp_path):
+    from arondir.dashboard_config import _render
+
+    info = dict(config_repo="acme/conf", config_branch="main", config_path="config.toml",
+                github=True, pending=False, initial=False, saved=True, active="x", digest="x")
+    initial_text = "\n".join([f'key_{i} = "val_{i}"' for i in range(40)])
+    reloaded_text = '[reviews]\nenabled = true\n# reloaded\n'
+    initial = _render("csrf", {"revision": "a" * 64, "text": initial_text}, info, dict(latest=0, turns=[], has_earlier=False))
+    reloaded = _render("csrf", {"revision": "b" * 64, "text": reloaded_text}, info, dict(latest=0, turns=[], has_earlier=False))
+    result = _exercise_refresh(tmp_path, initial, [reloaded], """
+        const wrap = find(".config-editor-wrap");
+        const editor = find("#config-text");
+        const code = find("#config-highlight-code");
+        const initialHighlighted = wrap.classList.contains("is-highlighted");
+        editor.value = '[reviews]\\nenabled = false # changed\\n';
+        editor.dispatchEvent(new Event("input", {bubbles: true}));
+        const typedHtml = code.innerHTML;
+        editor.value = Array.from({length: 50}, (_, i) => `item_${i} = ${i}`).join("\\n");
+        editor.dispatchEvent(new Event("input", {bubbles: true}));
+        editor.scrollTop = 120;
+        editor.dispatchEvent(new Event("scroll"));
+        const scrolledTransform = code.style.transform;
+        await click("#config-editor a[data-reload-draft]");
+        return [
+          initialHighlighted,
+          typedHtml.includes('class="toml-section"') && typedHtml.includes('class="toml-atom"') && typedHtml.includes('class="toml-comment"'),
+          scrolledTransform.includes("-120px"),
+          code.innerHTML.includes('class="toml-section"') && code.textContent.includes("# reloaded"),
+        ];
+    """)
+    assert result == [True, True, True, True]
+
+
 def test_overview_renders_direct_pr_links_and_rejects_untrusted_urls(tmp_path):
     from arondir.telemetry import Trace, timestamp
 

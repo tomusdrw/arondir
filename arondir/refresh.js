@@ -4,6 +4,7 @@ const readerToggles = new WeakSet();
 const serverOpen = new WeakSet(main.querySelectorAll("details[open]"));
 const copyLabels = new WeakMap();
 const copyTimers = new WeakMap();
+const renderedToml = new WeakMap();
 let timer;
 let request;
 let failures = 0;
@@ -122,6 +123,219 @@ function update(next, trigger, url) {
       (afterKey !== beforeKey || afterHtml !== beforeHtml || trigger?.matches('button[value="latest"]'))) {
     scrollConfigMessages();
   }
+  syncConfigEditor(main.querySelector("#config-text"));
+}
+
+const TOML_WS = /^[ \t]+/;
+const TOML_BARE_KEY = /^[A-Za-z0-9_-]+/;
+const TOML_BOOL = /^(?:true|false)(?![A-Za-z0-9_-])/;
+const TOML_NUM_OR_DATE = /^(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?|[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d[\d_]*)?|inf|nan))(?![A-Za-z0-9_.-])/;
+const TOML_PLAIN = /^[^\s#"'=\[\]{},]+/;
+
+function scanTomlMultilineEnd(line, start, delim) {
+  const n = line.length;
+  if (delim === '"""') {
+    let j = start;
+    while (j < n) {
+      if (line[j] === "\\") {
+        j += 2;
+      } else if (line.startsWith('"""', j)) {
+        let end = j + 3;
+        while (end < n && line[end] === '"' && end < j + 5) end += 1;
+        return end;
+      } else {
+        j += 1;
+      }
+    }
+    return -1;
+  }
+  const idx = line.indexOf("'''", start);
+  if (idx === -1) return -1;
+  let end = idx + 3;
+  while (end < n && line[end] === "'" && end < idx + 5) end += 1;
+  return end;
+}
+
+function scanTomlSingleString(line, start) {
+  const quote = line[start];
+  let j = start + 1;
+  while (j < line.length) {
+    if (quote === '"' && line[j] === "\\") {
+      j += 2;
+    } else if (line[j] === quote) {
+      return j + 1;
+    } else {
+      j += 1;
+    }
+  }
+  return line.length;
+}
+
+function renderTomlInto(code, text) {
+  const frag = document.createDocumentFragment();
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let multiline = null;
+  const containers = [];
+
+  const emit = (cls, chunk) => {
+    if (!chunk) return;
+    if (!cls) {
+      frag.append(document.createTextNode(chunk));
+      return;
+    }
+    const span = document.createElement("span");
+    span.className = cls;
+    span.textContent = chunk;
+    frag.append(span);
+  };
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    if (idx > 0) frag.append(document.createTextNode("\n"));
+    const line = lines[idx];
+    const n = line.length;
+    let i = 0;
+
+    if (multiline !== null) {
+      const end = scanTomlMultilineEnd(line, 0, multiline);
+      if (end === -1) {
+        emit("toml-str", line);
+        continue;
+      }
+      emit("toml-str", line.slice(0, end));
+      i = end;
+      multiline = null;
+    }
+
+    let expectKey = containers.length === 0;
+    if (i === 0 && containers.length === 0) {
+      const ws = TOML_WS.exec(line);
+      if (ws) {
+        emit(null, ws[0]);
+        i = ws[0].length;
+      }
+      if (i < n && line[i] === "[") {
+        const dbl = line.startsWith("[[", i);
+        let j = i + (dbl ? 2 : 1);
+        while (j < n) {
+          if (line[j] === '"' || line[j] === "'") {
+            j = scanTomlSingleString(line, j);
+          } else if (line[j] === "#") {
+            break;
+          } else if (dbl && line.startsWith("]]", j)) {
+            j += 2;
+            break;
+          } else if (!dbl && line[j] === "]") {
+            j += 1;
+            break;
+          } else {
+            j += 1;
+          }
+        }
+        emit("toml-section", line.slice(i, j));
+        i = j;
+        expectKey = false;
+      }
+    }
+
+    while (i < n) {
+      const ch = line[i];
+      const rest = line.slice(i);
+      if (ch === " " || ch === "\t") {
+        const ws = TOML_WS.exec(rest)[0];
+        emit(null, ws);
+        i += ws.length;
+      } else if (ch === "#") {
+        emit("toml-comment", rest);
+        break;
+      } else if (!expectKey && (line.startsWith('"""', i) || line.startsWith("'''", i))) {
+        const delim = line.slice(i, i + 3);
+        const end = scanTomlMultilineEnd(line, i + 3, delim);
+        if (end === -1) {
+          emit("toml-str", rest);
+          multiline = delim;
+          break;
+        }
+        emit("toml-str", line.slice(i, end));
+        i = end;
+      } else if (ch === '"' || ch === "'") {
+        const end = scanTomlSingleString(line, i);
+        emit(expectKey ? "toml-key" : "toml-str", line.slice(i, end));
+        i = end;
+      } else if (ch === "=") {
+        emit(null, "=");
+        i += 1;
+        expectKey = false;
+      } else if (ch === "[" || ch === "{") {
+        emit(null, ch);
+        containers.push(ch);
+        expectKey = ch === "{";
+        i += 1;
+      } else if (ch === "]" || ch === "}") {
+        emit(null, ch);
+        if (containers.length) containers.pop();
+        expectKey = false;
+        i += 1;
+      } else if (ch === ",") {
+        emit(null, ",");
+        expectKey = containers.length > 0 && containers[containers.length - 1] === "{";
+        i += 1;
+      } else if (expectKey) {
+        const key = TOML_BARE_KEY.exec(rest);
+        if (key) {
+          emit("toml-key", key[0]);
+          i += key[0].length;
+        } else {
+          emit(null, ch);
+          i += 1;
+        }
+      } else {
+        const boundary = i === 0 || !/[A-Za-z0-9_-]/.test(line[i - 1]);
+        const atom = boundary ? TOML_BOOL.exec(rest) : null;
+        if (atom) {
+          emit("toml-atom", atom[0]);
+          i += atom[0].length;
+          continue;
+        }
+        const num = boundary ? TOML_NUM_OR_DATE.exec(rest) : null;
+        if (num) {
+          emit("toml-num", num[0]);
+          i += num[0].length;
+          continue;
+        }
+        const plain = TOML_PLAIN.exec(rest);
+        if (plain) {
+          emit(null, plain[0]);
+          i += plain[0].length;
+        } else {
+          emit(null, ch);
+          i += 1;
+        }
+      }
+    }
+  }
+
+  if (text.endsWith("\n") || text.endsWith("\r")) {
+    frag.append(document.createTextNode(" "));
+  }
+  code.replaceChildren(frag);
+}
+
+function syncConfigScroll(textarea) {
+  const code = textarea?.closest(".config-editor-wrap")?.querySelector("#config-highlight-code");
+  if (!code) return;
+  code.style.transform = `translate(${-textarea.scrollLeft}px, ${-textarea.scrollTop}px)`;
+}
+
+function syncConfigEditor(textarea) {
+  const wrap = textarea?.closest(".config-editor-wrap");
+  const code = wrap?.querySelector("#config-highlight-code");
+  if (!wrap || !code) return;
+  if (renderedToml.get(code) !== textarea.value) {
+    renderTomlInto(code, textarea.value);
+    renderedToml.set(code, textarea.value);
+  }
+  wrap.classList.add("is-highlighted");
+  syncConfigScroll(textarea);
 }
 
 function schedule() {
@@ -206,7 +420,10 @@ async function refresh(url = new URL(location.href), trigger = null, body = null
     }
     notice.remove();
     update(next, trigger, url);
-    if (editor && !body && trigger?.hasAttribute("data-reload-draft")) editor.value = editor.defaultValue;
+    if (editor && !body && trigger?.hasAttribute("data-reload-draft")) {
+      editor.value = editor.defaultValue;
+      syncConfigEditor(editor);
+    }
     failures = 0;
     retryAt = 0;
   } catch {
@@ -295,11 +512,20 @@ main.addEventListener("submit", event => {
   }
 });
 
+main.addEventListener("input", event => {
+  if (event.target.id === "config-text") syncConfigEditor(event.target);
+});
+
+main.addEventListener("scroll", event => {
+  if (event.target.id === "config-text") syncConfigScroll(event.target);
+}, true);
+
 document.addEventListener("visibilitychange", schedule);
 window.addEventListener("popstate", () => {
   if (main.querySelector("#session-log, .run-filters")) refresh();
 });
 window.addEventListener("pagehide", stopRefresh);
 window.addEventListener("pageshow", schedule);
+syncConfigEditor(main.querySelector("#config-text"));
 schedule();
 scrollConfigMessages();
