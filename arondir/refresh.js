@@ -75,10 +75,19 @@ function patch(current, incoming, preservePoll = false) {
   }
 }
 
+function scrollConfigMessages() {
+  const scroller = main.querySelector(".config-messages-scroll") ?? main.querySelector("#config-messages");
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+}
+
 function update(next, trigger, url) {
   const focused = document.activeElement;
   const follow = !trigger && main.querySelector("#session-log") && !main.querySelector("#diagnosis") &&
     window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+  const beforeMessages = main.querySelector("#config-messages");
+  const beforeArticle = beforeMessages?.querySelector(":scope > article:last-of-type");
+  const beforeKey = beforeArticle?.dataset.key ?? beforeMessages?.lastElementChild?.className;
+  const beforeHtml = beforeArticle?.innerHTML ?? beforeMessages?.lastElementChild?.innerHTML;
   // Only the original POST response contains a newly created MCP token.
   const token = main.querySelector("#created-token");
   if (token) (next.querySelector(".ui-toolbar") || next.querySelector(".ui-heading")).after(token.cloneNode(true));
@@ -105,6 +114,14 @@ function update(next, trigger, url) {
     replacement?.focus({ preventScroll: true });
   }
   if (follow) window.scrollTo(0, document.documentElement.scrollHeight);
+  const afterMessages = main.querySelector("#config-messages");
+  const afterArticle = afterMessages?.querySelector(":scope > article:last-of-type");
+  const afterKey = afterArticle?.dataset.key ?? afterMessages?.lastElementChild?.className;
+  const afterHtml = afterArticle?.innerHTML ?? afterMessages?.lastElementChild?.innerHTML;
+  if (!trigger?.matches('button[value^="before-"]') && afterMessages &&
+      (afterKey !== beforeKey || afterHtml !== beforeHtml || trigger?.matches('button[value="latest"]'))) {
+    scrollConfigMessages();
+  }
 }
 
 function schedule() {
@@ -285,3 +302,4 @@ window.addEventListener("popstate", () => {
 window.addEventListener("pagehide", stopRefresh);
 window.addEventListener("pageshow", schedule);
 schedule();
+scrollConfigMessages();

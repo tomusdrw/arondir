@@ -382,7 +382,7 @@ def test_web_editor_channel_access_and_save(editor, tmp_path):
         assert client.get("/api/config").status_code == 503
         with serve_editor(tmp_path, editor):
             page = client.get("/config")
-            assert 'id="config-text"' in page.text and "Configuration agent" in page.text
+            assert 'id="config-text"' in page.text and 'id="config-agent"' in page.text
             assert page.headers["Content-Security-Policy"] == f"{FORM_CSP_HEADER}; {ui.REFRESH_CSP}"
             assert ui.REFRESH_CSP in client.get("/").headers["Content-Security-Policy"]
             assert client.get("/config.js").status_code == 404
