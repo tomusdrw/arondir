@@ -193,10 +193,8 @@ def _conversation(history, draft, merge):
             f'<div class="config-folded-body">{folded_html}</div></details>'
         )
     parts.extend(_turn_article(turn, draft, merge) for turn in active)
-    footer = ['<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text config-chat-clear">Clear</button>']
     if latest > turns[-1]["id"]:
-        footer.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
-    parts.append(f'<div class="config-chat-footer">{"".join(footer)}</div>')
+        parts.append('<button data-refresh class="ui-btn-text" name="action" value="latest">Latest messages</button>')
     return "".join(parts)
 
 
@@ -293,6 +291,13 @@ def _render(
         send_help = "Waiting for the agent to reply…"
     else:
         send_help = "Uses the active local model"
+    clear_bar = (
+        '<div class="config-chat-bar">'
+        '<button id="config-chat-clear" name="action" value="clear" class="ui-btn-text config-chat-clear">Clear</button>'
+        '</div>'
+        if history["turns"]
+        else ""
+    )
     eol = "crlf" if "\r\n" in text else "lf"
     return _heading(info, mcp) + f"""
 <form id="config-editor" method="post" action="/config" autocomplete="off">
@@ -331,6 +336,7 @@ def _render(
     </div>
     <div class="ui-card config-panel" id="config-agent" data-refresh-scope>
       <input type="hidden" name="after" value="{history.get("latest", 0)}">
+      {clear_bar}
       <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
       <div class="field">
         <textarea id="config-message" name="message" rows="2" maxlength="4000" data-preserve
