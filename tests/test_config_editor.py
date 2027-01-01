@@ -1608,3 +1608,95 @@ def test_schema_marks_github_app_fields_host_only():
     assert "host" in app_schema["properties"]["installation_id"]["description"].lower()
     assert "host" in app_schema["properties"]["installations"]["description"].lower()
 
+
+def test_chat_retry_bounds_each_attempt_to_remaining_budget(editor, monkeypatch):
+    draft = editor.active_text
+    now = [100.0]
+    seen_limits = []
+
+    def fake_request_json(profile, messages, *, timeout_limit, max_bytes, retry_format=False):
+        seen_limits.append(timeout_limit)
+        if len(seen_limits) == 1:
+            now[0] += 600.0
+            return {"reply": "Invalid", "text": draft + "broken = ["}
+        return {"reply": "Fixed", "text": draft}
+
+    monkeypatch.setattr(config_editor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(config_editor, "request_json", fake_request_json)
+    result = editor.prepare_chat(
+        {"messages": [{"role": "user", "content": "Fix config"}], "text": draft}
+    )()
+    assert seen_limits == [900, 300]
+    assert result == {"reply": "Fixed", "text": None}
+
+    # If the first attempt exhausts the whole budget, do not start a second call.
+    now[0] = 200.0
+    seen_limits.clear()
+
+    def slow_invalid(profile, messages, *, timeout_limit, max_bytes, retry_format=False):
+        seen_limits.append(timeout_limit)
+        now[0] += 901.0
+        return {"reply": "Invalid", "text": draft + "broken = ["}
+
+    monkeypatch.setattr(config_editor, "request_json", slow_invalid)
+    with pytest.raises(EditorError) as exc_info:
+        editor.prepare_chat(
+            {"messages": [{"role": "user", "content": "Fix config"}], "text": draft}
+        )()
+    assert seen_limits == [900]
+    assert "after 1 attempt" in str(exc_info.value)
+
+
+def test_repair_without_proposal_fails_fast_without_retrying(editor, monkeypatch):
+    draft = editor.active_text + "scan_limit = 0\n"
+    calls = []
+
+    def respond(active, messages):
+        calls.append(messages)
+        return "Need more info", None
+
+    monkeypatch.setattr(config_editor, "_complete", respond)
+    with pytest.raises(EditorError) as exc_info:
+        editor.prepare_chat(
+            {"messages": [{"role": "user", "content": "Repair"}], "text": draft, "repair": True}
+        )()
+    assert exc_info.value.status == 502
+    assert str(exc_info.value) == "The model did not return a repaired draft."
+    assert len(calls) == 1
+
+
+def test_repair_accepts_null_proposal_explanation_for_host_only_lock(editor, monkeypatch):
+    app_text = editor.active_text + (
+        '\n[github]\npr_review = "app"\n[github.app]\nid = 42\ninstallation_id = 123\n'
+    )
+    app_editor = ConfigEditor(editor.path, parse(app_text, editor.path))
+    locked_draft = app_text + "\n[github.app.installations]\nfluffylabs = 200343787\n"
+
+    calls = []
+
+    def direct_explanation(active, messages):
+        calls.append(messages)
+        return "Update host config.toml and reload.", None
+
+    monkeypatch.setattr(config_editor, "_complete", direct_explanation)
+    result = app_editor.prepare_chat(
+        {"messages": [{"role": "user", "content": "Repair"}], "text": locked_draft, "repair": True}
+    )()
+    assert len(calls) == 1
+    assert result == {"reply": "Update host config.toml and reload.", "text": None}
+
+    calls.clear()
+
+    def retry_then_null(active, messages):
+        calls.append(messages)
+        if len(calls) == 1:
+            return "Unchanged", locked_draft
+        return "Update host config.toml.", None
+
+    monkeypatch.setattr(config_editor, "_complete", retry_then_null)
+    result = app_editor.prepare_chat(
+        {"messages": [{"role": "user", "content": "Repair"}], "text": locked_draft, "repair": True}
+    )()
+    assert len(calls) == 2
+    assert result == {"reply": "Update host config.toml.", "text": None}
+

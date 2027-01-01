@@ -130,10 +130,16 @@ def _smtp_settings(email):
     }
 
 
+def _is_deployment_lock(message: str | None) -> bool:
+    return bool(message) and (
+        "must match the deployment" in message or "must match the host path" in message
+    )
+
+
 def _chat_validation_error(exc: EditorError, attempts: int) -> EditorError:
     clean = str(exc).rstrip(".")
     label = "1 attempt" if attempts == 1 else f"{attempts} attempts"
-    if "must match the deployment" in clean or "must match the host path" in clean:
+    if _is_deployment_lock(clean):
         return EditorError(
             exc.status,
             f"The agent's proposal failed validation after {label}: {clean}. "
@@ -157,10 +163,12 @@ def _chat_validation_error(exc: EditorError, attempts: int) -> EditorError:
     )
 
 
-def _complete(active, messages):
+def _complete(active, messages, *, timeout_limit=None):
     try:
         profile = resolve_model(active, "config_editor")
-        answer = request_json(profile, messages, timeout_limit=900, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
+        budget = active.get("_attempt_timeout", _CHAT_RETRY_BUDGET_SECONDS)
+        limit = max(1, min(_CHAT_RETRY_BUDGET_SECONDS, timeout_limit if timeout_limit is not None else budget))
+        answer = request_json(profile, messages, timeout_limit=limit, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
         reply, proposal = answer["reply"], answer["text"]
         if not isinstance(reply, str) or not reply.strip() or (proposal is not None and not isinstance(proposal, str)):
             raise ValueError
@@ -546,23 +554,26 @@ class ConfigEditor:
             current_turns = turns
             deadline = time.monotonic() + _CHAT_RETRY_BUDGET_SECONDS
             errors = []
+            last_error = None
             while True:
-                reply, proposal = _complete(active, current_turns)
+                remaining = int(deadline - time.monotonic())
+                if errors and remaining < 1:
+                    raise _chat_validation_error(last_error, len(errors)) from None
+                attempt_active = active | {"_attempt_timeout": min(_CHAT_RETRY_BUDGET_SECONDS, max(1, remaining))}
+                reply, proposal = _complete(attempt_active, current_turns)
                 try:
                     self._check_text(reply)
                     if proposal is not None:
                         self.validate(proposal)
-                    elif repair:
-                        raise EditorError(502, "The model did not return a repaired draft.")
-                    return {"reply": reply, "text": proposal if proposal != text else None}
                 except EditorError as exc:
+                    last_error = exc
                     detail = (
                         f"Line {exc.line}: {exc}"
                         if exc.line and f"line {exc.line}" not in str(exc).lower()
                         else str(exc)
                     )
                     errors.append(detail)
-                    if len(errors) >= _MAX_CHAT_ATTEMPTS or time.monotonic() >= deadline:
+                    if len(errors) >= _MAX_CHAT_ATTEMPTS or int(deadline - time.monotonic()) < 1:
                         raise _chat_validation_error(exc, len(errors)) from None
                     # Carry validation feedback only, never unvalidated model output.
                     feedback = "\n".join(f"Attempt {i}: {item}" for i, item in enumerate(errors, 1))
@@ -575,5 +586,12 @@ class ConfigEditor:
                         "to update it on the host."
                     )
                     current_turns = [{"role": "system", "content": retry_prompt}, *turns[1:]]
+                    continue
+                deployment_locked = _is_deployment_lock(error) or (
+                    bool(errors) and _is_deployment_lock(errors[-1])
+                )
+                if proposal is None and repair and not deployment_locked:
+                    raise EditorError(502, "The model did not return a repaired draft.")
+                return {"reply": reply, "text": proposal if proposal != text else None}
 
         return finish
