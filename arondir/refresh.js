@@ -75,10 +75,19 @@ function patch(current, incoming, preservePoll = false) {
   }
 }
 
+function scrollConfigMessages() {
+  const messages = main.querySelector("#config-messages");
+  if (messages) messages.scrollTop = messages.scrollHeight;
+}
+
 function update(next, trigger, url) {
   const focused = document.activeElement;
   const follow = !trigger && main.querySelector("#session-log") && !main.querySelector("#diagnosis") &&
     window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2;
+  const beforeMessages = main.querySelector("#config-messages");
+  const beforeLast = beforeMessages?.lastElementChild;
+  const beforeKey = beforeLast?.dataset.key;
+  const beforeHtml = beforeLast?.innerHTML;
   // Only the original POST response contains a newly created MCP token.
   const token = main.querySelector("#created-token");
   if (token) (next.querySelector(".ui-toolbar") || next.querySelector(".ui-heading")).after(token.cloneNode(true));
@@ -105,6 +114,12 @@ function update(next, trigger, url) {
     replacement?.focus({ preventScroll: true });
   }
   if (follow) window.scrollTo(0, document.documentElement.scrollHeight);
+  const afterLast = main.querySelector("#config-messages")?.lastElementChild;
+  if (!trigger?.matches('button[value^="before-"]') && afterLast &&
+      (afterLast.dataset.key !== beforeKey || afterLast.innerHTML !== beforeHtml ||
+       trigger?.matches('button[value="latest"]'))) {
+    scrollConfigMessages();
+  }
 }
 
 function schedule() {
@@ -285,3 +300,4 @@ window.addEventListener("popstate", () => {
 window.addEventListener("pagehide", stopRefresh);
 window.addEventListener("pageshow", schedule);
 schedule();
+scrollConfigMessages();

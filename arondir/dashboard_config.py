@@ -104,17 +104,23 @@ def _proposal(turn, draft):
     if "latest" in turn["result"] and _matches(turn, draft):
         control = (f'<button class="btn-sm" name="action" value="use-{turn["id"]}">'
                    'Use merged draft</button>')
+        open_diff = True
     elif draft["text"] == proposed:
         control = status_pill("In editor", icon_name="check")
+        open_diff = False
     elif _matches(turn, draft):
         control = (f'<button class="ui-btn-secondary btn-sm" name="action" value="use-{turn["id"]}">'
                    'Apply to editor</button>')
+        open_diff = True
     else:
         control = '<p class="help">Draft changed. Ask the agent for an updated proposal.</p>'
-    return (
-        '<div class="config-proposal"><pre class="config-diff">' + "\n".join(diff) + '</pre>'
-        f'{control}<details><summary>Full proposal{_CHEVRON}</summary><pre>{escape(proposed)}</pre></details></div>'
-    )
+        open_diff = False
+    diff_pre = '<pre class="config-diff">' + "\n".join(diff) + '</pre>'
+    full_details = f'<details><summary>Full proposal{_CHEVRON}</summary><pre>{escape(proposed)}</pre></details>'
+    if open_diff:
+        return f'<div class="config-proposal">{diff_pre}{control}{full_details}</div>'
+    diff_details = f'<details><summary>Show diff{_CHEVRON}</summary>{diff_pre}</details>'
+    return f'<div class="config-proposal config-proposal-compact">{control}{diff_details}{full_details}</div>'
 
 
 def _merge_review(turn, draft):
@@ -299,14 +305,11 @@ def _render(
       <div class="config-view-tabs" role="tablist" aria-label="Editor view">
         <input type="radio" name="config-view" id="config-view-file" value="file" checked form="">
         <input type="radio" name="config-view" id="config-view-reference" value="reference" form="">
-        <label for="config-view-file" role="tab" aria-controls="config-file-pane">Config file</label>
+        <label for="config-view-file" role="tab" aria-controls="config-file-pane">{icon("file")}<span>{escape(info["config_path"])}</span></label>
         <label for="config-view-reference" role="tab" aria-controls="config-reference">Reference</label>
+        {refresh_link("/config", "Reload file", title="Discard edits and reload from Git", reload_draft=True)}
       </div>
       <div class="config-pane" id="config-file-pane" role="tabpanel">
-        <div class="config-toolbar">
-          <h2>{icon("file")}<label for="config-text">{escape(info["config_path"])}</label></h2>
-          {refresh_link("/config", "Reload file", title="Discard edits and reload from Git", reload_draft=True)}
-        </div>
         <textarea id="config-text" name="text" aria-label="Configuration TOML" wrap="off" spellcheck="false"
           autocapitalize="off" aria-describedby="config-help" data-preserve-poll>
 {escape(text)}</textarea>
@@ -328,12 +331,14 @@ def _render(
     </div>
     <div class="ui-card config-panel" id="config-agent" data-refresh-scope>
       <input type="hidden" name="after" value="{history.get("latest", 0)}">
-      <div class="config-toolbar"><h2>{icon("chat")}Configuration agent</h2>{clear}</div>
       <div id="config-messages" role="log" aria-label="Conversation">{_conversation(history, draft, merge)}</div>
       <div class="field">
-        <label for="config-message">Ask about this draft or describe a change</label>
-        <textarea id="config-message" name="message" rows="3" maxlength="4000" data-preserve
-          placeholder="What should change?">
+        <div class="config-composer-head">
+          <label for="config-message">{icon("chat")}Configuration agent</label>
+          {clear}
+        </div>
+        <textarea id="config-message" name="message" rows="2" maxlength="4000" data-preserve
+          placeholder="Ask about this draft or describe a change…">
 {escape(message)}</textarea>
         <div class="config-send">
           <span class="help">{escape(send_help)}</span>

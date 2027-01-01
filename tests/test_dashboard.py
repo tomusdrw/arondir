@@ -2255,6 +2255,41 @@ def test_browser_scoped_check_keeps_url_and_non_reload_check_preserves_draft(tmp
     assert result == [True, "Done", "version = 42", "a" * 64, False]
 
 
+def test_browser_config_messages_scroll_to_latest_on_load_and_update(tmp_path):
+    from arondir.dashboard_config import _render
+
+    info = dict(config_repo="acme/conf", config_branch="main", config_path="config.toml",
+                github=True, pending=False, initial=False, saved=True, active="x", digest="x")
+    draft = {"revision": "a" * 64, "text": "version = 1"}
+    turns = [
+        dict(id=i, message=f"Question {i}", draft="version = 1", revision="a" * 64, error=None,
+             result=dict(reply=f"Reply {i}\n\n" + ("Line\n" * 6), text=""))
+        for i in range(1, 7)
+    ]
+    initial = _render(
+        "csrf", draft, info,
+        dict(latest=7, folded_through=0, has_earlier=False,
+             turns=[*turns, dict(id=7, message="Latest Q", draft="version = 1", revision="a" * 64, error=None, result=None)]),
+    )
+    replied = _render(
+        "csrf", draft, info,
+        dict(latest=7, folded_through=0, has_earlier=False,
+             turns=[*turns, dict(id=7, message="Latest Q", draft="version = 1", revision="a" * 64, error=None,
+                                 result=dict(reply="Final reply\n\n" + ("More\n" * 8), text=""))]),
+    )
+    result = _exercise_refresh(tmp_path, initial, [replied], """
+        const box = find("#config-messages");
+        const initialAtBottom = box.scrollHeight > box.clientHeight &&
+          Math.abs(box.scrollHeight - box.clientHeight - box.scrollTop) <= 2;
+        box.scrollTop = 0;
+        await click('#config-messages button[value="latest"]');
+        const afterAtBottom = box.scrollHeight > box.clientHeight &&
+          Math.abs(box.scrollHeight - box.clientHeight - box.scrollTop) <= 2;
+        return [initialAtBottom, afterAtBottom];
+    """)
+    assert result == [True, True]
+
+
 def test_overview_renders_direct_pr_links_and_rejects_untrusted_urls(tmp_path):
     from arondir.telemetry import Trace, timestamp
 

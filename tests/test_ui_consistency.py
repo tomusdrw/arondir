@@ -466,3 +466,23 @@ def test_config_render_is_chronological_and_reference_is_a_tab(tmp_path):
     assert "<strong>First</strong> reply" in page
     assert "body:has(.config-layout) .wrap" in ui.STYLE
     assert "main:has(.config-layout)" in ui.STYLE
+    assert "config-toolbar" not in page
+
+    applied = _render(
+        "csrf", {"revision": "a" * 64, "text": "version = 2"}, info,
+        dict(latest=1, folded_through=0, has_earlier=False, turns=[
+            dict(id=1, message="Bump", draft="version = 1", revision="a" * 64, error=None,
+                 result=dict(reply="Done", text="version = 2")),
+        ]),
+    )
+    assert "config-proposal-compact" in applied
+    assert "In editor" in applied and "<summary>Show diff" in applied
+    pending_apply = _render(
+        "csrf", {"revision": "a" * 64, "text": "version = 1"}, info,
+        dict(latest=1, folded_through=0, has_earlier=False, turns=[
+            dict(id=1, message="Bump", draft="version = 1", revision="a" * 64, error=None,
+                 result=dict(reply="Ready", text="version = 2")),
+        ]),
+    )
+    assert "config-proposal-compact" not in pending_apply
+    assert "Apply to editor" in pending_apply
