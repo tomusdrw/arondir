@@ -30,9 +30,19 @@ from .autoresearch_store import (
     is_cancelled,
     list_inbox_jobs,
 )
+from .config import MERGE_METHODS
 from .job_queue import GitQueue, QueueOrder, queue_lock
-from arondir.github_auth import app_for, github_env
-from arondir.inbox import InboxWorker
+from .repo_backoff import (
+    PERMANENT_KINDS,
+    RepoBackoff,
+    classify_repository_error,
+    clear_repo_alert,
+    context_digest,
+    prune_scanner_backoff,
+    unavailable_reason,
+)
+from arondir.github_auth import GitHubError, app_for, github_env
+from arondir.inbox import InboxWorker, _repo_allowed
 from arondir.mcp_store import McpStoreMixin
 
 READY = "ready_for_implementation"
@@ -49,11 +59,14 @@ SOURCE = re.compile(
     r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)/?",
     re.IGNORECASE | re.ASCII,
 )
+_SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 SPEC_PATH = re.compile(r"[^./][^/]*/requirements/[^/]+\.md")
 CONTROL = (
     "status", "claimed_by", "claimed_at", "implementation_status", "implementation_pr",
     "review_url", "review_head", "review_head_sha", "reviewed_head_sha", "reviewed_sha", "review_outcome",
     "review_history", "review_round", "reviewed_at", "merged_at", "last_checked_at", "blocker",
+    "delivery_mode", "delivery_stage", "stage_round", "merged_prs",
+    "beta_comment_id", "last_seen_comment_id", "auto_merge",
 )
 TERMINAL = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn"}
 _INBOX_META_FIELDS = (
@@ -110,6 +123,47 @@ def _source(value, expected):
     if not match or match[2].lower() != expected:
         raise ValueError(f"expected a canonical GitHub {expected} URL")
     return f"https://github.com/{_repo(match[1]).lower()}/{expected}/{match[3]}"
+
+
+def _sanitize_issue_title(raw):
+    text = raw if isinstance(raw, str) else ""
+    cleaned = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in text)
+    return " ".join(cleaned.split())[:256] or "Untitled issue"
+
+
+def _validate_merged_prs(value, repo):
+    if not isinstance(value, list):
+        raise ValueError("invalid merged_prs")
+    prefix = f"https://github.com/{repo}/pull/"
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("invalid merged_prs")
+        rnd = item.get("round")
+        if type(rnd) is not int or rnd < 1:
+            raise ValueError("invalid merged_prs")
+        url = _source(item.get("url"), "pull")
+        if not url.startswith(prefix):
+            raise ValueError("merged_prs URL is outside the target repository")
+        number = item.get("number")
+        if type(number) is not int or number < 1 or str(number) != url.rsplit("/", 1)[-1]:
+            raise ValueError("invalid merged_prs")
+        head_sha = item.get("head_sha")
+        if not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
+            raise ValueError("invalid merged_prs")
+        merge_commit_sha = item.get("merge_commit_sha")
+        if merge_commit_sha is not None and (
+            not isinstance(merge_commit_sha, str) or not _SHA.fullmatch(merge_commit_sha)
+        ):
+            raise ValueError("invalid merged_prs")
+        merged_at = item.get("merged_at")
+        if not isinstance(merged_at, (str, datetime)) or (isinstance(merged_at, str) and not merged_at.strip()):
+            raise ValueError("invalid merged_prs")
+        title = item.get("title")
+        if not isinstance(title, str) or "\x00" in title:
+            raise ValueError("invalid merged_prs")
+        merge_method = item.get("merge_method")
+        if merge_method is not None and (not isinstance(merge_method, str) or merge_method not in MERGE_METHODS):
+            raise ValueError("invalid merged_prs")
 
 
 class _UniqueLoader(yaml.SafeLoader):
@@ -590,10 +644,23 @@ class Store(McpStoreMixin):
                 valid = type(value) is int and value >= 0
             elif field in {"claimed_at", "reviewed_at", "merged_at", "last_checked_at"}:
                 valid = isinstance(value, (str, datetime))
+            elif field == "delivery_mode":
+                valid = isinstance(value, str) and value in {"standard", "staged"}
+            elif field == "delivery_stage":
+                valid = isinstance(value, str) and value in {"beta", "release"}
+            elif field in {"stage_round", "beta_comment_id", "last_seen_comment_id"}:
+                valid = type(value) is int and value >= 1
+            elif field == "auto_merge":
+                valid = type(value) is bool
+            elif field == "merged_prs":
+                _validate_merged_prs(value, repo)
+                valid = True
             else:
                 valid = isinstance(value, str)
             if not valid:
                 raise ValueError(f"invalid {field}")
+        if meta.get("delivery_stage") is not None and meta.get("delivery_mode") != "staged":
+            raise ValueError("delivery_stage requires delivery_mode: staged")
         if "publish_review" in meta and not isinstance(meta["publish_review"], bool):
             raise ValueError("publish_review must be a boolean")
         if meta.get("implementation_pr") and not _source(meta["implementation_pr"], "pull").startswith(
@@ -702,6 +769,7 @@ class Store(McpStoreMixin):
         status = job.meta.get("status")
         return job.meta["work_type"] in work_types and not cls._is_terminal(job) and (
             stage in {"pr_open", "merge_ready", "review_followup"}
+            or (stage == "in_beta" and job.meta.get("delivery_mode") == "staged")
             or cls._is_followup(job)
             or bool(job.meta.get("implementation_pr"))
             or job.meta["work_type"] == PR_MAINTENANCE
@@ -709,12 +777,246 @@ class Store(McpStoreMixin):
             and (status == "needs_clarification" or status == ACTIVE and stage == "blocked")
         )
 
+    def _discover_intake_candidates(self, github, auto_intake, *, backoff=None, now=None):
+        candidates: dict[str, tuple[str, int, dict | None]] = {}
+        clock = time() if now is None else float(now)
+        for scope in auto_intake:
+            if backoff is not None and (deferred := backoff.is_deferred(scope, clock)):
+                self.emit(
+                    "repo_backoff_skipped",
+                    scanner="issue_intake",
+                    assignment=scope,
+                    kind=deferred["kind"],
+                    retry_in_seconds=max(0, int(deferred["next_retry_at"] - clock)),
+                )
+                continue
+            try:
+                if scope.endswith("/*"):
+                    for raw_url in github.assigned_issue_urls(scope, self.owner):
+                        match = SOURCE.fullmatch(raw_url.rstrip("/")) if isinstance(raw_url, str) else None
+                        if not match or match[2].lower() != "issues":
+                            continue
+                        repo = _repo(match[1]).lower()
+                        if not _repo_allowed(repo, self.allowed):
+                            continue
+                        number = int(match[3])
+                        candidates.setdefault(f"https://github.com/{repo}/issues/{number}", (repo, number, None))
+                else:
+                    repo = _repo(scope).lower()
+                    if not _repo_allowed(repo, self.allowed):
+                        continue
+                    for item in github.assigned(repo, self.owner):
+                        if not isinstance(item, dict) or "pull_request" in item:
+                            continue
+                        number = item.get("number")
+                        if type(number) is not int or number < 1:
+                            continue
+                        url = f"https://github.com/{repo}/issues/{number}"
+                        existing = candidates.get(url)
+                        if existing is None or existing[2] is None:
+                            candidates[url] = (repo, number, item)
+            except GitHubError as error:
+                if backoff is not None:
+                    kind, target = classify_repository_error(github, scope, error)
+                    if kind in PERMANENT_KINDS:
+                        entry = backoff.record_unavailable(scope, kind, target, now=clock)
+                        backoff.save()
+                        reason = unavailable_reason(scope, kind, target)
+                        fields = {
+                            "scanner": "issue_intake",
+                            "assignment": scope,
+                            "kind": kind,
+                            "reason": reason,
+                            "backoff_seconds": entry["backoff_seconds"],
+                        }
+                        if target:
+                            fields["renamed_to"] = target
+                        self.emit("repo_unavailable", **fields)
+                        continue
+                self.emit("intake_deferred", scope=scope, reason=str(error))
+                continue
+            except ValueError as error:
+                self.emit("intake_deferred", scope=scope, reason=str(error))
+                continue
+            if backoff is not None and backoff.record_success(scope):
+                backoff.save()
+                clear_repo_alert(self.emit, "issue_intake", scope)
+        return candidates
+
+    def sync_issue_intake(self, github, *, now=None) -> list[str]:
+        """Create spec files for newly assigned issues in auto_intake_repos."""
+        issues_cfg = self.config.get("issues") or {}
+        auto_intake = [p.lower() for p in (issues_cfg.get("auto_intake_repos") or [])]
+        scan_limit = int(self.config.get("scan_limit", 20))
+        root = Path(self.config["data_dir"]) if self.config.get("data_dir") else None
+        ctx = context_digest(self.owner, getattr(github, "app", None))
+        if not self.url or not auto_intake or scan_limit < 1:
+            prune_scanner_backoff(root, "issue_intake", [], self.emit, context_key=ctx)
+            return []
+        clock = time() if now is None else float(now)
+        backoff = RepoBackoff(root, "issue_intake", context_key=ctx)
+        try:
+            stale_repos = backoff.prune(auto_intake)
+            if stale_repos:
+                backoff.save()
+                for stale in stale_repos:
+                    clear_repo_alert(self.emit, "issue_intake", stale)
+            candidates = self._discover_intake_candidates(github, auto_intake, backoff=backoff, now=clock)
+        finally:
+            backoff.save()
+        if not candidates:
+            return []
+        staged_repos = [p.lower() for p in (issues_cfg.get("staged_repos") or [])]
+        auto_merge_repos = [p.lower() for p in (issues_cfg.get("auto_merge_repos") or [])]
+        owner_low = self.owner.lower()
+        created: list[str] = []
+        with self._specs_lock, self._git() as git:
+            list(self._queued(git))
+            existing_paths = set(git.specs())
+            unknown = []
+            for url, (repo, number, prefetched) in candidates.items():
+                owner, name = repo.split("/", 1)
+                path = f"{owner}--{name}/requirements/issue-{number}.md"
+                if url in self.known_issue_urls or path in existing_paths:
+                    continue
+                unknown.append((url, repo, number, path, prefetched))
+            batch = unknown[:scan_limit]
+            # Batch-fetch details per repository for wildcard candidates lacking inline issue dicts.
+            batched_by_repo: dict[str, dict[int, dict]] = {}
+            missing_repos = sorted({repo for _, repo, _, _, prefetched in batch if prefetched is None})
+            for repo in missing_repos:
+                try:
+                    assigned_items = github.assigned(repo, self.owner)
+                except GitHubError as error:
+                    self.emit("intake_deferred", scope=repo, reason=str(error))
+                    continue
+                by_num: dict[int, dict] = {}
+                for item in assigned_items:
+                    if isinstance(item, dict) and "pull_request" not in item and type(item.get("number")) is int:
+                        by_num[item["number"]] = item
+                batched_by_repo[repo] = by_num
+
+            for url, repo, number, path, prefetched in batch:
+                if url in self.known_issue_urls or path in existing_paths:
+                    continue
+                issue = prefetched
+                if issue is None:
+                    repo_items = batched_by_repo.get(repo)
+                    if repo_items is not None:
+                        issue = repo_items.get(number)
+                    if issue is None:
+                        try:
+                            issue = github.issue(repo, number)
+                        except GitHubError as error:
+                            self.emit("intake_deferred", scope=repo, issue=url, reason=str(error))
+                            continue
+                if not isinstance(issue, dict) or str(issue.get("state") or "").lower() != "open":
+                    continue
+                if "pull_request" in issue:
+                    continue
+                assignees = {
+                    str(entry.get("login") or "").lower()
+                    for entry in (issue.get("assignees") or [])
+                    if isinstance(entry, dict)
+                }
+                if owner_low not in assignees:
+                    continue
+                title = _sanitize_issue_title(issue.get("title"))
+                frontmatter = {
+                    "work_type": "implementation",
+                    "target_repo": repo,
+                    "source_issue_url": url,
+                    "status": READY,
+                }
+                if _repo_allowed(repo, staged_repos):
+                    frontmatter["delivery_mode"] = "staged"
+                    frontmatter["delivery_stage"] = "beta"
+                    frontmatter["stage_round"] = 1
+                if _repo_allowed(repo, auto_merge_repos):
+                    frontmatter["auto_merge"] = True
+                self._meta(frontmatter)
+                content = f"---\n{yaml.safe_dump(frontmatter, sort_keys=False)}---\nImplement GitHub issue #{number}: {title}.\n"
+                for _ in range(4):
+                    if git.write(path, content, message=f"Intake {repo}#{number}", create=True):
+                        self.known_issue_urls.add(url)
+                        existing_paths.add(path)
+                        created.append(path)
+                        self.emit("intake_created", path=path, repo=repo, issue=url)
+                        break
+                    list(self._queued(git))
+                    existing_paths = set(git.specs())
+                    if url in self.known_issue_urls or path in existing_paths:
+                        break
+                else:
+                    self.emit(
+                        "intake_deferred",
+                        scope=repo,
+                        issue=url,
+                        reason="coordination branch changed repeatedly during intake",
+                    )
+                    break
+        return created
+
     def _ready(self, job):
         return job.meta.get("status") == READY and (
             not job.meta.get("claimed_by") or self._owned(job)
         )
 
+    @staticmethod
+    def _staged_beta_summary(job) -> dict:
+        meta = job.meta
+        repo = meta["target_repo"]
+        issue_url = meta.get("source_issue_url") or ""
+        merged_prs = []
+        for item in meta.get("merged_prs") or []:
+            if not isinstance(item, dict):
+                continue
+            merged_prs.append({
+                "round": int(item.get("round") or 1),
+                "number": int(item["number"]),
+                "url": str(item["url"]),
+                "title": str(item.get("title") or "")[:256],
+                "merged_at": str(item.get("merged_at") or ""),
+            })
+        title = ""
+        if merged_prs and merged_prs[-1]["title"]:
+            title = merged_prs[-1]["title"]
+        elif issue_url:
+            title = f"Issue #{issue_url.rstrip('/').rsplit('/', 1)[-1]}"
+        else:
+            title = f"Staged issue ({repo})"
+        updated_at = meta.get("last_checked_at") or (merged_prs[-1]["merged_at"] if merged_prs else "") or meta.get("claimed_at") or ""
+        return {
+            "key": job.key,
+            "repo": repo,
+            "issue_url": issue_url,
+            "title": title[:256],
+            "stage_round": int(meta.get("stage_round") or 1),
+            "updated_at": str(updated_at),
+            "merged_prs": merged_prs,
+        }
+
+    def _publish_staged_issues(self, jobs) -> None:
+        rows = [
+            self._staged_beta_summary(job)
+            for job in jobs
+            if self._owned(job)
+            and not self._is_terminal(job)
+            and job.meta.get("delivery_mode") == "staged"
+            and job.meta.get("implementation_status") == "in_beta"
+        ]
+        public_dir = self.inbox.public_state_dir
+        path = public_dir / "staged-issues.json"
+        with self._specs_lock:
+            self.inbox_dir.mkdir(parents=True, exist_ok=True)
+            with queue_lock(self.inbox_dir):
+                if not rows and not path.exists():
+                    return
+                public_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(public_dir, "staged-issues.json", {"issues": rows})
+
     def _git_queue(self, jobs):
+        self._publish_staged_issues(jobs)
         return GitQueue(self.inbox, [job for job in jobs if self._ready(job)])
 
     def _apply_git_cancellations(self, git, jobs, queue):
@@ -1015,6 +1317,8 @@ class Store(McpStoreMixin):
                     job.meta = self._meta({
                         key: value for key, value in updated.items() if key not in changes or value is not None
                     })
+                    if job.meta.get("delivery_mode") == "staged" or "delivery_mode" in changes:
+                        self._publish_staged_issues(sorted(self._queued(git), key=self._sort))
                     return
         raise RuntimeError("coordination branch changed repeatedly during update")
 

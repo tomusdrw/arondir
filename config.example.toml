@@ -38,7 +38,9 @@ toolchains = []
 # Loopback endpoints allow http or https; remote endpoints require https.
 # Supply API keys via host environment variables referenced by api_key_env, never in TOML.
 # Named repo groups, referenced as group:<name> in allowed_repos,
-# pr_maintenance.auto_merge_assigned_prs, reviews.trusted_repos and reviews.auto_review_repos.
+# pr_maintenance.auto_merge_assigned_prs, issues.auto_intake_repos,
+# issues.staged_repos, issues.auto_merge_repos, reviews.trusted_repos
+# and reviews.auto_review_repos.
 # Entries are exact repos or owner/* patterns; a wildcard opt-in is only
 # accepted when allowed_repos contains the same owner/* pattern.
 [repo_groups]
@@ -53,6 +55,20 @@ auto_merge_assigned_prs = []  # Example: ["example-org/widget", "group:core"]
 # Optional. GitHub App bot logins (ending in [bot]) whose inline PR review comments
 # and change requests are trusted during PR maintenance despite author_association NONE.
 trusted_review_bots = []  # Example: ["wp-kodus[bot]"]
+
+# Optional per-repo GitHub issue intake, staged beta -> release delivery, and auto-merge.
+# Repositories outside these lists keep the standard manual-spec, single-PR workflow.
+[issues]
+# Repositories where open issues assigned to owner are automatically added to specs_url.
+auto_intake_repos = []  # Example: ["example-org/widget", "group:core"]
+# Repositories using staged beta delivery (Ref #N -> in_beta conversation -> Closes #N).
+staged_repos = []       # Example: ["example-org/widget"]
+# Repositories where spec-backed PRs auto-merge once CI, review threads, and app review pass.
+auto_merge_repos = []   # Example: ["example-org/widget"]
+auto_merge_require_checks = true
+merge_check_settle_seconds = 60
+default_merge_method = "squash"  # squash | merge | rebase
+beta_label = "in-beta"           # Set "" to disable automatic label updates.
 
 [endpoints.local]
 url = "http://127.0.0.1:8080/v1"

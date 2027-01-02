@@ -4,7 +4,7 @@
 
 Arondir is a self-hosted coding agent that turns Markdown specifications into GitHub pull requests. It uses OpenCode with a local model to plan changes, edit code, and run project checks. It can also review pull requests, follow up on CI failures and review feedback, and run autonomous [`pi-autoresearch` optimization loops](#autoresearch-optimization-loops).
 
-Start with [Chat](#draft-a-task-in-chat), try a [manual assignment](#feed-an-assignment) in a disposable repository, [assign a PR for fixes and merging](#maintain-and-merge-assigned-prs), [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
+Start with [Chat](#draft-a-task-in-chat), try a [manual assignment](#feed-an-assignment) in a disposable repository, [assign a PR for fixes and merging](#maintain-and-merge-assigned-prs), [run a staged GitHub issue workflow](#staged-github-issue-workflow-beta--release), [enable automatic PR reviews](#automatic-pr-reviews), use a private Git repository as a queue, or [delegate work over MCP](#mcp-server-for-external-coding-agents).
 
 ## Companion projects
 
@@ -280,6 +280,48 @@ Open review threads, outstanding change requests, required reviews, failing or p
 
 This setting works without an MCP session. The shared `[mcp]` settings `allow_pr_maintenance`, `default_merge_method` (default `squash`), `allowed_merge_methods`, `auto_merge_require_checks` (default `true`) and `merge_check_settle_seconds` apply. MCP clients still need their own merge permission. See **Tasks → Monitoring** for progress. Recovery state stays in the worker's private `assigned-prs.json`.
 
+### Staged GitHub issue workflow (beta → release)
+
+Opt individual repositories into an AI-first GitHub issue workflow under `[issues]` without changing behavior for other repositories. All three lists accept exact `owner/repo` names, `owner/*` patterns, or `group:<name>` references bounded by `allowed_repos`:
+
+```toml
+[github]
+default = "user"
+implementation = "user"
+pr_review = "app"
+
+[pr_maintenance]
+trusted_review_bots = ["arondir-bot[bot]"]
+
+[reviews]
+enabled = true
+auto_review_repos = ["example-org/widget"]
+owner = true
+
+[issues]
+auto_intake_repos = ["example-org/widget"]
+staged_repos = ["example-org/widget"]
+auto_merge_repos = ["example-org/widget"]
+auto_merge_require_checks = true
+merge_check_settle_seconds = 60
+default_merge_method = "squash"
+beta_label = "in-beta"
+```
+
+1. **Assign an issue to `owner`:** On `arondir run`, `auto_intake_repos` automatically creates `<owner>--<repo>/requirements/issue-<N>.md` in `specs_url` (one spec file per issue, preserving full Git history across rounds).
+2. **Beta PR (`Ref #N`):** In `staged_repos`, Round 1 opens a PR referencing the issue (`Ref #N`) without closing it. `arondir-bot` receives linked `Ref #N` issues (tagged `closing: false`) so repo-level rules in `.arondir/reviews/` can verify feature-flag gating.
+3. **Guarded auto-merge:** In `auto_merge_repos`, Arondir merges once CI is green, all review threads are resolved, the issue is still open and assigned to `owner`, and—when the repo is also in `reviews.auto_review_repos`—the reviewing GitHub App has posted `APPROVED` on the exact current `head` SHA.
+4. **Natural conversation in `in_beta`:** After a beta PR merges, Arondir records the merged PR in the spec, adds `beta_label` (best-effort), posts a short human-style update comment, and monitors the issue. Collaborators (`OWNER`, `MEMBER`, `COLLABORATOR`, non-bot `User`) reply in plain language—no slash commands needed:
+   - Casual discussion (`"still testing"`) is ignored without spam (`wait`).
+   - Questions get a natural reply (`reply`).
+   - Change requests open a follow-up `Ref #N` PR on branch `arondir/<key>-r<round>` with controller-extracted diffs of prior merged PRs (`iterate`).
+   - Clear approval to ship opens a final `Closes #N` PR removing the beta gate only for this issue's changes (`release`, requiring `confidence == "high"`—ambiguous approval asks for confirmation first). Merging removes `beta_label`, closes the issue, and completes the spec.
+5. **Pause or stop:** Unassigning `owner` pauses work immediately; closing the issue marks the spec `issue_closed` and removes `beta_label`. Closing an unmerged follow-up PR in Round 2+ returns the spec to `in_beta` so already-merged beta changes are never stranded. Active `in_beta` specs and their merged PR links appear in the **In beta** section on **Tasks → Overview** (`/`) via `public-state/staged-issues.json`.
+
+**Target repository conventions:** Feature-flag mechanics and deployment stay in the target repository rather than Arondir's controller:
+- Document the `beta` flag convention in the target repository's `AGENTS.md` (how to gate new behavior behind `beta` during beta rounds and how to remove only that issue's gate on release).
+- Add a repo-specific review rule in `.arondir/reviews/feature-flag.md` requiring new behavior to sit behind `beta` on non-closing (`Ref #N`, `closing: false`) PRs and verifying clean gate removal on closing (`Closes #N`, `closing: true`) PRs.
+
 ### Review a PR opened by owner
 
 Select `pr_review = "app"` under [`[github]`](#choose-an-identity-per-task). The following options authorize a public verdict, including approval when required checks pass.
@@ -353,9 +395,9 @@ Without a dashboard, set `trusted_repos = ["example-org/widget"]` for unattended
 
 #### Repo groups
 
-Access control is three layers, in order: **ceiling** (`allowed_repos` — the worker may never go outside it), **opt-in** (`trusted_repos`, `auto_review_repos`, `pr_maintenance.auto_merge_assigned_prs` — what extra behaviour a repo gets), and **reach** (the GitHub App installation must actually cover the repo, otherwise the Reviews panel warns).
+Access control is three layers, in order: **ceiling** (`allowed_repos` — the worker may never go outside it), **opt-in** (`trusted_repos`, `auto_review_repos`, `pr_maintenance.auto_merge_assigned_prs`, `issues.auto_intake_repos`, `issues.staged_repos`, `issues.auto_merge_repos` — what extra behaviour a repo gets), and **reach** (the GitHub App installation must actually cover the repo, otherwise the Reviews panel warns).
 
-Define a set of repos once and reuse it in `allowed_repos`, `pr_maintenance.auto_merge_assigned_prs`, `reviews.trusted_repos` and `reviews.auto_review_repos` with a `group:` prefix — adding a repo to a group updates every list that references it:
+Define a set of repos once and reuse it in `allowed_repos`, `pr_maintenance.auto_merge_assigned_prs`, `issues.auto_intake_repos`, `issues.staged_repos`, `issues.auto_merge_repos`, `reviews.trusted_repos` and `reviews.auto_review_repos` with a `group:` prefix — adding a repo to a group updates every list that references it:
 
 ```toml
 allowed_repos = ["group:core", "group:all_example"]
@@ -371,7 +413,7 @@ auto_merge_assigned_prs = ["group:core"]
 trusted_repos = ["group:all_example"]
 ```
 
-Groups hold exact repos or `owner/*` patterns. A wildcard in a list is a real grant for the whole owner: `trusted_repos` auto-approves requested reviews, `auto_review_repos` publishes unsolicited reviews (expanded from the owner's visible repositories once per discovery window), and `pr_maintenance.auto_merge_assigned_prs` auto-merges assigned PRs. Wildcards are only accepted when `allowed_repos` contains the same `owner/*`. The shared review policy may reference groups only for `trusted_repos`. If an exact opted-in repo is not visible to the GitHub App installation, **Tasks → Reviews** shows a warning instead of failing silently.
+Groups hold exact repos or `owner/*` patterns. A wildcard in a list is a real grant for the whole owner: `trusted_repos` auto-approves requested reviews, `auto_review_repos` publishes unsolicited reviews (expanded from the owner's visible repositories once per discovery window), `pr_maintenance.auto_merge_assigned_prs` auto-merges assigned PRs, and `issues.auto_intake_repos` / `issues.staged_repos` / `issues.auto_merge_repos` apply to every matching repository under the owner. Wildcards are only accepted when `allowed_repos` contains the same `owner/*`. The shared review policy may reference groups only for `trusted_repos`. If an exact opted-in repo is not visible to the GitHub App installation, **Tasks → Reviews** shows a warning instead of failing silently.
 
 ### GitHub App review commands
 
@@ -661,7 +703,7 @@ For example, place a relocatable executable at `data_dir/toolchains/widget/bin/w
 
 ## Diagnostics and email
 
-The [dashboard](deploy/README.md#tasks-dashboard-and-mcp-server) opens on **Tasks → Overview**. A review that executes a job appears here. For assignments with a stable job key (`mcp:*`, `research:*`, or `job:*`, including automatic PR reviews and Git specs), Overview groups consecutive attempts into one entry, shows `Failed N times` for consecutive failures along with a one-line error summary, and keeps earlier logs available at `/runs/<run_id>` until log retention expires. **Results** opens the experiment recorded for that run. Use **View run** for the worker log.
+The [dashboard](deploy/README.md#tasks-dashboard-and-mcp-server) opens on **Tasks → Overview**. A review that executes a job appears here. Active staged specs waiting for beta feedback also appear in the **In beta** section (projected via `public-state/staged-issues.json`) with links to each issue and its merged PRs. For assignments with a stable job key (`mcp:*`, `research:*`, or `job:*`, including automatic PR reviews and Git specs), Overview groups consecutive attempts into one entry, shows `Failed N times` for consecutive failures along with a one-line error summary, and keeps earlier logs available at `/runs/<run_id>` until log retention expires. **Results** opens the experiment recorded for that run. Use **View run** for the worker log.
 
 **Tasks → Monitoring** at `/monitoring` shows PR follow-ups, idle queue polls, failed queue scans, dispatch summaries and review scans. Consecutive identical failed checks collapse into one entry with `Failed N times`. Each tab keeps its own 30 most recent history entries. **View checks** opens the **Attention** filter when the latest completed check of a given kind failed in that window (for example, a **Queue scan failed** banner on Overview). A later successful check clears the alert and breaks the failure streak. The earlier failure remains in history.
 

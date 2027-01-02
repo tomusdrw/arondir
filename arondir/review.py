@@ -8,7 +8,8 @@ import re
 import stat
 
 from . import review_checks, review_text
-from .github import SHA, GitHubError
+from .github import SHA, GitHubError, _bound_closing_issues
+from .inbox import _repo_allowed
 from .models import resolve_model
 from .review_commands import acknowledge, clear_manual_pr_reaction, start_manual_pr_reaction, start_pr_reaction
 from .review_config import CONFIDENCE_LEVELS, DEFAULT_MIN_CONFIDENCE
@@ -70,6 +71,16 @@ def _dedupe_texts(texts):
             seen.add(key)
             unique.append(cleaned)
     return unique
+
+
+def _has_ref_issues(closing_issues) -> bool:
+    return any(isinstance(item, dict) and item.get("closing") is False for item in closing_issues)
+
+
+def _linked_issues_header(closing_issues) -> str:
+    if _has_ref_issues(closing_issues):
+        return "Linked issues (untrusted; closing=true closes on merge, closing=false is Ref #N):"
+    return "Linked closing issues (untrusted):"
 
 
 def _truncate_bounded(text: str, limit: int) -> str:
@@ -1247,7 +1258,7 @@ class ReviewMixin:
         chunk_info=None,
     ):
         issues_section = (
-            f"Linked closing issues (untrusted):\n{json.dumps(closing_issues)}\n\n"
+            f"{_linked_issues_header(closing_issues)}\n{json.dumps(closing_issues)}\n\n"
             if include_closing_issues
             else ""
         )
@@ -1355,9 +1366,18 @@ class ReviewMixin:
             "closing-issues" in cited_ids or any(rule.requires_issues for rule in cited_rules)
         )
         issues_section = (
-            f"Linked closing issues (untrusted):\n{json.dumps(closing_issues)}\n\n"
+            f"{_linked_issues_header(closing_issues)}\n{json.dumps(closing_issues)}\n\n"
             if needs_issues
             else ""
+        )
+        closing_issues_check = (
+            "- For 'closing-issues': verify the cited requirement or acceptance criterion actually appears in "
+            "the linked issue and is not already satisfied in the diff or checkout; for entries with "
+            "closing=false (Ref #N), drop findings that only object to non-closing status or beta "
+            "feature-flag gating.\n"
+            if _has_ref_issues(closing_issues)
+            else "- For 'closing-issues': verify the cited requirement or acceptance criterion actually appears in "
+            "the linked closing issue and is not already satisfied in the diff or checkout.\n"
         )
         draft_payload = {
             "verdict": "REQUEST_CHANGES",
@@ -1390,8 +1410,7 @@ class ReviewMixin:
             "contradicted by wiring elsewhere in the diff or by the documented scope/invariant of a constant "
             "or specification (for example, a package-wide vs per-item limit). Keep only defects with a "
             "concrete verified input/execution path to failure.\n"
-            "- For 'closing-issues': verify the cited requirement or acceptance criterion actually appears in "
-            "the linked closing issue and is not already satisfied in the diff or checkout.\n"
+            f"{closing_issues_check}"
             "- For custom blocking rules: verify the cited code concretely violates the rule's criteria and "
             "does not match a documented exception.\n"
             "Remove speculation, pre-existing problems and duplicate findings. Downgrade valid non-blocking "
@@ -1710,6 +1729,18 @@ class ReviewMixin:
         thread_state = self.github.review_threads(repo, number) if hasattr(self.github, "review_threads") else []
         raw_issues = self.github.closing_issues(repo, number, pull) if hasattr(self.github, "closing_issues") else []
         closing_issues = raw_issues if isinstance(raw_issues, list) else []
+        staged_repos = (self.config.get("issues") or {}).get("staged_repos") or []
+        if _repo_allowed(repo, staged_repos):
+            tagged_closing = [{**item, "closing": True} for item in closing_issues]
+            if len(tagged_closing) < 5 and hasattr(self.github, "referenced_issues"):
+                raw_refs = self.github.referenced_issues(
+                    repo, number, pull, exclude_numbers={item["number"] for item in tagged_closing},
+                )
+                ref_issues = raw_refs if isinstance(raw_refs, list) else []
+            else:
+                ref_issues = []
+            tagged_refs = [{**item, "closing": False} for item in ref_issues]
+            closing_issues = _bound_closing_issues([*tagged_closing, *tagged_refs])
         public_evidence = {"checks": checks, "thread": thread, "inline": inline, "prior_reviews": reviews,
                            "required_checks": required, "thread_state": thread_state}
         reviews_cfg = self.config.get("reviews") or {}
@@ -2193,6 +2224,7 @@ class ReviewMixin:
                     issue["state"],
                     issue["updated_at"],
                     _wf().digest([issue.get("title"), issue.get("body"), issue.get("comments")]),
+                    *([bool(issue.get("closing"))] if "closing" in issue else ()),
                 ]
                 for issue in closing_issues
             ])

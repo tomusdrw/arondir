@@ -38,7 +38,7 @@ from .autoresearch_store import (
 )
 from .cache import prune
 from .config import MCP_SCOPES, REPO_NAME, load
-from .coordination import WORK_TYPES
+from .coordination import SOURCE, WORK_TYPES
 from .dashboard_runs import source_for_url
 from .discovery import PreparationBlocked
 from .draft_agent import serve_drafts
@@ -98,6 +98,7 @@ def missing_intake(config, store, trace, *, events=None, alerts=None, now=None):
     active_alerts = alerts or (getattr(events, "alerts", None) if events is not None else None)
     clock = time.time() if now is None else float(now)
     known = {url.lower().rstrip("/") for url in store.known_issue_urls}
+    auto_intake = (config.get("issues") or {}).get("auto_intake_repos") or []
     seen = set()
     try:
         stale_repos = backoff.prune(config["allowed_repos"])
@@ -106,6 +107,8 @@ def missing_intake(config, store, trace, *, events=None, alerts=None, now=None):
             for stale in stale_repos:
                 clear_repo_alert(active_alerts, "intake", stale)
         for scope in config["allowed_repos"]:
+            if auto_intake and _repo_allowed(scope, auto_intake):
+                continue
             if deferred := backoff.is_deferred(scope, clock):
                 trace.emit(
                     "repo_backoff_skipped",
@@ -153,6 +156,10 @@ def missing_intake(config, store, trace, *, events=None, alerts=None, now=None):
     finally:
         backoff.save()
     for url in sorted(seen - known):
+        if auto_intake:
+            match = SOURCE.fullmatch(url)
+            if match and _repo_allowed(match[1], auto_intake):
+                continue
         trace.emit("intake.missing", issue=url)
         print(f"Assigned issue awaiting external intake: {url}")
 
@@ -668,6 +675,22 @@ def supervise(args, config, trace, alerts, events):
         return False
     if args.command == "run":
         inbox_only = bool(getattr(args, "inbox_only", False))
+        if (
+            not args.file
+            and not inbox_only
+            and config.get("specs_url")
+            and (config.get("issues") or {}).get("auto_intake_repos")
+        ):
+            with worker.github_task("implementation"):
+                store.sync_issue_intake(worker.github)
+        elif not args.file and not inbox_only and config.get("data_dir"):
+            prune_scanner_backoff(
+                Path(config["data_dir"]),
+                "issue_intake",
+                [],
+                alerts,
+                context_key=context_digest(config["owner"], app_for(config, "implementation")),
+            )
         if parallel:
             result = _parallel_jobs(args, config, trace, store, worker)
             if result is not None:

@@ -29,6 +29,8 @@ _OUTCOMES = {
     "review_waiting": "Review on hold",
     "awaiting_input": "Waiting for input",
     "cancelled": "Task cancelled",
+    "in_beta": "In beta",
+    "issue_closed": "Issue closed",
 }
 _STEP_LIMIT = 10
 

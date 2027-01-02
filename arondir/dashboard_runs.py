@@ -486,6 +486,18 @@ def source_for_url(repo: str, value: object) -> tuple[str, str, str]:
     return f'https://github.com/{target["repo"]}/{target["kind"]}/{target["number"]}', label, target["number"]
 
 
+def issue_for_url(allowed, value: object) -> tuple[str, str, str]:
+    """Return canonical (url, 'Issue', number) for a GitHub issue in any allowed repository."""
+    from .inbox import _repo_allowed
+
+    if not isinstance(value, str):
+        return "", "", ""
+    target = SOURCE.fullmatch(value.strip().rstrip("/"))
+    if not target or target["kind"] != "issues" or not _repo_allowed(target["repo"], allowed):
+        return "", "", ""
+    return f'https://github.com/{target["repo"].lower()}/issues/{target["number"]}', "Issue", target["number"]
+
+
 def _run_source(repo: str, events: list[dict]) -> tuple[str, str, str]:
     for key in ("pr", "issue"):
         for event in reversed(events):
