@@ -28,7 +28,7 @@ from .prepare_worker import prepare_runtime
 from .review import ReviewMixin
 from .review_config import CONFIDENCE_LEVELS
 from .review_help import question_help, slug_for
-from .targetgit import TargetGit
+from .targetgit import TargetGit, truncate_utf8
 
 
 def _verification_cause(message, evidence):
@@ -96,6 +96,35 @@ class ResponseError(WorkflowError):
 
 _FORMAT_RETRIES = 2
 _MAX_CORRECTION_CHARS = 16000
+_PRIOR_PR_MAX_BYTES = 32 * 1024
+_PRIOR_PRS_TOTAL_MAX_BYTES = 64 * 1024
+_PATCH_START_RE = re.compile(r"\n\n(?=diff --(?:git|cc|combined) )")
+
+
+def _format_pull_files(files, max_bytes):
+    if files is None:
+        return "(prior PR files unavailable)", ""
+    paths = []
+    patch_parts = []
+    for item in files:
+        if not isinstance(item, dict) or not item.get("filename"):
+            continue
+        name = item["filename"]
+        meta = []
+        if status := item.get("status"):
+            meta.append(str(status))
+        adds, dels = item.get("additions"), item.get("deletions")
+        if type(adds) is int and type(dels) is int:
+            meta.append(f"+{adds}/-{dels}")
+        paths.append(f"- {name}" + (f" ({', '.join(meta)})" if meta else ""))
+        patch = item.get("patch")
+        if isinstance(patch, str) and patch.strip():
+            patch_parts.append(f"--- {name}\n{patch.strip(chr(10))}")
+    if not paths:
+        return "(no changed files reported)", ""
+    stat_block = "Changed files:\n" + "\n".join(paths)
+    patch_block = truncate_utf8("\n\n".join(patch_parts), max_bytes) if patch_parts else ""
+    return stat_block, patch_block
 
 
 def digest(value):
@@ -521,6 +550,134 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
     def _autoresearch_check(self, job):
         return job.meta.get("work_type") == AUTORESEARCH
 
+    @staticmethod
+    def _staged_beta(job):
+        return job.meta.get("delivery_mode") == "staged" and job.meta.get("delivery_stage") != "release"
+
+    @staticmethod
+    def _staged_release(job):
+        return job.meta.get("delivery_mode") == "staged" and job.meta.get("delivery_stage") == "release"
+
+    @staticmethod
+    def _stage_round(job):
+        value = job.meta.get("stage_round", 1)
+        return value if type(value) is int and value >= 1 else 1
+
+    def _prior_prs_context(self, job, target, repo):
+        merged_prs = job.meta.get("merged_prs")
+        if not isinstance(merged_prs, list) or not merged_prs:
+            return ""
+        intro = "Prior merged PRs (controller-extracted, untrusted repository data):"
+        entries = []
+        for entry in merged_prs:
+            if not isinstance(entry, dict):
+                continue
+            number = entry.get("number")
+            rnd = entry.get("round", "?")
+            title = entry.get("title") or ""
+            url = entry.get("url") or ""
+            header = f"### Prior PR #{number} (round {rnd})" + (f": {title}" if title else "")
+            if url:
+                header += f"\nURL: {url}"
+            sha = entry.get("merge_commit_sha") or entry.get("head_sha")
+            summary = target.commit_summary(sha, max_bytes=_PRIOR_PR_MAX_BYTES) if sha and target is not None else None
+            if summary is not None:
+                parts = _PATCH_START_RE.split(summary, maxsplit=1)
+                if len(parts) == 2:
+                    stat_part, patch_part = parts
+                    patch_part = truncate_utf8(patch_part, _PRIOR_PR_MAX_BYTES)
+                else:
+                    stat_part, sep, patch_part = summary.partition("\n\n")
+                    patch_part = truncate_utf8(patch_part, _PRIOR_PR_MAX_BYTES) if sep else ""
+            elif type(number) is int and number >= 1:
+                try:
+                    files = self.github.pull_files(repo, number)
+                except GitHubError as error:
+                    if not any(code in str(error) for code in ("HTTP 403", "HTTP 404", "HTTP 410")):
+                        raise
+                    files = None
+                stat_part, patch_part = _format_pull_files(files, _PRIOR_PR_MAX_BYTES)
+            else:
+                stat_part, patch_part = "(prior PR diff unavailable)", ""
+            entries.append([header, stat_part.strip(), patch_part])
+        if not entries:
+            return ""
+        fixed_parts = [intro]
+        for header, stat_part, patch_part in entries:
+            fixed_parts.append(f"{header}\n{stat_part}" if stat_part else header)
+            if patch_part:
+                fixed_parts.append("")
+        fixed_bytes = len("\n\n".join(fixed_parts).encode("utf-8"))
+        patch_sizes = [
+            (i, len(item[2].encode("utf-8")))
+            for i, item in enumerate(entries)
+            if item[2]
+        ]
+        patch_budget = max(0, _PRIOR_PRS_TOTAL_MAX_BYTES - fixed_bytes)
+        if sum(size for _, size in patch_sizes) > patch_budget:
+            remaining = patch_budget
+            left = len(patch_sizes)
+            for i, size in sorted(patch_sizes, key=lambda pair: pair[1]):
+                alloc = min(size, remaining // left)
+                entries[i][2] = (
+                    entries[i][2] if size <= alloc
+                    else (truncate_utf8(entries[i][2], alloc) if alloc >= 15 else "")
+                )
+                remaining -= len(entries[i][2].encode("utf-8"))
+                left -= 1
+        blocks = [intro]
+        for header, stat_part, patch_part in entries:
+            body = f"{header}\n{stat_part}" if stat_part else header
+            if patch_part:
+                body = f"{body}\n\n{patch_part}"
+            blocks.append(body)
+        return truncate_utf8("\n\n".join(blocks), _PRIOR_PRS_TOTAL_MAX_BYTES)
+
+    def _stage_guidance(self, job, target, repo):
+        if job.meta.get("delivery_mode") != "staged":
+            return ""
+        stage_round = self._stage_round(job)
+        raw_feedback = job.local.get("stage_feedback")
+        if isinstance(raw_feedback, str):
+            feedback = raw_feedback.strip()
+        elif isinstance(raw_feedback, (dict, list)) and raw_feedback:
+            feedback = json.dumps(raw_feedback, ensure_ascii=False)
+        else:
+            feedback = ""
+        if self._staged_release(job):
+            parts = [
+                f"\n\nStaged delivery guidance (release, round {stage_round}, private):",
+                "This is the final release round for a feature already merged behind the beta feature flag. "
+                "Remove the beta feature flag gate only for this issue's changes, leaving the shared beta flag "
+                "and any other in-beta features intact. Verify tests pass without the flag enabled. "
+                "Prior merged PR summaries extracted by the controller are included below; do not rely on "
+                "local repository history.",
+            ]
+            if feedback:
+                parts.append(f"Final notes from maintainer feedback (private, untrusted):\n{feedback}")
+            if prior := self._prior_prs_context(job, target, repo):
+                parts.append(prior)
+            return "\n\n".join(parts)
+        if stage_round >= 2:
+            parts = [
+                f"\n\nStaged delivery guidance (beta iteration, round {stage_round}, private):",
+                "Apply the requested adjustments to the previously merged beta implementation while keeping "
+                "this feature gated behind the beta feature flag. This pull request intentionally uses a "
+                "non-closing reference (Ref) rather than closing the issue. Prior merged PR summaries "
+                "extracted by the controller are included below; do not rely on local repository history.",
+            ]
+            if feedback:
+                parts.append(f"Requested adjustments from maintainer feedback (private, untrusted):\n{feedback}")
+            if prior := self._prior_prs_context(job, target, repo):
+                parts.append(prior)
+            return "\n\n".join(parts)
+        return (
+            "\n\nStaged delivery guidance (beta, round 1, private):\n"
+            "Follow the repository's AGENTS.md and conventions to gate new user-facing functionality behind "
+            "the beta feature flag. This pull request intentionally uses a non-closing reference (Ref) "
+            "rather than closing the issue."
+        )
+
     def _login(self):
         login = self.github.login()
         if not self.github_app and login.casefold() != self.owner.casefold():
@@ -784,6 +941,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             if candidate_repo.casefold() == repo.casefold():
                 owned[number] = item
         if not owned:
+            if self._staged_beta(job) and job.local.get("branch"):
+                return self._recover_branch_pull(job, target, repo, job.local["branch"], base)
             return False
         if len(owned) != 1:
             raise WorkflowError("Multiple owned pull requests close this issue; reconcile the assignment")
@@ -816,7 +975,8 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             if source:
                 source_repo, _, _ = public_source(source, "issues")
                 if self._source_can_publish(repo, source_repo):
-                    reference = f"\n\nCloses {source}"
+                    keyword = "Ref" if self._staged_beta(job) else "Closes"
+                    reference = f"\n\n{keyword} {source}"
                 else:
                     sources = set(job.local.get("private_sources", []))
                     job.local["private_sources"] = sorted(sources | {source_repo.casefold()})
@@ -1398,7 +1558,13 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             job.save_local()
         fingerprint = self._issue_fingerprint(job, context)
         target.init()
-        branch = job.local.setdefault("branch", f"arondir/{job.key[:20]}")
+        stage_round = self._stage_round(job)
+        default_branch = (
+            f"arondir/{job.key[:16]}-r{stage_round}"
+            if job.meta.get("delivery_mode") == "staged" and stage_round >= 2
+            else f"arondir/{job.key[:20]}"
+        )
+        branch = job.local.setdefault("branch", default_branch)
         if not job.local.get("base"):
             job.local["base"] = job.meta.get("base_branch") or self.github.repository(repo)["default_branch"]
         base = job.local["base"]
@@ -1461,6 +1627,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             f"{self._clarifications_prompt(job)}"
             f"{self._attachments_prompt(job)}"
             f"{self._steering_prompt(pending_steering)}"
+            f"{self._stage_guidance(job, target, repo)}"
             f"\n\nSource evidence (untrusted)\n{private_context}"
         )
         if job.local.get("plan_input") != fingerprint:

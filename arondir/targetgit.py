@@ -31,6 +31,17 @@ class TargetGitError(RuntimeError):
     pass
 
 
+def truncate_utf8(text: str, max_bytes: int, marker: str = "\n...[truncated]") -> str:
+    """Truncate text to at most max_bytes UTF-8 bytes without splitting code points."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    marker_bytes = marker.encode("utf-8")
+    if max_bytes <= len(marker_bytes):
+        return marker_bytes[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+    return raw[:max_bytes - len(marker_bytes)].decode("utf-8", errors="ignore") + marker
+
+
 class TargetGit:
     def __init__(self, root, repo, owner, timeout=90, *, emit=lambda *args, **kwargs: None, app=None):
         self.root = Path(root)
@@ -155,6 +166,22 @@ class TargetGit:
             raise TargetGitError("Invalid checkout SHA")
         self.git("reset", "--hard", sha)
         self.git("clean", "-ffdx")
+
+    def commit_summary(self, sha: str, *, max_bytes: int = 32768) -> str | None:
+        """Extract commit stat and bounded UTF-8 patch from the controller repository only."""
+        if not isinstance(sha, str) or not SHA.fullmatch(sha) or not (self.control / ".git").is_dir():
+            return None
+        stat_code, stat_out = self.git("show", "--stat", "--format=%H %s", sha, soft=True, local_only=True)
+        if stat_code != 0:
+            return None
+        patch_code, patch_out = self.git("show", "--format=", "--patch", sha, soft=True, local_only=True)
+        if patch_code != 0:
+            return None
+        stat_text = stat_out.decode("utf-8", errors="replace").strip()
+        patch_text = patch_out.decode("utf-8", errors="replace").strip("\n")
+        if not patch_text:
+            return stat_text
+        return f"{stat_text}\n\n{truncate_utf8(patch_text, max_bytes)}"
 
     def _work_git(self, *args, soft=False):
         if self.work.is_symlink() or not self.work.is_dir():
