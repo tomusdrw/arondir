@@ -587,8 +587,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
                     stat_part, patch_part = parts
                     patch_part = truncate_utf8(patch_part, _PRIOR_PR_MAX_BYTES)
                 else:
-                    stat_part, sep, patch_part = summary.partition("\n\n")
-                    patch_part = truncate_utf8(patch_part, _PRIOR_PR_MAX_BYTES) if sep else ""
+                    stat_part, patch_part = summary, ""
             elif type(number) is int and number >= 1:
                 try:
                     files = self.github.pull_files(repo, number)

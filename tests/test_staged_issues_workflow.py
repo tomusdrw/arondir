@@ -480,3 +480,74 @@ def test_adopt_issue_pull_only_falls_back_to_branch_recovery_for_staged_beta(tmp
     )
     assert workflow._adopt_issue_pull(beta_with_branch, None, "org/app", "main") is False
     assert github.open_pull_calls == [("org/app", "arondir/beta", "main")]
+
+
+def test_targetgit_commit_summary_handles_no_ff_merge_commit(tmp_path: Path):
+    target = TargetGit(tmp_path / "target", "org/app", "worker")
+    target.init()
+    (target.control / "base.txt").write_text("base\n", encoding="utf-8")
+    target.git("add", "--all", local_only=True)
+    target.commit("Initial commit")
+    target.git("checkout", "-b", "feature", local_only=True)
+    (target.control / "merged_feature.py").write_text("FLAG = True\n", encoding="utf-8")
+    target.git("add", "--all", local_only=True)
+    target.commit("Add merged feature")
+    target.git("checkout", "-", local_only=True)
+    target.git("merge", "--no-ff", "-m", "Merge pull request #7", "feature", local_only=True)
+    merge_sha = target.text("rev-parse", "HEAD", local_only=True)
+
+    summary = target.commit_summary(merge_sha, max_bytes=4096)
+    assert summary is not None
+    assert merge_sha in summary
+    assert "merged_feature.py" in summary
+    stat_part, patch_rest = summary.split("\n\ndiff --git ", 1)
+    assert "merged_feature.py" in stat_part
+    assert "+FLAG = True" in patch_rest
+
+
+def test_prior_prs_context_keeps_patchless_stat_table_out_of_patch_budget(tmp_path: Path):
+    config = {
+        "data_dir": str(tmp_path / "data"),
+        "owner": "worker",
+        "allowed_repos": ["org/app"],
+    }
+    stat_rows = "\n".join(f" preserved_stat_{i:03d}.py | 42 ++++++" for i in range(400))
+    big_stat_rows = "\n".join(f" big_stat_file_{i:03d}.py | 10 +" for i in range(700))
+    big_diff = "diff --git a/big.py b/big.py\n" + ("+line\n" * 10_000)
+
+    class _MixedTarget:
+        def commit_summary(self, sha, *, max_bytes=32768):
+            if sha.startswith("1"):
+                return (
+                    f"{sha} Patchless summary\n\n"
+                    f"{stat_rows}\n"
+                    " 400 files changed, 16800 insertions(+)"
+                )
+            return (
+                f"{sha} Large PR\n\n"
+                f"{big_stat_rows}\n"
+                " 700 files changed, 7000 insertions(+)\n\n"
+                f"{big_diff}"
+            )
+
+    workflow = Workflow(config, None, lambda *a, **k: None, github=_RecordingGitHub(repo="org/app"))
+    job = _FakeJob(
+        meta={
+            "target_repo": "org/app",
+            "delivery_mode": "staged",
+            "delivery_stage": "release",
+            "stage_round": 4,
+            "merged_prs": [
+                {"round": 1, "number": 1, "url": "https://github.com/org/app/pull/1", "head_sha": "1" * 40, "title": "Stat only"},
+                {"round": 2, "number": 2, "url": "https://github.com/org/app/pull/2", "head_sha": "2" * 40, "title": "Big 2"},
+                {"round": 3, "number": 3, "url": "https://github.com/org/app/pull/3", "head_sha": "3" * 40, "title": "Big 3"},
+            ],
+        }
+    )
+    context = workflow._prior_prs_context(job, _MixedTarget(), "org/app")
+    assert len(context.encode("utf-8")) <= 64 * 1024
+    pr1_section = context.split("### Prior PR #2", 1)[0]
+    assert "preserved_stat_000.py | 42 ++++++" in pr1_section
+    assert "preserved_stat_399.py | 42 ++++++" in pr1_section
+    assert "400 files changed, 16800 insertions(+)" in pr1_section
+    assert "...[truncated]" not in pr1_section
