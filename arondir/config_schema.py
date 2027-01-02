@@ -38,7 +38,8 @@ SCHEMA = _table(
     repo_groups={
         "type": "object",
         "description": "Named sets of exact repositories or owner/* patterns, referenced as group:<name> from "
-                       "allowed_repos, pr_maintenance.auto_merge_assigned_prs, reviews.trusted_repos "
+                       "allowed_repos, pr_maintenance.auto_merge_assigned_prs, issues.auto_intake_repos, "
+                       "issues.staged_repos, issues.auto_merge_repos, reviews.trusted_repos "
                        "and reviews.auto_review_repos.",
         "additionalProperties": _field("array", 'Exact repositories or owner/* patterns, e.g. ["org/app", "team/*"].', minItems=1),
     },
@@ -53,6 +54,38 @@ SCHEMA = _table(
             'GitHub App bot logins (e.g. ["wp-kodus[bot]"]) whose inline PR review comments and '
             "change requests are trusted during PR maintenance despite author_association NONE.",
             [],
+        ),
+    ),
+    issues=_table(
+        auto_intake_repos=_field(
+            "array",
+            "Allowed repositories (or group: references) whose newly opened GitHub issues are automatically "
+            "converted into staged specs in the specifications repository.",
+            [],
+        ),
+        staged_repos=_field(
+            "array",
+            "Allowed repositories (or group: references) using the staged GitHub issue workflow.",
+            [],
+        ),
+        auto_merge_repos=_field(
+            "array",
+            "Allowed repositories (or group: references) where staged PRs can be merged automatically.",
+            [],
+        ),
+        auto_merge_require_checks=_field(
+            "boolean", "Require successful checks before automatically merging staged issue PRs.", True,
+        ),
+        merge_check_settle_seconds=_field(
+            "integer", "Seconds to wait for checks to appear before evaluating automatic merge.", 60, minimum=0,
+        ),
+        default_merge_method=_field(
+            "string", "Default merge method for staged issue PRs.", "squash", enum=list(MERGE_METHODS),
+        ),
+        beta_label=_field(
+            "string",
+            "GitHub label applied to issues while a staged fix is in beta (up to 50 characters). Empty disables labeling.",
+            "in-beta",
         ),
     ),
     specs_url=_field("string", "Private specifications repository for assignments and this file. Set in the deployment.", ""),

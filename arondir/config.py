@@ -241,6 +241,37 @@ def _validate_pr_maintenance(settings, repo_groups, allowed):
     return settings
 
 
+def _validate_issues(settings, repo_groups, allowed, *, specs_url):
+    defaults = {
+        "auto_intake_repos": [],
+        "staged_repos": [],
+        "auto_merge_repos": [],
+        "auto_merge_require_checks": True,
+        "merge_check_settle_seconds": 60,
+        "default_merge_method": "squash",
+        "beta_label": "in-beta",
+    }
+    if not isinstance(settings, dict) or settings.keys() - defaults.keys():
+        raise ValueError("issues must be a table of recognized settings")
+    settings = defaults | settings
+    for key in ("auto_intake_repos", "staged_repos", "auto_merge_repos"):
+        settings[key] = expand_groups(
+            settings[key], repo_groups, f"issues.{key}", ceiling=allowed,
+        )
+    if settings["auto_intake_repos"] and not specs_url:
+        raise ValueError("issues.auto_intake_repos requires specs_url")
+    if type(settings["auto_merge_require_checks"]) is not bool:
+        raise ValueError("issues.auto_merge_require_checks must be a boolean")
+    if type(settings["merge_check_settle_seconds"]) is not int or settings["merge_check_settle_seconds"] < 0:
+        raise ValueError("issues.merge_check_settle_seconds must be an integer >= 0")
+    if not isinstance(settings["default_merge_method"], str) or settings["default_merge_method"] not in MERGE_METHODS:
+        raise ValueError(f"issues.default_merge_method must be one of {', '.join(MERGE_METHODS)}")
+    beta_label = settings["beta_label"]
+    if not isinstance(beta_label, str) or len(beta_label) > 50 or any(ord(c) < 32 for c in beta_label):
+        raise ValueError("issues.beta_label must be a string up to 50 characters without control characters")
+    return settings
+
+
 def parse(text: str, path: Path, *, strict: bool = False) -> dict:
     """Validate a draft exactly where it will be used, including relative rules_file."""
     from .models import validate_models
@@ -300,6 +331,9 @@ def parse(text: str, path: Path, *, strict: bool = False) -> dict:
             raise ValueError("github.specs in app mode requires a github.com remote or a local path")
     elif config["specs_url"]:
         config["specs_url"] = str(Path(config["specs_url"]).expanduser().resolve())
+    config["issues"] = _validate_issues(
+        config.get("issues", {}), config["repo_groups"], allowed, specs_url=config["specs_url"],
+    )
     for key, default in (("task_timeout", 900), ("github_timeout", 90), ("retention_days", 30), ("scan_limit", 20),
                          ("workers", 1), ("project_cache_limit_mib", 10240)):
         if type(config.setdefault(key, default)) is not int or config[key] < 1:
