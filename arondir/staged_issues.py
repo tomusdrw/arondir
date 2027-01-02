@@ -19,7 +19,7 @@ _MAX_RECENT_COMMENTS = 10
 _MAX_ISSUE_BODY_BYTES = 8192
 _MAX_COMMENT_BYTES = 4096
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
-_MARKER_RE = re.compile(r"<!--\s*arondir-[a-z0-9:-]+\s*-->", re.IGNORECASE)
+_MARKER_RE = re.compile(r"<!--\s*arondir-[a-z0-9:_-]+\s*-->", re.IGNORECASE)
 _RELEASE_CONFIRMATION_FALLBACK = (
     "Just to confirm — are you happy with how this works in beta and ready for me "
     "to remove the beta flag and ship it to everyone?"
@@ -60,12 +60,21 @@ def _clean_text_field(data: dict, field: str) -> str:
     return value.strip()
 
 
+def _strip_markers(text: str) -> str:
+    previous = None
+    cleaned = text
+    while cleaned != previous:
+        previous = cleaned
+        cleaned = _MARKER_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def _compact_comment(comment: dict, *, strip_markers: bool = True) -> dict:
     user = comment.get("user")
     login = user.get("login") if isinstance(user, dict) and isinstance(user.get("login"), str) else ""
     body = comment.get("body") if isinstance(comment.get("body"), str) else ""
     if strip_markers:
-        body = _MARKER_RE.sub("", body)
+        body = _strip_markers(body)
     return {
         "id": comment.get("id"),
         "author": login,
@@ -151,7 +160,7 @@ def triage_beta_comments(
             _compact_comment(item) for item in recent_comments[-_MAX_RECENT_COMMENTS:] if isinstance(item, dict)
         ],
         "new_comments": [
-            _compact_comment(item, strip_markers=False) for item in new_comments if isinstance(item, dict)
+            _compact_comment(item) for item in new_comments if isinstance(item, dict)
         ],
     }
     messages = [
@@ -173,12 +182,12 @@ def triage_beta_comments(
     confidence = raw.get("confidence")
     if confidence not in _VALID_CONFIDENCE:
         raise InvalidReply(f"Invalid triage confidence: {confidence!r}")
-    reply_text = _clean_text_field(raw, "reply_text")
+    reply_text = _strip_markers(_clean_text_field(raw, "reply_text"))
     change_summary = _clean_text_field(raw, "change_summary")
 
     if action == "release" and confidence != "high":
         action = "reply"
-        if not reply_text:
+        if not reply_text or "?" not in reply_text:
             reply_text = _RELEASE_CONFIRMATION_FALLBACK
 
     if action == "reply" and not reply_text:
@@ -203,10 +212,19 @@ def monitor_beta_job(worker, job) -> None:
     issue_repo, issue_number, _ = public_source(source_issue_url, "issues")
     worker._login()
     issue = worker.github.issue(issue_repo, issue_number)
-    if issue.get("state") != "open":
+    if issue.get("state") == "closed":
         worker._update_beta_label(job, source_issue_url, remove=True)
         job.update(status="completed", implementation_status="issue_closed", blocker=None)
         worker._event(job, "issue_closed", issue=source_issue_url, reason="source issue closed")
+        return
+    if issue.get("state") != "open":
+        worker._event(
+            job,
+            "waiting",
+            issue=source_issue_url,
+            next_condition="open source issue state",
+            reason=f"unexpected source issue state: {issue.get('state')!r}",
+        )
         return
     if not worker._assigned(issue):
         worker._event(job, "waiting", issue=source_issue_url, reason="source issue is no longer assigned")
@@ -247,11 +265,14 @@ def monitor_beta_job(worker, job) -> None:
         worker._event(job, "waiting", issue=source_issue_url, next_condition="maintainer feedback or ship confirmation")
         return
 
-    recent_comments = [
-        item
-        for item in all_comments
-        if isinstance(item, dict) and type(item.get("id")) is int and item["id"] <= after_id
-    ][-_MAX_RECENT_COMMENTS:]
+    recent_comments = sorted(
+        (
+            item
+            for item in all_comments
+            if isinstance(item, dict) and type(item.get("id")) is int and item["id"] <= after_id
+        ),
+        key=lambda item: item["id"],
+    )[-_MAX_RECENT_COMMENTS:]
     merged_prs = [item for item in (job.meta.get("merged_prs") or []) if isinstance(item, dict)]
     result = triage_beta_comments(worker.config, issue, merged_prs, recent_comments, new_comments)
     action = result["action"]
@@ -271,7 +292,9 @@ def monitor_beta_job(worker, job) -> None:
         return
 
     if action == "reply":
-        reply_text = result["reply_text"]
+        reply_text = _strip_markers(result["reply_text"])
+        if not reply_text:
+            raise InvalidReply("reply action requires non-empty reply_text")
         worker._private_content(job, reply_text)
         body = worker._public(job, f"{reply_text}\n\n{marker}")
         worker.github.comment(issue_repo, issue_number, body)
@@ -302,7 +325,7 @@ def monitor_beta_job(worker, job) -> None:
     job.local["stage_feedback"] = {
         "action": action,
         "summary": result["change_summary"],
-        "comments": [_compact_comment(item, strip_markers=False) for item in new_comments],
+        "comments": [_compact_comment(item) for item in new_comments[-_MAX_RECENT_COMMENTS:]],
     }
     worker._clear_round_local(job)
     next_round = worker._stage_round(job) + 1

@@ -97,7 +97,7 @@ class MaintenanceMixin:
         for item in reviews or ():
             if not isinstance(item, dict):
                 continue
-            author = (item.get("user") or {}).get("login", "").casefold()
+            author = ((item.get("user") or {}).get("login") or "").casefold()
             if author != bot_login or item.get("commit_id") != head:
                 continue
             state = item.get("state")
@@ -154,6 +154,8 @@ class MaintenanceMixin:
             stage_round = self._stage_round(job)
             canonical_pr_url = f"https://github.com/{repo.lower()}/pull/{number}"
             merged_head = head or (pull.get("head") or {}).get("sha")
+            if not isinstance(merged_head, str) or not wf.SHA.fullmatch(merged_head):
+                raise wf.WorkflowError("GitHub did not report a full pull request head SHA")
             resolved_merge_sha = merge_commit_sha or pull.get("merge_commit_sha")
             if not (isinstance(resolved_merge_sha, str) and wf.SHA.fullmatch(resolved_merge_sha)):
                 resolved_merge_sha = None
@@ -194,21 +196,22 @@ class MaintenanceMixin:
                         for item in existing_comments
                         if isinstance(item, dict)
                         and marker in (item.get("body") or "")
-                        and (item.get("user") or {}).get("login", "").casefold() == actor
+                        and ((item.get("user") or {}).get("login") or "").casefold() == actor
                     ),
                     None,
                 )
                 if matched is not None:
                     beta_comment_id = matched.get("id")
                 else:
+                    pr_ref = f"{repo}#{number}" if issue_repo.casefold() != repo.casefold() else f"#{number}"
                     if stage_round >= 2:
                         body = (
-                            f"Updated the beta implementation in #{number} based on your feedback. "
+                            f"Updated the beta implementation in {pr_ref} based on your feedback. "
                             f"Let me know how it looks or when we should ship it.\n\n{marker}"
                         )
                     else:
                         body = (
-                            f"Implemented this behind the beta flag in #{number}. "
+                            f"Implemented this behind the beta flag in {pr_ref}. "
                             f"Let me know if anything needs tweaking or when it looks ready to ship to everyone.\n\n{marker}"
                         )
                     posted = self.github.comment(issue_repo, issue_number, self._public(job, body))

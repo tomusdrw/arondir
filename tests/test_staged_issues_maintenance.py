@@ -5,7 +5,7 @@ import pytest
 
 from arondir import maintenance
 from arondir.github import GitHubError
-from arondir.workflow import Workflow
+from arondir.workflow import Workflow, WorkflowError
 
 HEAD = "a" * 40
 MERGE_SHA = "b" * 40
@@ -577,3 +577,112 @@ def test_closed_unmerged_pr_returns_to_in_beta_in_round_two_and_terminates_in_ro
     assert round2_job.meta["merged_prs"] == prior_merged
     _assert_round_local_cleared(round2_job.local)
     assert any(ev.get("stage") == "in_beta" for ev in events)
+
+
+@pytest.mark.parametrize(
+    "head_value",
+    ["__missing__", None, {"sha": None}, {"sha": ""}, {"sha": "not-a-sha"}],
+)
+def test_beta_complete_merged_pull_validates_head_sha_before_side_effects(tmp_path, head_value):
+    gh = _make_github(
+        pull_overrides={
+            "state": "closed",
+            "merged": True,
+            "merged_at": "2027-01-02T10:00:00Z",
+            "merge_commit_sha": MERGE_SHA,
+        }
+    )
+    if head_value == "__missing__":
+        gh.pull.return_value.pop("head", None)
+    else:
+        gh.pull.return_value["head"] = head_value
+
+    worker, _ = _make_worker(
+        tmp_path, gh, issues={"auto_merge_repos": [REPO], "beta_label": "in-beta"},
+    )
+    initial_local = _round_local()
+    job = _FakeJob(
+        {
+            "work_type": "implementation",
+            "target_repo": REPO,
+            "source_issue_url": ISSUE_URL,
+            "implementation_pr": PR_URL,
+            "delivery_mode": "staged",
+            "delivery_stage": "beta",
+            "stage_round": 1,
+        },
+        dict(initial_local),
+    )
+    initial_meta = dict(job.meta)
+
+    with pytest.raises(WorkflowError):
+        worker._complete_merged_pull(job, REPO, 12, gh.pull.return_value)
+
+    gh.comments.assert_not_called()
+    gh.comment.assert_not_called()
+    gh.add_label.assert_not_called()
+    gh.remove_label.assert_not_called()
+    assert job.saved == 0
+    assert job.local == initial_local
+    assert job.meta == initial_meta
+
+
+@pytest.mark.parametrize(
+    ("issue_url", "stage_round", "expected_ref", "unexpected_ref"),
+    [
+        ("https://github.com/org/tracker/issues/42", 1, "org/app#12", "in #12."),
+        ("https://github.com/org/tracker/issues/42", 2, "org/app#12", "in #12 "),
+        ("https://github.com/ORG/APP/issues/42", 1, "in #12.", "org/app#12"),
+    ],
+)
+def test_beta_comment_qualifies_cross_repo_pr_reference(
+    tmp_path, issue_url, stage_round, expected_ref, unexpected_ref,
+):
+    posted = []
+    gh = _make_github(
+        pull_overrides={
+            "state": "closed",
+            "merged": True,
+            "merged_at": "2027-01-02T10:00:00Z",
+            "merge_commit_sha": MERGE_SHA,
+        }
+    )
+    gh.comment.side_effect = lambda repo, number, body: posted.append(body) or {"id": 601}
+    worker, _ = _make_worker(
+        tmp_path, gh, issues={"auto_merge_repos": [REPO], "beta_label": "in-beta"},
+    )
+    job = _FakeJob(
+        {
+            "work_type": "implementation",
+            "target_repo": REPO,
+            "source_issue_url": issue_url,
+            "implementation_pr": PR_URL,
+            "delivery_mode": "staged",
+            "delivery_stage": "beta",
+            "stage_round": stage_round,
+        },
+        _round_local(),
+    )
+
+    worker._complete_merged_pull(job, REPO, 12, gh.pull.return_value)
+
+    assert len(posted) == 1
+    assert expected_ref in posted[0]
+    assert unexpected_ref not in posted[0]
+
+
+def test_app_review_approved_on_head_handles_explicit_none_user_login(tmp_path, monkeypatch):
+    gh = _make_github()
+    monkeypatch.setattr(maintenance, "app_for", lambda config, task: _FakeApp(BOT_LOGIN) if task == "pr_review" else None)
+    worker, _ = _make_worker(
+        tmp_path,
+        gh,
+        reviews={"enabled": True, "auto_review_repos": [REPO]},
+        github_cfg={"pr_review": "app"},
+    )
+    reviews = [
+        {"user": None, "state": "CHANGES_REQUESTED", "commit_id": HEAD},
+        {"user": {"login": None}, "state": "CHANGES_REQUESTED", "commit_id": HEAD},
+        {"user": {"login": BOT_LOGIN}, "state": "APPROVED", "commit_id": HEAD},
+    ]
+    assert worker._app_review_approved_on_head(REPO, 12, HEAD, reviews) is True

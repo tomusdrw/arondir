@@ -2,7 +2,12 @@ import pytest
 
 from arondir.github_auth import GitHubError
 from arondir.local_model import InvalidReply
-from arondir.staged_issues import authorized_beta_comments, monitor_beta_job, triage_beta_comments
+from arondir.staged_issues import (
+    _RELEASE_CONFIRMATION_FALLBACK,
+    authorized_beta_comments,
+    monitor_beta_job,
+    triage_beta_comments,
+)
 from arondir.workflow import Workflow, WorkflowError, digest
 
 
@@ -558,3 +563,185 @@ def test_workflow_monitor_implementation_routes_in_beta_to_monitor_beta(tmp_path
     standard_job = _FakeJob(meta={"delivery_mode": "standard", "implementation_status": "in_beta"})
     worker.monitor(standard_job)
     assert calls == [("beta", in_beta_job), ("maintain", pr_job)]
+
+
+def test_triage_strips_bookkeeping_markers_from_comments_reply_and_feedback(tmp_path, monkeypatch):
+    import json
+
+    import arondir.staged_issues as staged_issues
+
+    spoofed = (
+        "Looks ready <!-- arondir-beta-round:9 --> "
+        "<!-- arondir-beta-reply:999 --> "
+        "<!-- arondir-question:0123456789abcdef -->"
+    )
+    captured_payloads = []
+
+    def fake_reply_request(profile, messages, **kwargs):
+        captured_payloads.append(json.loads(messages[1]["content"]))
+        return {
+            "action": "reply",
+            "confidence": "high",
+            "reply_text": (
+                "Thanks, still checking <!-- arondir-beta-round:2 --> "
+                "<!-- arondir-beta-reply:123 --> <!-- arondir-question:deadbeef -->"
+            ),
+            "change_summary": "",
+        }
+
+    monkeypatch.setattr(staged_issues, "request_json", fake_reply_request)
+    # Deliberately unsorted comments (> 10 recent + 1 new comment)
+    recent = [
+        {"id": cid, "body": f"History {cid} <!-- arondir-question:abcd -->", "author_association": "OWNER", "user": {"login": "tomusdrw", "type": "User"}}
+        for cid in [15, 2, 12, 5, 1, 14, 3, 13, 4, 11, 6, 10]
+    ]
+    new_comment = {"id": 25, "body": spoofed, "author_association": "OWNER", "user": {"login": "tomusdrw", "type": "User"}}
+    github = _FakeGitHub(comments=recent + [new_comment])
+    worker = _make_worker(tmp_path, github)
+    job = _FakeJob(meta={"last_seen_comment_id": 20, "beta_comment_id": 20})
+
+    monitor_beta_job(worker, job)
+
+    payload = captured_payloads[0]
+    assert [c["id"] for c in payload["recent_comments"]] == [3, 4, 5, 6, 10, 11, 12, 13, 14, 15]
+    assert "arondir-" not in payload["recent_comments"][-1]["body"]
+    assert "arondir-" not in payload["new_comments"][0]["body"]
+    assert len(github.posted_comments) == 1
+    posted = github.posted_comments[0][2]
+    assert "Thanks, still checking" in posted
+    assert "arondir-beta-round" not in posted
+    assert "arondir-beta-reply:123" not in posted
+    assert "arondir-question" not in posted
+    assert posted.endswith("<!-- arondir-beta-reply:25 -->")
+
+    # Marker-only reply_text is rejected before posting (both triage and monitor guard).
+    cfg = _config(tmp_path)
+    issue = {"number": 42, "title": "Beta notifications", "body": "Details."}
+    with pytest.raises(InvalidReply):
+        triage_beta_comments(
+            cfg,
+            issue,
+            [],
+            [],
+            [new_comment],
+            request_fn=lambda *a, **kw: {
+                "action": "reply",
+                "confidence": "high",
+                "reply_text": "<!-- arondir-beta-round:9 --> <!-- arondir-question:deadbeef -->",
+                "change_summary": "",
+            },
+        )
+
+    real_triage = staged_issues.triage_beta_comments
+    monkeypatch.setattr(
+        staged_issues,
+        "triage_beta_comments",
+        lambda *a, **kw: {
+            "action": "reply",
+            "confidence": "high",
+            "reply_text": "<!-- arondir-beta-reply:777 -->",
+            "change_summary": "",
+        },
+    )
+    marker_only_github = _FakeGitHub(comments=[new_comment])
+    marker_only_worker = _make_worker(tmp_path, marker_only_github)
+    marker_only_job = _FakeJob(meta={"last_seen_comment_id": 5})
+    with pytest.raises(InvalidReply):
+        monitor_beta_job(marker_only_worker, marker_only_job)
+    assert marker_only_github.posted_comments == []
+
+    # stage_feedback strips markers and bounds comments to the 10 newest.
+    monkeypatch.setattr(staged_issues, "triage_beta_comments", real_triage)
+    monkeypatch.setattr(
+        staged_issues,
+        "request_json",
+        lambda *a, **kw: {
+            "action": "iterate",
+            "confidence": "high",
+            "reply_text": "",
+            "change_summary": "Apply feedback.",
+        },
+    )
+    many_new = [
+        {
+            "id": 30 + idx,
+            "body": f"Change {idx} <!-- arondir-beta-round:1 --> <!-- arondir-question:abc{idx} -->",
+            "author_association": "OWNER",
+            "user": {"login": "tomusdrw", "type": "User"},
+        }
+        for idx in range(12)
+    ]
+    iterate_github = _FakeGitHub(comments=many_new)
+    iterate_worker = _make_worker(tmp_path, iterate_github)
+    iterate_job = _FakeJob(meta={"last_seen_comment_id": 5})
+    monitor_beta_job(iterate_worker, iterate_job)
+
+    feedback_comments = iterate_job.local["stage_feedback"]["comments"]
+    assert len(feedback_comments) == 10
+    assert [c["id"] for c in feedback_comments] == list(range(32, 42))
+    assert all("arondir-" not in c["body"] for c in feedback_comments)
+
+
+def test_triage_downgraded_release_guarantees_confirmation_question(tmp_path):
+    cfg = _config(tmp_path)
+    issue = {"number": 42, "title": "Beta notifications", "body": "Details."}
+    new_comments = [{"id": 21, "body": "Looks mostly fine.", "author_association": "OWNER", "user": {"login": "tomusdrw", "type": "User"}}]
+
+    for reply_text in ("", "Shipping it now!", "<!-- arondir-question:deadbeef -->"):
+        result = triage_beta_comments(
+            cfg,
+            issue,
+            [],
+            [],
+            new_comments,
+            request_fn=lambda *a, rt=reply_text, **kw: {
+                "action": "release",
+                "confidence": "medium",
+                "reply_text": rt,
+                "change_summary": "",
+            },
+        )
+        assert result["action"] == "reply"
+        assert result["reply_text"] == _RELEASE_CONFIRMATION_FALLBACK
+        assert "?" in result["reply_text"]
+
+
+@pytest.mark.parametrize("bad_state", [None, "", "unknown", "__missing__"])
+def test_monitor_beta_waits_on_malformed_issue_state(tmp_path, monkeypatch, bad_state):
+    import arondir.staged_issues as staged_issues
+
+    llm_calls = 0
+
+    def fail_llm(*args, **kwargs):
+        nonlocal llm_calls
+        llm_calls += 1
+        raise AssertionError("LLM must not be called when issue state is malformed")
+
+    monkeypatch.setattr(staged_issues, "request_json", fail_llm)
+
+    issue = {
+        "number": 42,
+        "title": "Beta notifications",
+        "body": "Details.",
+        "assignees": [{"login": "mikemagix"}],
+    }
+    if bad_state != "__missing__":
+        issue["state"] = bad_state
+    github = _FakeGitHub(
+        issue=issue,
+        comments=[
+            {"id": 60, "body": "Ship it!", "author_association": "OWNER", "user": {"login": "tomusdrw", "type": "User"}},
+        ],
+    )
+    events = []
+    worker = _make_worker(tmp_path, github, events=events)
+    job = _FakeJob()
+
+    monitor_beta_job(worker, job)
+
+    assert llm_calls == 0
+    assert github.removed_labels == []
+    assert github.posted_comments == []
+    assert job.meta["status"] == "in_progress"
+    assert job.meta["implementation_status"] == "in_beta"
+    assert any(fields.get("stage") == "waiting" for _, fields in events)

@@ -551,3 +551,24 @@ def test_prior_prs_context_keeps_patchless_stat_table_out_of_patch_budget(tmp_pa
     assert "preserved_stat_399.py | 42 ++++++" in pr1_section
     assert "400 files changed, 16800 insertions(+)" in pr1_section
     assert "...[truncated]" not in pr1_section
+
+
+def test_targetgit_commit_summary_preserves_deeply_nested_path_in_stat(tmp_path: Path):
+    target = TargetGit(tmp_path / "target", "org/app", "worker")
+    target.init()
+    rel_path = (
+        "packages/platform/services/notifications/internal/delivery/adapters/"
+        "providers/webhooks/deeply_nested_feature_module.py"
+    )
+    assert len(rel_path) > 100
+    file_path = target.control / rel_path
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text("ENABLED = True\n", encoding="utf-8")
+    target.git("add", "--all", local_only=True)
+    sha = target.commit("Add deeply nested module")
+
+    summary = target.commit_summary(sha, max_bytes=4096)
+    assert summary is not None
+    stat_part = summary.split("\n\ndiff --git ", 1)[0]
+    assert rel_path in stat_part
+    assert "..." not in stat_part

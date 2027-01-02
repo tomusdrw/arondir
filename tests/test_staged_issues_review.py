@@ -298,8 +298,6 @@ def test_review_fetches_ref_issues_with_closing_flag_for_staged_repo(tmp_path):
     )
     gh_close = _make_github(repo, base_close, head_close, closing_issues=[issue_42])
     gh_close.pull.return_value["body"] = pull_body
-    gh_close.pull.return_value["base"]["sha"] = base_ref
-    gh_close.pull.return_value["head"]["sha"] = head_ref
     gh_close.referenced_issues.return_value = []
     harness_close, prompts_close = _make_review_harness(json.dumps({"verdict": "APPROVE", "body": "All complete."}))
     worker_close = _make_worker(

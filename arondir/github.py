@@ -1073,11 +1073,19 @@ class GitHub:
             "          }\n"
             "        }"
         )
-        batch_response = self.api("graphql", {
-            "query": batch_query,
-            "variables": {"owner": owner, "name": name},
-        })
-        batch_errors = (batch_response or {}).get("errors") or []
+        batch_response = self.api(
+            "graphql",
+            {
+                "query": batch_query,
+                "variables": {"owner": owner, "name": name},
+            },
+            partial_graphql=True,
+        )
+        if not isinstance(batch_response, dict) or not isinstance(batch_response.get("data"), dict):
+            raise GitHubError("Invalid GraphQL response fetching issues")
+        batch_errors = batch_response.get("errors") or []
+        if not isinstance(batch_errors, list):
+            raise GitHubError("Invalid GraphQL errors fetching issues")
         for err in batch_errors:
             path = err.get("path") if isinstance(err, dict) else None
             err_type = err.get("type") if isinstance(err, dict) else None
@@ -1091,7 +1099,9 @@ class GitHub:
             if not is_alias_not_found:
                 message = err.get("message") if isinstance(err, dict) else str(err)
                 raise GitHubError(f"GitHub GraphQL error fetching issues: {message}")
-        repo_node = ((batch_response or {}).get("data") or {}).get("repository") or {}
+        repo_node = batch_response["data"].get("repository")
+        if not isinstance(repo_node, dict):
+            raise GitHubError("Invalid GraphQL response fetching issues")
         fetched = []
         for alias, num in aliases.items():
             node = repo_node.get(alias)

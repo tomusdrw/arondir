@@ -1,4 +1,7 @@
 """Tests for staged GitHub issue workflow helpers in arondir.github."""
+import json
+import subprocess
+
 import pytest
 
 from arondir.github import GitHub, GitHubError, parse_referenced_issue_numbers
@@ -157,4 +160,64 @@ def test_fetch_issues_by_number_propagates_non_not_found_errors(monkeypatch):
 
     monkeypatch.setattr(gh, "api", fake_api)
     with pytest.raises(GitHubError, match="HTTP 500"):
+        gh.referenced_issues("org/app", 7, {"body": "Ref #42"})
+
+
+def test_fetch_issues_by_number_handles_partial_graphql_nonzero_exit(monkeypatch):
+    gh = GitHub()
+    partial_payload = {
+        "data": {
+            "repository": {
+                "i0": None,
+                "i1": {
+                    "number": 42,
+                    "url": "https://github.com/org/app/issues/42",
+                    "title": "Valid issue",
+                    "body": "Body text",
+                    "state": "OPEN",
+                    "updatedAt": "2027-01-01T00:00:00Z",
+                    "repository": {"nameWithOwner": "org/app"},
+                    "labels": {"nodes": [{"name": "in-beta"}]},
+                    "comments": {"nodes": []},
+                },
+            }
+        },
+        "errors": [
+            {
+                "type": "NOT_FOUND",
+                "path": ["repository", "i0"],
+                "message": "Could not resolve to an Issue with the number of 12.",
+            }
+        ],
+    }
+
+    def fake_run(argv, operation, *, endpoint=None, timeout=None, input=""):
+        assert argv[:5] == ["gh", "api", "--hostname", "github.com", "graphql"]
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=1,
+            stdout=json.dumps(partial_payload),
+            stderr="gh: Could not resolve to an Issue with the number of 12. (GraphQL)",
+        )
+
+    monkeypatch.setattr(gh, "_run", fake_run)
+    issues = gh.referenced_issues("org/app", 7, {"body": "Ref #12\nRef #42"})
+    assert [item["number"] for item in issues] == [42]
+    assert issues[0]["title"] == "Valid issue"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {},
+        {"data": {}},
+        {"data": {"repository": None}},
+        {"data": {"repository": {}}, "errors": "invalid"},
+    ],
+)
+def test_fetch_issues_by_number_rejects_malformed_graphql_response(monkeypatch, response):
+    gh = GitHub()
+    monkeypatch.setattr(gh, "api", lambda path, payload=None, **kwargs: response)
+    with pytest.raises(GitHubError):
         gh.referenced_issues("org/app", 7, {"body": "Ref #42"})
