@@ -1924,6 +1924,14 @@ main .config-highlight code {
   gap: 8px 16px;
 }
 .config-banner .ui-refresh { margin-left: 0; padding-block: 0; min-height: 0; }
+.config-turn-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 0;
+}
+.config-turn-error > span { overflow-wrap: anywhere; }
 .config-folded {
   border: 1px solid var(--rule);
   border-radius: 10px;

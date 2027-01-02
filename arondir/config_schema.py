@@ -126,27 +126,28 @@ SCHEMA = _table(
         propose_config=_identity("Propose shared review policy changes."),
         app={
             **_table(
-                id=_field("integer", "Numeric GitHub App ID."),
+                id=_field("integer", "Numeric GitHub App ID. Set on the host."),
                 installation_id=_field(
                     "integer",
-                    "Default numeric GitHub App installation ID (optional when installations is set).",
+                    "Default numeric GitHub App installation ID (optional when installations is set). Set on the host.",
                 ),
                 installations={
                     "type": "object",
                     "description": (
                         "Optional per-owner GitHub App installation IDs (case-insensitive GitHub user "
-                        "or organization login to numeric installation ID)."
+                        "or organization login to numeric installation ID). Set on the host."
                     ),
                     "additionalProperties": _field(
-                        "integer", "Numeric GitHub App installation ID for this owner.",
+                        "integer", "Numeric GitHub App installation ID for this owner. Set on the host.",
                     ),
                 },
-                private_key_file=_field("string", "Worker-only PEM path relative to the host configuration."),
+                private_key_file=_field("string", "Worker-only PEM path relative to the host configuration. Set on the host."),
             ),
             "required": ["id"],
             "description": (
+                "Host-only deployment setting (must match the host config.toml). "
                 "Use [github.app] with id, installation_id and/or [github.app.installations], "
-                "and optional private_key_file from the host."
+                "and optional private_key_file."
             ),
         },
     ),

@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,6 +28,8 @@ CONFIG_PATH = "arondir/config.toml"
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_MESSAGE_CHARS = 4000
 CHAT_HISTORY_PAIRS = 5
+_MAX_CHAT_ATTEMPTS = 3
+_CHAT_RETRY_BUDGET_SECONDS = 900
 _MAX_REPLY_BYTES = 512 * 1024
 _PENDING = "Wait for the worker to finish applying the configuration."
 _PROMPT = """Help the operator edit Arondir TOML. Reply in the user's language.
@@ -34,9 +37,17 @@ Return only a JSON object with "reply" (brief explanation) and "text" (the entir
 proposed TOML, or null for a question). The latest draft is authoritative.
 Preserve unrelated settings, formatting and comments. Make the smallest requested
 change. Ask for missing information. Never put credentials into TOML. For repair,
-fix the reported error. Preserve owner, data_dir, specs_url, specs_branch, [endpoints.*] and [github.app],
-which are set on the host. The operator reviews and saves separately. You cannot
-save, run tools, or change the deployment. The schema describes available fields:
+fix the reported error. Preserve host-only deployment settings unchanged: owner,
+data_dir, specs_url, specs_branch, rules_file (or empty), reviews.rules_dir (or empty),
+autoresearch.pi_bin, autoresearch.extension_path, [endpoints.*], [github.app]
+(including [github.app.installations]), and authenticated email / secret env settings.
+If the operator asks to change a host-only setting, do NOT modify it in "text".
+Explain clearly in "reply" (in the operator's language) that it must be updated in
+the host config.toml (and kept in sync with arondir/config.toml in Git when config
+sync is enabled), followed by a worker restart. Propose only the allowed editable
+changes in "text", or set "text" to null if nothing editable should be applied yet.
+The operator reviews and saves separately. You cannot save, run tools, or change
+the deployment. The schema describes available fields:
 """ + json.dumps(SCHEMA)
 _MERGE_PROMPT = """Propose a three-way merge of Arondir TOML. The JSON input contains
 base (the file originally opened), draft (the operator's edits) and latest
@@ -119,10 +130,44 @@ def _smtp_settings(email):
     }
 
 
+def _is_deployment_lock(message: str | None) -> bool:
+    return bool(message) and (
+        "must match the deployment" in message or "must match the host path" in message
+    )
+
+
+def _chat_validation_error(exc: EditorError, attempts: int) -> EditorError:
+    clean = str(exc).rstrip(".")
+    label = "1 attempt" if attempts == 1 else f"{attempts} attempts"
+    if _is_deployment_lock(clean):
+        return EditorError(
+            exc.status,
+            f"The agent's proposal failed validation after {label}: {clean}. "
+            "This setting is pinned to the host deployment — update it in the host config.toml "
+            "(and arondir/config.toml in Git when config sync is enabled), then restart the worker. "
+            "Ask again to change only editable settings.",
+            exc.line,
+        )
+    if "Remove credentials first" in clean:
+        return EditorError(
+            exc.status,
+            f"The agent's proposal was rejected after {label}: {clean}. "
+            "Retry or rephrase your request without credentials.",
+            exc.line,
+        )
+    return EditorError(
+        exc.status,
+        f"The agent couldn't produce a valid configuration proposal after {label}: {clean}. "
+        "Your draft is unchanged — retry or rephrase your request.",
+        exc.line,
+    )
+
+
 def _complete(active, messages):
     try:
         profile = resolve_model(active, "config_editor")
-        answer = request_json(profile, messages, timeout_limit=900, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
+        limit = max(1, min(_CHAT_RETRY_BUDGET_SECONDS, active.get("_attempt_timeout", _CHAT_RETRY_BUDGET_SECONDS)))
+        answer = request_json(profile, messages, timeout_limit=limit, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
         reply, proposal = answer["reply"], answer["text"]
         if not isinstance(reply, str) or not reply.strip() or (proposal is not None and not isinstance(proposal, str)):
             raise ValueError
@@ -504,12 +549,48 @@ class ConfigEditor:
             active = self.active
 
         def finish():
-            reply, proposal = _complete(active, turns)
-            self._check_text(reply)
-            if proposal is not None:
-                self.validate(proposal)
-            elif repair:
-                raise EditorError(502, "The model did not return a repaired draft.")
-            return {"reply": reply, "text": proposal if proposal != text else None}
+            instructions = turns[0]["content"]
+            current_turns = turns
+            deadline = time.monotonic() + _CHAT_RETRY_BUDGET_SECONDS
+            errors = []
+            last_error = None
+            while True:
+                remaining = int(deadline - time.monotonic())
+                if errors and remaining < 1:
+                    raise _chat_validation_error(last_error, len(errors)) from None
+                attempt_active = active | {"_attempt_timeout": min(_CHAT_RETRY_BUDGET_SECONDS, max(1, remaining))}
+                reply, proposal = _complete(attempt_active, current_turns)
+                try:
+                    self._check_text(reply)
+                    if proposal is not None:
+                        self.validate(proposal)
+                except EditorError as exc:
+                    last_error = exc
+                    detail = (
+                        f"Line {exc.line}: {exc}"
+                        if exc.line and f"line {exc.line}" not in str(exc).lower()
+                        else str(exc)
+                    )
+                    errors.append(detail)
+                    if len(errors) >= _MAX_CHAT_ATTEMPTS or int(deadline - time.monotonic()) < 1:
+                        raise _chat_validation_error(exc, len(errors)) from None
+                    # Carry validation feedback only, never unvalidated model output.
+                    feedback = "\n".join(f"Attempt {i}: {item}" for i, item in enumerate(errors, 1))
+                    retry_prompt = (
+                        f"{instructions}\nEarlier proposals failed validation:\n{feedback}\n"
+                        f"Attempt {len(errors) + 1} of {_MAX_CHAT_ATTEMPTS}. Fix all of these validation errors. "
+                        "Do not repeat invalid edits. If the operator asked to change a host-only deployment "
+                        'setting, keep that section unchanged in "text" (or set "text" to null) and explain '
+                        'clearly in "reply" in the operator\'s language why it cannot be edited here and how '
+                        "to update it on the host."
+                    )
+                    current_turns = [{"role": "system", "content": retry_prompt}, *turns[1:]]
+                    continue
+                deployment_locked = _is_deployment_lock(error) or (
+                    bool(errors) and _is_deployment_lock(errors[-1])
+                )
+                if proposal is None and repair and not deployment_locked:
+                    raise EditorError(502, "The model did not return a repaired draft.")
+                return {"reply": reply, "text": proposal if proposal != text else None}
 
         return finish
