@@ -163,11 +163,10 @@ def _chat_validation_error(exc: EditorError, attempts: int) -> EditorError:
     )
 
 
-def _complete(active, messages, *, timeout_limit=None):
+def _complete(active, messages):
     try:
         profile = resolve_model(active, "config_editor")
-        budget = active.get("_attempt_timeout", _CHAT_RETRY_BUDGET_SECONDS)
-        limit = max(1, min(_CHAT_RETRY_BUDGET_SECONDS, timeout_limit if timeout_limit is not None else budget))
+        limit = max(1, min(_CHAT_RETRY_BUDGET_SECONDS, active.get("_attempt_timeout", _CHAT_RETRY_BUDGET_SECONDS)))
         answer = request_json(profile, messages, timeout_limit=limit, max_bytes=_MAX_REPLY_BYTES, retry_format=True)
         reply, proposal = answer["reply"], answer["text"]
         if not isinstance(reply, str) or not reply.strip() or (proposal is not None and not isinstance(proposal, str)):

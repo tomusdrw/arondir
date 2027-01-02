@@ -85,9 +85,9 @@ The dashboard gets an additional read-only `config-editor/` mount with the worke
 
 The worker keeps up to 64 recently opened configuration versions per repository and branch in the private conversation database. This lets the agent compare a stale draft with its original version and the latest file even after a restart. Clearing the conversation removes the messages and proposals. The version cache remains available to other tabs. If a version has expired, open the latest file in a separate tab and transfer the edits manually.
 
-The repository stores the complete TOML. The `owner`, `data_dir`, `specs_url`, `specs_branch`, Pi paths and mail credential settings must match the deployment. Set `rules_file` to the host value or an empty string. Relative paths resolve from the host file.
+The repository stores the complete TOML. Host-only settings must match the deployment: `owner`, `data_dir`, `specs_url`, `specs_branch`, `[endpoints.*]`, Pi paths (`autoresearch.pi_bin`, `autoresearch.extension_path`), authenticated mail and secret environment variable settings, and `[github.app]` (including `[github.app.installations]`). Set `rules_file` and `reviews.rules_dir` to their host paths or empty strings. Relative paths resolve from the host file.
 
-The editor uses the host's `github.specs` identity to verify and sync the private repository. You can edit per-task modes under `[github]`. If you use `[github.app]`, its IDs and optional key path must match the host configuration. Keep the PEM itself out of Git.
+The editor uses the host's `github.specs` identity to verify and sync the private repository. You can edit per-task modes under `[github]`. If you use `[github.app]` (including `[github.app.installations]`), its IDs and optional key path must match the host configuration. Keep the PEM itself out of Git.
 
 With sync enabled, a failed fetch or invalid configuration prevents worker startup. Restore a valid file in Git if it was changed or removed. To return to the host configuration, disable `ARONDIR_CONFIG_SYNC` and restart the service.
 

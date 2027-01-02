@@ -138,10 +138,10 @@ SCHEMA = _table(
                         "or organization login to numeric installation ID). Set on the host."
                     ),
                     "additionalProperties": _field(
-                        "integer", "Numeric GitHub App installation ID for this owner.",
+                        "integer", "Numeric GitHub App installation ID for this owner. Set on the host.",
                     ),
                 },
-                private_key_file=_field("string", "Worker-only PEM path relative to the host configuration."),
+                private_key_file=_field("string", "Worker-only PEM path relative to the host configuration. Set on the host."),
             ),
             "required": ["id"],
             "description": (

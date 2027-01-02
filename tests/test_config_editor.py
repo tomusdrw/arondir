@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
@@ -1608,9 +1609,11 @@ def test_schema_marks_github_app_fields_host_only():
 
     app_schema = SCHEMA["properties"]["github"]["properties"]["app"]
     assert "host" in app_schema["description"].lower()
-    assert "host" in app_schema["properties"]["id"]["description"].lower()
-    assert "host" in app_schema["properties"]["installation_id"]["description"].lower()
-    assert "host" in app_schema["properties"]["installations"]["description"].lower()
+    assert "set on the host" in app_schema["properties"]["id"]["description"].lower()
+    assert "set on the host" in app_schema["properties"]["installation_id"]["description"].lower()
+    assert "set on the host" in app_schema["properties"]["installations"]["description"].lower()
+    assert "set on the host" in app_schema["properties"]["installations"]["additionalProperties"]["description"].lower()
+    assert "set on the host" in app_schema["properties"]["private_key_file"]["description"].lower()
 
 
 def test_chat_retry_bounds_each_attempt_to_remaining_budget(editor, monkeypatch):
@@ -1625,7 +1628,7 @@ def test_chat_retry_bounds_each_attempt_to_remaining_budget(editor, monkeypatch)
             return {"reply": "Invalid", "text": draft + "broken = ["}
         return {"reply": "Fixed", "text": draft}
 
-    monkeypatch.setattr(config_editor.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(config_editor, "time", SimpleNamespace(monotonic=lambda: now[0]))
     monkeypatch.setattr(config_editor, "request_json", fake_request_json)
     result = editor.prepare_chat(
         {"messages": [{"role": "user", "content": "Fix config"}], "text": draft}
