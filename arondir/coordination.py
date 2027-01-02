@@ -31,8 +31,8 @@ from .autoresearch_store import (
     list_inbox_jobs,
 )
 from .job_queue import GitQueue, QueueOrder, queue_lock
-from arondir.github_auth import app_for, github_env
-from arondir.inbox import InboxWorker
+from arondir.github_auth import GitHubError, app_for, github_env
+from arondir.inbox import InboxWorker, _repo_allowed
 from arondir.mcp_store import McpStoreMixin
 
 READY = "ready_for_implementation"
@@ -49,11 +49,14 @@ SOURCE = re.compile(
     r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/(issues|pull)/([1-9][0-9]*)/?",
     re.IGNORECASE | re.ASCII,
 )
+_SHA = re.compile(r"[0-9a-f]{40}", re.ASCII)
 SPEC_PATH = re.compile(r"[^./][^/]*/requirements/[^/]+\.md")
 CONTROL = (
     "status", "claimed_by", "claimed_at", "implementation_status", "implementation_pr",
     "review_url", "review_head", "review_head_sha", "reviewed_head_sha", "reviewed_sha", "review_outcome",
     "review_history", "review_round", "reviewed_at", "merged_at", "last_checked_at", "blocker",
+    "delivery_mode", "delivery_stage", "stage_round", "merged_prs",
+    "beta_comment_id", "last_seen_comment_id", "auto_merge",
 )
 TERMINAL = {"completed", "merged", "reviewed", "cancelled", "canceled", "withdrawn"}
 _INBOX_META_FIELDS = (
@@ -110,6 +113,44 @@ def _source(value, expected):
     if not match or match[2].lower() != expected:
         raise ValueError(f"expected a canonical GitHub {expected} URL")
     return f"https://github.com/{_repo(match[1]).lower()}/{expected}/{match[3]}"
+
+
+def _sanitize_issue_title(raw):
+    text = raw if isinstance(raw, str) else ""
+    cleaned = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in text)
+    return " ".join(cleaned.split())[:256] or "Untitled issue"
+
+
+def _validate_merged_prs(value, repo):
+    if not isinstance(value, list):
+        raise ValueError("invalid merged_prs")
+    prefix = f"https://github.com/{repo}/pull/"
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("invalid merged_prs")
+        rnd = item.get("round")
+        if type(rnd) is not int or rnd < 1:
+            raise ValueError("invalid merged_prs")
+        url = _source(item.get("url"), "pull")
+        if not url.startswith(prefix):
+            raise ValueError("merged_prs URL is outside the target repository")
+        number = item.get("number")
+        if type(number) is not int or number < 1 or str(number) != url.rsplit("/", 1)[-1]:
+            raise ValueError("invalid merged_prs")
+        head_sha = item.get("head_sha")
+        if not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
+            raise ValueError("invalid merged_prs")
+        merge_commit_sha = item.get("merge_commit_sha")
+        if merge_commit_sha is not None and (
+            not isinstance(merge_commit_sha, str) or not _SHA.fullmatch(merge_commit_sha)
+        ):
+            raise ValueError("invalid merged_prs")
+        merged_at = item.get("merged_at")
+        if not isinstance(merged_at, (str, datetime)) or (isinstance(merged_at, str) and not merged_at.strip()):
+            raise ValueError("invalid merged_prs")
+        title = item.get("title")
+        if not isinstance(title, str) or "\x00" in title:
+            raise ValueError("invalid merged_prs")
 
 
 class _UniqueLoader(yaml.SafeLoader):
@@ -590,10 +631,23 @@ class Store(McpStoreMixin):
                 valid = type(value) is int and value >= 0
             elif field in {"claimed_at", "reviewed_at", "merged_at", "last_checked_at"}:
                 valid = isinstance(value, (str, datetime))
+            elif field == "delivery_mode":
+                valid = isinstance(value, str) and value in {"standard", "staged"}
+            elif field == "delivery_stage":
+                valid = isinstance(value, str) and value in {"beta", "release"}
+            elif field in {"stage_round", "beta_comment_id", "last_seen_comment_id"}:
+                valid = type(value) is int and value >= 1
+            elif field == "auto_merge":
+                valid = type(value) is bool
+            elif field == "merged_prs":
+                _validate_merged_prs(value, repo)
+                valid = True
             else:
                 valid = isinstance(value, str)
             if not valid:
                 raise ValueError(f"invalid {field}")
+        if meta.get("delivery_stage") is not None and meta.get("delivery_mode") != "staged":
+            raise ValueError("delivery_stage requires delivery_mode: staged")
         if "publish_review" in meta and not isinstance(meta["publish_review"], bool):
             raise ValueError("publish_review must be a boolean")
         if meta.get("implementation_pr") and not _source(meta["implementation_pr"], "pull").startswith(
@@ -702,12 +756,124 @@ class Store(McpStoreMixin):
         status = job.meta.get("status")
         return job.meta["work_type"] in work_types and not cls._is_terminal(job) and (
             stage in {"pr_open", "merge_ready", "review_followup"}
+            or (stage == "in_beta" and job.meta.get("delivery_mode") == "staged")
             or cls._is_followup(job)
             or bool(job.meta.get("implementation_pr"))
             or job.meta["work_type"] == PR_MAINTENANCE
             or job.meta["work_type"] == REVIEW
             and (status == "needs_clarification" or status == ACTIVE and stage == "blocked")
         )
+
+    def _discover_intake_candidates(self, github, auto_intake):
+        candidates: dict[str, tuple[str, int]] = {}
+        for scope in auto_intake:
+            try:
+                if scope.endswith("/*"):
+                    for raw_url in github.assigned_issue_urls(scope, self.owner):
+                        match = SOURCE.fullmatch(raw_url.rstrip("/")) if isinstance(raw_url, str) else None
+                        if not match or match[2].lower() != "issues":
+                            continue
+                        repo = _repo(match[1]).lower()
+                        if not _repo_allowed(repo, self.allowed):
+                            continue
+                        number = int(match[3])
+                        candidates.setdefault(f"https://github.com/{repo}/issues/{number}", (repo, number))
+                else:
+                    repo = _repo(scope).lower()
+                    if not _repo_allowed(repo, self.allowed):
+                        continue
+                    for item in github.assigned(repo, self.owner):
+                        if not isinstance(item, dict) or "pull_request" in item:
+                            continue
+                        number = item.get("number")
+                        if type(number) is not int or number < 1:
+                            continue
+                        candidates.setdefault(f"https://github.com/{repo}/issues/{number}", (repo, number))
+            except (GitHubError, ValueError) as error:
+                self.emit("intake_deferred", scope=scope, reason=str(error))
+        return candidates
+
+    def sync_issue_intake(self, github) -> list[str]:
+        """Create spec files for newly assigned issues in auto_intake_repos."""
+        issues_cfg = self.config.get("issues") or {}
+        auto_intake = [p.lower() for p in (issues_cfg.get("auto_intake_repos") or [])]
+        scan_limit = int(self.config.get("scan_limit", 20))
+        if not self.url or not auto_intake or scan_limit < 1:
+            return []
+        candidates = self._discover_intake_candidates(github, auto_intake)
+        if not candidates:
+            return []
+        staged_repos = [p.lower() for p in (issues_cfg.get("staged_repos") or [])]
+        auto_merge_repos = [p.lower() for p in (issues_cfg.get("auto_merge_repos") or [])]
+        owner_low = self.owner.lower()
+        created: list[str] = []
+        issue_details: dict[str, dict] = {}
+        with self._specs_lock, self._git() as git:
+            list(self._queued(git))
+            existing_paths = set(git.specs())
+            unknown = []
+            for url, (repo, number) in candidates.items():
+                owner, name = repo.split("/", 1)
+                path = f"{owner}--{name}/requirements/issue-{number}.md"
+                if url in self.known_issue_urls or path in existing_paths:
+                    continue
+                unknown.append((url, repo, number, path))
+            for url, repo, number, path in unknown[:scan_limit]:
+                if url in self.known_issue_urls or path in existing_paths:
+                    continue
+                if url not in issue_details:
+                    try:
+                        issue_details[url] = github.issue(repo, number)
+                    except GitHubError as error:
+                        self.emit("intake_deferred", scope=repo, issue=url, reason=str(error))
+                        continue
+                issue = issue_details[url]
+                if not isinstance(issue, dict) or str(issue.get("state") or "").lower() != "open":
+                    continue
+                if "pull_request" in issue:
+                    continue
+                assignees = {
+                    str(entry.get("login") or "").lower()
+                    for entry in (issue.get("assignees") or [])
+                    if isinstance(entry, dict)
+                }
+                if owner_low not in assignees:
+                    continue
+                title = _sanitize_issue_title(issue.get("title"))
+                frontmatter = {
+                    "work_type": "implementation",
+                    "target_repo": repo,
+                    "source_issue_url": url,
+                    "status": READY,
+                }
+                if _repo_allowed(repo, staged_repos):
+                    frontmatter["delivery_mode"] = "staged"
+                    frontmatter["delivery_stage"] = "beta"
+                    frontmatter["stage_round"] = 1
+                if _repo_allowed(repo, auto_merge_repos):
+                    frontmatter["auto_merge"] = True
+                self._meta(frontmatter)
+                content = f"---\n{yaml.safe_dump(frontmatter, sort_keys=False)}---\nImplement GitHub issue #{number}: {title}.\n"
+                for _ in range(4):
+                    if git.write(path, content, message=f"Intake {repo}#{number}", create=True):
+                        self.known_issue_urls.add(url)
+                        existing_paths.add(path)
+                        created.append(path)
+                        self.emit("intake_created", path=path, repo=repo, issue=url)
+                        break
+                    list(self._queued(git))
+                    existing_paths = set(git.specs())
+                    if url in self.known_issue_urls or path in existing_paths:
+                        break
+                else:
+                    self.emit(
+                        "intake_deferred",
+                        scope=repo,
+                        issue=url,
+                        reason="coordination branch changed repeatedly during intake",
+                    )
+                    break
+        return created
 
     def _ready(self, job):
         return job.meta.get("status") == READY and (
