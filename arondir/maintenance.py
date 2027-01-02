@@ -9,6 +9,8 @@ from .assigned_prs import AssignedPull
 from .config import MCP_SCOPES, MERGE_METHODS
 from .coordination import PR_MAINTENANCE
 from .github import GitHubError
+from .github_auth import app_for
+from .inbox import _repo_allowed
 from .targetgit import TargetGitError
 
 
@@ -19,6 +21,230 @@ def _wf():
 
 class MaintenanceMixin:
     _CLOSED_PR_MARKER = "<!-- arondir-pr-closed -->"
+    _ROUND_LOCAL_KEYS = (
+        "branch",
+        "base",
+        "head",
+        "start",
+        "plan_input",
+        "plan_path",
+        "private_plan",
+        "public_title",
+        "public_summary",
+        "head_observed",
+        "addressed",
+        "waiting",
+        "pending",
+        "verification",
+        "verification_failure",
+        "awaiting_environment",
+        "maintenance_actions",
+        "refresh_preparation_base",
+        "preparation_base",
+        "auto_merge_newly_enabled",
+    )
+
+    def _issues_config(self):
+        issues = self.config.get("issues")
+        return issues if isinstance(issues, dict) else {}
+
+    def _clear_round_local(self, job):
+        for key in self._ROUND_LOCAL_KEYS:
+            job.local.pop(key, None)
+        job.save_local()
+
+    def _spec_auto_merge_allowed(self, job, repo):
+        if isinstance(job, AssignedPull) or self._is_mcp(job):
+            return False
+        if self._job_type(job) != "implementation":
+            return False
+        if job.meta.get("auto_merge") is False:
+            return False
+        if not _repo_allowed(repo, self._issues_config().get("auto_merge_repos") or []):
+            return False
+        if not _repo_allowed(repo, self.config.get("allowed_repos") or []):
+            return False
+        if job.meta.get("source_issue_url"):
+            try:
+                issue = self._live_issue(job)
+            except GitHubError as error:
+                if any(code in str(error) for code in ("HTTP 404", "HTTP 410")):
+                    return False
+                raise
+            if not isinstance(issue, dict) or not self._assigned(issue):
+                return False
+        return True
+
+    def _requires_app_review_gate(self, job, repo):
+        if isinstance(job, AssignedPull) or self._is_mcp(job):
+            return False
+        reviews_cfg = self.config.get("reviews") or {}
+        if not reviews_cfg.get("enabled"):
+            return False
+        github_cfg = self.config.get("github") or {}
+        if github_cfg.get("pr_review", github_cfg.get("default", "user")) != "app":
+            return False
+        return _repo_allowed(repo, reviews_cfg.get("auto_review_repos") or [])
+
+    def _app_review_approved_on_head(self, repo, number, head, reviews):
+        app = app_for(self.config, "pr_review")
+        if app is None:
+            return False
+        bot_login = app.login().casefold()
+        if reviews is None:
+            reviews = self.github.reviews(repo, number)
+        latest = None
+        for item in reviews or ():
+            if not isinstance(item, dict):
+                continue
+            author = (item.get("user") or {}).get("login", "").casefold()
+            if author != bot_login or item.get("commit_id") != head:
+                continue
+            state = item.get("state")
+            if state in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+                latest = state
+        return latest == "APPROVED"
+
+    def _update_beta_label(self, job, source_issue_url, *, remove=False):
+        beta_label = self._issues_config().get("beta_label", "in-beta")
+        if not source_issue_url or not isinstance(beta_label, str) or not beta_label.strip():
+            return
+        issue_repo, issue_number, _ = _wf().public_source(source_issue_url, "issues")
+        try:
+            if remove:
+                self.github.remove_label(issue_repo, issue_number, beta_label)
+            else:
+                self.github.add_label(issue_repo, issue_number, beta_label)
+        except GitHubError as error:
+            if not any(code in str(error) for code in ("HTTP 403", "HTTP 404", "HTTP 422")):
+                raise
+            verb = "remove" if remove else "add"
+            self._event(
+                job,
+                "warning",
+                issue=source_issue_url,
+                label=beta_label,
+                reason=f"Could not {verb} label {beta_label}: {error}",
+            )
+
+    def _complete_merged_pull(
+        self,
+        job,
+        repo,
+        number,
+        pull,
+        *,
+        head=None,
+        method=None,
+        merged_at=None,
+        merge_commit_sha=None,
+    ):
+        url = self._public(job, pull["html_url"])
+        resolved_merged_at = (
+            merged_at
+            or pull.get("merged_at")
+            or datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        )
+        event_fields = {"pull_request": url, "merged_at": resolved_merged_at}
+        if method:
+            event_fields["merge_method"] = method
+
+        if self._staged_beta(job):
+            wf = _wf()
+            stage_round = self._stage_round(job)
+            canonical_pr_url = f"https://github.com/{repo.lower()}/pull/{number}"
+            merged_head = head or (pull.get("head") or {}).get("sha")
+            resolved_merge_sha = merge_commit_sha or pull.get("merge_commit_sha")
+            if not (isinstance(resolved_merge_sha, str) and wf.SHA.fullmatch(resolved_merge_sha)):
+                resolved_merge_sha = None
+            pr_entry = {
+                "round": stage_round,
+                "url": canonical_pr_url,
+                "number": number,
+                "head_sha": merged_head,
+                "merge_commit_sha": resolved_merge_sha,
+                "merged_at": resolved_merged_at,
+                "title": str(pull.get("title") or job.local.get("public_title") or f"PR #{number}").replace("\x00", ""),
+            }
+            existing_prs = [item for item in (job.meta.get("merged_prs") or []) if isinstance(item, dict)]
+            merged_prs = []
+            replaced = False
+            for item in existing_prs:
+                if str(item.get("url") or "").casefold() == canonical_pr_url.casefold():
+                    entry = dict(item)
+                    if resolved_merge_sha is not None and not entry.get("merge_commit_sha"):
+                        entry["merge_commit_sha"] = resolved_merge_sha
+                    merged_prs.append(entry)
+                    replaced = True
+                else:
+                    merged_prs.append(item)
+            if not replaced:
+                merged_prs.append(pr_entry)
+
+            source_issue_url = job.meta.get("source_issue_url")
+            beta_comment_id = None
+            if source_issue_url:
+                issue_repo, issue_number, _ = wf.public_source(source_issue_url, "issues")
+                marker = f"<!-- arondir-beta-round:{stage_round} -->"
+                actor = self.actor.casefold()
+                existing_comments = self.github.comments(issue_repo, issue_number)
+                matched = next(
+                    (
+                        item
+                        for item in existing_comments
+                        if isinstance(item, dict)
+                        and marker in (item.get("body") or "")
+                        and (item.get("user") or {}).get("login", "").casefold() == actor
+                    ),
+                    None,
+                )
+                if matched is not None:
+                    beta_comment_id = matched.get("id")
+                else:
+                    if stage_round >= 2:
+                        body = (
+                            f"Updated the beta implementation in #{number} based on your feedback. "
+                            f"Let me know how it looks or when we should ship it.\n\n{marker}"
+                        )
+                    else:
+                        body = (
+                            f"Implemented this behind the beta flag in #{number}. "
+                            f"Let me know if anything needs tweaking or when it looks ready to ship to everyone.\n\n{marker}"
+                        )
+                    posted = self.github.comment(issue_repo, issue_number, self._public(job, body))
+                    beta_comment_id = posted.get("id") if isinstance(posted, dict) else None
+                self._update_beta_label(job, source_issue_url, remove=False)
+
+            self._clear_round_local(job)
+            updates = {
+                "status": "in_progress",
+                "implementation_status": "in_beta",
+                "implementation_pr": None,
+                "merged_prs": merged_prs,
+                "blocker": None,
+            }
+            if type(beta_comment_id) is int and beta_comment_id >= 1:
+                updates["beta_comment_id"] = beta_comment_id
+                updates["last_seen_comment_id"] = max(beta_comment_id, job.meta.get("last_seen_comment_id") or 0)
+            job.update(**updates)
+            self._event(
+                job,
+                "in_beta",
+                delivery_stage="beta",
+                stage_round=stage_round,
+                **event_fields,
+            )
+            return
+
+        if self._staged_release(job):
+            self._update_beta_label(job, job.meta.get("source_issue_url"), remove=True)
+
+        if head:
+            event_fields["head"] = head
+        job.local.pop("auto_merge_newly_enabled", None)
+        self._clear(job)
+        job.update(status="completed", implementation_status="merged", merged_at=resolved_merged_at, blocker=None)
+        self._event(job, "merged", **event_fields)
 
     def _request_close_feedback(self, job, repo, number):
         """Ask once why a PR was closed without a merge, if no feedback exists.
@@ -107,12 +333,14 @@ class MaintenanceMixin:
     def _wants_auto_merge(self, job):
         if isinstance(job, AssignedPull):
             return job.enabled()
-        if not self._is_mcp(job):
+        if self._is_mcp(job):
+            record = getattr(job, "record", None)
+            mcp = record.get("mcp") if isinstance(record, dict) else None
+            mcp_default = mcp.get("auto_merge", False) if isinstance(mcp, dict) else False
+            return bool(job.local.get("auto_merge", mcp_default))
+        if self._job_type(job) != "implementation" or job.meta.get("auto_merge") is False:
             return False
-        record = getattr(job, "record", None)
-        mcp = record.get("mcp") if isinstance(record, dict) else None
-        mcp_default = mcp.get("auto_merge", False) if isinstance(mcp, dict) else False
-        return bool(job.local.get("auto_merge", mcp_default))
+        return _repo_allowed(job.meta.get("target_repo"), self._issues_config().get("auto_merge_repos") or [])
 
     def _mark_steering_applied(self, job, steering_refs, head):
         if not steering_refs or not self._is_mcp(job):
@@ -160,13 +388,17 @@ class MaintenanceMixin:
         pending = job.local.get("pending") or {}
         if pending.get("kind") != "merge":
             return False
-        url = self._public(job, pull["html_url"])
         if pull.get("merged_at") or pull.get("merged"):
-            merged_at = pull.get("merged_at") or datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-            job.local.pop("auto_merge_newly_enabled", None)
-            self._clear(job)
-            job.update(status="completed", implementation_status="merged", merged_at=merged_at, blocker=None)
-            self._event(job, "merged", pull_request=url, merged_at=merged_at)
+            self._complete_merged_pull(
+                job,
+                repo,
+                number,
+                pull,
+                head=pending.get("sha"),
+                method=pending.get("method"),
+                merged_at=pull.get("merged_at"),
+                merge_commit_sha=pull.get("merge_commit_sha"),
+            )
             return True
         # PR is still open (or closed unmerged): clear stale merge intent so all
         # safety gates are evaluated fresh against current state.
@@ -175,14 +407,20 @@ class MaintenanceMixin:
 
     def _authorized_merge_method(self, job):
         """Check the grant for this source before applying the common PR safety checks."""
-        mcp_cfg = self._mcp_config()
         if not self._wants_auto_merge(job):
             return None
+        mcp_cfg = self._mcp_config()
         allowed_methods = list(mcp_cfg.get("allowed_merge_methods", list(MERGE_METHODS)))
         default = mcp_cfg.get("default_merge_method", "squash")
         if isinstance(job, AssignedPull):
             return default if default in allowed_methods else None
-        if not self._is_mcp(job) or not mcp_cfg.get("allow_auto_merge", False):
+        if not self._is_mcp(job):
+            repo = self._repo(job)
+            if not self._spec_auto_merge_allowed(job, repo):
+                return None
+            method = self._issues_config().get("default_merge_method", "squash")
+            return method if isinstance(method, str) and method in MERGE_METHODS else None
+        if not mcp_cfg.get("allow_auto_merge", False):
             return None
         mcp = job.record["mcp"]
         method = job.local.get("merge_method") or mcp.get("merge_method") or default
@@ -212,7 +450,7 @@ class MaintenanceMixin:
                 return None
         return method
 
-    def _try_auto_merge(self, job, repo, number, pull, head, checks, decision, *, required=None):
+    def _try_auto_merge(self, job, repo, number, pull, head, checks, decision, *, required=None, reviews=None, threads=None):
         method = self._authorized_merge_method(job)
         if method is None:
             return None
@@ -238,10 +476,21 @@ class MaintenanceMixin:
         ):
             return "passing checks"
 
+        is_spec = not isinstance(job, AssignedPull) and not self._is_mcp(job)
+        require_app_review = is_spec and self._requires_app_review_gate(job, repo)
+        if require_app_review:
+            current_reviews = self.github.reviews(repo, number) if reviews is None else reviews
+            if not self._app_review_approved_on_head(repo, number, head, current_reviews):
+                return "app review approval"
+        if is_spec:
+            current_threads = self.github.review_threads(repo, number) if threads is None else threads
+            if any(not t["isResolved"] for t in current_threads):
+                return "review thread resolution"
+
         # Allow time for check runs to appear even when checks are optional.
-        mcp_cfg = self._mcp_config()
-        settle_seconds = int(mcp_cfg.get("merge_check_settle_seconds", 60))
-        require_checks = bool(mcp_cfg.get("auto_merge_require_checks", True))
+        gate_cfg = self._issues_config() if is_spec else self._mcp_config()
+        settle_seconds = int(gate_cfg.get("merge_check_settle_seconds", 60))
+        require_checks = bool(gate_cfg.get("auto_merge_require_checks", True))
         if not checks:
             observed = job.local.get("head_observed")
             if not isinstance(observed, dict) or observed.get("sha") != head:
@@ -259,12 +508,16 @@ class MaintenanceMixin:
         self._login()
         if self._authorized_merge_method(job) != method:
             return None
-        if isinstance(job, AssignedPull):
+        if isinstance(job, AssignedPull) or is_spec:
             # Checks and review can change on the same SHA while fetching branch rules.
             if any(not t["isResolved"] for t in self.github.review_threads(repo, number)):
                 return "review thread resolution"
             if self.github.decision(repo, number) != decision:
                 return "updated review or branch rules"
+            if require_app_review and not self._app_review_approved_on_head(
+                repo, number, head, self.github.reviews(repo, number),
+            ):
+                return "app review approval"
             current = self.github.checks(repo, head)
             if Counter(map(self._check_shape, current)) != Counter(map(self._check_shape, checks)):
                 return "updated checks"
@@ -289,16 +542,27 @@ class MaintenanceMixin:
             # Leave the intent in place for reconciliation on the next pass.
             return "GitHub merge confirmation"
         merged_at = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        merge_commit_sha = response.get("sha") if isinstance(response.get("sha"), str) else None
         try:
             refreshed = self.github.pull(repo, number)
-            if isinstance(refreshed, dict) and refreshed.get("merged_at"):
-                merged_at = refreshed["merged_at"]
+            if isinstance(refreshed, dict):
+                if refreshed.get("merged_at"):
+                    merged_at = refreshed["merged_at"]
+                if refreshed.get("merge_commit_sha"):
+                    merge_commit_sha = refreshed["merge_commit_sha"]
+                pull = refreshed
         except GitHubError:
             pass
-        job.local.pop("auto_merge_newly_enabled", None)
-        self._clear(job)
-        job.update(status="completed", implementation_status="merged", merged_at=merged_at, blocker=None)
-        self._event(job, "merged", pull_request=url, head=head, merge_method=method, merged_at=merged_at)
+        self._complete_merged_pull(
+            job,
+            repo,
+            number,
+            pull,
+            head=head,
+            method=method,
+            merged_at=merged_at,
+            merge_commit_sha=merge_commit_sha,
+        )
         return "merged"
 
     def _maintain(self, job):
@@ -322,16 +586,36 @@ class MaintenanceMixin:
             if self._recover_merge(job, repo, number, pull):
                 return
         if pull.get("merged_at"):
-            job.local.pop("auto_merge_newly_enabled", None)
-            self._clear(job)
-            job.update(status="completed", implementation_status="merged", merged_at=pull["merged_at"], blocker=None)
-            self._event(job, "merged", pull_request=url, merged_at=pull["merged_at"])
+            self._complete_merged_pull(
+                job,
+                repo,
+                number,
+                pull,
+                merged_at=pull["merged_at"],
+                merge_commit_sha=pull.get("merge_commit_sha"),
+            )
             return
         assigned = isinstance(job, AssignedPull)
         if assigned and (reason := job.observe(pull)):
             self._event(job, "waiting", pull_request=url, next_condition=reason)
             return
         if pull["state"] != "open":
+            if job.meta.get("delivery_mode") == "staged" and job.meta.get("merged_prs"):
+                self._clear_round_local(job)
+                job.update(
+                    status="in_progress",
+                    delivery_stage="beta",
+                    implementation_status="in_beta",
+                    implementation_pr=None,
+                    blocker=None,
+                )
+                self._event(
+                    job,
+                    "in_beta",
+                    pull_request=url,
+                    reason="follow-up pull request closed without merge",
+                )
+                return
             self._clear(job)
             # A PR closed without a merge is terminal: there is no will to
             # merge it, so do not keep polling it as a blocker. Accept the
@@ -515,7 +799,10 @@ class MaintenanceMixin:
             if job.local.pop("auto_merge_newly_enabled", None):
                 job.save_local()
             if self._wants_auto_merge(job):
-                outcome = self._try_auto_merge(job, repo, number, pull, head, checks, decision, required=required)
+                outcome = self._try_auto_merge(
+                    job, repo, number, pull, head, checks, decision,
+                    required=required, reviews=reviews, threads=threads,
+                )
                 if outcome in {"merged", "blocked"}:
                     return
                 if outcome is not None:
