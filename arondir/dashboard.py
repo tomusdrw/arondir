@@ -220,12 +220,18 @@ def overview(logs, route, index, query, *, inbox=None, token="", navigation=ui.T
     running, history, failures = index.latest(
         logs, monitoring=monitoring, queue=queue, review_success=review_success,
     )
+    beta_items = []
+    if inbox and queue and not monitoring:
+        try:
+            beta_items = dashboard_queue.staged_beta_issues(inbox, queue.allowed)
+        except (OSError, ValueError):
+            beta_items = []
     limited = len(history) == HISTORY_SIZE
     queues = [q for q in (queue, git) if q and q.waiting and not monitoring]
     waiting = sum(len(q.waiting) for q in queues)
-    counts = {"": len(running) + waiting + len(history), "running": len(running)}
+    counts = {"": len(running) + len(beta_items) + waiting + len(history), "running": len(running)}
     if queue and not monitoring:
-        counts["waiting"] = waiting
+        counts["waiting"] = waiting + len(beta_items)
     counts["finished"] = sum(run.status == "Finished" for run in history)
     counts["attention"] = sum(run.attention for run in running + history)
     view = query.get("view", "")
@@ -302,6 +308,8 @@ def overview(logs, route, index, query, *, inbox=None, token="", navigation=ui.T
         return title, body + f'<div class="ui-card ui-empty">{empty[view]}</div>'
     if running and view in ("", "running", "attention"):
         body += section("running", "Running", running)
+    if beta_items and view in ("", "waiting"):
+        body += dashboard_queue.staged_beta_section(beta_items)
     if view in ("", "waiting"):
         for q in queues:
             body += dashboard_queue.waiting_section(

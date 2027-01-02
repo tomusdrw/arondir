@@ -327,6 +327,96 @@ def notice_html(notice, error):
     return ""
 
 
+def staged_beta_issues(inbox: InboxClient, allowed) -> list[dict]:
+    """Read public-state/staged-issues.json and filter/validate against allowed_repos."""
+    snapshot = _read_json(inbox.public_state_dir / "staged-issues.json") or {}
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("issues", []), list):
+        raise ValueError("Invalid staged issues projection")
+    items: list[dict] = []
+    for row in snapshot.get("issues", []):
+        if not isinstance(row, dict):
+            continue
+        key = row.get("key")
+        repo = row.get("repo")
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+            continue
+        if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo) or not _repo_allowed(repo, allowed):
+            continue
+        raw_round = row.get("stage_round", 1)
+        stage_round = raw_round if type(raw_round) is int and raw_round >= 1 else 1
+        issue_url, issue_label, issue_number = "", "", ""
+        raw_issue = row.get("issue_url")
+        if isinstance(raw_issue, str) and raw_issue:
+            match = re.fullmatch(
+                r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)/?",
+                raw_issue.strip(),
+                re.IGNORECASE | re.ASCII,
+            )
+            if match and _repo_allowed(match[1], allowed):
+                issue_url = f"https://github.com/{match[1].lower()}/issues/{match[2]}"
+                issue_label = "Issue"
+                issue_number = match[2]
+        merged_prs: list[dict] = []
+        for pr in row.get("merged_prs") or []:
+            if not isinstance(pr, dict):
+                continue
+            pr_url, _, pr_number = source_for_url(repo, pr.get("url"))
+            if pr_url:
+                merged_prs.append({
+                    "url": pr_url,
+                    "number": pr_number,
+                    "round": pr.get("round") if type(pr.get("round")) is int and pr["round"] >= 1 else 1,
+                })
+        title = str(row.get("title") or "").strip()[:256]
+        if not title:
+            title = f"Issue #{issue_number}" if issue_number else f"Staged issue ({repo})"
+        items.append({
+            "key": key,
+            "repo": repo.lower(),
+            "title": title,
+            "stage_round": stage_round,
+            "updated_at": str(row.get("updated_at") or ""),
+            "issue_url": issue_url,
+            "issue_label": issue_label,
+            "issue_number": issue_number,
+            "merged_prs": merged_prs,
+        })
+    return items
+
+
+def staged_beta_section(items: list[dict]) -> str:
+    if not items:
+        return ""
+    rows = []
+    for item in items:
+        meta = [f"<span>{escape(item['repo'])}</span>", f"<span>Round {item['stage_round']}</span>"]
+        if item["issue_url"]:
+            meta.append(
+                f'<span><a class="ui-source-link" href="{escape(item["issue_url"])}" rel="noopener noreferrer">'
+                f'{escape(item["issue_label"])} #{escape(item["issue_number"])} {icon("external")}</a></span>'
+            )
+        shown_prs = item["merged_prs"][:5]
+        for pr in shown_prs:
+            meta.append(
+                f'<span><a class="ui-source-link" href="{escape(pr["url"])}" rel="noopener noreferrer">'
+                f'PR #{escape(pr["number"])} {icon("external")}</a></span>'
+            )
+        extra = len(item["merged_prs"]) - len(shown_prs)
+        if extra > 0:
+            meta.append(f"<span>+{extra} more PRs</span>")
+        side = f'<span class="ui-side">{status_pill("In beta", "open")}{ui.format_time(item["updated_at"])}</span>'
+        rows.append(
+            f'<div class="ui-row ui-list-row" data-key="beta-{escape(item["key"])}">'
+            f'<span class="ui-mark ui-mark-info">{icon("branch")}</span>'
+            f'<div class="ui-info"><div class="ui-title">{escape(item["title"])}</div>'
+            f'<div class="ui-meta">{"".join(meta)}</div></div>{side}</div>'
+        )
+    return (
+        f'<section id="in-beta" tabindex="-1">{section_heading("In beta", count=len(items))}'
+        f'<div class="ui-card">{"".join(rows)}</div></section>'
+    )
+
+
 def waiting_section(queue, token, *, route, view, after, focus, action_url):
     # A user can move any job, so the cursor follows its position in the
     # current order. An edit returns to the page containing the moved row.

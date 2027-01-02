@@ -940,7 +940,75 @@ class Store(McpStoreMixin):
             not job.meta.get("claimed_by") or self._owned(job)
         )
 
+    @staticmethod
+    def _staged_beta_summary(job) -> dict:
+        meta = job.meta
+        repo = meta["target_repo"]
+        issue_url = meta.get("source_issue_url") or ""
+        merged_prs = []
+        for item in meta.get("merged_prs") or []:
+            if not isinstance(item, dict):
+                continue
+            merged_prs.append({
+                "round": int(item.get("round") or 1),
+                "number": int(item["number"]),
+                "url": str(item["url"]),
+                "title": str(item.get("title") or "")[:256],
+                "merged_at": str(item.get("merged_at") or ""),
+            })
+        title = ""
+        if merged_prs and merged_prs[-1]["title"]:
+            title = merged_prs[-1]["title"]
+        elif issue_url:
+            title = f"Issue #{issue_url.rstrip('/').rsplit('/', 1)[-1]}"
+        else:
+            title = f"Staged issue ({repo})"
+        updated_at = meta.get("last_checked_at") or (merged_prs[-1]["merged_at"] if merged_prs else "") or meta.get("claimed_at") or ""
+        return {
+            "key": job.key,
+            "repo": repo,
+            "issue_url": issue_url,
+            "title": title[:256],
+            "stage_round": int(meta.get("stage_round") or 1),
+            "updated_at": str(updated_at),
+            "merged_prs": merged_prs,
+        }
+
+    def _publish_staged_issues(self, jobs) -> None:
+        rows = [
+            self._staged_beta_summary(job)
+            for job in jobs
+            if self._owned(job)
+            and not self._is_terminal(job)
+            and job.meta.get("delivery_mode") == "staged"
+            and job.meta.get("implementation_status") == "in_beta"
+        ]
+        public_dir = self.inbox.public_state_dir
+        path = public_dir / "staged-issues.json"
+        if not rows and not path.exists():
+            return
+        public_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(public_dir, "staged-issues.json", {"issues": rows})
+
+    def _project_staged_issue(self, job) -> None:
+        if job.meta.get("delivery_mode") != "staged":
+            return
+        public_dir = self.inbox.public_state_dir
+        path = public_dir / "staged-issues.json"
+        existing = _read_json_file(path, missing_ok=True)
+        rows = [
+            row for row in (existing.get("issues") if isinstance(existing, dict) and isinstance(existing.get("issues"), list) else [])
+            if isinstance(row, dict) and row.get("key") != job.key
+        ]
+        if self._owned(job) and not self._is_terminal(job) and job.meta.get("implementation_status") == "in_beta":
+            rows.append(self._staged_beta_summary(job))
+        if not rows and not path.exists():
+            return
+        public_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(public_dir, "staged-issues.json", {"issues": rows})
+
     def _git_queue(self, jobs):
+        self._publish_staged_issues(jobs)
         return GitQueue(self.inbox, [job for job in jobs if self._ready(job)])
 
     def _apply_git_cancellations(self, git, jobs, queue):
@@ -1241,6 +1309,7 @@ class Store(McpStoreMixin):
                     job.meta = self._meta({
                         key: value for key, value in updated.items() if key not in changes or value is not None
                     })
+                    self._project_staged_issue(job)
                     return
         raise RuntimeError("coordination branch changed repeatedly during update")
 
