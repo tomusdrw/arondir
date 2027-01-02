@@ -28,6 +28,7 @@ from .prepare_worker import prepare_runtime
 from .review import ReviewMixin
 from .review_config import CONFIDENCE_LEVELS
 from .review_help import question_help, slug_for
+from .staged_issues import monitor_beta_job
 from .targetgit import TargetGit, truncate_utf8
 
 
@@ -1735,9 +1736,17 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
         else:
             self.monitor(job)
 
+    def _monitor_beta(self, job):
+        monitor_beta_job(self, job)
+
     def _monitor_implementation(self, job):
         if job.meta.get("implementation_pr"):
             self._maintain(job)
+        elif (
+            job.meta.get("delivery_mode") == "staged"
+            and job.meta.get("implementation_status") == "in_beta"
+        ):
+            self._monitor_beta(job)
 
     def _dispatch(self, job, action):
         if isinstance(job, AssignedPull):
