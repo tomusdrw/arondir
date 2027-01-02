@@ -30,6 +30,7 @@ from .autoresearch_store import (
     is_cancelled,
     list_inbox_jobs,
 )
+from .config import MERGE_METHODS
 from .job_queue import GitQueue, QueueOrder, queue_lock
 from .repo_backoff import (
     PERMANENT_KINDS,
@@ -159,6 +160,9 @@ def _validate_merged_prs(value, repo):
             raise ValueError("invalid merged_prs")
         title = item.get("title")
         if not isinstance(title, str) or "\x00" in title:
+            raise ValueError("invalid merged_prs")
+        merge_method = item.get("merge_method")
+        if merge_method is not None and (not isinstance(merge_method, str) or merge_method not in MERGE_METHODS):
             raise ValueError("invalid merged_prs")
 
 

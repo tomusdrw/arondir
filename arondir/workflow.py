@@ -581,22 +581,39 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             if url:
                 header += f"\nURL: {url}"
             sha = entry.get("merge_commit_sha") or entry.get("head_sha")
-            summary = target.commit_summary(sha, max_bytes=_PRIOR_PR_MAX_BYTES) if sha and target is not None else None
-            if summary is not None:
+            default_merge_method = (self.config.get("issues") or {}).get("default_merge_method")
+            entry_method = entry.get("merge_method")
+            prefer_pull_files = (
+                (entry_method == "rebase" or (entry_method is None and default_merge_method == "rebase"))
+                and type(number) is int
+                and number >= 1
+            )
+
+            def _from_commit():
+                summary = target.commit_summary(sha, max_bytes=_PRIOR_PR_MAX_BYTES) if sha and target is not None else None
+                if summary is None:
+                    return None
                 parts = _PATCH_START_RE.split(summary, maxsplit=1)
                 if len(parts) == 2:
-                    stat_part, patch_part = parts
-                    patch_part = truncate_utf8(patch_part, _PRIOR_PR_MAX_BYTES)
-                else:
-                    stat_part, patch_part = summary, ""
-            elif type(number) is int and number >= 1:
+                    return parts[0], truncate_utf8(parts[1], _PRIOR_PR_MAX_BYTES)
+                return summary, ""
+
+            def _from_pull_files():
+                if type(number) is not int or number < 1:
+                    return None
                 try:
                     files = self.github.pull_files(repo, number)
                 except GitHubError as error:
                     if not any(code in str(error) for code in ("HTTP 403", "HTTP 404", "HTTP 410")):
                         raise
-                    files = None
-                stat_part, patch_part = _format_pull_files(files, _PRIOR_PR_MAX_BYTES)
+                    return None
+                if not isinstance(files, list) or not files:
+                    return None
+                return _format_pull_files(files, _PRIOR_PR_MAX_BYTES)
+
+            extracted = (_from_pull_files() or _from_commit()) if prefer_pull_files else (_from_commit() or _from_pull_files())
+            if extracted is not None:
+                stat_part, patch_part = extracted
             else:
                 stat_part, patch_part = "(prior PR diff unavailable)", ""
             entries.append([header, stat_part.strip(), patch_part])

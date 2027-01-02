@@ -169,6 +169,8 @@ class MaintenanceMixin:
                 "merged_at": resolved_merged_at,
                 "title": str(pull.get("title") or job.local.get("public_title") or f"PR #{number}").replace("\x00", ""),
             }
+            if method in MERGE_METHODS:
+                pr_entry["merge_method"] = method
             existing_prs = [item for item in (job.meta.get("merged_prs") or []) if isinstance(item, dict)]
             merged_prs = []
             replaced = False
@@ -177,6 +179,8 @@ class MaintenanceMixin:
                     entry = dict(item)
                     if resolved_merge_sha is not None and not entry.get("merge_commit_sha"):
                         entry["merge_commit_sha"] = resolved_merge_sha
+                    if method in MERGE_METHODS and not entry.get("merge_method"):
+                        entry["merge_method"] = method
                     merged_prs.append(entry)
                     replaced = True
                 else:

@@ -572,3 +572,54 @@ def test_targetgit_commit_summary_preserves_deeply_nested_path_in_stat(tmp_path:
     stat_part = summary.split("\n\ndiff --git ", 1)[0]
     assert rel_path in stat_part
     assert "..." not in stat_part
+
+
+def test_prior_prs_context_prefers_pull_files_for_rebase_merges_with_commit_fallback(tmp_path: Path):
+    tip_sha = "1" * 40
+    fallback_sha = "2" * 40
+    gh = _RecordingGitHub(
+        pull_files_map={
+            10: [
+                {"filename": "first_commit_file.py", "status": "added", "additions": 3, "deletions": 0, "patch": "@@ -0,0 +1,3 @@\n+A = 1\n"},
+                {"filename": "tip_commit_file.py", "status": "modified", "additions": 1, "deletions": 0, "patch": "@@ -1 +1,2 @@\n+B = 2\n"},
+            ],
+            11: GitHubError("HTTP 404"),
+        }
+    )
+
+    class _TipOnlyTarget:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def commit_summary(self, sha, *, max_bytes=32768):
+            self.calls.append(sha)
+            return f"{sha} Tip only\n\n tip_commit_file.py | 1 +\n\ndiff --git a/tip_commit_file.py b/tip_commit_file.py\n+B = 2"
+
+    cfg = {
+        "owner": "worker",
+        "allowed_repos": ["org/app"],
+        "data_dir": str(tmp_path / "state"),
+        "issues": {"default_merge_method": "rebase"},
+    }
+    workflow = Workflow(cfg, object(), lambda *a, **kw: None, github=gh)
+    target = _TipOnlyTarget()
+    job = _FakeJob(
+        meta={
+            "target_repo": "org/app",
+            "delivery_mode": "staged",
+            "delivery_stage": "release",
+            "stage_round": 3,
+            "merged_prs": [
+                {"round": 1, "number": 10, "url": "https://github.com/org/app/pull/10", "head_sha": tip_sha, "merge_commit_sha": tip_sha, "merge_method": "rebase", "merged_at": "2027-01-01T00:00:00Z", "title": "Multi-commit rebase PR"},
+                {"round": 2, "number": 11, "url": "https://github.com/org/app/pull/11", "head_sha": fallback_sha, "merge_commit_sha": fallback_sha, "merged_at": "2027-01-01T01:00:00Z", "title": "Fallback when pull_files 404s"},
+            ],
+        }
+    )
+
+    context = workflow._prior_prs_context(job, target, "org/app")
+    assert gh.pull_files_calls == [("org/app", 10), ("org/app", 11)]
+    # PR #10 came from pull_files (captures first_commit_file.py without touching commit_summary);
+    # PR #11 fell back to commit_summary when pull_files returned 404.
+    assert target.calls == [fallback_sha]
+    assert "first_commit_file.py" in context
+    assert "tip_commit_file.py" in context
