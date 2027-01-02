@@ -153,7 +153,8 @@ class MaintenanceMixin:
             wf = _wf()
             stage_round = self._stage_round(job)
             canonical_pr_url = f"https://github.com/{repo.lower()}/pull/{number}"
-            merged_head = head or (pull.get("head") or {}).get("sha")
+            pull_head = pull.get("head")
+            merged_head = head or (pull_head.get("sha") if isinstance(pull_head, dict) else None)
             if not isinstance(merged_head, str) or not wf.SHA.fullmatch(merged_head):
                 raise wf.WorkflowError("GitHub did not report a full pull request head SHA")
             resolved_merge_sha = merge_commit_sha or pull.get("merge_commit_sha")

@@ -171,7 +171,7 @@ class TargetGit:
         """Extract commit stat and bounded UTF-8 patch from the controller repository only."""
         if not isinstance(sha, str) or not SHA.fullmatch(sha) or not (self.control / ".git").is_dir():
             return None
-        stat_code, stat_out = self.git("show", "--first-parent", "-m", "--stat=1000", "--format=%H %s", sha, soft=True, local_only=True)
+        stat_code, stat_out = self.git("show", "--first-parent", "-m", "--stat=1000,960", "--format=%H %s", sha, soft=True, local_only=True)
         if stat_code != 0:
             return None
         patch_code, patch_out = self.git("show", "--first-parent", "-m", "--format=", "--patch", sha, soft=True, local_only=True)

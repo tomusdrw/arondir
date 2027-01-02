@@ -214,6 +214,8 @@ def test_fetch_issues_by_number_handles_partial_graphql_nonzero_exit(monkeypatch
         {"data": {}},
         {"data": {"repository": None}},
         {"data": {"repository": {}}, "errors": "invalid"},
+        {"data": {"repository": {}}, "errors": {}},
+        {"data": {"repository": {}}, "errors": ""},
     ],
 )
 def test_fetch_issues_by_number_rejects_malformed_graphql_response(monkeypatch, response):

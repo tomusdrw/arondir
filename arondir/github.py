@@ -1083,9 +1083,10 @@ class GitHub:
         )
         if not isinstance(batch_response, dict) or not isinstance(batch_response.get("data"), dict):
             raise GitHubError("Invalid GraphQL response fetching issues")
-        batch_errors = batch_response.get("errors") or []
-        if not isinstance(batch_errors, list):
+        raw_errors = batch_response.get("errors")
+        if raw_errors is not None and not isinstance(raw_errors, list):
             raise GitHubError("Invalid GraphQL errors fetching issues")
+        batch_errors = raw_errors or []
         for err in batch_errors:
             path = err.get("path") if isinstance(err, dict) else None
             err_type = err.get("type") if isinstance(err, dict) else None

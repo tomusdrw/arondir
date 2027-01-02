@@ -581,7 +581,7 @@ def test_closed_unmerged_pr_returns_to_in_beta_in_round_two_and_terminates_in_ro
 
 @pytest.mark.parametrize(
     "head_value",
-    ["__missing__", None, {"sha": None}, {"sha": ""}, {"sha": "not-a-sha"}],
+    ["__missing__", None, "not-a-dict", {"sha": None}, {"sha": ""}, {"sha": "not-a-sha"}],
 )
 def test_beta_complete_merged_pull_validates_head_sha_before_side_effects(tmp_path, head_value):
     gh = _make_github(
