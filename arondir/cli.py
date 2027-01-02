@@ -683,6 +683,14 @@ def supervise(args, config, trace, alerts, events):
         ):
             with worker.github_task("implementation"):
                 store.sync_issue_intake(worker.github)
+        elif not args.file and not inbox_only and config.get("data_dir"):
+            prune_scanner_backoff(
+                Path(config["data_dir"]),
+                "issue_intake",
+                [],
+                alerts,
+                context_key=context_digest(config["owner"], app_for(config, "implementation")),
+            )
         if parallel:
             result = _parallel_jobs(args, config, trace, store, worker)
             if result is not None:

@@ -463,7 +463,7 @@ def test_cli_run_syncs_intake_and_missing_intake_skips_auto_intake_repos(tmp_pat
 
     real_missing_intake = cli.missing_intake
     monkeypatch.setattr(cli, "components", lambda config, emit: (FakeStore(), FakeWorker()))
-    monkeypatch.setattr(cli, "missing_intake", lambda *a: calls.append(("missing_intake",)))
+    monkeypatch.setattr(cli, "missing_intake", lambda *a, **kw: calls.append(("missing_intake",)))
     base_cfg = {
         "owner": "mikemagix",
         "allowed_repos": ["org/*"],
@@ -546,3 +546,68 @@ def test_sync_issue_intake_respects_scan_limit_after_filtering_known(tmp_path: P
     assert gh.issue_calls == [("org/app", 2)]
     assert store.sync_issue_intake(gh) == ["org--app/requirements/issue-3.md"]
     assert gh.issue_calls == [("org/app", 2), ("org/app", 3)]
+
+
+def test_sync_issue_intake_uses_repo_backoff_for_missing_and_renamed_repos(tmp_path: Path):
+    specs_url = _init_specs_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    events: list[tuple[str, dict]] = []
+    cfg = {
+        "owner": "mikemagix",
+        "allowed_repos": ["org/gone", "org/live"],
+        "specs_url": specs_url,
+        "specs_branch": "main",
+        "data_dir": str(state_dir),
+        "scan_limit": 20,
+        "issues": {
+            "auto_intake_repos": ["org/gone", "org/live"],
+            "staged_repos": [],
+            "auto_merge_repos": [],
+        },
+    }
+    store = Store(cfg, lambda event, **fields: events.append((event, fields)))
+
+    class ProbingGitHub(FakeGitHub):
+        def __init__(self):
+            super().__init__([
+                {"repo": "org/live", "number": 7, "state": "open", "title": "Live task", "assignees": [{"login": "mikemagix"}]},
+            ])
+            self.assigned_calls: list[str] = []
+
+        def assigned(self, repo, login):
+            self.assigned_calls.append(repo)
+            if repo == "org/gone":
+                raise GitHubError("HTTP 404")
+            return super().assigned(repo, login)
+
+        def probe_repository(self, repo):
+            return ("renamed", "org/renamed-app") if repo == "org/gone" else ("ok", None)
+
+    gh = ProbingGitHub()
+    # First sync: org/gone enters persistent backoff while org/live still intakes cleanly.
+    assert store.sync_issue_intake(gh, now=1000.0) == ["org--live/requirements/issue-7.md"]
+    assert any(
+        ev == "repo_unavailable"
+        and fields.get("scanner") == "issue_intake"
+        and fields.get("assignment") == "org/gone"
+        and fields.get("renamed_to") == "org/renamed-app"
+        for ev, fields in events
+    )
+
+    # Second sync within backoff window: org/gone is skipped without hitting GitHub.
+    gh.assigned_calls.clear()
+    events.clear()
+    assert store.sync_issue_intake(gh, now=1060.0) == []
+    assert gh.assigned_calls == ["org/live"]
+    assert any(
+        ev == "repo_backoff_skipped"
+        and fields.get("scanner") == "issue_intake"
+        and fields.get("assignment") == "org/gone"
+        for ev, fields in events
+    )
+
+    # Removing org/gone from auto_intake_repos prunes its persisted backoff entry.
+    cfg["issues"]["auto_intake_repos"] = ["org/live"]
+    store.sync_issue_intake(gh, now=1100.0)
+    backoff_path = state_dir / "repo-backoff.json"
+    assert not backoff_path.exists() or "issue_intake" not in backoff_path.read_text(encoding="utf-8")

@@ -31,6 +31,15 @@ from .autoresearch_store import (
     list_inbox_jobs,
 )
 from .job_queue import GitQueue, QueueOrder, queue_lock
+from .repo_backoff import (
+    PERMANENT_KINDS,
+    RepoBackoff,
+    classify_repository_error,
+    clear_repo_alert,
+    context_digest,
+    prune_scanner_backoff,
+    unavailable_reason,
+)
 from arondir.github_auth import GitHubError, app_for, github_env
 from arondir.inbox import InboxWorker, _repo_allowed
 from arondir.mcp_store import McpStoreMixin
@@ -764,9 +773,19 @@ class Store(McpStoreMixin):
             and (status == "needs_clarification" or status == ACTIVE and stage == "blocked")
         )
 
-    def _discover_intake_candidates(self, github, auto_intake):
+    def _discover_intake_candidates(self, github, auto_intake, *, backoff=None, now=None):
         candidates: dict[str, tuple[str, int]] = {}
+        clock = time() if now is None else float(now)
         for scope in auto_intake:
+            if backoff is not None and (deferred := backoff.is_deferred(scope, clock)):
+                self.emit(
+                    "repo_backoff_skipped",
+                    scanner="issue_intake",
+                    assignment=scope,
+                    kind=deferred["kind"],
+                    retry_in_seconds=max(0, int(deferred["next_retry_at"] - clock)),
+                )
+                continue
             try:
                 if scope.endswith("/*"):
                     for raw_url in github.assigned_issue_urls(scope, self.owner):
@@ -789,18 +808,55 @@ class Store(McpStoreMixin):
                         if type(number) is not int or number < 1:
                             continue
                         candidates.setdefault(f"https://github.com/{repo}/issues/{number}", (repo, number))
-            except (GitHubError, ValueError) as error:
+            except GitHubError as error:
+                if backoff is not None:
+                    kind, target = classify_repository_error(github, scope, error)
+                    if kind in PERMANENT_KINDS:
+                        entry = backoff.record_unavailable(scope, kind, target, now=clock)
+                        backoff.save()
+                        reason = unavailable_reason(scope, kind, target)
+                        fields = {
+                            "scanner": "issue_intake",
+                            "assignment": scope,
+                            "kind": kind,
+                            "reason": reason,
+                            "backoff_seconds": entry["backoff_seconds"],
+                        }
+                        if target:
+                            fields["renamed_to"] = target
+                        self.emit("repo_unavailable", **fields)
+                        continue
                 self.emit("intake_deferred", scope=scope, reason=str(error))
+                continue
+            except ValueError as error:
+                self.emit("intake_deferred", scope=scope, reason=str(error))
+                continue
+            if backoff is not None and backoff.record_success(scope):
+                backoff.save()
+                clear_repo_alert(self.emit, "issue_intake", scope)
         return candidates
 
-    def sync_issue_intake(self, github) -> list[str]:
+    def sync_issue_intake(self, github, *, now=None) -> list[str]:
         """Create spec files for newly assigned issues in auto_intake_repos."""
         issues_cfg = self.config.get("issues") or {}
         auto_intake = [p.lower() for p in (issues_cfg.get("auto_intake_repos") or [])]
         scan_limit = int(self.config.get("scan_limit", 20))
+        root = Path(self.config["data_dir"]) if self.config.get("data_dir") else None
+        ctx = context_digest(self.owner, getattr(github, "app", None))
         if not self.url or not auto_intake or scan_limit < 1:
+            prune_scanner_backoff(root, "issue_intake", [], self.emit, context_key=ctx)
             return []
-        candidates = self._discover_intake_candidates(github, auto_intake)
+        clock = time() if now is None else float(now)
+        backoff = RepoBackoff(root, "issue_intake", context_key=ctx)
+        try:
+            stale_repos = backoff.prune(auto_intake)
+            if stale_repos:
+                backoff.save()
+                for stale in stale_repos:
+                    clear_repo_alert(self.emit, "issue_intake", stale)
+            candidates = self._discover_intake_candidates(github, auto_intake, backoff=backoff, now=clock)
+        finally:
+            backoff.save()
         if not candidates:
             return []
         staged_repos = [p.lower() for p in (issues_cfg.get("staged_repos") or [])]
