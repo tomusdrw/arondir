@@ -1,4 +1,5 @@
 """Controller-side GitHub API operations."""
+from collections.abc import Collection
 import json
 import re
 import subprocess
@@ -22,11 +23,16 @@ _REVIEW_PAGE_LIMIT = 20
 _MAX_CLOSING_ISSUE_CANDIDATES = 20
 _MAX_CLOSING_TEXT_CHARS = 128 * 1024
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$")
-_CLOSING_KEYWORD_RE = re.compile(
-    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[:\s]+"
+_ISSUE_REF_TARGET = (
     r"(?:(?P<ref_repo>[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9_.-]+)#(?P<repo_num>[1-9][0-9]*)"
     r"|#(?P<local_num>[1-9][0-9]*)"
     r"|https://github\.com/(?P<url_repo>[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9_.-]+)/issues/(?P<url_num>[1-9][0-9]*))"
+)
+_CLOSING_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b[:\s]+" + _ISSUE_REF_TARGET
+)
+_REFERENCED_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:ref|refs|references|part\s+of|relates\s+to|see)\b[:\s]+" + _ISSUE_REF_TARGET
 )
 
 
@@ -116,8 +122,8 @@ def _strip_markdown_code(text: str, *, max_chars: int = _MAX_CLOSING_TEXT_CHARS)
     return "".join(out_lines)
 
 
-def parse_closing_issue_numbers(repo: str, *texts: str | None) -> list[int]:
-    """Return deduplicated same-repository issue numbers from closing keywords."""
+def _parse_issue_numbers(pattern: re.Pattern[str], repo: str, *texts: str | None) -> list[int]:
+    """Return deduplicated same-repository issue numbers matching keyword pattern."""
     repo_cf = repo.casefold()
     seen = set()
     numbers = []
@@ -125,7 +131,7 @@ def parse_closing_issue_numbers(repo: str, *texts: str | None) -> list[int]:
         if not isinstance(text, str) or not text:
             continue
         cleaned = _strip_markdown_code(text)
-        for match in _CLOSING_KEYWORD_RE.finditer(cleaned):
+        for match in pattern.finditer(cleaned):
             ref_repo = match.group("ref_repo")
             url_repo = match.group("url_repo")
             if ref_repo is not None:
@@ -142,6 +148,16 @@ def parse_closing_issue_numbers(repo: str, *texts: str | None) -> list[int]:
                 seen.add(num)
                 numbers.append(num)
     return numbers
+
+
+def parse_closing_issue_numbers(repo: str, *texts: str | None) -> list[int]:
+    """Return deduplicated same-repository issue numbers from closing keywords."""
+    return _parse_issue_numbers(_CLOSING_KEYWORD_RE, repo, *texts)
+
+
+def parse_referenced_issue_numbers(repo: str, *texts: str | None) -> list[int]:
+    """Return deduplicated same-repository issue numbers from non-closing reference keywords."""
+    return _parse_issue_numbers(_REFERENCED_KEYWORD_RE, repo, *texts)
 
 
 def _normalize_issue_comment(comment: dict) -> dict:
@@ -808,8 +824,21 @@ class GitHub:
     def issue_reactions(self, repo, number, content="eyes"):
         return self._items(f"repos/{repo}/issues/{number}/reactions", endpoint="issue_reactions", content=content)
 
+    def add_label(self, repo: str, number: int, label: str) -> None:
+        self.api(f"repos/{repo}/issues/{number}/labels", {"labels": [label]}, endpoint="issue_labels")
+
+    def remove_label(self, repo: str, number: int, label: str) -> None:
+        self.api(
+            f"repos/{repo}/issues/{number}/labels/{quote(label, safe='')}",
+            method="DELETE",
+            endpoint="issue_label_remove",
+        )
+
     def pull(self, repo, number):
         return self.api(f"repos/{repo}/pulls/{number}")
+
+    def pull_files(self, repo: str, number: int) -> list[dict]:
+        return self._items(f"repos/{repo}/pulls/{number}/files", endpoint="pulls.files")
 
     def open_pull(self, repo, branch, base):
         candidates = self._items(f"repos/{repo}/pulls", endpoint="pulls", state="all",
@@ -1019,6 +1048,74 @@ class GitHub:
                 return pulls
             cursor = connection["pageInfo"]["endCursor"]
 
+    def _fetch_issues_by_number(self, repo: str, numbers: Collection[int], *, limit: int = 5) -> list[dict]:
+        if limit <= 0:
+            return []
+        candidates = list(dict.fromkeys(num for num in numbers if type(num) is int and num >= 1))[:_MAX_CLOSING_ISSUE_CANDIDATES]
+        if not candidates:
+            return []
+        owner, name = repo.split("/")
+        repo_cf = repo.casefold()
+        aliases = {f"i{idx}": num for idx, num in enumerate(candidates)}
+        selections = "\n".join(
+            f"""            {alias}: issue(number: {num}) {{
+              number url title body state updatedAt
+              repository {{ nameWithOwner }}
+              labels(first: 20) {{ nodes {{ name }} }}
+              comments(first: 20) {{ nodes {{ id author {{ login }} body createdAt }} }}
+            }}"""
+            for alias, num in aliases.items()
+        )
+        batch_query = (
+            "query($owner: String!, $name: String!) {\n"
+            "          repository(owner: $owner, name: $name) {\n"
+            f"{selections}\n"
+            "          }\n"
+            "        }"
+        )
+        batch_response = self.api("graphql", {
+            "query": batch_query,
+            "variables": {"owner": owner, "name": name},
+        })
+        batch_errors = (batch_response or {}).get("errors") or []
+        for err in batch_errors:
+            path = err.get("path") if isinstance(err, dict) else None
+            err_type = err.get("type") if isinstance(err, dict) else None
+            is_alias_not_found = (
+                err_type == "NOT_FOUND"
+                and isinstance(path, list)
+                and len(path) == 2
+                and path[0] == "repository"
+                and path[1] in aliases
+            )
+            if not is_alias_not_found:
+                message = err.get("message") if isinstance(err, dict) else str(err)
+                raise GitHubError(f"GitHub GraphQL error fetching issues: {message}")
+        repo_node = ((batch_response or {}).get("data") or {}).get("repository") or {}
+        fetched = []
+        for alias, num in aliases.items():
+            node = repo_node.get(alias)
+            if not isinstance(node, dict):
+                continue
+            node_repo = (node.get("repository") or {}).get("nameWithOwner") or ""
+            if node_repo.casefold() != repo_cf:
+                continue
+            node_url = node.get("url") or ""
+            if node_url:
+                matched = SOURCE.match(node_url)
+                if matched and (matched["kind"] != "issues" or matched["repo"].casefold() != repo_cf):
+                    continue
+            fetched.append(_normalize_closing_issue(
+                repo,
+                num,
+                node,
+                (node.get("labels") or {}).get("nodes"),
+                (node.get("comments") or {}).get("nodes"),
+            ))
+            if len(fetched) >= limit:
+                break
+        return fetched
+
     def closing_issues(self, repo: str, number: int, pull: dict | None = None) -> list[dict]:
         """Fetch up to 5 bounded same-repository issues closed by a pull request."""
         owner, name = repo.split("/")
@@ -1065,70 +1162,34 @@ class GitHub:
             if len(collected) >= 5:
                 break
         if len(collected) < 5 and isinstance(pull, dict):
-            candidates = []
-            for num in parse_closing_issue_numbers(repo, pull.get("title"), pull.get("body")):
-                if num in seen:
-                    continue
-                seen.add(num)
-                candidates.append(num)
-                if len(candidates) >= _MAX_CLOSING_ISSUE_CANDIDATES:
-                    break
+            candidates = [
+                num
+                for num in parse_closing_issue_numbers(repo, pull.get("title"), pull.get("body"))
+                if num not in seen
+            ]
             if candidates:
-                aliases = {f"i{idx}": num for idx, num in enumerate(candidates)}
-                selections = "\n".join(
-                    f"""            {alias}: issue(number: {num}) {{
-              number url title body state updatedAt
-              repository {{ nameWithOwner }}
-              labels(first: 20) {{ nodes {{ name }} }}
-              comments(first: 20) {{ nodes {{ id author {{ login }} body createdAt }} }}
-            }}"""
-                    for alias, num in aliases.items()
-                )
-                batch_query = (
-                    "query($owner: String!, $name: String!) {\n"
-                    "          repository(owner: $owner, name: $name) {\n"
-                    f"{selections}\n"
-                    "          }\n"
-                    "        }"
-                )
-                batch_response = self.api("graphql", {
-                    "query": batch_query,
-                    "variables": {"owner": owner, "name": name},
-                })
-                batch_errors = (batch_response or {}).get("errors") or []
-                for err in batch_errors:
-                    path = err.get("path") if isinstance(err, dict) else None
-                    err_type = err.get("type") if isinstance(err, dict) else None
-                    is_alias_not_found = (
-                        err_type == "NOT_FOUND"
-                        and isinstance(path, list)
-                        and len(path) == 2
-                        and path[0] == "repository"
-                        and path[1] in aliases
-                    )
-                    if not is_alias_not_found:
-                        message = err.get("message") if isinstance(err, dict) else str(err)
-                        raise GitHubError(f"GitHub GraphQL error fetching closing issues: {message}")
-                repo_node = ((batch_response or {}).get("data") or {}).get("repository") or {}
-                for alias, num in aliases.items():
-                    node = repo_node.get(alias)
-                    if not isinstance(node, dict):
-                        continue
-                    node_repo = (node.get("repository") or {}).get("nameWithOwner") or ""
-                    if node_repo.casefold() != repo_cf:
-                        continue
-                    node_url = node.get("url") or ""
-                    if node_url:
-                        matched = SOURCE.match(node_url)
-                        if matched and (matched["kind"] != "issues" or matched["repo"].casefold() != repo_cf):
-                            continue
-                    collected.append(_normalize_closing_issue(
-                        repo,
-                        num,
-                        node,
-                        (node.get("labels") or {}).get("nodes"),
-                        (node.get("comments") or {}).get("nodes"),
-                    ))
-                    if len(collected) >= 5:
-                        break
+                collected.extend(self._fetch_issues_by_number(repo, candidates, limit=5 - len(collected)))
         return _bound_closing_issues(collected)
+
+    def referenced_issues(
+        self,
+        repo: str,
+        number: int,
+        pull: dict | None = None,
+        *,
+        exclude_numbers: Collection[int] = (),
+    ) -> list[dict]:
+        """Fetch up to 5 bounded same-repository issues referenced without closing keywords."""
+        if pull is None:
+            pull = self.pull(repo, number)
+        if not isinstance(pull, dict):
+            return []
+        excluded = set(exclude_numbers)
+        candidates = [
+            num
+            for num in parse_referenced_issue_numbers(repo, pull.get("title"), pull.get("body"))
+            if num not in excluded
+        ]
+        if not candidates:
+            return []
+        return _bound_closing_issues(self._fetch_issues_by_number(repo, candidates, limit=5))
