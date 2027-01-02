@@ -234,10 +234,9 @@ When `arondir monitor` visits a spec with `implementation_status == "in_beta"`:
   - PRs referencing an issue with `closing: false` (beta stage) must gate new user-facing behavior behind the `beta` flag.
   - PRs with `closing: true` (release stage) must cleanly remove the `beta` flag gate for the linked issue's feature.
 
-### 8. Dashboard & Trace Visibility (`arondir/dashboard_timeline.py`)
+### 8. Dashboard & Trace Visibility (`arondir/dashboard_timeline.py`, `arondir/dashboard_queue.py`, `arondir/dashboard.py`)
 
-- Because the Dashboard is volume-isolated from `specs` and `assignments/`, v1 adds `"in_beta"` (`In beta`) and `"issue_closed"` (`Issue closed`) outcome labels to `arondir/dashboard_timeline.py:_OUTCOMES` so run detail pages (`/runs/<id>`) render staged lifecycle transitions cleanly without adding a new `public-state/` projection.
-- A dedicated `public-state/staged-issues.json` projection and Dashboard `In beta` panel can be added in a follow-up if needed.
+- v1 projects active `in_beta` staged specs to `public-state/staged-issues.json` (public GitHub metadata only, serialized via `Store._publish_staged_issues`) and renders an **In beta** section on the **Tasks** page (`/`), alongside the `"in_beta"` (`In beta`) and `"issue_closed"` (`Issue closed`) timeline outcome labels in `arondir/dashboard_timeline.py:_OUTCOMES`.
 
 ---
 

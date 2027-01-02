@@ -156,7 +156,9 @@ class MaintenanceMixin:
             pull_head = pull.get("head")
             merged_head = head or (pull_head.get("sha") if isinstance(pull_head, dict) else None)
             if not isinstance(merged_head, str) or not wf.SHA.fullmatch(merged_head):
-                raise wf.WorkflowError("GitHub did not report a full pull request head SHA")
+                raise wf.WorkflowError(
+                    f"GitHub did not report a full pull request head SHA for {repo}#{number}: {merged_head!r}"
+                )
             resolved_merge_sha = merge_commit_sha or pull.get("merge_commit_sha")
             if not (isinstance(resolved_merge_sha, str) and wf.SHA.fullmatch(resolved_merge_sha)):
                 resolved_merge_sha = None
@@ -194,7 +196,14 @@ class MaintenanceMixin:
                 issue_repo, issue_number, _ = wf.public_source(source_issue_url, "issues")
                 marker = f"<!-- arondir-beta-round:{stage_round} -->"
                 actor = self.actor.casefold()
-                existing_comments = self.github.comments(issue_repo, issue_number)
+                comment_since = pull.get("created_at") if isinstance(pull.get("created_at"), str) and pull.get("created_at").strip() else None
+                if comment_since is not None:
+                    try:
+                        existing_comments = self.github.comments(issue_repo, issue_number, since=comment_since)
+                    except TypeError:
+                        existing_comments = self.github.comments(issue_repo, issue_number)
+                else:
+                    existing_comments = self.github.comments(issue_repo, issue_number)
                 matched = next(
                     (
                         item

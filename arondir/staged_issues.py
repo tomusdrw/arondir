@@ -100,32 +100,56 @@ def _has_actor_marker(comments: list[dict], marker: str, actor: str) -> bool:
     return False
 
 
+def _is_trusted_collaborator_comment(item: object, *, actor_cf: str) -> bool:
+    if not isinstance(item, dict) or type(item.get("id")) is not int:
+        return False
+    user = item.get("user")
+    if not isinstance(user, dict) or user.get("type") != "User":
+        return False
+    login = user.get("login")
+    if not isinstance(login, str) or not login:
+        return False
+    login_cf = login.casefold()
+    if login_cf.endswith("[bot]") or login_cf == actor_cf:
+        return False
+    if item.get("performed_via_github_app"):
+        return False
+    return item.get("author_association") in _TRUSTED_ASSOCIATIONS
+
+
+def _is_actor_comment(item: object, *, actor_cf: str) -> bool:
+    if not isinstance(item, dict) or type(item.get("id")) is not int:
+        return False
+    user = item.get("user")
+    if not isinstance(user, dict):
+        return False
+    login = user.get("login")
+    return isinstance(login, str) and login.casefold() == actor_cf
+
+
 def authorized_beta_comments(comments: list[dict], *, after_id: int, actor: str) -> list[dict]:
     """Return trusted human collaborator comments strictly newer than `after_id`."""
     actor_cf = actor.casefold()
-    eligible = []
-    for item in comments:
-        if not isinstance(item, dict):
-            continue
-        comment_id = item.get("id")
-        if type(comment_id) is not int or comment_id <= after_id:
-            continue
-        user = item.get("user")
-        if not isinstance(user, dict) or user.get("type") != "User":
-            continue
-        login = user.get("login")
-        if not isinstance(login, str) or not login:
-            continue
-        login_cf = login.casefold()
-        if login_cf.endswith("[bot]") or login_cf == actor_cf:
-            continue
-        if item.get("performed_via_github_app"):
-            continue
-        if item.get("author_association") not in _TRUSTED_ASSOCIATIONS:
-            continue
-        eligible.append(item)
+    eligible = [
+        item
+        for item in comments
+        if _is_trusted_collaborator_comment(item, actor_cf=actor_cf) and item["id"] > after_id
+    ]
     eligible.sort(key=lambda item: item["id"])
     return eligible
+
+
+def trusted_beta_history(comments: list[dict], *, up_to_id: int, actor: str) -> list[dict]:
+    """Return recent trusted collaborator and actor comments up to `up_to_id`."""
+    actor_cf = actor.casefold()
+    by_id: dict[int, dict] = {}
+    for item in comments:
+        if (
+            (_is_trusted_collaborator_comment(item, actor_cf=actor_cf) or _is_actor_comment(item, actor_cf=actor_cf))
+            and item["id"] <= up_to_id
+        ):
+            by_id[item["id"]] = item
+    return [by_id[cid] for cid in sorted(by_id)[-_MAX_RECENT_COMMENTS:]]
 
 
 def triage_beta_comments(
@@ -201,153 +225,154 @@ def triage_beta_comments(
     }
 
 
+class StagedIssueMixin:
+    """Workflow mixin for monitoring and triaging staged issues in `in_beta`."""
+
+    def _monitor_beta(self, job) -> None:
+        """Poll a staged issue currently in `in_beta` and execute validated triage actions."""
+        from .workflow import digest, public_source
+
+        source_issue_url = job.meta.get("source_issue_url")
+        if not source_issue_url:
+            self._event(job, "waiting", next_condition="maintainer feedback or ship confirmation")
+            return
+        issue_repo, issue_number, _ = public_source(source_issue_url, "issues")
+        self._login()
+        issue = self.github.issue(issue_repo, issue_number)
+        if issue.get("state") == "closed":
+            self._update_beta_label(job, source_issue_url, remove=True)
+            job.update(status="completed", implementation_status="issue_closed", blocker=None)
+            self._event(job, "issue_closed", issue=source_issue_url, reason="source issue closed")
+            return
+        if issue.get("state") != "open":
+            self._event(
+                job,
+                "waiting",
+                issue=source_issue_url,
+                next_condition="open source issue state",
+                reason=f"unexpected source issue state: {issue.get('state')!r}",
+            )
+            return
+        if not self._assigned(issue):
+            self._event(job, "waiting", issue=source_issue_url, reason="source issue is no longer assigned")
+            return
+
+        all_comments = self.github.comments(issue_repo, issue_number)
+        after_id = max(
+            (
+                value
+                for value in (0, job.meta.get("last_seen_comment_id"), job.meta.get("beta_comment_id"))
+                if type(value) is int and value >= 0
+            ),
+            default=0,
+        )
+        new_comments = authorized_beta_comments(all_comments, after_id=after_id, actor=self.actor)
+        if not new_comments:
+            self._event(job, "waiting", issue=source_issue_url, next_condition="maintainer feedback or ship confirmation")
+            return
+
+        max_id = new_comments[-1]["id"]
+        fingerprint = digest([[item["id"], item.get("body")] for item in new_comments])
+        marker = f"<!-- arondir-beta-reply:{max_id} -->"
+        if _has_actor_marker(all_comments, marker, self.actor):
+            job.update(last_seen_comment_id=max_id)
+            job.local["triaged_fingerprint"] = fingerprint
+            job.save_local()
+            self._event(
+                job,
+                "beta_triage",
+                issue=source_issue_url,
+                action="reply",
+                comment_id=max_id,
+                recovered=True,
+            )
+            return
+
+        if job.local.get("triaged_fingerprint") == fingerprint:
+            self._event(job, "waiting", issue=source_issue_url, next_condition="maintainer feedback or ship confirmation")
+            return
+
+        recent_comments = trusted_beta_history(all_comments, up_to_id=after_id, actor=self.actor)
+        merged_prs = [item for item in (job.meta.get("merged_prs") or []) if isinstance(item, dict)]
+        result = triage_beta_comments(self.config, issue, merged_prs, recent_comments, new_comments)
+        action = result["action"]
+
+        if action == "wait":
+            job.update(last_seen_comment_id=max_id)
+            job.local["triaged_fingerprint"] = fingerprint
+            job.save_local()
+            self._event(
+                job,
+                "beta_triage",
+                issue=source_issue_url,
+                action="wait",
+                confidence=result["confidence"],
+                comment_id=max_id,
+            )
+            return
+
+        if action == "reply":
+            reply_text = _strip_markers(result["reply_text"])
+            if not reply_text:
+                raise InvalidReply("reply action requires non-empty reply_text")
+            self._private_content(job, reply_text)
+            body = self._public(job, f"{reply_text}\n\n{marker}")
+            self.github.comment(issue_repo, issue_number, body)
+            job.update(last_seen_comment_id=max_id)
+            job.local["triaged_fingerprint"] = fingerprint
+            job.save_local()
+            self._event(
+                job,
+                "beta_triage",
+                issue=source_issue_url,
+                action="reply",
+                confidence=result["confidence"],
+                comment_id=max_id,
+            )
+            return
+
+        try:
+            self.github.react_to_comment(issue_repo, max_id, "eyes")
+        except GitHubError as error:
+            self._event(
+                job,
+                "warning",
+                issue=source_issue_url,
+                comment_id=max_id,
+                reason=f"Could not add eyes reaction to comment {max_id}: {error}",
+            )
+
+        job.local["stage_feedback"] = {
+            "action": action,
+            "summary": result["change_summary"],
+            "comments": [_compact_comment(item) for item in new_comments[-_MAX_RECENT_COMMENTS:]],
+        }
+        self._clear_round_local(job)
+        next_round = self._stage_round(job) + 1
+        next_stage = "release" if action == "release" else "beta"
+        job.update(
+            status="in_progress",
+            delivery_stage=next_stage,
+            stage_round=next_round,
+            implementation_status="planning",
+            implementation_pr=None,
+            last_seen_comment_id=max_id,
+            blocker=None,
+        )
+        job.local["triaged_fingerprint"] = fingerprint
+        job.save_local()
+        self._event(
+            job,
+            "beta_triage",
+            issue=source_issue_url,
+            action=action,
+            confidence=result["confidence"],
+            comment_id=max_id,
+            delivery_stage=next_stage,
+            stage_round=next_round,
+        )
+
+
 def monitor_beta_job(worker, job) -> None:
-    """Poll a staged issue currently in `in_beta` and execute validated triage actions."""
-    from .workflow import digest, public_source
-
-    source_issue_url = job.meta.get("source_issue_url")
-    if not source_issue_url:
-        worker._event(job, "waiting", next_condition="maintainer feedback or ship confirmation")
-        return
-    issue_repo, issue_number, _ = public_source(source_issue_url, "issues")
-    worker._login()
-    issue = worker.github.issue(issue_repo, issue_number)
-    if issue.get("state") == "closed":
-        worker._update_beta_label(job, source_issue_url, remove=True)
-        job.update(status="completed", implementation_status="issue_closed", blocker=None)
-        worker._event(job, "issue_closed", issue=source_issue_url, reason="source issue closed")
-        return
-    if issue.get("state") != "open":
-        worker._event(
-            job,
-            "waiting",
-            issue=source_issue_url,
-            next_condition="open source issue state",
-            reason=f"unexpected source issue state: {issue.get('state')!r}",
-        )
-        return
-    if not worker._assigned(issue):
-        worker._event(job, "waiting", issue=source_issue_url, reason="source issue is no longer assigned")
-        return
-
-    all_comments = worker.github.comments(issue_repo, issue_number)
-    after_id = max(
-        (
-            value
-            for value in (0, job.meta.get("last_seen_comment_id"), job.meta.get("beta_comment_id"))
-            if type(value) is int and value >= 0
-        ),
-        default=0,
-    )
-    new_comments = authorized_beta_comments(all_comments, after_id=after_id, actor=worker.actor)
-    if not new_comments:
-        worker._event(job, "waiting", issue=source_issue_url, next_condition="maintainer feedback or ship confirmation")
-        return
-
-    max_id = new_comments[-1]["id"]
-    fingerprint = digest([[item["id"], item.get("body")] for item in new_comments])
-    marker = f"<!-- arondir-beta-reply:{max_id} -->"
-    if _has_actor_marker(all_comments, marker, worker.actor):
-        job.update(last_seen_comment_id=max_id)
-        job.local["triaged_fingerprint"] = fingerprint
-        job.save_local()
-        worker._event(
-            job,
-            "beta_triage",
-            issue=source_issue_url,
-            action="reply",
-            comment_id=max_id,
-            recovered=True,
-        )
-        return
-
-    if job.local.get("triaged_fingerprint") == fingerprint:
-        worker._event(job, "waiting", issue=source_issue_url, next_condition="maintainer feedback or ship confirmation")
-        return
-
-    recent_comments = sorted(
-        (
-            item
-            for item in all_comments
-            if isinstance(item, dict) and type(item.get("id")) is int and item["id"] <= after_id
-        ),
-        key=lambda item: item["id"],
-    )[-_MAX_RECENT_COMMENTS:]
-    merged_prs = [item for item in (job.meta.get("merged_prs") or []) if isinstance(item, dict)]
-    result = triage_beta_comments(worker.config, issue, merged_prs, recent_comments, new_comments)
-    action = result["action"]
-
-    if action == "wait":
-        job.update(last_seen_comment_id=max_id)
-        job.local["triaged_fingerprint"] = fingerprint
-        job.save_local()
-        worker._event(
-            job,
-            "beta_triage",
-            issue=source_issue_url,
-            action="wait",
-            confidence=result["confidence"],
-            comment_id=max_id,
-        )
-        return
-
-    if action == "reply":
-        reply_text = _strip_markers(result["reply_text"])
-        if not reply_text:
-            raise InvalidReply("reply action requires non-empty reply_text")
-        worker._private_content(job, reply_text)
-        body = worker._public(job, f"{reply_text}\n\n{marker}")
-        worker.github.comment(issue_repo, issue_number, body)
-        job.update(last_seen_comment_id=max_id)
-        job.local["triaged_fingerprint"] = fingerprint
-        job.save_local()
-        worker._event(
-            job,
-            "beta_triage",
-            issue=source_issue_url,
-            action="reply",
-            confidence=result["confidence"],
-            comment_id=max_id,
-        )
-        return
-
-    try:
-        worker.github.react_to_comment(issue_repo, max_id, "eyes")
-    except GitHubError as error:
-        worker._event(
-            job,
-            "warning",
-            issue=source_issue_url,
-            comment_id=max_id,
-            reason=f"Could not add eyes reaction to comment {max_id}: {error}",
-        )
-
-    job.local["stage_feedback"] = {
-        "action": action,
-        "summary": result["change_summary"],
-        "comments": [_compact_comment(item) for item in new_comments[-_MAX_RECENT_COMMENTS:]],
-    }
-    worker._clear_round_local(job)
-    next_round = worker._stage_round(job) + 1
-    next_stage = "release" if action == "release" else "beta"
-    job.update(
-        status="in_progress",
-        delivery_stage=next_stage,
-        stage_round=next_round,
-        implementation_status="planning",
-        implementation_pr=None,
-        last_seen_comment_id=max_id,
-        blocker=None,
-    )
-    job.local["triaged_fingerprint"] = fingerprint
-    job.save_local()
-    worker._event(
-        job,
-        "beta_triage",
-        issue=source_issue_url,
-        action=action,
-        confidence=result["confidence"],
-        comment_id=max_id,
-        delivery_stage=next_stage,
-        stage_round=next_round,
-    )
+    """Poll a staged issue currently in `in_beta` via StagedIssueMixin."""
+    StagedIssueMixin._monitor_beta(worker, job)

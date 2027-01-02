@@ -778,7 +778,7 @@ class Store(McpStoreMixin):
         )
 
     def _discover_intake_candidates(self, github, auto_intake, *, backoff=None, now=None):
-        candidates: dict[str, tuple[str, int]] = {}
+        candidates: dict[str, tuple[str, int, dict | None]] = {}
         clock = time() if now is None else float(now)
         for scope in auto_intake:
             if backoff is not None and (deferred := backoff.is_deferred(scope, clock)):
@@ -800,7 +800,7 @@ class Store(McpStoreMixin):
                         if not _repo_allowed(repo, self.allowed):
                             continue
                         number = int(match[3])
-                        candidates.setdefault(f"https://github.com/{repo}/issues/{number}", (repo, number))
+                        candidates.setdefault(f"https://github.com/{repo}/issues/{number}", (repo, number, None))
                 else:
                     repo = _repo(scope).lower()
                     if not _repo_allowed(repo, self.allowed):
@@ -811,7 +811,10 @@ class Store(McpStoreMixin):
                         number = item.get("number")
                         if type(number) is not int or number < 1:
                             continue
-                        candidates.setdefault(f"https://github.com/{repo}/issues/{number}", (repo, number))
+                        url = f"https://github.com/{repo}/issues/{number}"
+                        existing = candidates.get(url)
+                        if existing is None or existing[2] is None:
+                            candidates[url] = (repo, number, item)
             except GitHubError as error:
                 if backoff is not None:
                     kind, target = classify_repository_error(github, scope, error)
@@ -867,27 +870,46 @@ class Store(McpStoreMixin):
         auto_merge_repos = [p.lower() for p in (issues_cfg.get("auto_merge_repos") or [])]
         owner_low = self.owner.lower()
         created: list[str] = []
-        issue_details: dict[str, dict] = {}
         with self._specs_lock, self._git() as git:
             list(self._queued(git))
             existing_paths = set(git.specs())
             unknown = []
-            for url, (repo, number) in candidates.items():
+            for url, (repo, number, prefetched) in candidates.items():
                 owner, name = repo.split("/", 1)
                 path = f"{owner}--{name}/requirements/issue-{number}.md"
                 if url in self.known_issue_urls or path in existing_paths:
                     continue
-                unknown.append((url, repo, number, path))
-            for url, repo, number, path in unknown[:scan_limit]:
+                unknown.append((url, repo, number, path, prefetched))
+            batch = unknown[:scan_limit]
+            # Batch-fetch details per repository for wildcard candidates lacking inline issue dicts.
+            batched_by_repo: dict[str, dict[int, dict]] = {}
+            missing_repos = sorted({repo for _, repo, _, _, prefetched in batch if prefetched is None})
+            for repo in missing_repos:
+                try:
+                    assigned_items = github.assigned(repo, self.owner)
+                except GitHubError as error:
+                    self.emit("intake_deferred", scope=repo, reason=str(error))
+                    continue
+                by_num: dict[int, dict] = {}
+                for item in assigned_items:
+                    if isinstance(item, dict) and "pull_request" not in item and type(item.get("number")) is int:
+                        by_num[item["number"]] = item
+                batched_by_repo[repo] = by_num
+
+            for url, repo, number, path, prefetched in batch:
                 if url in self.known_issue_urls or path in existing_paths:
                     continue
-                if url not in issue_details:
-                    try:
-                        issue_details[url] = github.issue(repo, number)
-                    except GitHubError as error:
-                        self.emit("intake_deferred", scope=repo, issue=url, reason=str(error))
-                        continue
-                issue = issue_details[url]
+                issue = prefetched
+                if issue is None:
+                    repo_items = batched_by_repo.get(repo)
+                    if repo_items is not None:
+                        issue = repo_items.get(number)
+                    if issue is None:
+                        try:
+                            issue = github.issue(repo, number)
+                        except GitHubError as error:
+                            self.emit("intake_deferred", scope=repo, issue=url, reason=str(error))
+                            continue
                 if not isinstance(issue, dict) or str(issue.get("state") or "").lower() != "open":
                     continue
                 if "pull_request" in issue:
@@ -985,27 +1007,13 @@ class Store(McpStoreMixin):
         ]
         public_dir = self.inbox.public_state_dir
         path = public_dir / "staged-issues.json"
-        if not rows and not path.exists():
-            return
-        public_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(public_dir, "staged-issues.json", {"issues": rows})
-
-    def _project_staged_issue(self, job) -> None:
-        if job.meta.get("delivery_mode") != "staged":
-            return
-        public_dir = self.inbox.public_state_dir
-        path = public_dir / "staged-issues.json"
-        existing = _read_json_file(path, missing_ok=True)
-        rows = [
-            row for row in (existing.get("issues") if isinstance(existing, dict) and isinstance(existing.get("issues"), list) else [])
-            if isinstance(row, dict) and row.get("key") != job.key
-        ]
-        if self._owned(job) and not self._is_terminal(job) and job.meta.get("implementation_status") == "in_beta":
-            rows.append(self._staged_beta_summary(job))
-        if not rows and not path.exists():
-            return
-        public_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(public_dir, "staged-issues.json", {"issues": rows})
+        with self._specs_lock:
+            self.inbox_dir.mkdir(parents=True, exist_ok=True)
+            with queue_lock(self.inbox_dir):
+                if not rows and not path.exists():
+                    return
+                public_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(public_dir, "staged-issues.json", {"issues": rows})
 
     def _git_queue(self, jobs):
         self._publish_staged_issues(jobs)
@@ -1309,7 +1317,8 @@ class Store(McpStoreMixin):
                     job.meta = self._meta({
                         key: value for key, value in updated.items() if key not in changes or value is not None
                     })
-                    self._project_staged_issue(job)
+                    if job.meta.get("delivery_mode") == "staged" or "delivery_mode" in changes:
+                        self._publish_staged_issues(sorted(self._queued(git), key=self._sort))
                     return
         raise RuntimeError("coordination branch changed repeatedly during update")
 

@@ -28,7 +28,7 @@ from .prepare_worker import prepare_runtime
 from .review import ReviewMixin
 from .review_config import CONFIDENCE_LEVELS
 from .review_help import question_help, slug_for
-from .staged_issues import monitor_beta_job
+from .staged_issues import StagedIssueMixin
 from .targetgit import TargetGit, truncate_utf8
 
 
@@ -254,7 +254,7 @@ def _plan_file(checkout, name):
     raise WorkflowError("plan_path must identify a non-empty repository file without symbolic links")
 
 
-class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
+class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin, StagedIssueMixin):
     def __init__(
         self,
         config,
@@ -581,7 +581,7 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             if url:
                 header += f"\nURL: {url}"
             sha = entry.get("merge_commit_sha") or entry.get("head_sha")
-            default_merge_method = (self.config.get("issues") or {}).get("default_merge_method")
+            default_merge_method = self._issues_config().get("default_merge_method")
             entry_method = entry.get("merge_method")
             prefer_pull_files = (
                 (entry_method == "rebase" or (entry_method is None and default_merge_method == "rebase"))
@@ -1752,9 +1752,6 @@ class Workflow(AutoresearchWorkflowMixin, MaintenanceMixin, ReviewMixin):
             self._implement(job)
         else:
             self.monitor(job)
-
-    def _monitor_beta(self, job):
-        monitor_beta_job(self, job)
 
     def _monitor_implementation(self, job):
         if job.meta.get("implementation_pr"):

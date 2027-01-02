@@ -615,7 +615,7 @@ def test_beta_complete_merged_pull_validates_head_sha_before_side_effects(tmp_pa
     )
     initial_meta = dict(job.meta)
 
-    with pytest.raises(WorkflowError):
+    with pytest.raises(WorkflowError, match=r"org/app#12"):
         worker._complete_merged_pull(job, REPO, 12, gh.pull.return_value)
 
     gh.comments.assert_not_called()

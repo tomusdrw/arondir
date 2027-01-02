@@ -288,23 +288,28 @@ def test_sync_issue_intake_wildcard_filters_prs_allowed_repos_and_defers_errors(
                 "https://github.com/org/allowed/pull/55",
                 "https://github.com/org/forbidden/issues/6",
                 "https://github.com/org/allowed/issues/2",
+                "https://github.com/org/allowed/issues/99",
             ],
         },
         fail_scopes={"broken/app": GitHubError("HTTP 503")},
-        fail_issues={("good/app", 9): GitHubError("HTTP 502")},
+        fail_issues={("org/allowed", 99): GitHubError("HTTP 502")},
     )
     created = store.sync_issue_intake(gh)
     assert created == [
         "org--allowed/requirements/issue-1.md",
         "good--app/requirements/issue-8.md",
+        "good--app/requirements/issue-9.md",
     ]
     assert ("org/forbidden", 6) not in gh.issue_calls
     assert ("org/allowed", 55) not in gh.issue_calls
     assert ("good/app", 7) not in gh.issue_calls
+    # Exact-repo issues use batched assigned() dicts with zero redundant github.issue() calls.
+    assert ("good/app", 8) not in gh.issue_calls
+    assert ("good/app", 9) not in gh.issue_calls
 
     deferred = [fields for event, fields in events if event == "intake_deferred"]
     assert any(d.get("scope") == "broken/app" for d in deferred)
-    assert any(d.get("issue") == "https://github.com/good/app/issues/9" for d in deferred)
+    assert any(d.get("issue") == "https://github.com/org/allowed/issues/99" for d in deferred)
 
     # Non-staged and non-auto-merge specs omit staged/auto_merge keys.
     parsed = yaml.safe_load(_git_show(specs_url, "org--allowed/requirements/issue-1.md").split("---")[1])
@@ -543,9 +548,9 @@ def test_sync_issue_intake_respects_scan_limit_after_filtering_known(tmp_path: P
         {"repo": "org/app", "number": 3, "state": "open", "title": "Second new", "assignees": [{"login": "mikemagix"}]},
     ])
     assert store.sync_issue_intake(gh) == ["org--app/requirements/issue-2.md"]
-    assert gh.issue_calls == [("org/app", 2)]
+    assert gh.issue_calls == []
     assert store.sync_issue_intake(gh) == ["org--app/requirements/issue-3.md"]
-    assert gh.issue_calls == [("org/app", 2), ("org/app", 3)]
+    assert gh.issue_calls == []
 
 
 def test_sync_issue_intake_uses_repo_backoff_for_missing_and_renamed_repos(tmp_path: Path):

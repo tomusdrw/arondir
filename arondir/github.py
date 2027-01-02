@@ -770,8 +770,9 @@ class GitHub:
                     raise GitHubError(f"Repository {repo} was renamed to {actual}")
         return [item["number"] for item in items if "pull_request" in item]
 
-    def comments(self, repo, number):
-        return self._items(f"repos/{repo}/issues/{number}/comments", endpoint="issue_comments")
+    def comments(self, repo, number, *, since: str | None = None):
+        filters = {"since": since} if isinstance(since, str) and since.strip() else {}
+        return self._items(f"repos/{repo}/issues/{number}/comments", endpoint="issue_comments", **filters)
 
     def comment(self, repo, number, body):
         return self.api(f"repos/{repo}/issues/{number}/comments", {"body": body})

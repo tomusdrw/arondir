@@ -12,7 +12,7 @@ from .autoresearch_store import JOB_ID_RE, is_cancelled, list_inbox_jobs, reques
 from .config import REPO_NAME
 from .conversations import check_access
 from .dashboard_autoresearch import _HttpError
-from .dashboard_runs import source_for_url
+from .dashboard_runs import issue_for_url, source_for_url
 from .inbox import InboxClient, _is_valid_id, _read_json, _repo_allowed
 from .job_queue import GIT_REF, QueueOrder, queue_lock
 from .ui import escape, icon, section_heading, status_pill
@@ -344,18 +344,7 @@ def staged_beta_issues(inbox: InboxClient, allowed) -> list[dict]:
             continue
         raw_round = row.get("stage_round", 1)
         stage_round = raw_round if type(raw_round) is int and raw_round >= 1 else 1
-        issue_url, issue_label, issue_number = "", "", ""
-        raw_issue = row.get("issue_url")
-        if isinstance(raw_issue, str) and raw_issue:
-            match = re.fullmatch(
-                r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)/?",
-                raw_issue.strip(),
-                re.IGNORECASE | re.ASCII,
-            )
-            if match and _repo_allowed(match[1], allowed):
-                issue_url = f"https://github.com/{match[1].lower()}/issues/{match[2]}"
-                issue_label = "Issue"
-                issue_number = match[2]
+        issue_url, issue_label, issue_number = issue_for_url(allowed, row.get("issue_url"))
         merged_prs: list[dict] = []
         for pr in row.get("merged_prs") or []:
             if not isinstance(pr, dict):

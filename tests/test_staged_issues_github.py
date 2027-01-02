@@ -223,3 +223,20 @@ def test_fetch_issues_by_number_rejects_malformed_graphql_response(monkeypatch, 
     monkeypatch.setattr(gh, "api", lambda path, payload=None, **kwargs: response)
     with pytest.raises(GitHubError):
         gh.referenced_issues("org/app", 7, {"body": "Ref #42"})
+
+
+def test_comments_passes_optional_since_filter(monkeypatch):
+    gh = GitHub()
+    seen = []
+
+    def fake_items(path, *, endpoint, **filters):
+        seen.append((path, endpoint, filters))
+        return []
+
+    monkeypatch.setattr(gh, "_items", fake_items)
+    gh.comments("org/app", 42)
+    gh.comments("org/app", 42, since="2027-01-01T10:00:00Z")
+    assert seen == [
+        ("repos/org/app/issues/42/comments", "issue_comments", {}),
+        ("repos/org/app/issues/42/comments", "issue_comments", {"since": "2027-01-01T10:00:00Z"}),
+    ]
