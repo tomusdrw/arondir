@@ -1777,7 +1777,45 @@ main:has(.config-layout) {
   flex-wrap: wrap;
   gap: 8px;
 }
+.config-editor-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: 390px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.config-highlight {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  pointer-events: none;
+  color: var(--ink);
+  font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  tab-size: 2;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+main .config-highlight code {
+  display: block;
+  padding: 16px 20px;
+  font: inherit;
+  background: none;
+  border: none;
+  border-radius: 0;
+  color: inherit;
+  white-space: inherit;
+  overflow-wrap: inherit;
+  word-break: inherit;
+  will-change: transform;
+}
 #config-text {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   flex: 1 0 auto;
@@ -1790,7 +1828,25 @@ main:has(.config-layout) {
   font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   tab-size: 2;
 }
+.config-editor-wrap.is-highlighted #config-text {
+  background: transparent;
+  color: transparent;
+  caret-color: var(--ink);
+}
+.config-editor-wrap.is-highlighted #config-text::selection {
+  background: rgba(25, 98, 73, .22);
+  color: transparent;
+}
 #config-text:focus-visible { outline-offset: -3px; }
+.toml-comment { color: var(--quiet); font-style: italic; }
+.toml-section { color: var(--info-fg); font-weight: 600; }
+.toml-key { color: var(--pine); font-weight: 600; }
+.toml-str { color: var(--warn-fg); }
+.toml-atom { color: var(--info-fg); }
+.toml-num { color: var(--danger-fg); }
+.config-highlight .toml-comment,
+.config-highlight .toml-section,
+.config-highlight .toml-key { font-weight: normal; font-style: normal; }
 .config-footer {
   border-top: 1px solid var(--rule);
   padding: 14px 20px;
@@ -1850,7 +1906,7 @@ main:has(.config-layout) {
   border: 1px solid var(--rule);
   border-radius: 8px;
 }
-.markdown .markdown-code code { background: none; padding: 0; font-size: 12.5px; }
+.markdown .markdown-code code { background: none; border: none; border-radius: 0; padding: 0; font-size: 12.5px; }
 .markdown a { color: var(--pine); }
 .chat-text.markdown { white-space: normal; }
 .config-pending {
@@ -1936,6 +1992,8 @@ button.config-chat-clear:hover { color: var(--ink); }
 }
 .config-diff del { color: var(--danger-fg); background: var(--danger-bg); text-decoration: none; }
 .config-diff ins { color: var(--ok-fg); background: var(--ok-bg); text-decoration: none; }
+.config-diff-sign { font-weight: 700; user-select: none; }
+.config-diff-hunk { color: var(--quiet); }
 .config-proposal summary { display: flex; align-items: center; gap: 6px; color: var(--pine); font-weight: 600; }
 .config-proposal details { margin: 10px 0; }
 .config-proposal-compact {
@@ -1979,11 +2037,9 @@ button.config-chat-clear:hover { color: var(--ink); }
   font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: var(--ink);
 }
-.config-preview span, .config-preview i { color: var(--quiet); }
-.config-preview span { user-select: none; }
-.config-preview b { color: var(--pine); }
-.config-preview strong { color: var(--info-fg); }
-.config-preview mark { color: var(--danger-fg); background: var(--danger-bg); }
+.config-preview .config-preview-ln { color: var(--quiet); user-select: none; }
+.config-preview mark,
+.config-preview mark span { color: var(--danger-fg); background: var(--danger-bg); }
 #config-editor .banner { overflow-wrap: anywhere; }
 .config-guide { padding: 10px 20px 16px; color: var(--quiet); font-size: 13px; }
 #config-reference-sections details { border-top: 1px solid var(--rule); }
@@ -2006,7 +2062,7 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
 @media (max-width: 820px) {
   .config-layout { grid-template-columns: minmax(0, 1fr); min-height: 0; }
   .config-messages-scroll { flex: auto; min-height: 0; max-height: 420px; }
-  #config-text { min-height: 310px; }
+  .config-editor-wrap, #config-text { min-height: 310px; }
   .config-reference-pane { max-height: 420px; }
   #config-reference dl div { grid-template-columns: minmax(0, 1fr); }
 }
@@ -2016,7 +2072,8 @@ main:has(.config-layout) .ui-meta-strip .pill { width: fit-content; }
   .config-view-tabs-bar { padding-block: 8px; }
   .config-footer .section-actions { justify-content: space-between; width: 100%; }
   .config-footer .btn-sm { padding: 8px 10px; min-height: 40px; }
-  #config-text { font-size: 12px; padding: 12px; }
+  .config-highlight, #config-text { font-size: 12px; }
+  #config-text, main .config-highlight code { padding: 12px; }
 }
 
 /* Responsive breakpoints */

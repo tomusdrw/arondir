@@ -1147,8 +1147,12 @@ def test_webhook_through_admin_consent_to_verified_inline_review(case):
         return review(repo, number, payload)
     case.github.review = submit
 
+    from arondir.autoresearch_store import write_meta
+
+    write_meta(case.root, case.config)
     app = create_app(logs_dir=case.root / "logs", public_state_dir=case.root / "public-state",
-                     inbox_dir=case.root / "inbox", admin_password="example", webhook_secret="key")
+                     meta_dir=case.root / "meta", inbox_dir=case.root / "inbox",
+                     admin_password="example", webhook_secret="key")
     with TestClient(app, follow_redirects=False) as client:
         body = b'{"action":"review_requested","number":7,"repository":{"full_name":"acme/lib"}}'
         signed = "sha256=" + hmac.new(b"key", body, hashlib.sha256).hexdigest()
