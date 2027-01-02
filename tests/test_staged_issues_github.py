@@ -191,7 +191,7 @@ def test_fetch_issues_by_number_handles_partial_graphql_nonzero_exit(monkeypatch
         ],
     }
 
-    def fake_run(argv, operation, *, endpoint=None, timeout=None, input=""):
+    def fake_run(argv, operation, *, endpoint=None, timeout=None, input="", **kwargs):
         assert argv[:5] == ["gh", "api", "--hostname", "github.com", "graphql"]
         return subprocess.CompletedProcess(
             args=argv,
